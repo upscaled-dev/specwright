@@ -320,6 +320,26 @@ describe("optional capability response boundary", () => {
     expect(() => adapter.metadata!.snapshot()).toThrow(expect.objectContaining({ code: "malformed-response" }));
   });
 
+  it("validates imported counts and evidence versions at the publication boundary", async () => {
+    const artifact: RunArtifact = {
+      id: "run-9", createdAt: 5, results: [], shards: [], selection: { kind: "all-mapped" }, preflight: [], state: "complete",
+    };
+    const counts = { passed: 1, failed: 0, skipped: 0, total: 1 };
+    const outcome = { ref: { kind: "execution", key: "T-9" }, imported: 1, warnings: [],
+      counts, issueEvidenceVersions: new Map([["trace.zip", "original"]]) };
+    const publish = vi.fn().mockResolvedValueOnce(outcome)
+      .mockResolvedValueOnce({ ...outcome, counts: null })
+      .mockResolvedValueOnce({ ...outcome, counts: { ...counts, skipped: -1 } })
+      .mockResolvedValueOnce({ ...outcome, counts: { ...counts, total: 2 } })
+      .mockResolvedValueOnce({ ...outcome, issueEvidenceVersions: new Map([["trace.zip", ""]]) });
+    const adapter = validatedAdapter(optionalCapabilities({ resultPublishing: {
+      searchTargets: () => Promise.resolve([]), publish,
+    } }), () => Promise.resolve(), () => undefined);
+    const send = () => adapter.resultPublishing!.publish(artifact, { mode: "append", executionKey: "T-9" });
+    await expect(send()).resolves.toEqual(outcome);
+    for (let i = 0; i < 4; i++) {await expect(send()).rejects.toMatchObject({ code: "malformed-response" });}
+  });
+
   it("rejects malformed publication outcomes instead of confirming a remote import", async () => {
     const artifact: RunArtifact = {
       id: "run-9", createdAt: 5, results: [], shards: [], selection: { kind: "all-mapped" }, preflight: [], state: "complete",

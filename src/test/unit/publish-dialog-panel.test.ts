@@ -173,14 +173,16 @@ describe("PublishSurface: lifecycle", () => {
     expect(rig.posted.at(-1)).toEqual({ type: "settled" });
   });
 
-  it("keeps publishing busy on a second cancel and reports settled after completion", async () => {
+  it("requests cancellation and keeps publishing busy until acknowledged and reports settled after completion", async () => {
     const { delegate } = deferredDelegate();
     const { rig, publish } = surface(delegate);
-    const flow = publish.beginFlow();
+    const cancel = vi.fn();
+    const flow = publish.beginFlow(cancel);
     const pending = flow.present(makeModel());
     rig.receive({ type: "confirm", runId: "run-1", request: { mode: "append", executionKey: "CALC-42" }, attachments: [] });
     await pending;
     rig.receive({ type: "cancel" });
+    expect(cancel).toHaveBeenCalledOnce();
     expect(rig.posted.at(-1)).toEqual({ type: "publish-busy", busy: true });
     expect(flow.markSettled()).toBe(true);
     rig.receive({ type: "cancel" });
@@ -958,6 +960,19 @@ describe("PublishSurface: attachments", () => {
     });
   });
 
+  it("rejects a retry from an older publication of the same run", async () => {
+    const rig = deferredDelegate();
+    const { rig: host, publish } = surface(rig.delegate);
+    void publish.beginFlow().present(makeModel({
+      runs: [runOption({ pendingAttachments: { target: "XNP-9", count: 1, publicationId: "new" } })],
+    }));
+    host.receive({ type: "attachPending", runId: "run-1", publicationId: "old" });
+    expect(rig.attachPending).not.toHaveBeenCalled();
+    host.receive({ type: "attachPending", runId: "run-1", publicationId: "new" });
+    await flush();
+    expect(rig.attachPending).toHaveBeenCalledWith("run-1", "new");
+  });
+
   it("runs the attach-pending action and posts the remaining count back", async () => {
     const rig = deferredDelegate();
     rig.pendingResult = { remaining: 1 };
@@ -967,7 +982,7 @@ describe("PublishSurface: attachments", () => {
     host.receive({ type: "attachPending", runId: "run-1" });
     await flush();
 
-    expect(rig.attachPending).toHaveBeenCalledWith("run-1");
+    expect(rig.attachPending).toHaveBeenCalledWith("run-1", undefined);
     expect(host.posted.filter((m) => m.type === "pending-result")).toEqual([{ type: "pending-result", runId: "run-1", remaining: 1 }]);
   });
 
@@ -1031,7 +1046,7 @@ describe("PublishSurface: attachments", () => {
     expect(rig.attachPending).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps an admitted upload authoritative across confirm and publish retry", async () => {
+  it("blocks confirmation while retrying files and accepts it after the retry finishes", async () => {
     const rig = deferredDelegate();
     let resolveUpload: (value: PendingAttachmentsResult) => void = () => undefined;
     rig.attachPending.mockImplementation(() => new Promise((resolve) => { resolveUpload = resolve; }));
@@ -1040,9 +1055,7 @@ describe("PublishSurface: attachments", () => {
     const first = flow.present(makeModel({ runs: pendingRuns(), selectedRunId: "run-a" }));
     host.receive({ type: "attachPending", runId: "run-a" });
     host.receive({ type: "confirm", runId: "run-a", request: { mode: "append", executionKey: "CALC-9" }, attachments: [] });
-    await first;
-
-    const retry = flow.presentRetry("run-a");
+    expect(host.posted).not.toContainEqual({ type: "publish-busy", busy: true });
     expect(host.posted.filter((message) => message.type === "pending-busy").at(-1)).toEqual({
       type: "pending-busy", runId: "run-a", busy: true,
     });
@@ -1052,8 +1065,8 @@ describe("PublishSurface: attachments", () => {
     expect(host.posted.filter((message) => message.type === "pending-busy").at(-1)).toEqual({
       type: "pending-busy", runId: "run-a", busy: false,
     });
-    host.receive({ type: "cancel" });
-    await expect(retry).resolves.toBeUndefined();
+    host.receive({ type: "confirm", runId: "run-a", request: { mode: "append", executionKey: "CALC-9" }, attachments: [] });
+    await expect(first).resolves.toMatchObject({ runId: "run-a" });
   });
 
   it("retires an admitted upload after the publish surface settles", async () => {
@@ -1065,7 +1078,8 @@ describe("PublishSurface: attachments", () => {
     const first = flow.present(makeModel({ runs: pendingRuns(), selectedRunId: "run-a" }));
     host.receive({ type: "attachPending", runId: "run-a" });
     host.receive({ type: "confirm", runId: "run-a", request: { mode: "append", executionKey: "CALC-9" }, attachments: [] });
-    await first;
+    host.receive({ type: "cancel" });
+    await expect(first).resolves.toBeUndefined();
     expect(flow.markSettled()).toBe(true);
 
     resolveUpload({ remaining: 0 });

@@ -2,6 +2,7 @@ import type { Disposable, Event } from "vscode";
 import { escapeHtml } from "../utils/webview";
 import { errMsg, serverText } from "../utils/text";
 import { PublishTarget } from "./contracts";
+import { jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import { AttachmentSuggestion, PublishDialogModel, PublishDialogResult, PublishRunOption } from "./publish-flow";
 import { SurfaceFragment, SurfaceHost } from "./webview-host";
 import { WEBVIEW_ATTACHMENT_LIMIT, type PublishClientMessage } from "../webview/protocol";
@@ -28,7 +29,7 @@ export interface PublishDialogDelegate {
     signal?: AbortSignal
   ): Promise<readonly PublishTarget[]>;
   browseFiles(): Promise<readonly AttachmentSuggestion[]>;
-  attachPending(runId: string): Promise<PendingAttachmentsResult>;
+  attachPending(runId: string, publicationId?: string): Promise<PendingAttachmentsResult>;
   // The local run history changed. The dialog outlives the moment its list was built (the user runs tests
   // and comes back to it), so it re-derives the dropdown from `runOptions` rather than showing what the
   // store held when it opened.
@@ -43,6 +44,7 @@ export interface PublishFlowSession {
   presentRetry(selectedRunId: string): Promise<PublishDialogResult | undefined>;
   markSettled(): boolean;
   isLatest(): boolean;
+  setBusyText(text: string): void;
 }
 
 // The pick that still stands: the one asked for while its run is offered, else the newest run there is,
@@ -55,7 +57,7 @@ function selectionAmong(runs: readonly PublishRunOption[], preferred: string): s
 // all once nothing is left. The same move the webview makes on a `pending-result`.
 function withPending(run: PublishRunOption, remaining: number): PublishRunOption {
   if (remaining > 0 && run.pendingAttachments) {
-    return { ...run, pendingAttachments: { target: run.pendingAttachments.target, count: remaining } };
+    return { ...run, pendingAttachments: { ...run.pendingAttachments, count: remaining } };
   }
   return { ...run, pendingAttachments: undefined };
 }
@@ -83,7 +85,9 @@ export class PublishSurface {
   private generation = 0;
   private flowGeneration = 0;
   private activeFlow: number | undefined;
+  private cancelPublish: (() => void) | undefined;
   private publishing = false;
+  private busyText: string | undefined;
   private readonly runsSubscription: Disposable;
 
   constructor(
@@ -99,7 +103,8 @@ export class PublishSurface {
     this.runsSubscription = delegate.onDidChangeRuns(() => queueMicrotask(() => this.refreshRuns()));
   }
 
-  public beginFlow(): PublishFlowSession {
+  public beginFlow(cancel?: () => void): PublishFlowSession {
+    this.cancelPublish = cancel;
     const identity = ++this.flowGeneration;
     const reveal = !this.isActive();
     this.generation += 1;
@@ -112,7 +117,15 @@ export class PublishSurface {
       presentRetry: (selectedRunId) => this.presentRetryFor(identity, selectedRunId),
       markSettled: () => this.markSettledFor(identity),
       isLatest: () => this.flowGeneration === identity,
+      setBusyText: (text) => this.setBusyTextFor(identity, text),
     };
+  }
+
+  /** Repaint-safe text for the active command flow's busy pane. */
+  private setBusyTextFor(identity: number, text: string): void {
+    if (this.activeFlow !== identity || !this.publishing || this.host.isDisposed()) {return;}
+    this.busyText = text;
+    this.host.post({ type: "publish-busy", busy: true, text });
   }
 
   private presentFor(identity: number, model: PublishDialogModel, reveal: boolean): Promise<PublishDialogResult | undefined> {
@@ -124,6 +137,7 @@ export class PublishSurface {
     this.searchController?.abort();
     this.searchController = undefined;
     this.publishing = false;
+    this.busyText = undefined;
     this.setModel(model);
     this.paint();
     if (reveal || this.isActive()) {this.host.activate();}
@@ -172,7 +186,13 @@ export class PublishSurface {
   }
 
   private replayBusy(): void {
-    this.host.post({ type: "publish-busy", busy: this.publishing });
+    if (this.publishing) {
+      this.host.post(this.busyText === undefined
+        ? { type: "publish-busy", busy: true }
+        : { type: "publish-busy", busy: true, text: this.busyText });
+    } else {
+      this.host.post({ type: "publish-busy", busy: false });
+    }
     for (const runId of this.pendingUploads) {
       this.host.post({ type: "pending-busy", runId, busy: true });
     }
@@ -243,9 +263,11 @@ export class PublishSurface {
     }
     const runs = this.model?.runs;
     this.activeFlow = undefined;
+    this.cancelPublish = undefined;
     this.model = undefined;
     this.painted = false;
     this.publishing = false;
+    this.busyText = undefined;
     if (runs !== undefined) {this.host.post({ type: "runs", runs, selectedRunId: "" });}
     this.host.post({ type: "settled" });
     return true;
@@ -272,6 +294,7 @@ export class PublishSurface {
   public dispose(): void {
     this.generation += 1;
     this.activeFlow = undefined;
+    this.cancelPublish = undefined;
     this.resolvePending(undefined);
     this.searchController?.abort();
     this.searchController = undefined;
@@ -281,19 +304,24 @@ export class PublishSurface {
   private handle(message: PublishClientMessage): void {
     if (message.type === "cancel") {
       if (!this.pending) {
-        this.host.post(this.publishing ? { type: "publish-busy", busy: true } : { type: "settled" });
+        if (this.publishing) {
+          this.cancelPublish?.();
+          this.replayBusy();
+        } else {this.host.post({ type: "settled" });}
         return;
       }
       this.generation += 1;
       this.searchController?.abort();
       this.searchController = undefined;
       this.publishing = false;
+      this.busyText = undefined;
       this.resolvePending(undefined);
       this.host.post({ type: "settled" });
       this.host.activate("board");
     } else if (message.type === "confirm") {
       if (this.authorizeConfirm(message)) {
         this.publishing = true;
+        this.busyText = undefined;
         this.host.post({ type: "publish-busy", busy: true });
         this.resolvePending({ runId: message.runId, request: message.request, attachments: message.attachments });
       }
@@ -315,7 +343,7 @@ export class PublishSurface {
 
   private authorizeConfirm(message: Extract<PublishClientMessage, { type: "confirm" }>): boolean {
     const model = this.model;
-    if (this.settled() || message.runId !== model?.selectedRunId ||
+    if (this.settled() || this.pendingUploads.has(message.runId) || message.runId !== model?.selectedRunId ||
         model.runs.some((run) => run.id === message.runId) !== true) {
       return false;
     }
@@ -328,13 +356,19 @@ export class PublishSurface {
       this.host.post({ type: "attachment-error", text: ATTACHMENT_LIMIT_HINT });
       return false;
     }
-    const offered = new Set(model.attachments.suggestions
-      .filter((file) => file.size <= model.attachments.uploadLimitBytes)
-      .map((file) => file.path));
+    const offered = new Map(model.attachments.suggestions.map((file) => [file.path, file]));
     const selected = new Set(message.attachments);
+    const chooseOffered = "Choose attachments from the files currently offered.";
     if (selected.size !== message.attachments.length ||
-        (message.attachments.length > 0 && (!model.attachments.available || message.attachments.some((path) => !offered.has(path))))) {
-      this.host.post({ type: "attachment-error", text: "Choose attachments from the files currently offered." });
+        (selected.size > 0 && !model.attachments.available)) {
+      this.host.post({ type: "attachment-error", text: chooseOffered });
+      return false;
+    }
+    for (const path of selected) {
+      const file = offered.get(path);
+      const problem = file === undefined ? chooseOffered : jiraAttachmentProblem(file, model.attachments.uploadLimitBytes);
+      if (problem === undefined) {continue;}
+      this.host.post({ type: "attachment-error", text: problem });
       return false;
     }
     return true;
@@ -384,7 +418,8 @@ export class PublishSurface {
     const model = this.model;
     const generation = this.generation;
     const run = model?.runs.find((candidate) => candidate.id === message.runId);
-    if (this.settled() || message.runId !== model?.selectedRunId || !run?.pendingAttachments) {
+    if (this.settled() || message.runId !== model?.selectedRunId || !run?.pendingAttachments ||
+        message.publicationId !== run.pendingAttachments.publicationId) {
       this.host.post({ type: "pending-busy", runId: message.runId, busy: this.pendingUploads.has(message.runId) });
       return;
     }
@@ -395,8 +430,9 @@ export class PublishSurface {
     this.pendingUploads.add(message.runId);
     this.host.post({ type: "pending-busy", runId: message.runId, busy: true });
     try {
-      const result = await this.delegate.attachPending(message.runId);
-      if (this.host.isDisposed() || this.generation !== generation || this.model === undefined) {
+      const result = await this.delegate.attachPending(message.runId, message.publicationId);
+      if (this.host.isDisposed() || this.generation !== generation || this.model === undefined ||
+          this.model.runs.find((item) => item.id === message.runId)?.pendingAttachments?.publicationId !== message.publicationId) {
         return;
       }
       this.amend((model) => ({
@@ -499,10 +535,10 @@ const PUBLISH_CSS = `
   #pane-publish .results li.search-error { color: var(--vscode-errorForeground); cursor: default; }
   #pane-publish .results li.search-error:hover { background: none; }
   #pane-publish .attach-list { list-style: none; margin: 0.5rem 0 0; padding: 0; }
-  #pane-publish .attach-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.3rem 0; }
-  #pane-publish .attach-row .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  #pane-publish .attach-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.2rem 0.5rem; padding: 0.3rem 0; }
+  #pane-publish .attach-row .name { overflow-wrap: anywhere; }
   #pane-publish .attach-row .size { color: var(--vscode-descriptionForeground); font-size: 0.85em; }
-  #pane-publish .attach-row .over { color: var(--vscode-errorForeground); font-size: 0.85em; }
+  #pane-publish .attach-row .over { grid-column: 2 / -1; color: var(--vscode-errorForeground); font-size: 0.85em; overflow-wrap: anywhere; }
   #pane-publish .disabled-note { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 0.5rem; font-style: italic; }
   #pane-publish .actions { display: flex; gap: 0.6rem; margin-top: 1.5rem; }
   #pane-publish button { padding: 0.45rem 0.9rem; border: none; border-radius: 2px; cursor: pointer; font-family: inherit; }

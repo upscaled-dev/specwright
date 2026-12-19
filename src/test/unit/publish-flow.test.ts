@@ -4,7 +4,6 @@ import {
   PublishDialogModel,
   PublishDialogResult,
   PublishFlowDeps,
-  LandedAttachmentPreparationError,
   OutcomeUnknownRecoveryPersistenceError,
   publishRunOptions,
   runPublishFlow,
@@ -74,7 +73,7 @@ function spyPublishing(outcome: PublishOutcome = OUTCOME): {
 const CREATE_REQUEST: PublishRequest = { mode: "create-new", project: "CALC", summary: "s" };
 
 const ATTACHMENTS_MODEL: PublishAttachmentsModel = {
-  available: false,
+  available: true,
   suggestions: [],
   uploadLimitBytes: 5 * 1024 * 1024,
   evidenceStream: "evidence",
@@ -397,6 +396,20 @@ describe("runPublishFlow: banners", () => {
     mode: "append",
   };
 
+  it("names uncertain files after a confirmed import and offers only unsent files", async () => {
+    const cap = captureModel({ priorEntryFor: () => ({
+      ...priorEntry, publicationId: "first", unpreparedEvidence: 2,
+      inFlightAttachments: [{ name: "uncertain.zip", size: 3, createdAt: 1, sha256: "a".repeat(64), ref: "one" }],
+      pendingAttachments: [{ name: "next.zip", size: 3, createdAt: 1, sha256: "b".repeat(64), ref: "two" }],
+    }) });
+    await runPublishFlow(deps([artifact()], cap.over));
+    expect(cap.models[0]!.runs[0]!.republish?.attachmentWarning).toContain("left unprepared: 2");
+    expect(cap.models[0]!.runs[0]).toMatchObject({
+      republish: { target: "XNP-9", attachmentWarning: expect.stringContaining("uncertain.zip") },
+      pendingAttachments: { count: 1, publicationId: "first" },
+    });
+  });
+
   it("surfaces the republish banner (target, time, mode) when the run is on the ledger", async () => {
     const cap = captureModel({ priorEntryFor: () => priorEntry });
     await runPublishFlow(deps([artifact()], cap.over));
@@ -432,7 +445,7 @@ describe("runPublishFlow: banners", () => {
   it("surfaces the pending-attachments banner only when files are pending", async () => {
     const cap = captureModel({ priorEntryFor: () => ({ ...priorEntry, pendingAttachments: ["/ws/a.zip", "/ws/b.zip"] as never }) });
     await runPublishFlow(deps([artifact()], cap.over));
-    expect(cap.models[0]!.runs[0]!.pendingAttachments).toEqual({ target: "XNP-9", count: 2 });
+    expect(cap.models[0]!.runs[0]!.pendingAttachments).toEqual(expect.objectContaining({ target: "XNP-9", count: 2 }));
   });
 
   // Both banners speak for a ledger entry, so an entry the import response never named prints the one
@@ -465,7 +478,7 @@ describe("runPublishFlow: dialog model", () => {
     await runPublishFlow(deps([run], cap.over));
     const option = cap.models[0]!.runs[0]!;
     expect(option.subtitle).toBe(
-      "2 scenarios · 1 passed · 1 failed · 1 unmapped not publishable · 1 changed since run (create mode)"
+      "2 scenarios · 1 passed · 1 failed · 1 unmapped not publishable · 1 changed or unverified (rerun before creating an execution)"
     );
     expect(option.defaultSummary).toBe("Specwright run 2026-07-22 (2 scenarios)");
     expect(option.prefillPlanKey).toBe("CALC-500");
@@ -655,7 +668,7 @@ describe("runPublishFlow: publish", () => {
   it("reports failure and records nothing when the import rejects", async () => {
     const publish = vi.fn(() => Promise.reject(new Error("HTTP 400: no results")));
     const d = deps([artifact()], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
     });
 
@@ -675,7 +688,7 @@ describe("runPublishFlow: publish", () => {
       .mockResolvedValueOnce(OUTCOME);
     const retryRunIds: string[] = [];
     const d = deps([artifact({ id: "run-2", createdAt: CREATED_AT + 1000 }), artifact({ id: "run-1" })], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, [], "run-1"))),
       presentRetry: vi.fn((selectedRunId: string) => {
         retryRunIds.push(selectedRunId);
@@ -696,7 +709,7 @@ describe("runPublishFlow: publish", () => {
   it("ends the flow when the retry is cancelled, recording nothing", async () => {
     const publish = vi.fn(() => Promise.reject(new Error("HTTP 500")));
     const d = deps([artifact()], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
       presentRetry: vi.fn(() => Promise.resolve(undefined)),
     });
@@ -739,7 +752,7 @@ describe("runPublishFlow: attachments", () => {
     const publish = vi.fn(() => {events.push("publish"); return Promise.resolve(outcome);});
     const attachFiles = vi.fn(() => Promise.resolve(uploadResult()));
     const d = deps([artifact()], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/report.zip"]))),
       sealAttachments: vi.fn(() => {events.push("seal"); return [sealed];}),
       attachFiles,
@@ -748,11 +761,11 @@ describe("runPublishFlow: attachments", () => {
     await runPublishFlow(d);
 
     expect(events).toEqual(["seal", "publish"]);
-    expect(attachFiles).toHaveBeenCalledWith("XNP-100", [sealed], undefined, "publish-1");
+    expect(attachFiles).toHaveBeenCalledWith("XNP-100", [sealed], undefined, "publish-1", ATTACHMENTS_MODEL);
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ operationId: "publish-1" }));
   });
 
-  it.each([new Error("evidence changed"), "evidence changed"])("preserves landed import proof when evidence sealing throws %s", async (fault) => {
+  it.each([new Error("evidence changed"), "evidence changed"])("uploads the confirmed file and reports skipped evidence when sealing throws %s", async (fault) => {
     const confirmed = {
       ref: "00000001-0000-4000-8000-000000000000",
       name: "report.zip",
@@ -778,17 +791,17 @@ describe("runPublishFlow: attachments", () => {
 
     await runPublishFlow(d);
 
-    expect(d.attachFiles).not.toHaveBeenCalled();
+    expect(d.attachFiles).toHaveBeenCalledWith("XNP-100", [confirmed], undefined, "publish-1", ATTACHMENTS_MODEL);
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({
       executionRef: "XNP-100",
       operationId: "publish-1",
-      pendingAttachments: [confirmed],
+      pendingAttachments: [],
     }));
-    expect(discardAttachments).not.toHaveBeenCalled();
-    expect(d.reportFailure).toHaveBeenCalledWith(expect.any(LandedAttachmentPreparationError));
-    expect(d.reportFailure).toHaveBeenCalledWith(expect.objectContaining({
-      message: "Results were published to XNP-100, but local attachment sealing failed: evidence changed",
-    }));
+    expect(discardAttachments).toHaveBeenCalledWith([confirmed]);
+    expect(d.reportFailure).not.toHaveBeenCalled();
+    expect(d.reportSuccess).toHaveBeenCalledWith(expect.objectContaining({
+      warnings: ["Skipped Jira evidence: evidence changed"],
+    }), CREATE_REQUEST, 1);
     expect(d.presentRetry).not.toHaveBeenCalled();
   });
 
@@ -830,7 +843,7 @@ describe("runPublishFlow: attachments", () => {
     await runPublishFlow(d);
 
     expect(publishing.publish).toHaveBeenCalledTimes(1);
-    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip"], undefined);
+    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip"], undefined, undefined, ATTACHMENTS_MODEL);
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ pendingAttachments: [] }));
     expect(d.reportSuccess).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 1);
     expect(d.reportPartialAttachments).not.toHaveBeenCalled();
@@ -848,7 +861,7 @@ describe("runPublishFlow: attachments", () => {
 
     await runPublishFlow(d);
 
-    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip", "/ws/test-results/shot.png"], undefined);
+    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip", "/ws/test-results/shot.png"], undefined, undefined, ATTACHMENTS_MODEL);
   });
 
   it("dedupes an overlapping run-level pick and issue-routed evidence file (uploads once)", async () => {
@@ -864,8 +877,96 @@ describe("runPublishFlow: attachments", () => {
 
     await runPublishFlow(d);
 
-    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip", shared], undefined);
+    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip", shared], undefined, undefined, ATTACHMENTS_MODEL);
     expect(d.reportSuccess).toHaveBeenCalledWith(outcome, CREATE_REQUEST, 2);
+  });
+
+  it("keeps import warnings and blocks every attachment when Jira attachments are unavailable", async () => {
+    const outcome: PublishOutcome = {
+      ...OUTCOME,
+      warnings: ["One result was imported with a warning."],
+      issueEvidenceFiles: ["/ws/one.png", "/ws/two.png"],
+    };
+    const unavailable: PublishAttachmentsModel = {
+      ...ATTACHMENTS_MODEL,
+      available: false,
+      reason: "Attachments are disabled for this Jira site.",
+    };
+    const attachFiles = vi.fn(() => Promise.resolve(uploadResult()));
+    const d = deps([artifact()], {
+      publishing: spyPublishing(outcome).capability,
+      attachments: () => Promise.resolve(unavailable),
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      attachFiles,
+    });
+
+    await runPublishFlow(d);
+
+    expect(attachFiles).not.toHaveBeenCalled();
+    expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ pendingAttachments: [] }));
+    expect(d.reportSuccess).toHaveBeenCalledWith({
+      ...outcome,
+      warnings: ["One result was imported with a warning.", "attachments not uploaded: Attachments are disabled for this Jira site."],
+    }, CREATE_REQUEST, 0);
+  });
+
+  it("uses the fallback warning when the unavailable attachment policy has no reason", async () => {
+    const outcome: PublishOutcome = { ...OUTCOME, issueEvidenceFiles: ["/ws/one.png"] };
+    const d = deps([artifact()], {
+      publishing: spyPublishing(outcome).capability,
+      attachments: () => Promise.resolve({ ...ATTACHMENTS_MODEL, available: false }),
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+    });
+
+    await runPublishFlow(d);
+
+    expect(d.reportSuccess).toHaveBeenCalledWith({
+      ...outcome,
+      warnings: ["attachments not uploaded: Jira attachments are unavailable"],
+    }, CREATE_REQUEST, 0);
+  });
+
+  it("names the first of multiple evidence sealing failures", async () => {
+    const outcome: PublishOutcome = { ...OUTCOME, issueEvidenceFiles: ["/ws/one.png", "/ws/two.png"] };
+    const d = deps([artifact()], {
+      publishing: spyPublishing(outcome).capability,
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      sealAttachments: vi.fn((files) => {
+        if (files.length === 0) {return [];}
+        throw new Error("evidence unavailable");
+      }),
+    });
+
+    await runPublishFlow(d);
+
+    expect(d.reportSuccess).toHaveBeenCalledWith({
+      ...outcome,
+      warnings: ["Skipped 2 Jira evidence files. First failure: evidence unavailable"],
+    }, CREATE_REQUEST, 0);
+  });
+
+  it("reports one unsealed evidence file when cancellation arrives before preparation", async () => {
+    const controller = new AbortController();
+    const outcome: PublishOutcome = { ...OUTCOME, issueEvidenceFiles: ["/ws/one.png"] };
+    const sealAttachments = vi.fn(() => []);
+    const d = deps([artifact()], {
+      publishing: { publish: vi.fn(() => {
+        controller.abort();
+        return Promise.resolve(outcome);
+      }) },
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      sealAttachments,
+      signal: controller.signal,
+    });
+
+    await runPublishFlow(d);
+
+    expect(sealAttachments).toHaveBeenCalledWith([], ATTACHMENTS_MODEL.uploadLimitBytes, controller.signal);
+    expect(d.reportCancelled).toHaveBeenCalledWith({
+      outcome: { ...outcome, warnings: ["Skipped 1 Jira evidence file because attachment preparation was cancelled."] },
+      request: CREATE_REQUEST,
+      pending: [],
+    });
   });
 
   // With no reference there is no issue to POST to, and pending files recorded against a blank one could
@@ -907,6 +1008,30 @@ describe("runPublishFlow: attachments", () => {
     expect(d.reportSuccess).toHaveBeenCalledWith(outcome, CREATE_REQUEST, 0);
   });
 
+  it("discards an attachment and reports cancellation when no execution was created", async () => {
+    const controller = new AbortController();
+    const outcome: PublishOutcome = { ref: { kind: "execution", key: "" }, imported: 1, warnings: [] };
+    const discardAttachments = vi.fn();
+    const d = deps([artifact()], {
+      publishing: { publish: vi.fn(() => {
+        controller.abort();
+        return Promise.resolve(outcome);
+      }) },
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/report.zip"]))),
+      signal: controller.signal,
+      discardAttachments,
+    });
+
+    await runPublishFlow(d);
+
+    expect(discardAttachments).toHaveBeenCalledWith(["/ws/report.zip"]);
+    expect(d.reportCancelled).toHaveBeenCalledWith({
+      outcome: { ...outcome, warnings: ["attachments not uploaded: there is no issue to attach them to"] },
+      request: CREATE_REQUEST,
+      pending: [],
+    });
+  });
+
   it("discards every sealed file when an unnamed execution cannot be persisted", async () => {
     const sealed = {
       ref: "00000001-0000-4000-8000-000000000000",
@@ -944,8 +1069,24 @@ describe("runPublishFlow: attachments", () => {
     await runPublishFlow(d);
 
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ pendingAttachments: ["/ws/report.zip"] }));
-    expect(d.reportPartialAttachments).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 1, ["/ws/report.zip"], "run-1");
+    expect(d.reportPartialAttachments).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 1, uploadResult(["/ws/report.zip"]), "run-1", expect.any(String));
     expect(d.reportSuccess).not.toHaveBeenCalled();
+  });
+
+  it("does not count a lost snapshot as an upload or offer a blind retry", async () => {
+    const lost = { ref: "lost", name: "report.zip", size: 1, sha256: "a".repeat(64), createdAt: 1 };
+    const upload = { failed: [], cancelled: [], unrecoverable: [{ file: lost, reason: "Missing copy" }] };
+    const d = deps([artifact()], {
+      presentDialog: () => Promise.resolve(dialogResult(CREATE_REQUEST, ["report.zip"])),
+      sealAttachments: () => Promise.resolve([lost]),
+      attachFiles: () => Promise.resolve(upload),
+    });
+    await runPublishFlow(d);
+    expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ pendingAttachments: [] }));
+    expect(d.reportSuccess).not.toHaveBeenCalled();
+    expect(d.reportPartialAttachments).toHaveBeenCalledWith(
+      expect.objectContaining({ warnings: ["report.zip. Missing copy"] }), CREATE_REQUEST, 0, upload, "run-1", expect.any(String)
+    );
   });
 
   it("treats a thrown attach routine as every file pending (import already landed)", async () => {
@@ -960,7 +1101,7 @@ describe("runPublishFlow: attachments", () => {
     await runPublishFlow(d);
 
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ pendingAttachments: ["/ws/a.zip", "/ws/b.zip"] }));
-    expect(d.reportPartialAttachments).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 0, ["/ws/a.zip", "/ws/b.zip"], "run-1");
+    expect(d.reportPartialAttachments).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 0, uploadResult(["/ws/a.zip", "/ws/b.zip"]), "run-1", expect.any(String));
   });
 
   it("skips the upload entirely when there are no files (no attach call)", async () => {
@@ -984,7 +1125,7 @@ describe("runPublishFlow: cancellation", () => {
     const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown");
     const publish = vi.fn(() => Promise.reject(unknown));
     const d = deps([artifact()], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
     });
 
@@ -1020,7 +1161,6 @@ describe("runPublishFlow: cancellation", () => {
     const d = deps([artifact()], {
       publishing: {
         publish: vi.fn(() => Promise.reject(unknown)),
-        searchTargets: vi.fn(() => Promise.resolve([])),
       },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/report.zip"]))),
       sealAttachments: vi.fn(() => [sealed]),
@@ -1047,20 +1187,55 @@ describe("runPublishFlow: cancellation", () => {
     expect(d.presentRetry).not.toHaveBeenCalled();
   });
 
-  it("does not ledger an attachment for automatic retry when its remote outcome is unknown", async () => {
-    const unknown = new RemoteOutcomeUnknownError("Uploading attachment", "upload-unknown");
+  it("ledgers only recoverable files and names the ambiguous attachment after a confirmed import", async () => {
+    const refused = { name: "refused.zip" } as never;
+    const unknown = { name: "unknown.zip" } as never;
+    const tail = { name: "tail.zip" } as never;
+    const upload = {
+      failed: [refused], cancelled: [],
+      unknown: { file: unknown, operationId: "upload-unknown", undispatched: [tail] },
+    };
     const d = deps([artifact()], {
-      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/report.zip"]))),
-      attachFiles: vi.fn(() => Promise.reject(unknown)),
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/refused.zip", "/ws/unknown.zip", "/ws/tail.zip"]))),
+      sealAttachments: vi.fn(() => [refused, unknown, tail]),
+      attachFiles: vi.fn(() => Promise.resolve(upload)),
     });
 
     await runPublishFlow(d);
 
-    expect(d.reportFailure).toHaveBeenCalledWith(unknown);
-    expect(d.recordPublish).toHaveBeenCalledWith(
-      expect.objectContaining({ pendingAttachments: [] })
+    expect(d.reportFailure).not.toHaveBeenCalled();
+    expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ executionRef: "XNP-100", pendingAttachments: [refused, tail] }));
+    expect(d.reportPartialAttachments).toHaveBeenCalledWith(
+      expect.objectContaining({ warnings: [expect.stringContaining("unknown.zip upload outcome unknown")] }),
+      CREATE_REQUEST, 0, upload, "run-1", expect.any(String),
     );
-    expect(d.reportPartialAttachments).not.toHaveBeenCalled();
+  });
+
+  it("reports both unsealed Jira evidence files after cancellation during preparation of the first", async () => {
+    const controller = new AbortController();
+    const outcome = { ...OUTCOME, issueEvidenceFiles: ["/ws/first.zip", "/ws/second.zip"] };
+    const sealAttachments = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(new Error("Cancelled"));
+      });
+    const d = deps([artifact()], {
+      publishing: spyPublishing(outcome).capability,
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      sealAttachments,
+      signal: controller.signal,
+    });
+
+    await runPublishFlow(d);
+
+    expect(sealAttachments.mock.calls.map(([files]) => files)).toEqual([[], ["/ws/first.zip"]]);
+    expect(d.attachFiles).not.toHaveBeenCalled();
+    expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ executionRef: "XNP-100", pendingAttachments: [] }));
+    expect(d.reportCancelled).toHaveBeenCalledWith({
+      outcome: { ...outcome, warnings: ["Skipped 2 Jira evidence files because attachment preparation was cancelled."] },
+      request: CREATE_REQUEST, pending: [],
+    });
   });
 
   it("hands the caller's signal to both the import and the attachment upload", async () => {
@@ -1077,7 +1252,7 @@ describe("runPublishFlow: cancellation", () => {
     await runPublishFlow(d);
 
     expect(publishing.publish.mock.calls[0]![2]).toBe(controller.signal);
-    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip"], controller.signal);
+    expect(attachFiles).toHaveBeenCalledWith("XNP-100", ["/ws/report.zip"], controller.signal, undefined, ATTACHMENTS_MODEL);
   });
 
   // Closing the board aborts the signal AND drops the dialog, and a user who just closed the surface is
@@ -1129,7 +1304,7 @@ describe("runPublishFlow: cancellation", () => {
       return Promise.reject(new Error("Aborted"));
     });
     const d = deps([artifact()], {
-      publishing: { publish, searchTargets: vi.fn(() => Promise.resolve([])) },
+      publishing: { publish },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
       signal: controller.signal,
     });

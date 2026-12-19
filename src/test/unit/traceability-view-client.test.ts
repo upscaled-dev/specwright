@@ -321,6 +321,10 @@ describe("traceability view client", () => {
       if (!init.body || !String(init.body).includes("query")) {return Promise.resolve(jsonResponse("token"));}
       const query = (JSON.parse(String(init.body)) as { query: string }).query;
       if (query.includes("getTestSets")) {
+        const emptyLegacySet = {
+          issueId: "300", jira: { key: "SHOP-300", summary: "SHOP Test Set (2 tests)" },
+          tests: { total: 0, results: [] },
+        };
         const namedSet = {
           issueId: "301", jira: { key: "SHOP-301", summary: "Checkout smoke", description: "Critical checkout path" },
           tests: { total: 4, results: remoteTests.map(([key, summary]) => ({ jira: { key, summary } })) },
@@ -329,7 +333,7 @@ describe("traceability view client", () => {
           issueId: String(index + 302), jira: { key: `SHOP-${index + 302}`, summary: `Retained set ${index + 1}` },
           tests: { total: members.length, results: members.slice(0, 50).map((member) => ({ jira: member })) },
         }));
-        const results = syncRetainedSets ? [namedSet, ...retained] : [namedSet];
+        const results = query.includes("key =") ? [namedSet] : syncRetainedSets ? [namedSet, ...retained] : [emptyLegacySet, namedSet];
         return Promise.resolve(jsonResponse({ data: { getTestSets: { total: results.length, results } } }));
       }
       const start = Number(/start: (\d+)/u.exec(query)?.[1] ?? 0);
@@ -386,8 +390,19 @@ describe("traceability view client", () => {
       await focusCommittedGeneration(provider);
       const document = mounted.dom.window.document;
       document.querySelector<HTMLButtonElement>('[data-view="test-sets"]')?.click();
+      const emptySet = [...document.querySelectorAll<HTMLElement>("[role=treeitem]")]
+        .find((row) => row.textContent?.includes("SHOP-300"));
+      expect(emptySet?.textContent).toContain("No tests");
+      expect(emptySet?.textContent).not.toContain("SHOP Test Set (2 tests)");
+      expect(emptySet?.querySelector('[aria-label="Toggle SHOP-300"]')).toBeNull();
+      expect(emptySet?.querySelector('[aria-label="Run Set and publish: SHOP-300"]')).toBeNull();
+      expect(emptySet?.querySelector('[aria-label="Open in tracker: SHOP-300"]')).not.toBeNull();
+      expect(emptySet?.querySelector('[aria-label="Copy key: SHOP-300"]')).not.toBeNull();
+      expect(emptySet?.querySelector(".label")?.getAttribute("title")).toBe("SHOP Test Set (2 tests)");
       expect(document.getElementById("tree")?.textContent).toContain("SHOP-301");
       expect(document.getElementById("tree")?.textContent).toContain("4 remote members · 3 runnable locally · 1 remote only");
+      document.querySelector<HTMLButtonElement>('[aria-label="Toggle SHOP-301"]')?.click();
+      expect(document.getElementById("tree")?.textContent).toContain("SHOP-101");
 
       const intents: RunIntent[] = [];
       const artifacts = [] as ReturnType<ArtifactBuilder["seal"]>[];

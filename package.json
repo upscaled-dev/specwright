@@ -1411,7 +1411,7 @@
     "@types/glob": "^8.1.0",
     "@types/jsdom": "^30.0.0",
     "@types/mocha": "^10.0.10",
-    "@types/node": "^24.19.2",
+    "@types/node": "^26.6.12",
     "@types/vscode": "^1.99.0",
     "@typescript-eslint/eslint-plugin": "^8.71.1",
     "@typescript-eslint/parser": "^8.71.1",

@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { makeFeatureStepResolver } from "../../xray/feature-step-resolver";
+import { RunArtifactStore } from "../../traceability/run-artifact-store";
+import type { Memento } from "vscode";
 import {
   createXrayResultPublishing,
   IssueSearcher,
@@ -38,13 +44,15 @@ function artifact(results: RunArtifactResult[], preflight: PreflightDecision[] =
 
 const OK_BODY = { key: "XNP-100", id: "1001", self: "https://x/1001" };
 
-function spyTransport(response: ImportResponse = { status: 200, ok: true, body: OK_BODY }): {
+function spyTransport(response?: ImportResponse): {
   transport: ImportTransport;
   postJson: ReturnType<typeof vi.fn>;
   postMultipart: ReturnType<typeof vi.fn>;
 } {
-  const postJson = vi.fn(() => Promise.resolve(response));
-  const postMultipart = vi.fn(() => Promise.resolve(response));
+  const postJson = vi.fn((_path: string, payload: unknown) => Promise.resolve(response ?? {
+    status: 200, ok: true, body: { key: (payload as { testExecutionKey: string }).testExecutionKey },
+  }));
+  const postMultipart = vi.fn(() => Promise.resolve(response ?? { status: 200, ok: true, body: OK_BODY }));
   return { transport: { postJson, postMultipart }, postJson, postMultipart };
 }
 
@@ -56,7 +64,7 @@ function makeDeps(over: Partial<XrayResultPublishingDeps>): XrayResultPublishing
     resolveTestContainer: (kind, key) => Promise.resolve({ kind, key, issueId: "plan-id" }),
     site: () => "acme.atlassian.net",
     jiraCredentials: () => Promise.resolve(undefined),
-    resolveSteps: RESOLVE_ALL,
+    createStepResolver: () => RESOLVE_ALL,
     workspaceRootFor: () => undefined,
     attachTo: () => "evidence",
     executionIssueType: () => "Test Execution",
@@ -100,10 +108,10 @@ describe("createXrayResultPublishing: publish routing (pin: create vs append map
     expect(body.tests).toHaveLength(1);
     // An info block would make Xray write the execution issue's date fields, which fails screen validation.
     expect(body).not.toHaveProperty("info");
-    expect(outcome.ref.key).toBe("XNP-100");
+    expect(outcome.ref.key).toBe("XNP-77");
   });
 
-  it("append sends schema-complete outline iterations with nanosecond durations", async () => {
+  it("append sends outline iterations with numeric nanosecond durations", async () => {
     const t = spyTransport();
     const publishing = createXrayResultPublishing(makeDeps({ transport: t.transport }));
     const scenario: ScenarioRef = {
@@ -140,13 +148,13 @@ describe("createXrayResultPublishing: publish routing (pin: create vs append map
               name: "Example #1",
               status: "PASSED",
               parameters: [{ name: "example", value: "Example #1" }],
-              duration: "1500000000",
+              duration: 1500000000,
             },
             {
               name: "Example #2",
               status: "FAILED",
               parameters: [{ name: "example", value: "Example #2" }],
-              duration: "2500000000",
+              duration: 2500000000,
             },
           ],
         },
@@ -177,7 +185,7 @@ describe("createXrayResultPublishing: publish routing (pin: create vs append map
   });
 
   it("falls back to the sent execution key when the append response omits one", async () => {
-    const t = spyTransport({ status: 200, ok: true, body: {} });
+    const t = spyTransport({ status: 200, ok: true, body: { id: "1001" } });
     const publishing = createXrayResultPublishing(makeDeps({ transport: t.transport }));
     const outcome = await publishing.publish(artifact([mapped("a", "CALC-1")]), { mode: "append", executionKey: "XNP-77" });
     expect(outcome.ref.key).toBe("XNP-77");
@@ -185,6 +193,30 @@ describe("createXrayResultPublishing: publish routing (pin: create vs append map
 });
 
 describe("createXrayResultPublishing: reconcile filter (cross-seam)", () => {
+  it("refuses edited steps on an older saved run while preserving append by test key", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-publish-"));
+    try {
+      const filePath = path.join(root, "legacy.feature");
+      const scenario = { ...ref("A"), filePath, line: 2 };
+      const legacy = artifact([mapped("A", "CALC-1", { scenario, evidenceRefs: ["shot.png"] })]);
+      const memento = { get: () => [legacy] } as unknown as Memento;
+      const run = new RunArtifactStore(memento, Logger.create()).latest()!;
+      fs.writeFileSync(filePath, "Feature: Legacy\nScenario: A\n Given different steps\n");
+      const t = spyTransport();
+      const publishing = createXrayResultPublishing(makeDeps({
+        transport: t.transport, createStepResolver: () => makeFeatureStepResolver(FeatureParser.create()),
+      }));
+      await expect(publishing.publish(run, { mode: "create-new", project: "CALC", summary: "Legacy" }))
+        .rejects.toThrow("Re-run");
+      expect(t.postMultipart).not.toHaveBeenCalled();
+      expect(run.results[0]?.evidenceVersions?.["shot.png"]).toBe("unverified");
+      await publishing.publish(run, { mode: "append", executionKey: "CALC-99" });
+      expect(t.postJson.mock.calls[0]![1]).toMatchObject({ tests: [{ testKey: "CALC-1", status: "PASSED" }] });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("never sends an excluded result to the create importer", async () => {
     const t = spyTransport();
     const publishing = createXrayResultPublishing(makeDeps({ transport: t.transport }));
@@ -416,8 +448,78 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
       evidenceFs: fs,
       workspaceRootFor: () => "/ws",
       attachTo,
+      resolveIssueType: () => Promise.resolve({ kind: "resolved", name: "Test Execution" }),
       jiraCredentials: () => Promise.resolve(JIRA),
     });
+
+  it("uses the producer root when both workspaces have a file with the same name", async () => {
+    const t = spyTransport();
+    const a = path.join("/a", "test-results/shot.png");
+    const b = path.join("/b", "test-results/shot.png");
+    const publishing = createXrayResultPublishing({
+      ...deps(() => "both", t.transport),
+      evidenceFs: { ...fakeFs({ [a]: Buffer.from("A"), [b]: Buffer.from("B") }), version: async () => "b1" },
+      workspaceRootFor: (file) => file,
+    });
+    const run = evidenceArtifact([{ ...withShot(), evidenceRoot: "/b",
+      evidenceVersions: { "test-results/shot.png": "b1" } }], [shard("/a"), shard("/b")]);
+    const outcome = await publishing.publish(run, APPEND);
+    expect(t.postJson.mock.calls[0]![1]).toMatchObject({ tests: [{ evidence: [{ data: Buffer.from("B").toString("base64") }] }] });
+    expect(outcome.issueEvidenceFiles).toEqual([b]);
+    expect(outcome.issueEvidenceVersions?.get(b)).toBe("b1");
+  });
+
+  it("skips replaced files in both streams and reports the reason", async () => {
+    const t = spyTransport();
+    const publishing = createXrayResultPublishing({ ...deps(() => "both", t.transport),
+      evidenceFs: { ...fs, version: async () => "replacement" } });
+    const run = evidenceArtifact([{ ...withShot(), evidenceVersions: { "test-results/shot.png": "captured" } }], [shard("/ws")]);
+    const outcome = await publishing.publish(run, APPEND);
+    expect(JSON.stringify(t.postJson.mock.calls[0]![1])).not.toContain("shot.png");
+    expect(outcome.issueEvidenceFiles).toEqual([]);
+    expect(outcome.warnings.join(" ")).toContain("changed since the run");
+  });
+
+  it("drops stale results before planning either evidence stream or counting results", async () => {
+    const t = spyTransport();
+    const publishing = createXrayResultPublishing(deps(() => "both", t.transport));
+    const run = evidenceArtifact([
+      { ...withShot(), scenario: ref("gone") }, mapped("b", "CALC-2", { outcome: "failed" }),
+    ], [shard("/ws")]);
+    const outcome = await publishing.publish(run, { mode: "create-new", project: "CALC", summary: "Run" });
+    const parts = t.postMultipart.mock.calls[0]![1] as { results: string };
+    expect(parts.results).not.toContain("@TEST_CALC-1");
+    expect(parts.results).toContain("@TEST_CALC-2");
+    expect(outcome.issueEvidenceFiles).toEqual([]);
+    expect(outcome.counts).toEqual({ total: 1, failed: 1, passed: 0, skipped: 0 });
+    expect(outcome.warnings.join(" ")).toContain("lacked step details");
+  });
+
+  it("does not route attachments to an unexpected execution returned by Xray", async () => {
+    const t = spyTransport({ status: 200, ok: true, body: OK_BODY });
+    const publishing = createXrayResultPublishing(deps(() => "both", t.transport));
+    await expect(publishing.publish(evidenceArtifact([withShot()], [shard("/ws")]), APPEND))
+      .rejects.toThrow(/different execution key/);
+    expect(t.postJson).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("embeds only evidence owned by an example (row refs captured: %s)", async (hasRowRefs) => {
+    const t = spyTransport();
+    const read = vi.fn(fs.read);
+    const publishing = createXrayResultPublishing({ ...deps(() => "both", t.transport),
+      evidenceFs: { ...fs, read } });
+    const row = { name: "second", outcome: "failed" as const, durationMs: 5, attempts: 1,
+      steps: [{ status: "failed" as const, durationMs: 5 }] };
+    const run = evidenceArtifact([{ ...withShot(), iterations: [
+      hasRowRefs ? { ...row, evidenceRefs: withShot().evidenceRefs } : row,
+    ] }], [shard("/ws")]);
+    const outcome = await publishing.publish(run, { mode: "create-new", project: "CALC", summary: "Run" });
+    const parts = t.postMultipart.mock.calls[0]![1] as { results: string };
+    expect(parts.results.includes("embeddings")).toBe(hasRowRefs);
+    expect(read).toHaveBeenCalledTimes(hasRowRefs ? 1 : 0);
+    expect(outcome.issueEvidenceFiles).toEqual([shotAbs]);
+    expect(outcome.warnings.join(" ").includes("Skipped row embeddings")).toBe(!hasRowRefs);
+  });
 
   it("evidence mode embeds the file in the payload and routes nothing to the issue", async () => {
     const t = spyTransport();

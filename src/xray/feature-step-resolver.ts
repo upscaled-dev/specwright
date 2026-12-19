@@ -1,32 +1,66 @@
+import * as fs from "node:fs";
 import { FeatureParser } from "../parsers/feature-parser";
-import { StepResolution, StepResolver } from "./execution-importers";
-import type { ScenarioRef } from "../traceability/scenario-ref";
-import type { ParsedFeature } from "../types";
+import { fileVersion } from "../traceability/file-version";
+import type { StepResolver } from "./execution-importers";
+import type { ParsedFeature, Scenario } from "../types";
 
-// Find the current source for a captured scenario ref and return its feature name + step text. An
-// outline ref matches by outline name (its rows share one template); a plain scenario by title. A
-// ref that no longer resolves (renamed, edited, or deleted since the run) returns undefined so the
-// create-mode importer drops it rather than emit a placeholder that could overwrite stored gherkin.
-export function resolveScenarioSteps(parsed: ParsedFeature, ref: ScenarioRef): StepResolution | undefined {
-  const targetName = ref.outlineName ?? ref.name;
-  const isOutline = ref.kind === "outline" || ref.kind === "examplesBlock";
-  const match = parsed.scenarios.find((scenario) => {
-    if (isOutline) {
-      return scenario.isScenarioOutline && scenario.outlineName === targetName;
+// Each example can be addressed by its own row, the containing block or the outline.
+function indexFeature(parsed: ParsedFeature): StepResolver {
+  const owners = new Map<string, Scenario | undefined>();
+  const key = (kind: string, line: number, name: string) => [kind, line, name].join("\0");
+  const add = (id: string, scenario: Scenario): void => {
+    const previous = owners.get(id);
+    if (!owners.has(id)) {owners.set(id, scenario);}
+    else if (!(previous?.isScenarioOutline && scenario.isScenarioOutline &&
+        previous.outlineLineNumber === scenario.outlineLineNumber)) {owners.set(id, undefined);}
+  };
+  for (const s of parsed.scenarios) {
+    if (s.isScenarioOutline) {
+      for (const line of new Set([0, s.outlineLineNumber, s.lineNumber])) {
+        add(key("outline", line, s.outlineName), s);
+      }
+      if ("examplesBlockLineNumber" in s) {
+        add(key("examplesBlock", s.examplesBlockLineNumber, s.outlineName), s);
+      }
+    } else {
+      add(key("scenario", s.lineNumber, s.name), s);
+      if (s.lineNumber !== 0) {add(key("scenario", 0, s.name), s);}
     }
-    return !scenario.isScenarioOutline && scenario.name === ref.name;
-  });
-  if (match === undefined) {
-    return undefined;
   }
-  return { featureName: parsed.feature, steps: match.steps };
+  return (ref) => {
+    const owner = owners.get(key(ref.kind, ref.line, ref.outlineName ?? ref.name));
+    if (!owner || (ref.kind === "examplesBlock" && "examplesBlockName" in owner &&
+        owner.examplesBlockName !== ref.examplesBlockName)) {return undefined;}
+    return { featureName: parsed.feature, steps: owner.steps };
+  };
 }
 
-// Resolves scenario steps against CURRENT disk state at publish time (publish already depends on live
-// disk for evidence, so publish-time resolution is consistent; the artifact schema is unchanged).
-export function makeFeatureStepResolver(featureParser: FeatureParser): StepResolver {
-  return (ref) => {
-    const parsed = featureParser.parseFeatureFile(ref.filePath);
-    return parsed ? resolveScenarioSteps(parsed, ref) : undefined;
+export function resolveScenarioSteps(parsed: ParsedFeature, ref: Parameters<StepResolver>[0]): ReturnType<StepResolver> {
+  return indexFeature(parsed)(ref);
+}
+
+// A resolver lives for one dialog refresh or one confirmed import.
+export function makeFeatureStepResolver(parser: FeatureParser): StepResolver {
+  const files = new Map<string, StepResolver>();
+  return (ref, expected) => {
+    const path = ref.filePath;
+    let resolve = files.get(path);
+    if (!resolve) {
+      const parsed = parser.parseFeatureFile(path);
+      const index = parsed && indexFeature(parsed);
+      let version: string | undefined;
+      resolve = (scenario, captured) => {
+        if (captured && !version) {
+          try {
+            version = fileVersion(fs.statSync(path, { bigint: true }));
+          } catch {
+            return undefined;
+          }
+        }
+        return captured && captured !== version ? undefined : index?.(scenario);
+      };
+      files.set(path, resolve);
+    }
+    return resolve(ref, expected);
   };
 }

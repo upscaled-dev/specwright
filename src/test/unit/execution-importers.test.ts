@@ -72,8 +72,8 @@ describe("buildXrayJsonPayload", () => {
         '{"testKey":"CALC-2","status":"PASSED","comment":"passed on retry (3 attempts)"},' +
         '{"testKey":"CALC-3","status":"FAILED"},' +
         '{"testKey":"CALC-4","status":"PASSED","iterations":[' +
-        '{"name":"Example #1","status":"PASSED","parameters":[{"name":"example","value":"Example #1"}],"duration":"1500000000"},' +
-        '{"name":"Example #2","status":"FAILED","parameters":[{"name":"example","value":"Example #2"}],"duration":"2500000000"}]}]}'
+        '{"name":"Example #1","status":"PASSED","parameters":[{"name":"example","value":"Example #1"}],"duration":1500000000},' +
+        '{"name":"Example #2","status":"FAILED","parameters":[{"name":"example","value":"Example #2"}],"duration":2500000000}]}]}'
     );
   });
 
@@ -94,11 +94,13 @@ describe("buildXrayJsonPayload", () => {
 
   it("adds the flaky retry comment only for flaky results", () => {
     const payload = buildXrayJsonPayload({
-      results: [pub(ref("f", 1, "a"), "C-1", { flaky: true, attempts: 3 }), pub(ref("f", 2, "b"), "C-2")],
+      results: [pub(ref("f", 1, "a"), "C-1", { flaky: true, attempts: 3 }), pub(ref("f", 2, "b"), "C-2"),
+        pub(ref("f", 3, "c"), "C-3", { outcome: "failed", flaky: true, attempts: 3 })],
       request: { mode: "append", executionKey: "X-1" },
     });
     expect(payload.tests[0]!.comment).toBe("passed on retry (3 attempts)");
     expect(payload.tests[1]!.comment).toBeUndefined();
+    expect(payload.tests[2]!.comment).toBeUndefined();
   });
 
   it("emits iterations only for outline results and a plain status otherwise (mutually exclusive)", () => {
@@ -117,9 +119,9 @@ describe("buildXrayJsonPayload", () => {
     });
     expect(payload.tests[0]!.iterations).toBeUndefined();
     expect(payload.tests[1]!.iterations).toEqual([
-      { name: "row1", status: "PASSED", parameters: [{ name: "example", value: "row1" }], duration: "100000000" },
-      { name: "row2", status: "FAILED", parameters: [{ name: "example", value: "row2" }], duration: "200000000" },
-      { name: "row3", status: "TODO", parameters: [{ name: "example", value: "row3" }], duration: "0" },
+      { name: "row1", status: "PASSED", parameters: [{ name: "example", value: "row1" }], duration: 100000000 },
+      { name: "row2", status: "FAILED", parameters: [{ name: "example", value: "row2" }], duration: 200000000 },
+      { name: "row3", status: "TODO", parameters: [{ name: "example", value: "row3" }], duration: 0 },
     ]);
   });
 
@@ -284,6 +286,30 @@ describe("buildCucumberMultipartPayload", () => {
     });
     expect(payload.results.map((f) => f.uri)).toEqual(["features/calc.feature", "features/math.feature"]);
     expect(payload.results[0]!.elements.map((e) => e.name)).toEqual(["A", "B"]);
+  });
+
+  it("puts a screenshot on the failed step of its own example and retains reported timings", () => {
+    const payload = buildCucumberMultipartPayload({
+      artifact: refArtifact(),
+      results: [pub(ref("f", 1, "a"), "C-1", { outcome: "failed", iterations: [
+        { name: "first", outcome: "passed", attempts: 1, durationMs: 5, steps: [
+          { status: "passed" }, { status: "passed" }, { status: "passed" },
+        ] },
+        { name: "second", outcome: "failed", attempts: 1, durationMs: 7, evidenceRefs: ["error.png"],
+          steps: [{ status: "passed", durationMs: 2 }, { status: "failed", durationMs: 5 }] },
+      ] })],
+      request: CREATE_REQUEST,
+      resolveSteps: () => ({ steps: ["Given a", "When b", "Then c"] }),
+      evidenceFor: () => [{ ref: "error.png", filename: "error.png", contentType: "image/png", data: "YWJj" }],
+      issueTypeName: "Test Execution",
+    });
+    const [passed, failed] = payload.results[0]!.elements;
+    expect(JSON.stringify(passed)).not.toContain("embeddings");
+    expect(failed!.steps.map((step) => step.result)).toEqual([
+      { status: "passed", duration: 2000000 }, { status: "failed", duration: 5000000 }, { status: "skipped" },
+    ]);
+    expect(failed!.steps[1]!.embeddings).toEqual([{ data: "YWJj", mime_type: "image/png" }]);
+    expect(failed!.steps[0]!.embeddings).toBeUndefined();
   });
 
   it("puts the whole-scenario duration (ms→ns) on the first passed step, 0 on the rest", () => {
@@ -775,10 +801,24 @@ describe("buildCucumberMultipartPayload uri", () => {
 });
 
 
-it("preserves an unrecognized successful import response without inventing an execution reference", async () => {
-  const rec = recordingTransport({ status: 200, ok: true, body: null });
+it.each([null, "<html>login</html>", [], { key: "bad", id: 5 }, { key: " " }, { id: "unknown" }, { self: "invalid" }])(
+  "treats an unrecognized successful import response %j as an uncertain write", async (body) => {
+  const rec = recordingTransport({ status: 200, ok: true, body });
   const payload = buildXrayJsonPayload({ results: [pub(ref("f", 1, "a"), "C-1")], request: { mode: "append", executionKey: "X-1" } });
-  expect(await new XrayJsonImporter().import(rec.transport, payload)).toEqual({});
+  await expect(new XrayJsonImporter().import(rec.transport, payload)).rejects.toMatchObject({ code: "REMOTE_OUTCOME_UNKNOWN" });
+});
+
+it.each([false, true])("keeps workspace-relative URIs stable and private (reverse order: %s)", (reverse) => {
+  const results = [pub(ref("/first/f.feature", 2, "A"), "A-1"), pub(ref("/second/f.feature", 2, "B"), "B-1")];
+  const payload = buildCucumberMultipartPayload({
+    artifact: refArtifact(),
+    results: reverse ? results.reverse() : results,
+    request: CREATE_REQUEST,
+    workspaceRootFor: (file) => file.slice(0, file.lastIndexOf("/")),
+    resolveSteps: (scenario) => ({ featureName: scenario.name, steps: ["Given a basket"] }),
+    issueTypeName: "Test Execution",
+  });
+  expect(payload.results.map(({ name, uri }) => [name, uri]).sort()).toEqual([["A", "f.feature"], ["B", "workspace-2/f.feature"]]);
 });
 
 it("uses a later resolved feature name for earlier unnamed scenarios in the same multipart feature", () => {

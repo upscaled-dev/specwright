@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Publish shows cancellable Jira attachment preparation and upload progress, including the active file, transferred bytes, and overall progress.
+
+### Changed
+
+- Publish separately tagged Scenario Outline Examples blocks to their own Xray test keys. Each Test Run status is calculated from the rows owned by its mapped key, including when adding results to an existing execution.
+- Test Sets show membership details before their summary. Empty sets say **No tests** and offer Open and Copy only. Generated legacy names remain available in hover text and search.
+- Pin the development toolchain and Dev Container to Node 26.15.1. CI quality checks run on Node 26.15.1 and Node 24.21.0.
+
+### Fixed
+
+- The Publish dialog shows Jira's per-file attachment limit and identifies unsupported filenames and oversized files before upload. Pending files can be retried without importing results again, while uncertain uploads are retained for review.
+
 
 ## [0.7.12] - 2026-11-12
 ### Fixed

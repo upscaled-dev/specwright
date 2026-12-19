@@ -9,7 +9,7 @@ import {
   REPORT_CANDIDATES,
   TraceabilityModel,
   TraceabilitySnapshot,
-  findLinkForScenario,
+  artifactKeyResolver,
 } from "./traceability-model";
 import { ArtifactKeyResolver } from "./run-artifact-store";
 import { ConnectionVerifyResult, TraceabilityAdapter } from "./contracts";
@@ -25,7 +25,6 @@ import { TagDecorationProvider } from "./tag-decoration";
 import { RunResultStore } from "./run-result-store";
 import { MappingPageSizeStore, mappingPageSizeStore } from "./mapping-page-size";
 import { ProjectScopeStore, projectScopeStore } from "./project-scope";
-import { refIdentity } from "./scenario-ref";
 import { resolveTraceabilityPanelEnabled } from "../core/onboarding";
 import { parseXrayRegion } from "../xray/xray-region";
 
@@ -199,18 +198,9 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     return this.model?.snapshot;
   }
 
-  // A testKey resolver frozen over the snapshot's links AS THEY STAND NOW. A traceability command
-  // supplies its canonical invocation so an Examples-block result resolves against that exact mapping;
-  // other run surfaces retain the full-snapshot fallback.
+  // A resolver frozen over the current snapshot's exact source ownership.
   public captureKeyResolver(): ArtifactKeyResolver {
-    const links = this.model?.snapshot.links ?? [];
-    return (scenario, invocation) => {
-      const invocationId = invocation ? refIdentity(invocation) : undefined;
-      const invocationLinks = invocationId
-        ? links.filter((link) => refIdentity(link.scenario) === invocationId)
-        : undefined;
-      return findLinkForScenario(invocationLinks ?? links, scenario)?.testKey;
-    };
+    return artifactKeyResolver(this.model?.snapshot);
   }
 
   // A synchronous, awaitable rebuild; the debounced watcher path can't be awaited, so the preflight

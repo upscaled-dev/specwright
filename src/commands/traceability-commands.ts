@@ -123,14 +123,14 @@ export class TraceabilityCommands {
     return this.mutating(() => this.getLinkCommands().linkScenario(...args));
   }
   public runAndPublish(...args: unknown[]): Promise<void> {
-    return this.mutating((signal) => this.getPublishCommands().runAndPublishTrusted(signal, ...args));
+    return this.privileged((signal) => this.getPublishCommands().runAndPublishTrusted(signal, ...args));
   }
   // The view-title button's own command: it names the whole mapped set, which the node command must
   // never infer from an empty argument list. "Whole" means whole within the board's working project,
   // the same project the board shows and creates in.
   public runAndPublishAllMapped(): Promise<void> {
     const project = this.selectedProject();
-    return this.mutating((signal) => this.getPublishCommands().runAndPublishSelection({
+    return this.privileged((signal) => this.getPublishCommands().runAndPublishSelection({
       kind: "all-mapped",
       ...(project ? { project } : {}),
     }, "traceability-tree", signal));
@@ -138,7 +138,7 @@ export class TraceabilityCommands {
   public runAndPublishFeature(arg?: unknown): Promise<void> {
     const filePath = commandArgFsPath(arg);
     return filePath
-      ? this.mutating((signal) => this.getPublishCommands().runAndPublishSelection(
+      ? this.privileged((signal) => this.getPublishCommands().runAndPublishSelection(
           { kind: "feature", filePath },
           "explorer",
           signal
@@ -148,7 +148,7 @@ export class TraceabilityCommands {
   public runAndPublishFolder(arg?: unknown): Promise<void> {
     const folderPath = commandArgFsPath(arg);
     return folderPath
-      ? this.mutating((signal) => this.getPublishCommands().runAndPublishSelection(
+      ? this.privileged((signal) => this.getPublishCommands().runAndPublishSelection(
           { kind: "folder", folderPath },
           "explorer",
           signal
@@ -156,7 +156,7 @@ export class TraceabilityCommands {
       : Promise.resolve();
   }
   public runAndPublishByTagExpression(): Promise<void> {
-    return this.mutating((signal) => this.runAndPublishTagExpression(signal));
+    return this.privileged((signal) => this.runAndPublishTagExpression(signal));
   }
 
   private async runAndPublishTagExpression(signal: AbortSignal): Promise<void> {
@@ -174,7 +174,7 @@ export class TraceabilityCommands {
     );
   }
   public publishLastRun(): Promise<void> {
-    return this.mutating((signal) => this.getPublishCommands().publishLastRun(signal));
+    return this.privileged((signal) => this.getPublishCommands().publishLastRun(signal));
   }
   public clearLocalRunHistory(): Promise<void> {
     return this.getPublishCommands().clearLocalRunHistory();
@@ -378,7 +378,7 @@ export class TraceabilityCommands {
       ),
       publishDelegate: this.getPublishCommands().publishDelegate(),
       startPublish: (canStart, preselectId) => this.fireAndForget(
-        this.boardMutation((signal) => this.getPublishCommands().reopenRun(preselectId, signal, canStart ?? (() => true))),
+        this.boardPrivileged((signal) => this.getPublishCommands().reopenRun(preselectId, signal, canStart ?? (() => true))),
         "Publish from the board tab failed"
       ),
     };
@@ -443,6 +443,10 @@ export class TraceabilityCommands {
   // selection widen palette, view-title, or board Sync.
   public syncTraceability(request: SyncRequest = { announce: true }): Promise<void> {
     this.deps.workspaceTrust.require();
+    if (this.operations.mutationActive && request.announce && request.explicitKey === undefined) {
+      vscode.window.showInformationMessage("Wait for the current board operation to finish before syncing.");
+      return Promise.resolve();
+    }
     if (this.syncInFlight) {
       if (request.explicitKey !== undefined) {
         this.projectSyncs.enqueue(request.explicitKey, request.forceProject === true);
@@ -641,7 +645,7 @@ export class TraceabilityCommands {
   // and let whichever picker the user closed last name the scope. Tracked as board activity so the strip's
   // Select projects button goes dead for as long as a picker is open, whichever door opened it.
   private selectSyncProjectsTrusted(signal: AbortSignal): Promise<void> {
-    if (this.operations.pickerActive) {return Promise.resolve();}
+    if (this.operations.pickerActive || this.operations.syncActive || this.operations.mutationActive) {return Promise.resolve();}
     return this.operations.picker(() => this.pickSyncProjects(signal));
   }
 

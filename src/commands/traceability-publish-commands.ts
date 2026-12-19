@@ -31,9 +31,12 @@ import {
 import { PendingAttachmentsResult, PublishDialogDelegate } from "../traceability/publish-dialog-panel";
 import {
   AttachmentSuggestion,
+  retryPendingAttachments,
+  type AttachmentUploadResult,
+  pendingAttachmentRetry,
+  type ReserveAttachmentRetry,
   PublishAttachmentsModel,
   PublishRunSources,
-  LandedAttachmentPreparationError,
   OutcomeUnknownRecoveryPersistenceError,
   publishRunOptions,
   runnableRuns,
@@ -41,6 +44,7 @@ import {
 } from "../traceability/publish-flow";
 import {
   isOutcomeUnknownEntry,
+  publicationIdentity,
   PublishLedger,
   PublishLedgerPersistenceError,
   type PendingAttachment,
@@ -53,7 +57,8 @@ import { Logger } from "../utils/logger";
 import { plural } from "../utils/text";
 import { makeFeatureStepResolver } from "../xray/feature-step-resolver";
 import { XrayImportError } from "../xray/execution-importers";
-import { fetchJiraAttachmentMeta, uploadJiraAttachments } from "../xray/jira-attachments";
+import { fetchJiraAttachmentMeta, type JiraAttachmentUploadProgress } from "../xray/jira-attachments";
+import { attachmentProgressText, throttledAttachmentPreparation, uploadJiraAttachmentsWithProgress } from "./attachment-progress";
 import { buildAttachmentsModel } from "../xray/publish-attachment-support";
 import type { XrayCredentials, XrayJiraCredentials } from "../xray/xray-credential-store";
 import { treeBatchSelection } from "./run-publish-selection";
@@ -105,6 +110,7 @@ export interface TraceabilityPublishCommandDeps {
 
 export class TraceabilityPublishCommands {
   private readonly attachmentSpool: AttachmentSpool;
+  private readonly retries = new Map<string, Promise<PendingAttachmentsResult>>();
   private publishInFlight: Promise<void> | undefined;
 
   constructor(private readonly logger: Logger, private readonly deps: TraceabilityPublishCommandDeps) {
@@ -206,6 +212,10 @@ export class TraceabilityPublishCommands {
 
   public runPublish(preselectId?: string, signal?: AbortSignal): Promise<void> {
     if (this.publishInFlight !== undefined) {
+      if (preselectId) {
+        vscode.window.showInformationMessage("Another publish is open. This run is saved locally. Select it in Publish when the current publish finishes.");
+        return Promise.resolve();
+      }
       return this.publishInFlight;
     }
     let resolve!: () => void;
@@ -217,7 +227,7 @@ export class TraceabilityPublishCommands {
     // Install ownership before opening the board: restoring a persisted Publish tab can synchronously
     // re-enter this command through its activation callback.
     this.publishInFlight = operation;
-    this.deps.mutation(() => this.runPublishOnce(preselectId, signal)).then(resolve, reject);
+    this.runPublishOnce(preselectId, signal).then(resolve, reject);
     operation.then(
       () => this.retirePublish(operation),
       () => this.retirePublish(operation)
@@ -245,12 +255,20 @@ export class TraceabilityPublishCommands {
     }
 
     const board = this.deps.board();
-    const flow = board.publish.beginFlow();
     const controller = new AbortController();
+    const flow = board.publish.beginFlow(() => controller.abort());
     const onAbort = (): void => controller.abort(signal?.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) {onAbort();}
     const cancelOnClose = board.onDidDispose(() => controller.abort());
+    const requireLedger = (): PublishLedger => {
+      const ledger = this.deps.publishLedger();
+      if (!ledger) {throw new PublishLedgerPersistenceError("The publish ledger is unavailable.");}
+      return ledger;
+    };
+    const reserved = new Map<string, number>();
+    let cleanup: Promise<void> | undefined;
+    const reportCopy = throttledAttachmentPreparation((text) => flow.setBusyText(text));
     let published = false;
     let succeeded = false;
     try {
@@ -259,24 +277,40 @@ export class TraceabilityPublishCommands {
       const jiraSearchAvailable = await this.deps.hasJiraCredentials();
       await runPublishFlow({
         ...this.publishRunSources(),
-        publishing,
+        publishing: {
+          publish: (artifact, request, signal) => this.deps.mutation(() => publishing.publish(artifact, request, signal)),
+        },
         ...(preselectId !== undefined ? { preselectId } : {}),
         jiraSearchAvailable,
         knownProjectKeys: this.deps.projectUniverse(adapter),
         attachments: () => this.buildPublishAttachments(controller.signal),
         presentDialog: (model) => flow.present(model),
         presentRetry: (selectedRunId) => flow.presentRetry(selectedRunId),
-        attachFiles: (executionKey, files, signal, operationId) =>
-          this.attachFiles(executionKey, files, signal, operationId),
-        sealAttachments: (files) =>
-          this.sealAttachments(files),
+        attachFiles: (executionKey, files, flowSignal, operationId, policy, reserveRetry) =>
+          this.deps.mutation(() => this.attachFiles(site, executionKey, files, {
+            signal: flowSignal, operationId, policy, reserveRetry,
+            onProgress: (progress) => flow.setBusyText(attachmentProgressText(progress)),
+          })),
+        sealAttachments: async (files, limit, signal, evidence) => {
+          if (!files.length) {return [];}
+          cleanup ??= this.cleanupAttachmentSpool();
+          await cleanup;
+          return this.attachmentSpool.seal(files, limit, signal, (progress) => {
+            reportCopy(evidence ? { ...progress, index: evidence.index, total: evidence.total } : progress);
+          }, evidence?.version, reserved);
+        },
+        reportStatus: (text) => flow.setBusyText(text),
         discardAttachments: (files) =>
           this.attachmentSpool.discard(files.filter(isAttachmentSnapshot)),
         recordPublish: async (entry) => {
-          const evicted = await this.deps.publishLedger()?.record(entry) ?? [];
+          const evicted = await requireLedger().record(entry);
           this.attachmentSpool.discard(evicted);
           published = true;
         },
+        reserveAttachments: (entry) => (file) =>
+          requireLedger().reservePendingAttachment(entry.artifactId, entry.site, publicationIdentity(entry), file.ref),
+        persistPreparedAttachment: (entry, file) =>
+          requireLedger().addPendingAttachment(entry.artifactId, entry.site, publicationIdentity(entry), file),
         reportNoRuns: () => {
           vscode.window.showInformationMessage(NO_PUBLISHABLE_RUNS_MESSAGE);
         },
@@ -284,14 +318,15 @@ export class TraceabilityPublishCommands {
           succeeded = true;
           this.reportPublishSuccess(outcome, request, attachedCount);
         },
-        reportPartialAttachments: (outcome, request, attachedCount, failed, artifactId) =>
+        reportPartialAttachments: (outcome, request, attachedCount, upload, artifactId, publicationId) =>
           this.reportPartialAttachments(
             artifactId,
             site,
+            publicationId,
             outcome,
             request,
             attachedCount,
-            failed
+            upload
           ),
         reportFailure: (error) => this.reportPublishFailure(error),
         reportCancelled: (landed) => {
@@ -304,7 +339,7 @@ export class TraceabilityPublishCommands {
             "attachment"
           )} pending`;
           this.showBrowseToast(
-            `${publishOutcomeLead(landed.outcome, landed.request)} · ${note}`,
+            [publishOutcomeLead(landed.outcome, landed.request), note, ...landed.outcome.warnings].join(" · "),
             landed.outcome,
             "info"
           );
@@ -349,45 +384,62 @@ export class TraceabilityPublishCommands {
     await this.deps.rebuild("clearing run history");
   }
 
+  private retryOnce(artifactId: string, site: string, publicationId?: string, offerRetry = false): Promise<PendingAttachmentsResult> {
+    const key = JSON.stringify([site, artifactId, publicationId]);
+    const active = this.retries.get(key);
+    if (active) {return active;}
+    const request = this.attachPendingForRun(artifactId, site, publicationId, offerRetry)
+      .finally(() => this.retries.delete(key));
+    this.retries.set(key, request);
+    return request;
+  }
+
   private async attachPendingForRun(
     artifactId: string,
-    site: string
+    site: string,
+    publicationId?: string,
+    offerRetry = false,
   ): Promise<PendingAttachmentsResult> {
     await this.cleanupAttachmentSpool();
     const ledger = this.deps.publishLedger();
     const entry = ledger?.find(artifactId, site);
-    if (entry === undefined || entry.pendingAttachments.length === 0) {
+    if (entry && publicationId !== undefined && publicationIdentity(entry) !== publicationId) {
+      vscode.window.showWarningMessage("This publish has been superseded. Check the current execution before attaching files.");
+      return { remaining: 0 };
+    }
+    if (ledger === undefined || entry === undefined || entry.pendingAttachments.length === 0) {
       return { remaining: 0 };
     }
     if (isOutcomeUnknownEntry(entry) || entry.executionRef === undefined) {return { remaining: 0 };}
     if (!this.canReplayAttachments(entry.executionRef)) {
       return { remaining: entry.pendingAttachments.length };
     }
-    const { failed, cancelled } = await this.attachFiles(
-      entry.executionRef,
-      entry.pendingAttachments,
-      undefined,
-      entry.operationId
-    );
-    const pending = [...failed, ...cancelled];
-    const evicted = await ledger?.setPendingAttachments(artifactId, site, pending) ?? [];
-    this.attachmentSpool.discard(evicted);
-    const attached = entry.pendingAttachments.length - pending.length;
-    if (pending.length === 0) {
-      vscode.window.showInformationMessage(
-        `${entry.executionRef}: ${attached} pending attachment(s) uploaded.`
-      );
-    } else {
-      vscode.window.showWarningMessage(
-        `${entry.executionRef}: ${pending.length} attachment(s) still failed.`
-      );
-    }
-    return { remaining: pending.length };
-  }
 
-  private async sealAttachments(files: readonly string[]): Promise<readonly PendingAttachment[]> {
-    await this.cleanupAttachmentSpool();
-    return this.attachmentSpool.seal(files);
+    const execution = entry.executionRef;
+    const identity = publicationIdentity(entry);
+    const { remaining, uploaded, retryable, notes } = await retryPendingAttachments({
+      entry, ledger,
+      discard: (files) => this.attachmentSpool.discard(files),
+      upload: (files, reserveRetry) => this.attachFiles(site, execution, files, {
+        operationId: entry.operationId, reserveRetry,
+      }),
+    });
+    if (remaining === 0 && notes.length === 0) {
+      vscode.window.showInformationMessage(`${execution}: ${uploaded} pending attachment(s) uploaded.`);
+    } else {
+      const buttons = offerRetry && retryable > 0 ? ["Retry"] : [];
+      const messages = retryable > 0
+        ? [`${execution}: ${retryable} attachment(s) still pending.`, ...notes]
+        : [execution, ...notes];
+      const current = this.retries.get(JSON.stringify([site, artifactId, publicationId]));
+      Promise.resolve(vscode.window.showWarningMessage(messages.join(" · "), ...buttons)).then(async (choice) => {
+        if (choice === "Retry") {
+          await current;
+          await this.retryAttachments(artifactId, site, identity);
+        }
+      }).catch(() => undefined);
+    }
+    return { remaining };
   }
 
   private async cleanupAttachmentSpool(): Promise<void> {
@@ -404,6 +456,7 @@ export class TraceabilityPublishCommands {
       reportGlobs: this.deps.config.xrayReportGlob,
       attachTo: this.deps.config.xrayAttachTo,
       jiraAvailable: credentials !== undefined,
+      sealingAvailable: this.attachmentSpool.supported,
       findFiles: async (glob) =>
         (await vscode.workspace.findFiles(glob, undefined, 50)).map((uri) => uri.fsPath),
       fileSize: (filePath) => this.fileSizeOrUndefined(filePath),
@@ -442,27 +495,39 @@ export class TraceabilityPublishCommands {
   }
 
   private async attachFiles(
+    site: string,
     executionKey: string,
     files: readonly PendingAttachment[],
-    signal?: AbortSignal,
-    operationId?: string
-  ): Promise<{ readonly failed: readonly PendingAttachment[]; readonly cancelled: readonly PendingAttachment[] }> {
+    { signal, operationId, policy, reserveRetry, onProgress }: {
+      signal?: AbortSignal | undefined;
+      operationId?: string | undefined;
+      policy?: Pick<PublishAttachmentsModel, "available" | "uploadLimitBytes"> | undefined;
+      reserveRetry?: ReserveAttachmentRetry | undefined;
+      onProgress?: ((progress: JiraAttachmentUploadProgress) => void) | undefined;
+    },
+  ): Promise<AttachmentUploadResult> {
     return this.deps.workspaceTrust.run(async (trustedSignal) => {
       const credentials = await this.deps.jiraCredentials();
-      if (credentials === undefined) {
-        return { failed: files, cancelled: [] };
+      if (credentials === undefined || site !== this.deps.siteUrl()) {
+        const reason = "Connect Jira access for the original site to upload these files.";
+        return { failed: [], cancelled: [], blocked: files.map((file) => ({ file, reason })) };
       }
-      const result = await uploadJiraAttachments({
-        site: this.deps.siteUrl(),
+      const meta = policy === undefined
+        ? await fetchJiraAttachmentMeta({ site, credentials, logger: this.logger, signal: trustedSignal })
+        : { enabled: policy.available, uploadLimit: policy.uploadLimitBytes };
+      return uploadJiraAttachmentsWithProgress({
+        site,
+        meta,
         credentials,
         issueKey: executionKey,
         files,
         logger: this.logger,
         signal: trustedSignal,
         spool: this.attachmentSpool,
-        ...(operationId !== undefined ? { operationId } : {}),
+        operationId,
+        reserveRetry,
+        ...(onProgress === undefined ? {} : { onProgress }),
       });
-      return { failed: result.failed, cancelled: result.cancelled };
     }, signal);
   }
 
@@ -477,37 +542,8 @@ export class TraceabilityPublishCommands {
     return false;
   }
 
-  private async retryAttachments(
-    artifactId: string,
-    site: string,
-    executionKey: string,
-    files: readonly PendingAttachment[],
-    operationId?: string
-  ): Promise<void> {
-    if (!this.canReplayAttachments(executionKey)) {return;}
-    const { failed, cancelled } = await this.attachFiles(executionKey, files, undefined, operationId);
-    const pending = [...failed, ...cancelled];
-    const evicted = await this.deps.publishLedger()?.setPendingAttachments(artifactId, site, pending) ?? [];
-    this.attachmentSpool.discard(evicted);
-    const attached = files.length - pending.length;
-    if (pending.length === 0) {
-      vscode.window.showInformationMessage(
-        `${executionKey}: ${attached} pending attachment(s) uploaded.`
-      );
-      return;
-    }
-    Promise.resolve(
-      vscode.window.showWarningMessage(
-        `${executionKey}: ${pending.length} attachment(s) still failed.`,
-        "Retry"
-      )
-    )
-      .then((choice) =>
-        (choice === "Retry"
-          ? this.retryAttachments(artifactId, site, executionKey, pending, operationId)
-          : undefined)
-      )
-      .catch(() => undefined);
+  private retryAttachments(artifactId: string, site: string, publicationId?: string): Promise<PendingAttachmentsResult> {
+    return this.deps.mutation(() => this.retryOnce(artifactId, site, publicationId, true));
   }
 
   private reportPublishSuccess(
@@ -530,27 +566,29 @@ export class TraceabilityPublishCommands {
   private reportPartialAttachments(
     artifactId: string,
     site: string,
+    publicationId: string,
     outcome: PublishOutcome,
     request: PublishRequest,
     attachedCount: number,
-    failed: readonly PendingAttachment[]
+    upload: AttachmentUploadResult
   ): void {
     const base = publishOutcomeLead(outcome, request);
-    const attachedNote =
-      attachedCount > 0
-        ? ` · ${attachedCount} ${plural(attachedCount, "file")} attached`
-        : "";
-    const message = `${base}${attachedNote} · ${failed.length} ${plural(
-      failed.length,
-      "attachment"
-    )} failed`;
+    const notes = [base];
+    if (attachedCount > 0) {notes.push(`${attachedCount} ${plural(attachedCount, "file")} attached`);}
+    if (upload.failed.length > 0) {
+      notes.push(`${upload.failed.length} ${plural(upload.failed.length, "attachment")} failed`);
+    }
+    const undispatched = upload.unknown?.undispatched.length ?? 0;
+    if (undispatched > 0) {notes.push(`${undispatched} ${plural(undispatched, "attachment")} still pending`);}
+    const message = [...notes, ...outcome.warnings].join(" · ");
     const adapter = this.deps.subsystem()?.getActiveAdapter() ?? this.deps.fallbackAdapter();
     const url = adapter.browseUrl(outcome.ref);
-    const buttons = url ? ["Retry", "Open in Jira"] : ["Retry"];
+    const buttons = pendingAttachmentRetry(upload).length > 0 ? ["Retry"] : [];
+    if (url) {buttons.push("Open in Jira");}
     Promise.resolve(vscode.window.showWarningMessage(message, ...buttons))
       .then(async (choice) => {
         if (choice === "Retry") {
-          await this.retryAttachments(artifactId, site, outcome.ref.key, failed, outcome.operationId);
+          await this.retryAttachments(artifactId, site, publicationId);
         } else if (choice === "Open in Jira" && url) {
           await vscode.env.openExternal(vscode.Uri.parse(url));
         }
@@ -599,14 +637,6 @@ export class TraceabilityPublishCommands {
       vscode.window.showWarningMessage(
         `Publish outcome unknown: ${error.message} Correlation: ${error.operationId}.`
       );
-      return;
-    }
-    if (error instanceof LandedAttachmentPreparationError) {
-      this.logger.error("Attachment sealing failed after results were published", {
-        operationId: error.outcome.operationId ?? "unknown",
-        message: error.message,
-      });
-      vscode.window.showErrorMessage(error.message);
       return;
     }
     if (error instanceof PublishLedgerPersistenceError) {
@@ -696,13 +726,16 @@ export class TraceabilityPublishCommands {
           : Promise.reject(new Error("Connect to your test tracker to search."));
       },
       browseFiles: () => this.browsePublishFiles(),
-      attachPending: (runId) => this.deps.mutation(async () => {
+      attachPending: (runId: string, publicationId?: string) => this.deps.mutation(async () => {
         try {
-          return await this.attachPendingForRun(runId, this.deps.siteUrl());
+          return await this.retryOnce(runId, this.deps.siteUrl(), publicationId);
         } catch (error) {
           if (!(await explainWorkspaceTrust(error))) {throw error;}
-          const remaining = this.deps.publishLedger()
-            ?.find(runId, this.deps.siteUrl())?.pendingAttachments.length ?? 0;
+          const ledger = this.deps.publishLedger();
+          const entry = publicationId === undefined
+            ? ledger?.find(runId, this.deps.siteUrl())
+            : ledger?.findPublication(runId, this.deps.siteUrl(), publicationId);
+          const remaining = entry?.pendingAttachments.length ?? 0;
           return { remaining };
         }
       }),
@@ -720,7 +753,7 @@ export class TraceabilityPublishCommands {
       runs: () => this.deps.runArtifactStore?.list() ?? [],
       projectOf: adapter?.keyGrammar.projectOf,
       changedSinceRun: (results) =>
-        results.filter((result) => resolveSteps(result.scenario) === undefined).length,
+        results.filter((result) => resolveSteps(result.scenario, result.sourceVersion) === undefined).length,
       defaultProjectKey: this.deps.config.xrayDefaultProjectKey,
       selectedProjectKey: subsystem
         ?.projectScope()

@@ -1177,8 +1177,8 @@ Scenario: No story
     client.send("publish", { type: "model", model });
     expect(doc.querySelectorAll(".attach-row")).toHaveLength(3);
     expect(doc.getElementById("attach-list")?.textContent).toContain("12 B");
-    expect(doc.getElementById("attach-list")?.textContent).toContain("4 KB");
-    expect(doc.getElementById("attach-list")?.textContent).toContain("2.0 MBover limit");
+    expect(doc.getElementById("attach-list")?.textContent).toContain("4 KiB");
+    expect(doc.getElementById("attach-list")?.textContent).toContain("2.0 MiBFile exceeds the upload limit of 1.0 MiB");
     expect(doc.getElementById("attach-hint")?.textContent).toContain("Per-test evidence uploads to the execution's Jira issue");
     expect(doc.querySelector<HTMLInputElement>('[data-path="/ws/large.zip"]')?.disabled).toBe(true);
     doc.getElementById("browse")!.click();
@@ -1204,9 +1204,10 @@ Scenario: No story
     expect((doc.getElementById("cancel") as HTMLButtonElement).disabled).toBe(false);
     client.send("publish", { type: "runs", runs: publishModel.runs, selectedRunId: "run-1" });
     expect(doc.getElementById("publish-form")?.hidden).toBe(false);
-    client.send("publish", { type: "publish-busy", busy: true });
+    client.send("publish", { type: "publish-busy", busy: true, text: "Uploading attachment 1 of 1 · browser-report.zip · 1 KiB / 2 KiB · 50%" });
     client.send("publish", { type: "runs", runs: [], selectedRunId: "" });
     expect(doc.getElementById("publish-busy")?.hidden).toBe(false);
+    expect(doc.getElementById("publish-busy")?.textContent).toContain("browser-report.zip");
     expect(doc.getElementById("publish-form")?.hidden).toBe(false);
     expect((doc.getElementById("publish") as HTMLButtonElement).disabled).toBe(true);
     client.send("publish", { type: "publish-busy", busy: false });
@@ -1246,11 +1247,28 @@ Scenario: No story
     await expectNoSeriousViolations(client.dom);
   });
 
+  it("keeps cancellation accessible while progress advances", async () => {
+    const client = await rig();
+    client.send("shell", { type: "activate", tab: "publish" });
+    client.send("publish", { type: "model", model: publishModel });
+    client.send("publish", { type: "publish-busy", busy: true });
+    client.send("publish", { type: "publish-busy", busy: true, text: "Uploading report 49%" });
+    const page = client.dom.window.document;
+    expect(page.querySelector("#publish-busy")?.textContent).toBe("Uploading report 49%");
+    const cancel = page.querySelector<HTMLButtonElement>("#cancel")!;
+    expect(cancel.closest("[hidden]")).toBeNull();
+    expect(cancel.textContent).toBe("Cancel publish");
+    cancel.click();
+    expect(clientBodies(client, "publish").at(-1)).toEqual({ type: "cancel" });
+  });
+
   it("labels attachment choices and waits for the authoritative pending-upload acknowledgement", async () => {
     const client = await rig();
     const model: PublishDialogModel = {
       ...publishModel,
-      runs: [{ ...publishModel.runs[0]!, pendingAttachments: { target: "CALC-9", count: 2 } }],
+      runs: [{ ...publishModel.runs[0]!,
+        republish: { target: "CALC-9", publishedAt: 1, attachmentWarning: "Check Jira for trace.zip" },
+        pendingAttachments: { target: "CALC-9", count: 2, publicationId: "original" } }],
       attachments: {
         available: true,
         suggestions: [{ path: "/ws/trace.zip", name: "trace.zip", size: 100 }],
@@ -1268,6 +1286,8 @@ Scenario: No story
     pending.click();
     pending.click();
     expect(clientBodies(client, "publish").filter((message) => message.type === "attachPending")).toHaveLength(2);
+    expect(clientBodies(client, "publish").at(-1)).toMatchObject({ publicationId: "original" });
+    expect(client.dom.window.document.getElementById("banners")?.textContent).toContain("Check Jira for trace.zip");
     expect(pending.disabled).toBe(false);
     client.send("publish", { type: "pending-busy", runId: "run-1", busy: true });
     expect(client.dom.window.document.querySelector<HTMLButtonElement>("#banners button")?.disabled).toBe(true);
@@ -1347,6 +1367,7 @@ Scenario: No story
     client.send("publish", { type: "retry", runs: model.runs, selectedRunId: "run-b" });
     chooseRun(client, "run-a");
     expect(client.dom.window.document.querySelector<HTMLButtonElement>("#banners button")?.disabled).toBe(true);
+    expect(client.dom.window.document.querySelector<HTMLButtonElement>("#publish")?.disabled).toBe(true);
 
     client.send("publish", { type: "settled" });
     client.send("publish", { type: "pending-busy", runId: "run-a", busy: false });

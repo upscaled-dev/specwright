@@ -44,7 +44,7 @@ export type PublishClientMessage =
   | { type: "search"; token: number; kind: "execution" | "test-plan" | "project"; query: string }
   | { type: "browse" | "cancel" }
   | { type: "selectRun"; runId: string }
-  | { type: "attachPending"; runId: string }
+  | { type: "attachPending"; runId: string; publicationId?: string | undefined }
   | { type: "confirm"; runId: string; request: PublishRequest; attachments: string[] };
 
 export type PublishRequest =
@@ -206,8 +206,8 @@ export interface PublishRunOption {
   readonly project: { readonly value: string; readonly fromDerivation: boolean; readonly fromScope?: boolean | undefined };
   readonly defaultSummary: string;
   readonly prefillPlanKey?: string | undefined;
-  readonly republish?: { readonly target: string; readonly publishedAt: number; readonly mode?: "create-new" | "append" | undefined; readonly outcomeUnknown?: boolean | undefined; readonly operationId?: string | undefined } | undefined;
-  readonly pendingAttachments?: { readonly target: string; readonly count: number } | undefined;
+  readonly republish?: { readonly target: string; readonly publishedAt: number; readonly mode?: "create-new" | "append" | undefined; readonly outcomeUnknown?: boolean | undefined; readonly attachmentWarning?: string | undefined; readonly operationId?: string | undefined } | undefined;
+  readonly pendingAttachments?: { readonly target: string; readonly count: number; readonly publicationId?: string | undefined } | undefined;
 }
 export interface PublishDialogModel {
   readonly title: string;
@@ -224,7 +224,7 @@ export type PublishHostMessage =
   | { type: "search-result"; token: number; kind: "execution" | "test-plan" | "project"; items: readonly PublishTarget[]; error?: string | undefined }
   | { type: "browse-result"; items: readonly AttachmentSuggestion[] }
   | { type: "attachment-error"; text: string }
-  | { type: "publish-busy"; busy: boolean }
+  | { type: "publish-busy"; busy: boolean; text?: string | undefined }
   | { type: "pending-busy"; runId: string; busy: boolean }
   | { type: "pending-result"; runId: string; remaining: number };
 export type ShellHostMessage = { type: "activate"; tab: ShellTab } | { type: "linkTab"; visible: boolean; title?: string | undefined };
@@ -333,7 +333,7 @@ function validLink(body: Record<string, unknown>): boolean {
 function validPublish(body: Record<string, unknown>): boolean {
   if (noArgs(body, ["browse", "cancel"])) {return true;}
   if (body["type"] === "selectRun") {return exact(body, ["type", "runId"]) && text(body["runId"]);}
-  if (body["type"] === "attachPending") {return exact(body, ["type", "runId"]) && text(body["runId"]);}
+  if (body["type"] === "attachPending") {return exactOrOptional(body, ["type", "runId"], ["publicationId"]) && text(body["runId"]) && optionalText(body, "publicationId");}
   if (body["type"] === "search") {
     return exact(body, ["type", "token", "kind", "query"]) && Number.isSafeInteger(body["token"]) &&
       (body["token"] as number) >= 0 && oneOf(body["kind"], ["execution", "test-plan", "project"] as const) && text(body["query"]);
@@ -476,14 +476,14 @@ function validRun(value: Record<string, unknown>): boolean {
   if (value["republish"] !== undefined) {
     if (!record(value["republish"])) {return false;}
     const notice = value["republish"];
-    if (!exactOrOptional(notice, ["target", "publishedAt"], ["mode", "outcomeUnknown", "operationId"]) || !text(notice["target"]) ||
+    if (!exactOrOptional(notice, ["target", "publishedAt"], ["mode", "outcomeUnknown", "operationId", "attachmentWarning"]) || !text(notice["target"]) ||
         !number(notice["publishedAt"]) || (notice["mode"] !== undefined && !oneOf(notice["mode"], ["create-new", "append"] as const)) ||
-        (notice["outcomeUnknown"] !== undefined && typeof notice["outcomeUnknown"] !== "boolean") || !optionalText(notice, "operationId")) {return false;}
+        (notice["outcomeUnknown"] !== undefined && typeof notice["outcomeUnknown"] !== "boolean") || !optionalText(notice, "operationId") || !optionalText(notice, "attachmentWarning")) {return false;}
   }
   if (value["pendingAttachments"] !== undefined) {
     if (!record(value["pendingAttachments"])) {return false;}
     const pending = value["pendingAttachments"];
-    if (!exact(pending, ["target", "count"]) || !text(pending["target"]) || !number(pending["count"])) {return false;}
+    if (!exactOrOptional(pending, ["target", "count"], ["publicationId"]) || !optionalText(pending, "publicationId") || !text(pending["target"]) || !number(pending["count"])) {return false;}
   }
   return true;
 }
@@ -539,7 +539,9 @@ function validHostBody(surface: SurfaceName | "shell", body: Record<string, unkn
   }
   if (body["type"] === "browse-result") {return exact(body, ["type", "items"]) && objectArray(body["items"], validAttachment, WEBVIEW_ATTACHMENT_LIMIT);}
   if (body["type"] === "attachment-error") {return exact(body, ["type", "text"]) && text(body["text"]);}
-  if (body["type"] === "publish-busy") {return exact(body, ["type", "busy"]) && typeof body["busy"] === "boolean";}
+  if (body["type"] === "publish-busy") {
+    return exactOrOptional(body, ["type", "busy"], ["text"]) && typeof body["busy"] === "boolean" && optionalText(body, "text");
+  }
   if (body["type"] === "pending-busy") {
     return exact(body, ["type", "runId", "busy"]) && text(body["runId"]) && typeof body["busy"] === "boolean";
   }

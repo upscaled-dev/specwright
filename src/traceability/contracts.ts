@@ -225,13 +225,24 @@ export type RunArtifactState = "complete" | "partial" | "cancelled";
 
 // One example row of a Scenario Outline run.
 export interface RunArtifactIteration {
+  readonly evidenceRefs?: readonly string[] | undefined;
+  readonly steps?: readonly RunStep[] | undefined;
   readonly name: string;
   readonly outcome: RunArtifactOutcome;
   readonly durationMs: number;
   readonly attempts: number;
 }
 
+export interface RunStep {
+  readonly status: "passed" | "failed";
+  readonly durationMs?: number | undefined;
+}
+
 export interface RunArtifactResult {
+  readonly steps?: readonly RunStep[] | undefined;
+  readonly sourceVersion?: string | undefined;
+  readonly evidenceRoot?: string | undefined;
+  readonly evidenceVersions?: Readonly<Record<string, string>> | undefined;
   // Absent means an unmapped scenario ran anyway; the scenario→key join lands with preflight (2c).
   readonly testKey?: string | undefined;
   readonly scenario: ScenarioRef;
@@ -315,6 +326,8 @@ export type PublishRequest =
 export interface PublishOutcome {
   readonly ref: ExecutionRef;
   readonly imported: number;
+  readonly counts?: { passed: number; failed: number; skipped: number; total: number } | undefined;
+  readonly issueEvidenceVersions?: ReadonlyMap<string, string> | undefined;
   readonly warnings: readonly string[];
   readonly issueEvidenceFiles?: readonly string[] | undefined;
   readonly operationId?: string | undefined;

@@ -251,6 +251,48 @@ describe("organization preview availability", () => {
     }] });
     const rows = projectTraceabilityOrganization(value, mapped).rows;
     expect(rows.find(row => row.label === "SHOP-10")?.actions.map(action => action.id)).toEqual(["open", "copy"]);
+    expect(rows.find(row => row.label === "SHOP-10")).toMatchObject({ description: "No tests", expandable: false });
     expect(rows.some(row => row.label.includes("2") && row.label.includes("project"))).toBe(true);
+  });
+
+  it("shows membership before a legacy generated Test Set summary", () => {
+    const rows = projectTraceabilityOrganization(organization({ testSetProjects: [{
+      projectKey: "APEX", complete: true, truncated: false, errors: [],
+      testSets: [{
+        key: "APEX-4", issueId: "4", summary: "APEX Test Set (2 tests)", members: [],
+        remoteMemberCount: 0, membershipComplete: true, truncated: false, description: "Archived", errors: ["slow sync"],
+      }, {
+        key: "APEX-8", issueId: "8", summary: "APEX Test Set (2 tests)", members: [{ key: "SHOP-1" }],
+        remoteMemberCount: 1, membershipComplete: true, truncated: false, errors: [],
+      }, {
+        key: "APEX-16", issueId: "16", summary: "APEX Test Set (3 tests)", members: [{ key: "SHOP-2" }],
+        remoteMemberCount: 1, membershipComplete: true, truncated: false, errors: [],
+      }, {
+        key: "APEX-20", issueId: "20", summary: "Regression 2026 (2 tests)", members: [{ key: "SHOP-3" }],
+        remoteMemberCount: 1, membershipComplete: true, truncated: false, errors: [],
+      }],
+    }] }), mapped).rows;
+
+    expect(rows.find(row => row.label === "APEX-4")).toMatchObject({
+      description: "No tests", tooltip: "APEX Test Set (2 tests)\nArchived\nslow sync", expandable: false,
+      actions: [expect.objectContaining({ id: "open" }), expect.objectContaining({ id: "copy" })],
+    });
+    expect(rows.find(row => row.label === "APEX-8")?.description).toBe("1 remote member · 1 runnable locally · 0 remote only");
+    expect(rows.find(row => row.label === "APEX-16")?.description).toBe("1 remote member · 0 runnable locally · 1 remote only");
+    expect(rows.find(row => row.label === "APEX-20")?.description).toContain("Regression 2026 (2 tests)");
+  });
+
+  it("does not present incomplete zero membership as an empty Test Set", () => {
+    const rows = projectTraceabilityOrganization(organization({ testSetProjects: [{
+      projectKey: "APEX", complete: false, truncated: true, errors: [],
+      testSets: [{
+        key: "APEX-24", issueId: "24", members: [], remoteMemberCount: 0,
+        membershipComplete: false, truncated: true, errors: [],
+      }],
+    }] }), mapped).rows;
+
+    expect(rows.find(row => row.label === "APEX-24")).toMatchObject({
+      description: "Membership incomplete", expandable: false,
+    });
   });
 });

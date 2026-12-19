@@ -159,6 +159,25 @@ function testSetCounts(set: RemoteTestSet, mapped: ReadonlyMap<string, readonly 
   return { runnable, remoteOnly: set.remoteMemberCount - set.members.filter((member) => mapped.has(member.key)).length };
 }
 
+function testSetDetail(set: RemoteTestSet, mapped: ReadonlyMap<string, readonly ScenarioRef[]>): string {
+  if (!set.membershipComplete) {
+    if (set.remoteMemberCount === 0 && set.members.length === 0) {
+      return "Membership incomplete";
+    }
+    return `${set.remoteMemberCount} remote ${plural(set.remoteMemberCount, "member")} · ${set.members.length} ${set.membersLastKnown ? "cached" : "loaded"} · membership incomplete`;
+  }
+  if (set.members.length === 0) {
+    return "No tests";
+  }
+  const counts = testSetCounts(set, mapped);
+  return `${set.remoteMemberCount} remote ${plural(set.remoteMemberCount, "member")} · ${counts.runnable} runnable locally · ${counts.remoteOnly} remote only`;
+}
+
+function legacyTestSetSummary(projectKey: string, summary: string | undefined): string | undefined {
+  const prefix = `${projectKey} Test Set `;
+  return summary?.startsWith(prefix) && /^\(\d+ tests?\)$/u.test(summary.slice(prefix.length)) ? summary : undefined;
+}
+
 export function resolveRepositoryFolderPreview(
   organization: OrganizationSnapshot | undefined,
   snapshot: TraceabilitySnapshot | undefined,
@@ -255,16 +274,12 @@ export function projectTraceabilityOrganization(
     add({ id: projectId, view: "test-sets", label: project.projectKey, description: [`${project.testSets.length} ${plural(project.testSets.length, "Test Set")}`, project.truncated ? "truncated" : "", freshness].filter(Boolean).join(" · "), tooltip: project.errors.join("\n") || undefined, icon: "project", tone: project.complete ? "info" : "warning", expandable: true, actions: [] }, { kind: "testSetProject", projectKey: project.projectKey });
     for (const set of [...project.testSets].sort((a, b) => a.key.localeCompare(b.key))) {
       const setId = traceabilityRowId("test-set", set.key);
-      let detail = `${set.remoteMemberCount} remote members · ${set.members.length} ${set.membersLastKnown ? "cached" : "loaded"} · membership incomplete`;
-      if (set.membershipComplete) {
-        const counts = testSetCounts(set, mapped);
-        detail = `${set.remoteMemberCount} remote members · ${counts.runnable} runnable locally · ${counts.remoteOnly} remote only`;
-      }
+      const generatedSummary = legacyTestSetSummary(project.projectKey, set.summary);
       add({
         id: setId, parentId: projectId, view: "test-sets", label: set.key,
-        description: [set.summary, detail].filter(Boolean).join(" · "),
-        tooltip: [set.description, ...set.errors].filter(Boolean).join("\n") || undefined,
-        icon: "list-selection", tone: set.membershipComplete ? "info" : "warning", expandable: true,
+        description: [testSetDetail(set, mapped), generatedSummary ? undefined : set.summary].filter(Boolean).join(" · "),
+        tooltip: [generatedSummary, set.description, ...set.errors].filter(Boolean).join("\n") || undefined,
+        icon: "list-selection", tone: set.membershipComplete ? "info" : "warning", expandable: set.members.length > 0,
         actions: set.remoteMemberCount > 0 ? [PREVIEW_SET, TRACEABILITY_ACTIONS.openRemote, TRACEABILITY_ACTIONS.copy] : [TRACEABILITY_ACTIONS.openRemote, TRACEABILITY_ACTIONS.copy],
       }, { kind: "testSet", testSetKey: set.key, testKey: set.key });
       for (const member of set.members) {

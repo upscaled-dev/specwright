@@ -18,6 +18,7 @@ export interface AttachmentModelDeps {
   // Jira credentials present; the section's `available` signal (the same source the upload routine
   // guards on). No creds ⇒ the section renders disabled, never a stuck upload.
   jiraAvailable: boolean;
+  sealingAvailable?: boolean;
   findFiles: (glob: string) => Promise<readonly string[]>;
   fileSize: (path: string) => number | undefined;
   baseName: (path: string) => string;
@@ -32,10 +33,12 @@ export interface AttachmentModelDeps {
  * attachments off, and otherwise seeds glob-discovered suggestion chips (deduped, capped, sized).
  */
 export async function buildAttachmentsModel(deps: AttachmentModelDeps): Promise<PublishAttachmentsModel> {
-  if (!deps.jiraAvailable) {
+  if (!deps.jiraAvailable || deps.sealingAvailable === false) {
     return {
       available: false,
-      reason: NO_JIRA_REASON,
+      reason: deps.jiraAvailable
+        ? "Safe attachment copying is unavailable on this platform. Publish results here and attach files in Jira."
+        : NO_JIRA_REASON,
       suggestions: [],
       uploadLimitBytes: EVIDENCE_MAX_FILE_BYTES,
       evidenceStream: deps.attachTo,

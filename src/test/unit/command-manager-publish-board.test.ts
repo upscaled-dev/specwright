@@ -21,6 +21,8 @@ import { NO_MAPPING_PAGE_SIZE } from "../../traceability/mapping-page-size";
 import { NO_PROJECT_SCOPE, ProjectScopeStore, projectScopeStore } from "../../traceability/project-scope";
 import {
   ArtifactCaptureTarget,
+  ArtifactBuilder,
+  captureFileVersions,
   RunArtifactStore,
 } from "../../traceability/run-artifact-store";
 import { PublishLedger, PublishLedgerPersistenceError } from "../../traceability/publish-ledger";
@@ -32,6 +34,7 @@ import { OutcomeUnknownRecoveryPersistenceError, PublishAttachmentsModel } from 
 import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { RemoteOutcomeUnknownError, WorkspaceTrust } from "../../core/workspace-trust";
 import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
+import { createXrayResultPublishing } from "../../xray/xray-result-publishing";
 import { makeFeatureStepResolver } from "../../xray/feature-step-resolver";
 import { connectBrowserClient, type StubPanel } from "./helpers/board-panel-driver";
 import { connected, configWith, mapCredentialStore } from "./helpers/xray-setup-driver";
@@ -151,7 +154,7 @@ describe("traceability run-and-publish entry points", () => {
       .mockResolvedValue(undefined);
     vi.spyOn(vscode.window, "showInputBox").mockImplementation(() => {
       const render = boardPosts(panel).filter((message) => message.type === "render").at(-1)!;
-      expect((render["syncVerb"] as { enabled: boolean }).enabled).toBe(false);
+      expect((render["syncVerb"] as { enabled: boolean }).enabled).toBe(true);
       return Promise.resolve(undefined);
     });
 
@@ -637,7 +640,7 @@ describe("traceability openBoard command handler", () => {
       credentials,
       () => Promise.resolve(connected("acme.atlassian.net")),
       memento(),
-      { resolveSteps: () => undefined, workspaceRootFor: () => undefined },
+      { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined },
       trustedWorkspace()
     ).create({ config: context.config, logger: context.logger });
     const queries: string[] = [];
@@ -826,7 +829,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       credentials,
       () => Promise.resolve(connected("acme.atlassian.net")),
       memento(),
-      { resolveSteps: makeFeatureStepResolver(context.featureParser), workspaceRootFor: () => path.dirname(featurePath) },
+      { createStepResolver: () => makeFeatureStepResolver(context.featureParser), workspaceRootFor: () => path.dirname(featurePath) },
       trustedWorkspace()
     ).create({ config: context.config, logger: context.logger });
     const queries: string[] = [];
@@ -855,6 +858,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       .mockResolvedValue("Open in Jira" as never);
     const opened = vi.spyOn(vscode.env, "openExternal");
     const manager = CommandManager.create({ ...context, runArtifactStore: store });
+    manager.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     manager.setCredentialStore(credentials);
     manager.setTraceabilitySubsystem({
       ...connectedSubsystem(),
@@ -923,17 +927,30 @@ describe("traceability publishLastRun: Publish tab", () => {
     { failedUploads: 2, retriesAccepted: 1, attempts: 2, pending: 1, openInJira: false, extraFile: false },
     { failedUploads: 1, retriesAccepted: 0, attempts: 1, pending: 1, openInJira: true, extraFile: false },
     { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 1, openInJira: false, extraFile: true },
-  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile }) => {
+    { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 2, openInJira: false, extraFile: true, ambiguous: true },
+    { failedUploads: 0, retriesAccepted: 0, attempts: 1, pending: 0, openInJira: false, extraFile: false, fallback: true },
+  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile, ambiguous, fallback }) => {
     const fixture = writeTempFeature("Feature: Evidence\nScenario: publishes\n  Given evidence\n");
     const chosen = path.join(path.dirname(fixture), "browser-evidence.json");
-    fs.writeFileSync(chosen, '{"passed":true}');
+    const pauseMidstream = failedUploads === 0 && retriesAccepted === 0 && !extraFile && !ambiguous && !fallback;
+    const chosenContents = pauseMidstream ? "x".repeat(512 * 1024) : '{"passed":true}';
+    fs.writeFileSync(chosen, chosenContents);
     const second = path.join(path.dirname(fixture), "second-evidence.txt");
-    if (extraFile) {fs.writeFileSync(second, "extra evidence");}
-    const chosenFiles = extraFile ? [chosen, second] : [chosen];
+    const secondContents = "x".repeat(1024);
+    if (extraFile) {fs.writeFileSync(second, secondContents);}
+    const tail = path.join(path.dirname(fixture), "tail.zip");
+    if (ambiguous) {fs.writeFileSync(tail, "undispatched bytes");}
+    const chosenFiles = [chosen, ...(extraFile ? [second] : []), ...(ambiguous ? [tail] : [])];
+    const uploadLimit = fallback ? 5 * 1024 * 1024 : (pauseMidstream ? 1024 * 1024 : 1024);
+    const oversized = path.join(path.dirname(fixture), "oversized-trace.zip");
+    const invalid = path.join(path.dirname(fixture), "trace%.zip");
+    fs.writeFileSync(oversized, Buffer.alloc(uploadLimit + 1));
+    fs.writeFileSync(invalid, "trace");
+    const pickedFiles = [...chosenFiles, oversized, invalid];
     const { store: credentials } = mapCredentialStore();
     await credentials.setJiraCredentials("acme.atlassian.net", "qa@example.com", "jira-token");
     const picked = vi.spyOn(vscode.window, "showOpenDialog")
-      .mockResolvedValue(chosenFiles.map((file) => vscode.Uri.file(file)));
+      .mockResolvedValue(pickedFiles.map((file) => vscode.Uri.file(file)));
     const spoolRoot = path.join(path.dirname(fixture), "storage");
     const noFollowFlag = process.platform === "win32"
       ? fs.constants.UV_FS_O_FILEMAP
@@ -941,26 +958,48 @@ describe("traceability publishLastRun: Publish tab", () => {
     const supportedSpool = new AttachmentSpool(
       spoolRoot, Logger.create(), Date.now, { noFollowFlag }
     );
+    vi.spyOn(AttachmentSpool.prototype, "supported", "get").mockReturnValue(true);
     const realSeal = AttachmentSpool.prototype.seal;
-    const realRead = AttachmentSpool.prototype.read;
+    const realRead = AttachmentSpool.prototype.openSnapshot;
+    let preparationSeen!: () => void;
+    let releasePreparation!: () => void;
+    const prepared = new Promise<void>((resolve) => {preparationSeen = resolve;});
+    const preparationPaused = new Promise<void>((resolve) => {releasePreparation = resolve;});
     const seal = vi.spyOn(AttachmentSpool.prototype, "seal")
-      .mockImplementation((paths) => realSeal.call(supportedSpool, paths));
-    vi.spyOn(AttachmentSpool.prototype, "read")
-      .mockImplementation((snapshot) => realRead.call(supportedSpool, snapshot));
+      .mockImplementation(async (...args) => {
+        const snapshots = await realSeal.call(supportedSpool, ...args);
+        if (pauseMidstream) {preparationSeen(); await preparationPaused;}
+        return snapshots;
+      });
+    vi.spyOn(AttachmentSpool.prototype, "openSnapshot")
+      .mockImplementation((...args) => realRead.call(supportedSpool, ...args));
     const ledger = new PublishLedger(memento(), Logger.create());
     const publish = vi.fn().mockResolvedValue({
       ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [],
     });
     const uploads: Array<{ url: string; name: string; contents: string }> = [];
+    let uploadStarted!: () => void;
+    let releaseUpload!: () => void;
+    const started = new Promise<void>((resolve) => {uploadStarted = resolve;});
+    const paused = new Promise<void>((resolve) => {releaseUpload = resolve;});
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       if (url.endsWith("/attachment/meta")) {
-        return new Response(JSON.stringify({ enabled: true, uploadLimit: 1024 }));
+        return Response.json(fallback ? { enabled: true } : { enabled: true, uploadLimit });
       }
       if (url.endsWith("/issue/XNP-1/attachments")) {
-        const file = (init.body as FormData).get("file") as File;
+        const reader = (init.body as ReadableStream<Uint8Array>).getReader();
+        const parts: Uint8Array[] = [];
+        for (let part = await reader.read(); !part.done; part = await reader.read()) {
+          parts.push(part.value);
+          if (pauseMidstream && parts.length === 2) {uploadStarted(); await paused;}
+        }
+        const file = (await new Response(Buffer.concat(parts), { headers: new Headers(init.headers) }).formData()).get("file") as File;
         uploads.push({ url, name: file.name, contents: await file.text() });
         if (uploads.length <= failedUploads) {
           return new Response("Attachment rejected", { status: 400 });
+        }
+        if (ambiguous && file.name === path.basename(second)) {
+          return new Response("Attachment gateway unavailable", { status: 503 });
         }
         return new Response(JSON.stringify([{ id: "attachment-1" }]));
       }
@@ -997,7 +1036,17 @@ describe("traceability publishLastRun: Publish tab", () => {
       expect(picked).toHaveBeenCalledWith({ canSelectMany: true, openLabel: "Attach" });
       await browser.pumpHost();
       expect(document.getElementById("attach-list")?.textContent).toContain("browser-evidence.json");
-      expect(document.getElementById("attach-list")?.textContent).toContain("15 B");
+      expect(document.getElementById("attach-list")?.textContent).toContain(pauseMidstream ? "512 KiB" : "15 B");
+      expect(document.getElementById("attach-hint")?.textContent).toContain(
+        fallback ? "Upload limit per file is 5.0 MiB" : (pauseMidstream ? "Upload limit per file is 1.0 MiB" : "Upload limit per file is 1 KiB"),
+      );
+      expect(document.getElementById("attach-list")?.textContent).toContain(`${uploadLimit} bytes per file`);
+      if (extraFile) {
+        expect(document.querySelector<HTMLInputElement>('[aria-label="Attach second-evidence.txt"]')?.checked).toBe(true);
+      }
+      expect(document.getElementById("attach-list")?.textContent).toContain("Rename the file");
+      expect(document.querySelector<HTMLInputElement>('[aria-label="Attach oversized-trace.zip"]')?.disabled).toBe(true);
+      expect(document.querySelector<HTMLInputElement>('[aria-label="Attach trace%.zip"]')?.disabled).toBe(true);
 
       (document.getElementById("project") as HTMLInputElement).value = "CALC";
       (document.getElementById("summary") as HTMLInputElement).value = "Evidence run";
@@ -1009,15 +1058,43 @@ describe("traceability publishLastRun: Publish tab", () => {
       if (openInJira) {warning.mockResolvedValueOnce("Open in Jira" as never);}
       document.getElementById("publish")!.click();
       await browser.flushInbound();
+      if (pauseMidstream) {
+        await prepared;
+        await browser.pumpHost();
+        expect(document.getElementById("publish-busy")?.hidden).toBe(false);
+        expect(document.getElementById("publish-busy")?.textContent)
+          .toContain("Preparing attachment 1 of 1 · browser-evidence.json · 512 KiB / 512 KiB copied");
+        releasePreparation();
+        await started;
+        await browser.pumpHost();
+        expect(document.getElementById("publish-busy")?.hidden).toBe(false);
+        expect(document.getElementById("publish-busy")?.textContent)
+          .toBe("Uploading attachment 1 of 1 · browser-evidence.json · 256 KiB / 512 KiB · 50%");
+        await receiveBoard(panel as unknown as StubBoardPanel, "shell", { type: "ready" });
+        await browser.pumpHost();
+        expect(document.getElementById("publish-busy")?.textContent)
+          .toBe("Uploading attachment 1 of 1 · browser-evidence.json · 256 KiB / 512 KiB · 50%");
+        releaseUpload();
+      }
       await operation;
+      if (pauseMidstream) {
+        await browser.pumpHost();
+        expect(document.getElementById("publish-busy")?.hidden).toBe(true);
+      }
       if (failedUploads > 0) {
         await vi.waitFor(() => expect(uploads).toHaveLength(attempts));
         expect(warning).toHaveBeenCalledWith(
-          expect.stringContaining(extraFile
+          expect.stringContaining(extraFile && !ambiguous
             ? "1 file attached · 1 attachment failed"
             : "1 attachment failed"), "Retry",
           ...(openInJira ? ["Open in Jira"] : [])
         );
+      }
+      if (ambiguous) {
+        const toast = warning.mock.calls[0]?.[0];
+        expect(toast).toContain("XNP-1");
+        expect(toast).toContain("second-evidence.txt upload outcome unknown");
+        expect(toast).toContain("1 attachment still pending");
       }
       if (openInJira) {
         await vi.waitFor(() => expect(opened).toHaveBeenCalledOnce());
@@ -1028,18 +1105,25 @@ describe("traceability publishLastRun: Publish tab", () => {
         surface: "publish",
         body: expect.objectContaining({ type: "confirm", attachments: chosenFiles }),
       }));
-      expect(seal).toHaveBeenCalledWith(chosenFiles);
+      expect(seal).toHaveBeenCalledWith(
+        chosenFiles, uploadLimit, expect.any(AbortSignal), expect.any(Function), undefined, expect.any(Map)
+      );
       expect(uploads).toEqual(Array.from({ length: attempts }, (_, index) => ({
         url: "https://acme.atlassian.net/rest/api/3/issue/XNP-1/attachments",
         name: extraFile && index === 1 ? "second-evidence.txt" : "browser-evidence.json",
-        contents: extraFile && index === 1 ? "extra evidence" : '{"passed":true}',
+        contents: extraFile && index === 1 ? secondContents : chosenContents,
       })));
       expect(publish).toHaveBeenCalledOnce();
       expect(ledger.find("run-1", "acme.atlassian.net")?.pendingAttachments).toEqual(pending === 0
         ? []
-        : [expect.objectContaining({ name: "browser-evidence.json", size: 15 })]);
+        : expect.arrayContaining([
+          expect.objectContaining({ name: "browser-evidence.json", size: 15 }),
+          ...(ambiguous ? [expect.objectContaining({ name: "tail.zip" })] : []),
+        ]));
       browser.dom.window.close();
     } finally {
+      releasePreparation();
+      releaseUpload();
       win.__resetWebviewPanels();
       credentials.dispose();
       vi.unstubAllGlobals();
@@ -1145,7 +1229,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   }
 
   function sealMappedRun(store: RunArtifactStore, name: string): RunArtifact {
-    store.setKeyResolver(() => () => "CALC-1");
+    store.setKeyResolver(() => (scenario) => ({ scenario, testKey: "CALC-1" }));
     const handle = store.beginBatch({ kind: "scenario", scenario: {
       filePath: "/ws/a.feature", line: 3, name, kind: "scenario",
     } });
@@ -1244,6 +1328,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     const rebuilding = new Promise<void>((_resolve, reject) => {rejectRebuild = reject;});
     const rebuildNow = vi.fn(() => rebuilding);
     const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
+    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem({ ...connectedSubsystem([], NO_PROJECT_SCOPE, publish), rebuildNow } as unknown as TraceabilitySubsystem);
     const commands = publishCommands(mgr);
     const operation = commands.runPublish();
@@ -1441,6 +1526,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   });
 
   it("shows discovered report bundles with real sizes in the Publish form", async () => {
+    vi.spyOn(AttachmentSpool.prototype, "supported", "get").mockReturnValue(true);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-report-suggestions-"));
     const report = path.join(root, "report.zip");
     fs.writeFileSync(report, "zip contents");
@@ -1610,6 +1696,110 @@ describe("traceability publishLastRun: Publish tab", () => {
     attachments: [] as string[],
   };
 
+  it.each([
+    { replace: false, supported: true }, { replace: true, supported: true }, { replace: false, supported: false },
+  ])("routes only accepted evidence to Jira (replace during Xray import: $replace, supported: $supported)", async ({ replace, supported }) => {
+    if (!supported) {vi.spyOn(AttachmentSpool.prototype, "supported", "get").mockReturnValue(false);}
+    const featurePath = writeTempFeature("Feature: Orders\nScenario: Confirm\n Given the order\n");
+    const root = path.dirname(featurePath);
+    const shot = path.join(root, "shot.png");
+    fs.writeFileSync(shot, "captured");
+    const details = [{ featurePath, lineNumber: 2, scenarioName: "Confirm", status: "passed" as const,
+      attachmentPaths: [shot], steps: [{ title: "Given the order", status: "passed" as const, durationMs: 5 }] }];
+    const builder = new ArtifactBuilder({ kind: "all-mapped" }, (scenario) => ({ scenario, testKey: "CALC-1" }));
+    builder.addShard({ workingDir: root, workspaceRoot: root, details, command: "test", exitCode: 0, success: true,
+      fileVersions: await captureFileVersions(details, root) });
+    const run = builder.seal("complete");
+    const stale = { ...run.results[0]!, scenario: { ...run.results[0]!.scenario, line: 12, name: "Deleted" },
+      testKey: "CALC-2", outcome: "failed" as const, evidenceRefs: ["deleted.png"] };
+    const site = "acme.atlassian.net";
+    const store = new RunArtifactStore(memento(), Logger.create());
+    store.append({ ...run, results: [stale, ...run.results] });
+    const context = makeContext({ runArtifactStore: store, attachmentSpoolRoot: path.join(root, "storage"),
+      config: configWith({ "xray.siteUrl": site, "xray.attachTo": "both" }) });
+    const ledgerState = memento();
+    const ledger = new PublishLedger(ledgerState, context.logger);
+    const { store: credentials } = mapCredentialStore();
+    await credentials.setJiraCredentials(site, "qa@example.com", "token");
+    const posted: string[] = [];
+    const publishing = createXrayResultPublishing({
+      transport: {
+        postJson: vi.fn(),
+        postMultipart: async (_path, parts) => {
+          posted.push(parts.results);
+          if (replace) {await fs.promises.writeFile(shot, "next run");}
+          return { ok: true, status: 200, body: { key: "CALC-100" } };
+        },
+      },
+      resolveTestContainer: vi.fn(), site: () => site, jiraCredentials: () => credentials.getJiraCredentials(site),
+      createStepResolver: () => makeFeatureStepResolver(context.featureParser), workspaceRootFor: () => root,
+      attachTo: () => "both", executionIssueType: () => "Test Execution", logger: context.logger,
+      resolveIssueType: () => Promise.resolve({ kind: "resolved", name: "Test Execution" }),
+    });
+    const subsystem = connectedSubsystem();
+    const manager = CommandManager.create(context);
+    manager.setPublishLedger(ledger);
+    manager.setCredentialStore(credentials);
+    manager.setTraceabilitySubsystem({ ...subsystem,
+      getActiveAdapter: () => ({ ...subsystem.getActiveAdapter(), resultPublishing: publishing }),
+      rebuildNow: () => Promise.resolve(),
+    } as unknown as TraceabilitySubsystem);
+    const warnings = vi.spyOn(vscode.window, "showWarningMessage");
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const uploaded: string[] = [];
+    const checkpoints: unknown[] = [];
+    const beforeCopy: unknown[] = [];
+    const seal = AttachmentSpool.prototype.seal;
+    vi.spyOn(AttachmentSpool.prototype, "seal").mockImplementation(function (this: AttachmentSpool, ...args) {
+      beforeCopy.push(new PublishLedger(ledgerState, context.logger).find(run.id, site));
+      return seal.call(this, ...args);
+    });
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
+      checkpoints.push(new PublishLedger(ledgerState, context.logger).find(run.id, site));
+      const file = (await new Response(init.body, { headers: new Headers(init.headers) }).formData()).get("file") as File;
+      uploaded.push(await file.text());
+      return Response.json([{ id: "1", filename: file.name, size: file.size }]);
+    });
+    const operation = publishCommands(manager).runPublish();
+    try {
+      await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
+      const panel = win.__webviewPanels[0]!;
+      await receive(panel, { type: "ready" });
+      await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+      await receive(panel, { surface: "publish", ...CONFIRM, runId: run.id });
+      await operation;
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toContain(Buffer.from("captured").toString("base64"));
+      expect(posted[0]).not.toContain("CALC-2");
+      expect(ledger.find(run.id, site)).toMatchObject({
+        executionRef: "CALC-100", passed: 1, failed: 0, total: 1, pendingAttachments: [],
+      });
+      if (supported && process.platform !== "win32") {
+        expect(beforeCopy).toMatchObject([{ executionRef: "CALC-100", pendingAttachments: [], unpreparedEvidence: 1 }]);
+        const after = new PublishLedger(ledgerState, context.logger).find(run.id, site);
+        expect(after).toMatchObject({ unpreparedEvidence: replace ? 1 : 0, pendingAttachments: [] });
+        if (!replace) {expect(after?.inFlightAttachments).toEqual([]);}
+      }
+      if (!supported || process.platform === "win32") {
+        expect(uploaded).toEqual([]);
+      } else if (replace) {
+        expect(uploaded).toEqual([]);
+        expect([...warnings.mock.calls, ...info.mock.calls].flat().join(" ")).toContain("shot.png changed");
+      } else {
+        expect(checkpoints).toMatchObject([{ executionRef: "CALC-100", pendingAttachments: [],
+          inFlightAttachments: [{ name: "shot.png" }] }]);
+        expect(uploaded).toEqual(["captured"]);
+      }
+    } finally {
+      win.__resetWebviewPanels();
+      await operation;
+      credentials.dispose();
+      vi.unstubAllGlobals();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("admits one command-level publish across distinct entry points, then permits the next", async () => {
     let releaseImport: (() => void) | undefined;
     let imports = 0;
@@ -1637,12 +1827,17 @@ describe("traceability publishLastRun: Publish tab", () => {
     const syncEnabled = (): boolean => (
       posts(panel, "render", "board").at(-1)?.["syncVerb"] as { enabled: boolean }
     ).enabled;
-    expect(syncEnabled()).toBe(false);
+    expect(syncEnabled()).toBe(true);
     await receive(panel, { surface: "publish", ...CONFIRM });
     await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
     expect(syncEnabled()).toBe(false);
     const modelCount = posts(panel, "model", "publish").length;
 
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    await traceabilityCommands(mgr).syncTraceability();
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("before syncing"));
+    await commands.runPublish("another-run");
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("saved locally"));
     const joined = commands.publishLastRun();
     expect(joined).toBe(first);
     await flush();
@@ -1776,7 +1971,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     let rebuilds = 0;
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
     const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    if (over.ledger) {mgr.setPublishLedger(over.ledger);}
+    mgr.setPublishLedger(over.ledger ?? new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem({
       ...connectedSubsystem([], NO_PROJECT_SCOPE, over.publish),
       rebuildNow: () => {
@@ -1817,7 +2012,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   // stays put: the warning toast owns the retry.
   it("rebuilds the board but stays off the Executions tab when attachments partly fail", async () => {
     const evidence = path.join("/tmp/specwright-command-tests", "evidence.png");
-    vi.spyOn(AttachmentSpool.prototype, "seal").mockReturnValue([{
+    vi.spyOn(AttachmentSpool.prototype, "seal").mockResolvedValue([{
       ref: "00000001-0000-4000-8000-000000000000",
       name: "evidence.png",
       size: 8,
@@ -1843,7 +2038,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       ref: "00000001-0000-4000-8000-000000000000",
       name: "evidence.png", size: 8, sha256: "a".repeat(64), createdAt: 1,
     };
-    vi.spyOn(AttachmentSpool.prototype, "seal").mockReturnValue([snapshot]);
+    vi.spyOn(AttachmentSpool.prototype, "seal").mockResolvedValue([snapshot]);
     const signal = new AbortController();
     const ledger = new PublishLedger(memento(), Logger.create());
     const info = vi.spyOn(vscode.window, "showInformationMessage");
@@ -1866,6 +2061,31 @@ describe("traceability publishLastRun: Publish tab", () => {
     expect(ledger.find("run-1", "")?.pendingAttachments).toEqual([snapshot]);
     expect(info.mock.calls.map((call) => String(call[0])).join("\n"))
       .toContain("Publish cancelled · 1 attachment pending");
+  });
+
+  it("reports the confirmed import and counts evidence left unsealed when preparation is cancelled", async () => {
+    const controller = new AbortController();
+    const ledger = new PublishLedger(memento(), Logger.create());
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const evidence = ["/ws/first.zip", "/ws/second.zip"];
+    const seal = vi.spyOn(AttachmentSpool.prototype, "seal").mockImplementation(() => {
+      controller.abort(new Error("Cancelled during evidence preparation"));
+      return Promise.reject(controller.signal.reason);
+    });
+
+    await publishOnce([CONFIRM], {
+      signal: controller.signal, ledger,
+      publish: () => Promise.resolve({
+        ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [], issueEvidenceFiles: evidence,
+      }),
+      attachments: { available: true, suggestions: [], uploadLimitBytes: 1024, evidenceStream: "issue" },
+    });
+
+    expect(seal.mock.calls.map(([files]) => files)).toEqual([[evidence[0]]]);
+    expect(ledger.find("run-1", "")).toMatchObject({ executionRef: "XNP-1", pendingAttachments: [], unpreparedEvidence: 2 });
+    const toast = info.mock.calls.at(-1)?.[0];
+    expect(toast).toContain("XNP-1");
+    expect(toast).toContain("Skipped 2 Jira evidence files because attachment preparation was cancelled.");
   });
 
   // A failed import keeps the dialog on the run the user picked, so the flow ends only once they answer
@@ -1920,19 +2140,31 @@ describe("traceability publishLastRun: Publish tab", () => {
     expect(error.mock.calls.at(-1)?.[0]).toContain("disk full");
   });
 
-  it("keeps the published execution on the ledger when issue evidence cannot be sealed", async () => {
+  it("reports a successful import when an issue evidence file exceeds the Jira limit", async () => {
     const ledger = new PublishLedger(memento(), Logger.create());
+    const evidence = writeTempFeature("over 5 bytes");
     const publish = vi.fn().mockResolvedValue({
       ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [],
-      issueEvidenceFiles: ["/ws/missing-evidence.json"],
+      issueEvidenceFiles: [evidence],
     });
     const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const seal = AttachmentSpool.prototype.seal;
+    const supportedSpool = new AttachmentSpool(path.dirname(evidence), Logger.create(), Date.now, {
+      noFollowFlag: process.platform === "win32" ? fs.constants.UV_FS_O_FILEMAP : fs.constants.O_NOFOLLOW,
+    });
+    vi.spyOn(AttachmentSpool.prototype, "seal").mockImplementation((...args) => seal.call(supportedSpool, ...args));
 
-    await publishOnce([CONFIRM], { ledger, publish });
+    await publishOnce([CONFIRM], {
+      ledger, publish,
+      attachments: { available: true, suggestions: [], uploadLimitBytes: 5, evidenceStream: "issue" },
+    });
 
     expect(publish).toHaveBeenCalledOnce();
     expect(ledger.find("run-1", "")?.executionRef).toBe("XNP-1");
-    expect(error).toHaveBeenCalledWith(expect.stringContaining("Results were published to XNP-1, but local attachment sealing failed"));
+    expect(error).not.toHaveBeenCalled();
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("Skipped Jira evidence"));
+    expect(info.mock.calls.at(-1)?.[0]).toContain("5 bytes per file");
   });
 
   it("publishes the picked run again on the retry that follows a failure", async () => {
@@ -2366,9 +2598,9 @@ describe("traceability pending attachments against a reference the response neve
 
     await (
       publishCommands(mgr) as unknown as {
-        retryAttachments: (id: string, site: string, key: string, files: readonly string[]) => Promise<void>;
+        retryAttachments: (id: string, site: string) => Promise<{ remaining: number }>;
       }
-    ).retryAttachments("run-1", SITE, "", ["/ws/report.zip"]);
+    ).retryAttachments("run-1", SITE);
 
     expect(String(warn.mock.calls.at(-1)?.[0])).toContain("an execution with no key");
     expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual(["/ws/report.zip"]);
@@ -2377,13 +2609,17 @@ describe("traceability pending attachments against a reference the response neve
   it("offers the trust action when a pending-attachment webview retry is blocked", async () => {
     const site = "";
     const ledger = new PublishLedger(memento(), Logger.create());
+    const snapshot = {
+      ref: "00000001-0000-4000-8000-000000000000",
+      name: "report.zip", size: 8, sha256: "a".repeat(64), createdAt: 1,
+    };
     await ledger.record({
       artifactId: "run-1",
       executionRef: "XNP-9",
       site,
       account: "id",
       publishedAt: 1,
-      pendingAttachments: ["/ws/report.zip"] as never,
+      pendingAttachments: [snapshot],
     });
     const mgr = CommandManager.create(makeContext({
       workspaceTrust: new WorkspaceTrust(() => false),
@@ -2397,62 +2633,129 @@ describe("traceability pending attachments against a reference the response neve
 
     expect(result).toEqual({ remaining: 1 });
     expect(manage).toHaveBeenCalledWith("workbench.trust.manage");
-    expect(ledger.find("run-1", site)?.pendingAttachments).toEqual(["/ws/report.zip"]);
+    expect(ledger.find("run-1", site)?.pendingAttachments).toEqual([snapshot]);
   });
 
-  it("keeps a refused upload pending, then replays the sealed bytes without republishing results", async () => {
+  it.each([false, true])("retries only recoverable sealed attachments when a request is ambiguous: %s", async (ambiguous) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-pending-upload-"));
-    const evidence = path.join(root, "evidence.json");
-    fs.writeFileSync(evidence, '{"passed":true}');
+    const contents = new Map([
+      ...(ambiguous ? [["uploaded.zip", "uploaded bytes"]] as const : []),
+      ["evidence.json", '{"passed":true}'],
+      ...(ambiguous ? [["uncertain.zip", "uncertain bytes"], ["tail.zip", "tail bytes"]] as const : []),
+    ]);
+    const paths = Array.from(contents, ([name, bytes]) => {
+      const file = path.join(root, name);
+      fs.writeFileSync(file, bytes);
+      return file;
+    });
     const spoolRoot = path.join(root, "storage");
     const supportedSpool = new AttachmentSpool(spoolRoot, Logger.create(), Date.now, {
       noFollowFlag: process.platform === "win32" ? fs.constants.UV_FS_O_FILEMAP : fs.constants.O_NOFOLLOW,
     });
-    const [snapshot] = supportedSpool.seal([evidence]);
-    const realRead = AttachmentSpool.prototype.read;
-    vi.spyOn(AttachmentSpool.prototype, "read")
-      .mockImplementation((file) => realRead.call(supportedSpool, file));
-    const ledger = new PublishLedger(memento(), Logger.create());
+    const snapshots = await supportedSpool.seal(paths);
+    const realRead = AttachmentSpool.prototype.openSnapshot;
+    vi.spyOn(AttachmentSpool.prototype, "openSnapshot")
+      .mockImplementation((...args) => realRead.call(supportedSpool, ...args));
+    const stored = memento();
+    const ledger = new PublishLedger(stored, Logger.create());
+    const realUpdate = stored.update.bind(stored);
+    let failWrites = false;
+    let failFinalWrite = false;
+    const update = vi.spyOn(stored, "update").mockImplementation((key, value) =>
+      (failWrites ? Promise.reject(new Error("disk full")) : realUpdate(key, value)));
+
     await ledger.record({
-      artifactId: "run-1",
-      executionRef: "XNP-9",
-      site: SITE,
-      account: "id",
-      publishedAt: Date.now(),
-      pendingAttachments: [snapshot!],
+      artifactId: "run-1", executionRef: "XNP-9", site: SITE, account: "id",
+      publishedAt: Date.now(), pendingAttachments: snapshots,
     });
     const { store: credentials } = mapCredentialStore();
     await credentials.setJiraCredentials(SITE, "qa@example.com", "jira-token");
     const uploads: Array<{ url: string; name: string; body: string }> = [];
+    let meta = { enabled: true, uploadLimit: 4 };
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      const file = (init.body as FormData).get("file") as File;
+      if (url.endsWith("/attachment/meta")) {return Response.json(meta);}
+      const file = (await new Response(init.body, { headers: new Headers(init.headers) }).formData()).get("file") as File;
       uploads.push({ url, name: file.name, body: await file.text() });
-      return uploads.length === 1
-        ? new Response("Attachment rejected", { status: 400 })
-        : new Response(JSON.stringify([{ id: "attachment-9" }]));
+      if (file.name === "evidence.json" && uploads.filter(({ name }) => name === "evidence.json").length === 1) {
+        return new Response("Attachment rejected", { status: 400 });
+      }
+      if (file.name === "uncertain.zip") {
+        failWrites = failFinalWrite;
+        return new Response("Attachment gateway unavailable", { status: 503 });
+      }
+      return Response.json([{ id: "attachment-9" }]);
     });
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
     const manager = CommandManager.create(makeContext({
-      config: configWith({ "xray.siteUrl": SITE }),
-      attachmentSpoolRoot: spoolRoot,
+      config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: spoolRoot,
     }));
     manager.setCredentialStore(credentials);
     manager.setPublishLedger(ledger);
 
     try {
       const delegate = publishCommands(manager).publishDelegate();
-      expect(await delegate.attachPending("run-1")).toEqual({ remaining: 1 });
-      expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual([snapshot]);
-      expect(warn).toHaveBeenCalledWith("XNP-9: 1 attachment(s) still failed.");
+      expect(await delegate.attachPending("run-1", "superseded")).toEqual({ remaining: 0 });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("superseded"));
+      const overlap = await Promise.all([delegate.attachPending("run-1"), delegate.attachPending("run-1")]);
+      expect(overlap).toEqual([{ remaining: snapshots.length }, { remaining: snapshots.length }]);
+      expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("evidence.json. File exceeds the upload limit of 4 B"));
+      meta = { enabled: false, uploadLimit: 1024 };
+      expect(await delegate.attachPending("run-1")).toEqual({ remaining: snapshots.length });
+      expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("evidence.json. Attachments are disabled for this Jira site."));
+      expect(uploads).toEqual([]);
+      expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual(snapshots);
 
+      meta = { enabled: true, uploadLimit: 1024 };
+      const [legacySnapshot] = await supportedSpool.seal([paths[0]!]);
+      const legacy = { ...legacySnapshot!, name: "legacy%.zip" };
+      const recoverable = snapshots.filter(({ name }) => name !== "uncertain.zip" && name !== "uploaded.zip");
+      if (ambiguous) {
+        await ledger.setPendingAttachments("run-1", SITE, [...snapshots, legacy]);
+        const discard = vi.spyOn(AttachmentSpool.prototype, "discard").mockReturnValue(0);
+        failWrites = true;
+        const writesBeforeReservation = update.mock.calls.length;
+        expect(await delegate.attachPending("run-1")).toEqual({ remaining: snapshots.length + 1 });
+        expect(update.mock.calls).toHaveLength(writesBeforeReservation + 1);
+        expect(uploads).toEqual([]);
+        expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("could not update pending attachment recovery"));
+
+        failWrites = false;
+        failFinalWrite = true;
+        const writesBeforeBatch = update.mock.calls.length;
+        expect(await delegate.attachPending("run-1")).toEqual({ remaining: recoverable.length });
+        expect(update.mock.calls.length).toBeGreaterThan(writesBeforeBatch);
+        expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("uncertain.zip upload outcome unknown"));
+        for (const file of snapshots.filter(({ name }) => name === "uploaded.zip" || name === "uncertain.zip")) {
+          expect(fs.existsSync(path.join(spoolRoot, "attachment-spool", file.ref))).toBe(true);
+        }
+        const reloaded = new PublishLedger(stored, Logger.create());
+        expect(reloaded.find("run-1", SITE)?.pendingAttachments).toEqual(expect.arrayContaining(recoverable));
+        manager.setPublishLedger(reloaded);
+        failWrites = false;
+        failFinalWrite = false;
+        discard.mockRestore();
+      } else {
+        expect(await delegate.attachPending("run-1")).toEqual({ remaining: recoverable.length });
+        expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual(recoverable);
+      }
       expect(await delegate.attachPending("run-1")).toEqual({ remaining: 0 });
-      expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual([]);
-      expect(info).toHaveBeenCalledWith("XNP-9: 1 pending attachment(s) uploaded.");
-      expect(uploads).toEqual([
-        { url: `https://${SITE}/rest/api/3/issue/XNP-9/attachments`, name: "evidence.json", body: '{"passed":true}' },
-        { url: `https://${SITE}/rest/api/3/issue/XNP-9/attachments`, name: "evidence.json", body: '{"passed":true}' },
-      ]);
+      if (ambiguous) {
+        expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("legacy%.zip has characters Jira rejects"));
+      } else {
+        expect(info).toHaveBeenLastCalledWith("XNP-9: 1 pending attachment(s) uploaded.");
+        await ledger.setPendingAttachments("run-1", SITE, [legacy]);
+        expect(await delegate.attachPending("run-1")).toEqual({ remaining: 0 });
+        expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("Rename the original file and attach it directly in Jira."));
+      }
+      expect(new PublishLedger(stored, Logger.create()).find("run-1", SITE)?.pendingAttachments).toEqual([]);
+      const expected = ambiguous
+        ? ["uploaded.zip", "evidence.json", "uncertain.zip", "evidence.json", "tail.zip"]
+        : ["evidence.json", "evidence.json"];
+      expect(uploads).toEqual(expected.map((name) => ({
+        url: `https://${SITE}/rest/api/3/issue/XNP-9/attachments`, name, body: contents.get(name),
+      })));
+
     } finally {
       credentials.dispose();
       vi.unstubAllGlobals();

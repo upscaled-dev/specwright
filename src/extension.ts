@@ -325,7 +325,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   // independent so either lifecycle can abort and drain its own request without pinning the other.
   const probe = probeXrayConnection;
   const publishSupport: XrayPublishSupport = {
-    resolveSteps: makeFeatureStepResolver(featureParser),
+    createStepResolver: () => makeFeatureStepResolver(featureParser),
     workspaceRootFor: (filePath) => vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath,
   };
   const xrayFactory = createXrayAdapterFactory(

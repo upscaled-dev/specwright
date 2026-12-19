@@ -32,7 +32,8 @@ Then("I should get {string} result", async ({}, _expected: string) => {
 // keyword-agnostic intent explicit instead of relying on Given/When semantics.
 Step("I have {int} widgets", async ({}, _count: number) => {});
 Step("I add {int} widget", async ({}, _count: number) => {});
-Step("I add {int} widgets", async ({}, _count: number) => {});
+// This fixture accepts the optional data table in title-bug-repro.feature.
+Step("I add {int} widgets", { arityCheck: false }, async ({}, _count: number) => {});
 Step("I remove {int} widgets", async ({}, _count: number) => {});
 Step("I have {int} widgets total", async ({}, _count: number) => {});
 

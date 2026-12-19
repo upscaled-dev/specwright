@@ -11,13 +11,14 @@ import { normalizePathKey, PlaywrightJsonParser, ScenarioStatus } from "../../ut
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
 import {
   buildTraceabilitySnapshot,
-  findLinkForScenario,
+  artifactKeyResolver,
   findPlaywrightReport,
   linkedTestsForScenario,
   ParsedFeatureInput,
   ScenarioRef,
   TraceabilityModel,
   TraceLink,
+  TraceabilitySnapshot,
 } from "../../traceability/traceability-model";
 import { RunResultStore } from "../../traceability/run-result-store";
 import { RemoteMetadataSnapshot, TestCaseMetadata, TraceabilityAdapter } from "../../traceability/contracts";
@@ -772,64 +773,94 @@ describe("linkedTestsForScenario", () => {
   });
 });
 
-describe("findLinkForScenario", () => {
-  const ref = (line: number, kind: ScenarioRef["kind"] = "scenario"): ScenarioRef => ({
-    filePath: "/ws/a.feature",
-    line,
-    name: "Repeated title",
-    kind,
+describe("artifactKeyResolver", () => {
+  it("uses source lines even when the report and parsed feature share repeated titles", () => {
+    const filePath = "c:\\workspace\\calc.feature";
+    const snapshot = buildTraceabilitySnapshot([parse(`Feature: Calc
+@TEST_CALC-1
+Scenario Outline: Divide
+  Given <value>
+  Examples:
+    | value |
+    | 2     |
+  @TEST_CALC-2
+  Examples:
+    | value |
+    | 3     |
+@TEST_CALC-3
+Scenario Outline: Divide
+  Given <value>
+  Examples:
+    | value |
+    | 4     |
+`, filePath)], {}, GRAMMAR);
+    const resolve = artifactKeyResolver(snapshot);
+    const result = (line: number): ScenarioRef => ({
+      filePath: "C:/workspace/calc.feature",
+      line,
+      name: "Example #1",
+      kind: "outline",
+      outlineName: "Divide",
+    });
+
+    expect(resolve(result(7))?.testKey).toBe("CALC-1");
+    expect(resolve(result(11))?.testKey).toBe("CALC-2");
+    expect(resolve(result(17))?.testKey).toBe("CALC-3");
+    expect(resolve(result(0))).toBeUndefined();
+    expect(resolve(result(16))).toBeUndefined();
+    expect(resolve({ ...result(17), outlineName: "Old title" })).toBeUndefined();
   });
 
-  it("prefers an exact line when a feature contains same-named scenarios", () => {
-    const links: TraceLink[] = [
-      { testKey: "CALC-1", scenario: ref(4), reqKeys: [] },
-      { testKey: "CALC-2", scenario: ref(15), reqKeys: [] },
-    ];
+  it("does not infer ownership for untagged or ambiguously tagged rows", () => {
+    const snapshot = buildTraceabilitySnapshot([parse(`Feature: Calc
+Scenario Outline: Divide
+  Given <value>
+  @TEST_CALC-1 @TEST_CALC-2
+  Examples: Mapped twice
+    | value |
+    | 2     |
+  Examples: Untagged
+    | value |
+    | 0     |
+`)], {}, GRAMMAR);
+    const resolve = artifactKeyResolver(snapshot);
+    const result = { filePath: FILE, line: 7, kind: "outline" as const, name: "Example #1", outlineName: "Divide" };
 
-    expect(findLinkForScenario(links, ref(15))?.testKey).toBe("CALC-2");
+    expect(resolve(result)).toBeUndefined();
+    expect(resolve({ ...result, line: 10 })).toBeUndefined();
   });
 
-  it("retains the title fallback for an outline result reported on an example row", () => {
-    const links: TraceLink[] = [{ testKey: "CALC-1", scenario: ref(4, "outline"), reqKeys: [] }];
-
-    expect(findLinkForScenario(links, ref(15, "outline"))?.testKey).toBe("CALC-1");
-  });
-
-  it("does not resolve an outline result to a same-titled plain scenario", () => {
-    const links: TraceLink[] = [
-      { testKey: "CALC-1", scenario: ref(4), reqKeys: [] },
-      { testKey: "CALC-2", scenario: ref(8, "outline"), reqKeys: [] },
-    ];
-
-    expect(findLinkForScenario(links, ref(15, "outline"))?.testKey).toBe("CALC-2");
-  });
-
-  it("resolves same-titled outline results by their nearest preceding declaration", () => {
-    const links: TraceLink[] = [
-      { testKey: "CALC-1", scenario: ref(4, "outline"), reqKeys: [] },
-      { testKey: "CALC-2", scenario: ref(20, "outline"), reqKeys: [] },
-    ];
-
-    expect(findLinkForScenario(links, ref(25, "outline"))?.testKey).toBe("CALC-2");
-  });
-
-  it("selects the nearest preceding Examples block regardless of mapping order", () => {
-    const links: TraceLink[] = [20, 8, 30].map((line) => ({
-      testKey: `CALC-${line}`, reqKeys: [], scenario: { ...ref(line, "examplesBlock"), outlineName: "Repeated title" },
-    }));
-    expect(findLinkForScenario(links, ref(25, "outline"))?.testKey).toBe("CALC-20");
-    expect(findLinkForScenario([...links].reverse(), ref(25, "outline"))?.testKey).toBe("CALC-20");
-  });
-
-  it("resolves a named Examples block when the batch scoped out its enclosing outline", () => {
-    const block: ScenarioRef = {
-      ...ref(20, "examplesBlock"),
-      name: "Repeated title · edge cases",
-      outlineName: "Repeated title",
-      examplesBlockName: "edge cases",
+  it("rejects colliding source rows, mismatched names, and rows outside the invoked outline", () => {
+    const plain = { filePath: "C:/workspace/rows.feature", line: 3, name: "Plain", kind: "scenario" as const };
+    const outline = { filePath: "C:/workspace/rows.feature", line: 6, name: "Outline", kind: "outline" as const, outlineName: "Outline" };
+    const snapshot: TraceabilitySnapshot = {
+      links: [
+        { testKey: "CALC-1", scenario: plain, reqKeys: [], resultLines: [0, 9] },
+        { testKey: "CALC-2", scenario: outline, reqKeys: [], resultLines: [12] },
+        { testKey: "CALC-3", scenario: { ...plain, line: 20, name: "First" }, reqKeys: [], resultLines: [30] },
+        { testKey: "CALC-4", scenario: { ...plain, line: 21, name: "Second" }, reqKeys: [], resultLines: [30] },
+      ],
+      untraced: [], orphans: [], stale: false, completeProjects: [], errors: [],
     };
-    const links: TraceLink[] = [{ testKey: "CALC-2", scenario: block, reqKeys: [] }];
+    const resolve = artifactKeyResolver(snapshot);
+    const plainResult = { ...plain, filePath: "c:\\workspace\\rows.feature", line: 9 };
+    const outlineResult = { ...outline, line: 12, name: "Example #1" };
 
-    expect(findLinkForScenario(links, ref(25, "outline"))?.testKey).toBe("CALC-2");
+    expect(resolve(plainResult)?.testKey).toBe("CALC-1");
+    expect(resolve({ ...plainResult, name: "Renamed" })).toBeUndefined();
+    expect(resolve(plainResult, { ...plain, filePath: "C:/other.feature" })).toBeUndefined();
+    expect(resolve(outlineResult, { ...outline, line: 11 })).toBeUndefined();
+    expect(resolve(outlineResult, { ...outline, line: 0 })?.testKey).toBe("CALC-2");
+    expect(resolve({ ...plainResult, line: 30, name: "First" })).toBeUndefined();
+  });
+
+  it("does not infer result ownership from a legacy outline without source result lines", () => {
+    const outline = { filePath: FILE, line: 4, name: "Legacy", kind: "outline" as const, outlineName: "Legacy" };
+    const snapshot: TraceabilitySnapshot = {
+      links: [{ testKey: "CALC-1", scenario: outline, reqKeys: [] }],
+      untraced: [], orphans: [], stale: false, completeProjects: [], errors: [],
+    };
+
+    expect(artifactKeyResolver(snapshot)({ ...outline, line: 9, name: "Example #1" })).toBeUndefined();
   });
 });

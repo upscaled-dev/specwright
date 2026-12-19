@@ -17,6 +17,16 @@ function deps(over: Partial<AttachmentModelDeps> = {}): AttachmentModelDeps {
 }
 
 describe("buildAttachmentsModel: disabled reasons", () => {
+  it("disables selection before any discovery or Jira request on unsupported hosts", async () => {
+    const attachmentMeta = vi.fn();
+    const findFiles = vi.fn();
+    const model = await buildAttachmentsModel(deps({ sealingAvailable: false, attachmentMeta, findFiles }));
+    expect(model.available).toBe(false);
+    expect(model.reason).toContain("platform");
+    expect(attachmentMeta).not.toHaveBeenCalled();
+    expect(findFiles).not.toHaveBeenCalled();
+  });
+
   it("renders disabled with the add-creds reason and never probes when Jira creds are absent", async () => {
     const attachmentMeta = vi.fn(() => Promise.resolve<JiraAttachmentMeta>({ enabled: true }));
     const model = await buildAttachmentsModel(deps({ jiraAvailable: false, attachmentMeta, attachTo: "issue" }));

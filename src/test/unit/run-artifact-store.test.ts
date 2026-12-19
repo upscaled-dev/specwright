@@ -3,6 +3,7 @@ import type { Memento } from "vscode";
 import { Logger } from "../../utils/logger";
 import {
   ArtifactBuilder,
+  type ArtifactKeyResolver,
   RunArtifactStore,
   ShardCapture,
   buildArtifactResults,
@@ -106,21 +107,30 @@ describe("buildArtifactResults", () => {
   });
 
   it("groups outline example rows into one result with per-iteration data", () => {
+    const owner = {
+      scenario: { filePath: "/ws/a.feature", line: 4, name: "Pay by <method>", kind: "outline" as const },
+      testKey: "CALC-1",
+    };
     const results = buildArtifactResults(
       [
-        scenario({ scenarioName: "Example #1", outlineName: "My outline", lineNumber: 10, status: "passed", durationMs: 100 }),
-        scenario({ scenarioName: "Example #2", outlineName: "My outline", lineNumber: 10, status: "failed", durationMs: 200 }),
+        scenario({ scenarioName: "Pay by card", outlineName: "Pay by <method>", lineNumber: 10, status: "passed", durationMs: 50 }),
+        scenario({ scenarioName: "Pay by card", outlineName: "Pay by <method>", lineNumber: 10, status: "passed", durationMs: 100 }),
+        scenario({ scenarioName: "Pay by card", outlineName: "Pay by <method>", lineNumber: 11, status: "failed",
+          durationMs: 200, attachmentPaths: ["/ws/failure.png"],
+          steps: [{ title: "Given ready", status: "passed" }, { title: "When paying", status: "failed" }] }),
       ],
-      "/ws"
+      "/ws",
+      () => owner
     );
     expect(results).toHaveLength(1);
     expect(results[0]?.scenario.kind).toBe("outline");
-    expect(results[0]?.scenario.name).toBe("My outline");
+    expect(results[0]?.scenario.name).toBe("Pay by <method>");
     expect(results[0]?.outcome).toBe("failed");
     expect(results[0]?.durationMs).toBe(300);
     expect(results[0]?.iterations).toEqual([
-      { name: "Example #1", outcome: "passed", durationMs: 100, attempts: 1 },
-      { name: "Example #2", outcome: "failed", durationMs: 200, attempts: 1 },
+      { name: "Pay by card", outcome: "passed", durationMs: 100, attempts: 1 },
+      { name: "Pay by card", outcome: "failed", durationMs: 200, attempts: 1,
+        evidenceRefs: ["failure.png"], steps: [{ status: "passed" }, { status: "failed" }] },
     ]);
   });
 
@@ -339,7 +349,9 @@ describe("RunArtifactStore", () => {
     const memento = fakeMemento();
     const store = new RunArtifactStore(memento, logger);
     const batch = store.beginBatch(FEATURE_SEL);
-    store.contributeShard(batch, shard({ command: "npx playwright test a.feature", details: [scenario({ scenarioName: "Logs in", durationMs: 42 })] }));
+    store.contributeShard(batch, shard({ command: "npx playwright test a.feature",
+      fileVersions: new Map([["/ws/a.feature", "captured"]]),
+      details: [scenario({ scenarioName: "Logs in", durationMs: 42 })] }));
     const sealed = store.sealBatch(batch, "complete");
 
     const reloaded = new RunArtifactStore(memento, logger);
@@ -355,6 +367,33 @@ describe("RunArtifactStore", () => {
     expect(store.latest()?.results).toHaveLength(1);
     expect(Object.isFrozen(store.latest())).toBe(true);
     expect(() => (store.latest()?.results as RunArtifactResult[]).push(result())).toThrow();
+  });
+
+  it("keeps usable runs when nested persisted data is malformed", () => {
+    const scenario = result().scenario;
+    const row = { name: "example", outcome: "failed", attempts: 1, durationMs: 3,
+      steps: [{ status: "passed" }, { status: "failed", durationMs: 2 }], evidenceRefs: ["shot.png"] };
+    const valid = { ...result(), iterations: [row], evidenceVersions: { "shot.png": "1" } };
+    const selections = [
+      { kind: "suite" }, { kind: "scenario", scenario }, FEATURE_SEL,
+      { kind: "folder", folderPath: "/ws" }, { kind: "tag-expression", expression: "@smoke" },
+      { kind: "test-plan-derived", planKey: "P-1" }, { kind: "multi-select", scenarios: [scenario] },
+      { kind: "test-set", scenarios: [scenario], testSetKey: "P-2" },
+      { kind: "repository-folder", scenarios: [scenario], projectKey: "P", folderPath: "/" },
+    ];
+    const good = selections.map((selection) => ({ ...artifact(), id: selection.kind, selection,
+      results: [valid], shards: [shard()], preflight: [{ scenario, state: "invalid-key", outcome: "local-only" }] }));
+    const invalid = [
+      { selection: { kind: "unknown" } }, { selection: { kind: "multi-select", scenarios: [null] } },
+      { results: [null] }, { results: [{ ...valid, iterations: [null] }] },
+      { results: [{ ...valid, iterations: [{ ...row, evidenceRefs: [12] }] }] },
+      { results: [{ ...valid, steps: [{ status: "invalid" }] }] },
+      { results: [{ ...valid, steps: [{ status: "passed", durationMs: "oops" }] }] },
+      { results: [{ ...valid, evidenceVersions: [false] }] }, { results: [{ ...valid, scenario: {} }] },
+      { shards: [null] }, { preflight: [{ scenario, state: "invalid-key", outcome: "pending" }] },
+    ].map((bad) => ({ ...artifact(), ...bad }));
+    const store = new RunArtifactStore(fakeMemento({ "specwright.runArtifacts": [...invalid, ...good] }), logger);
+    expect(store.list().map((item) => item.id)).toEqual(good.map((item) => item.id));
   });
 
   it("drops structurally invalid artifacts on hydration without throwing", () => {
@@ -463,7 +502,7 @@ describe("RunArtifactStore", () => {
 
 describe("testKey threading and preflight decisions", () => {
   it("buildArtifactResults resolves a mapped scenario's key and leaves an unmapped one bare", () => {
-    const resolve = (s: { name: string }): string | undefined => (s.name === "Mapped" ? "CALC-1" : undefined);
+    const resolve: ArtifactKeyResolver = (scenario) => scenario.name === "Mapped" ? { scenario, testKey: "CALC-1" } : undefined;
     const [mapped] = buildArtifactResults([scenario({ scenarioName: "Mapped", lineNumber: 3 })], "/ws", resolve);
     const [unmapped] = buildArtifactResults([scenario({ scenarioName: "Other", lineNumber: 9 })], "/ws", resolve);
     expect(mapped?.testKey).toBe("CALC-1");
@@ -472,7 +511,9 @@ describe("testKey threading and preflight decisions", () => {
 
   it("threads the resolver factory through a captured batch so latestOutcome lights up", () => {
     const store = new RunArtifactStore(fakeMemento(), logger);
-    const factory = vi.fn(() => (s: { name: string }) => (s.name === "Logs in" ? "CALC-7" : undefined));
+    const factory = vi.fn((): ArtifactKeyResolver =>
+      (scenario) => scenario.name === "Logs in" ? { scenario, testKey: "CALC-7" } : undefined
+    );
     store.setKeyResolver(factory);
     const batch = store.beginBatch(FEATURE_SEL);
     store.contributeShard(batch, shard({ details: [scenario({ scenarioName: "Logs in", status: "failed" })] }));
@@ -484,8 +525,8 @@ describe("testKey threading and preflight decisions", () => {
 
   it("normalizes a relative report path before resolving its mapped key", () => {
     const store = new RunArtifactStore(fakeMemento(), logger);
-    store.setKeyResolver(() => (scenarioRef) =>
-      scenarioRef.filePath === "/ws/a.feature" ? "CALC-8" : undefined
+    store.setKeyResolver(() => (scenario) =>
+      scenario.filePath === "/ws/a.feature" ? { scenario, testKey: "CALC-8" } : undefined
     );
     const batch = store.beginBatch(SEL);
 
@@ -507,7 +548,7 @@ describe("testKey threading and preflight decisions", () => {
     // subsystem snapshots the links array; later mutation of currentKey must not leak in.
     store.setKeyResolver(() => {
       const frozen = currentKey;
-      return (s) => (s.name === "S" ? frozen : undefined);
+      return (scenario) => scenario.name === "S" ? { scenario, testKey: frozen } : undefined;
     });
     const batch = store.beginBatch(FEATURE_SEL);
     store.contributeShard(batch, shard({ details: [scenario({ scenarioName: "S", lineNumber: 3 })] }));
@@ -528,9 +569,9 @@ describe("testKey threading and preflight decisions", () => {
       examplesBlockName: "edge cases",
     };
     const store = new RunArtifactStore(fakeMemento(), logger);
-    store.setKeyResolver(() => (_scenario, invocation) =>
-      invocation?.kind === "examplesBlock" ? "CALC-2" : "CALC-1"
-    );
+    store.setKeyResolver(() => (_scenario, invocation) => invocation
+      ? { scenario: invocation, testKey: invocation.kind === "examplesBlock" ? "CALC-2" : "CALC-1" }
+      : undefined);
     const batch = store.beginBatch({ kind: "multi-select", scenarios: [outline, block] });
     store.contributeShard(batch, shard({
       details: [scenario({ scenarioName: "common", outlineName: "Divide", lineNumber: 9 })],

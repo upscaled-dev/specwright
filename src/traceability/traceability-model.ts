@@ -15,6 +15,8 @@ import { extractKeys, malformedTestTags } from "./tag-extraction";
 import { hasGherkinDrift } from "./push-gherkin";
 import { RunResultStore } from "./run-result-store";
 import { normalizePath, ScenarioRef, refIdentity, sameScenario } from "./scenario-ref";
+import type { ArtifactKeyResolver } from "./run-artifact-store";
+import { duplicateMappings } from "./preflight";
 import {
   KeyGrammar,
   RemoteMetadataSnapshot,
@@ -41,6 +43,8 @@ export interface TraceLink {
   // Passed/total iterations for a data-driven row (Scenario Outline / Examples block); drives the
   // "N/M" badge. Absent for non-outline links and for outlines with no run result yet.
   iterations?: { passed: number; total: number } | undefined;
+  // Source lines of the Examples rows this mapping owns.
+  readonly resultLines?: readonly number[] | undefined;
   // Set when the snapshot's stored Gherkin differs from the scenario's verbatim source slice, which is
   // the same text the push sends, so a successful push clears this on the refreshed baseline. Absent
   // until a snapshot populates `meta.gherkin`.
@@ -95,45 +99,42 @@ const EMPTY_SNAPSHOT: TraceabilitySnapshot = {
   errors: [],
 };
 
-function nearestOutlineLink(links: readonly TraceLink[], ref: ScenarioRef): TraceLink | undefined {
-  const outlineName = ref.kind === "outline" ? ref.outlineName ?? ref.name : undefined;
-  if (!outlineName || ref.line <= 0) {return undefined;}
-  let nearestOutline: TraceLink | undefined;
-  let nearestBlock: TraceLink | undefined;
-  for (const link of links) {
-    const candidate = link.scenario;
-    const candidateOutline = candidate.kind === "outline"
-      ? candidate.outlineName ?? candidate.name
-      : candidate.kind === "examplesBlock"
-        ? candidate.outlineName
-        : undefined;
-    if (
-      candidateOutline === outlineName
-      && normalizePath(candidate.filePath) === normalizePath(ref.filePath)
-      && candidate.line > 0
-      && candidate.line <= ref.line
-    ) {
-      if (candidate.kind === "outline" && (!nearestOutline || candidate.line > nearestOutline.scenario.line)) {
-        nearestOutline = link;
-      } else if (candidate.kind === "examplesBlock" && (!nearestBlock || candidate.line > nearestBlock.scenario.line)) {
-        nearestBlock = link;
-      }
-    }
-  }
-  return nearestOutline ?? nearestBlock;
+function invocationOwnsResult(invocation: ScenarioRef, owner: ScenarioRef, result: ScenarioRef): boolean {
+  if (refIdentity(invocation) === refIdentity(owner)) {return true;}
+  if (normalizePath(invocation.filePath) !== owner.filePath) {return false;}
+  // The Testing view can target an executable row or an outline title.
+  return invocation.kind === "outline" && invocation.name === owner.outlineName &&
+    (invocation.line === result.line || invocation.line === 0);
 }
 
-// Artifact results preserve exact plain-scenario lines. Outline results carry an example-row line, so
-// resolve them to the nearest preceding outline declaration before using the line-less fallback. A
-// resolver scoped to a selected Examples block has no outline candidate, so its block is the fallback.
-export function findLinkForScenario(
-  links: readonly TraceLink[],
-  ref: ScenarioRef
-): TraceLink | undefined {
-  const id = refIdentity(ref);
-  return links.find((link) => refIdentity(link.scenario) === id)
-    ?? nearestOutlineLink(links, ref)
-    ?? links.find((link) => sameScenario(link.scenario, ref));
+// Freeze exact source ownership before the first shard. Unknown locations and rows with competing
+// mappings have no safe key to publish.
+export function artifactKeyResolver(snapshot: TraceabilitySnapshot | undefined): ArtifactKeyResolver {
+  const links = snapshot?.links ?? [];
+  const { sharedKeys } = duplicateMappings(links);
+  const source = new Map<string, ReturnType<ArtifactKeyResolver>>();
+  const location = (filePath: string, line: number) => `${filePath}:${line}`;
+  for (const link of links) {
+    const scenario = { ...link.scenario, filePath: normalizePath(link.scenario.filePath) };
+    const lines = link.resultLines ?? (scenario.kind === "scenario" ? [scenario.line] : []);
+    const owner = { scenario, testKey: link.testKey };
+    for (const line of lines) {
+      if (line <= 0) {continue;}
+      const id = location(scenario.filePath, line);
+      source.set(id, source.has(id) || sharedKeys.has(link.testKey) ? undefined : owner);
+    }
+  }
+  return (result, invocation) => {
+    const owner = source.get(location(normalizePath(result.filePath), result.line));
+    if (!owner) {return undefined;}
+    const { scenario } = owner;
+    const matches = scenario.kind === "scenario"
+      ? scenario.name === result.name
+      : result.kind === "outline" &&
+        (scenario.outlineName ?? scenario.name) === (result.outlineName ?? result.name);
+    if (!matches || (invocation && !invocationOwnsResult(invocation, scenario, result))) {return undefined;}
+    return owner;
+  };
 }
 
 // The link dialog's "Linked" section: the links a scenario already carries `@TEST_` tags for.
@@ -260,12 +261,14 @@ export function buildTraceabilitySnapshot(
     lastResult: ScenarioStatus | undefined,
     localGherkin?: string,
     iterations?: { passed: number; total: number },
-    malformedTags?: readonly string[]
+    malformedTags?: readonly string[],
+    resultLines?: readonly number[]
   ): void => {
     const link: TraceLink = {
       testKey,
       scenario,
       reqKeys,
+      ...(resultLines ? { resultLines } : {}),
     };
     if (keyGrammar.projectOf) {
       link.project = keyGrammar.projectOf(testKey);
@@ -345,8 +348,9 @@ export function buildTraceabilitySnapshot(
       const iterations = countIterations(statusMap, filePath, outlineLevelRows);
       const localGherkin = first.gherkin;
       const malformed = malformedTestTags(outlineTagsFor(rows), keyGrammar);
+      const resultLines = outlineLevelRows.map((row) => row.lineNumber);
       for (const testKey of outlineKeys) {
-        addLink(testKey, outlineRef, reqKeys, lastResult, localGherkin, iterations, malformed);
+        addLink(testKey, outlineRef, reqKeys, lastResult, localGherkin, iterations, malformed, resultLines);
       }
     }
 
@@ -370,8 +374,9 @@ export function buildTraceabilitySnapshot(
       const iterations = countIterations(statusMap, filePath, blockRows);
       const localGherkin = sample.gherkin;
       const blockMalformed = malformedTestTags(sample.examplesBlockTags ?? [], keyGrammar);
+      const resultLines = blockRows.map((row) => row.lineNumber);
       for (const testKey of blockKeys) {
-        addLink(testKey, ref, reqKeys, lastResult, localGherkin, iterations, blockMalformed);
+        addLink(testKey, ref, reqKeys, lastResult, localGherkin, iterations, blockMalformed, resultLines);
       }
     }
 

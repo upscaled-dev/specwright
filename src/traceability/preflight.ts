@@ -35,7 +35,7 @@ function addTo(map: Map<string, Set<string>>, key: string, value: string): void 
   }
 }
 
-function duplicateSets(links: readonly TraceLink[]): DuplicateSets {
+export function duplicateMappings(links: readonly TraceLink[]): DuplicateSets {
   const scenariosByKey = new Map<string, Set<string>>();
   const keysByScenario = new Map<string, Set<string>>();
   for (const link of links) {
@@ -106,7 +106,7 @@ export function classifyPreflight(
   snapshot: TraceabilitySnapshot,
   hooks: PreflightAdapterHooks = {}
 ): PreflightItem[] {
-  const { sharedKeys, multiKeyScenarios } = duplicateSets(snapshot.links);
+  const { sharedKeys, multiKeyScenarios } = duplicateMappings(snapshot.links);
 
   return scenarios.map((scenario) => {
     const id = refIdentity(scenario);

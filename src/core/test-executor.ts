@@ -25,6 +25,7 @@ import {
 } from "../utils/working-dir";
 import { BreakpointMirror } from "./breakpoint-mirror";
 import {
+  captureFileVersions,
   scopeArtifactDetails,
   type ArtifactCaptureTarget,
 } from "../traceability/run-artifact-store";
@@ -394,7 +395,7 @@ export class TestExecutor {
           preRunFailure.terminationLease
         );
       }
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         this.config.preRunCommand || "pre-run hook",
@@ -443,7 +444,7 @@ export class TestExecutor {
         }
         this.publishBddgenDiagnostics(gen, workingDir);
         if (!gen.success) {
-          this.contributeArtifactShard(
+          await this.contributeArtifactShard(
             options.artifactBatch,
             workingDir,
             bddgenCommand,
@@ -464,7 +465,7 @@ export class TestExecutor {
         }
       } catch (error) {
         if (signal?.aborted) { return this.cancelledResult(start); }
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           options.artifactBatch,
           workingDir,
           bddgenCommand,
@@ -477,7 +478,7 @@ export class TestExecutor {
       }
     }
     if (bddgenCommand === undefined && this.needsFreshGeneratedSpecs(options, workingDir)) {
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         "exact scenario target resolution",
@@ -523,7 +524,7 @@ export class TestExecutor {
       }
     } catch (error) {
       const failure = errMsg(error);
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         "exact scenario target resolution",
@@ -544,7 +545,7 @@ export class TestExecutor {
       enriched.specLineTargets !== undefined && options.specLineTargets === undefined;
     if (specLineTargetWasAdded && !signal?.aborted && !attempt.result.admissionUnsafe && foundNoTests(attempt.result)) {
       if (bddgenCommand === undefined) {
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           options.artifactBatch,
           workingDir,
           attempt.command,
@@ -591,7 +592,7 @@ export class TestExecutor {
       this.publishBddgenDiagnostics(refreshed, workingDir);
       if (!refreshed.success) {
         const detail = refreshed.error.trim() === "" ? refreshed.output : refreshed.error;
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           options.artifactBatch,
           workingDir,
           refreshCommand,
@@ -616,7 +617,7 @@ export class TestExecutor {
         const failure =
           `Playwright found no tests for ${enriched.specLineTargets?.join(", ")}, and the exact source row ` +
           `could not be re-resolved: ${errMsg(error)}`;
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           options.artifactBatch,
           workingDir,
           attempt.command,
@@ -640,7 +641,7 @@ export class TestExecutor {
         options.progress
       );
     }
-    this.contributeArtifactShard(
+    await this.contributeArtifactShard(
       options.artifactBatch,
       workingDir,
       attempt.command,
@@ -801,7 +802,7 @@ export class TestExecutor {
         jsonReportPath: report.jsonPath,
       });
       if (termination) {
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           options.artifactBatch,
           workingDir,
           "playwright debug run",
@@ -831,7 +832,7 @@ export class TestExecutor {
       this.context?.runResultStore?.ingest(
         this.playwrightJsonParser.toStatusMap(details, workingDir)
       );
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         "playwright debug run",
@@ -855,7 +856,7 @@ export class TestExecutor {
       if (options.signal?.aborted) {
         return this.cancelledDebugResult(start, workingDir);
       }
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         "playwright debug run",
@@ -998,7 +999,7 @@ export class TestExecutor {
           preRunFailure.terminationLease
         );
       }
-      this.contributeArtifactShard(
+      await this.contributeArtifactShard(
         artifactBatch,
         workingDir,
         this.config.preRunCommand || "pre-run hook",
@@ -1091,7 +1092,7 @@ export class TestExecutor {
           result.terminationFailure,
           result.terminationLease
         );
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           artifactBatch,
           workingDir,
           command,
@@ -1113,7 +1114,7 @@ export class TestExecutor {
     } catch (error) {
       if (signal?.aborted) {
         const cancelled = this.cancelledResult(start, workingDir, live?.recoverResults([]));
-        this.contributeArtifactShard(
+        await this.contributeArtifactShard(
           artifactBatch,
           workingDir,
           command,
@@ -1123,7 +1124,7 @@ export class TestExecutor {
         );
         return cancelled;
       }
-      this.contributeArtifactShard(artifactBatch, workingDir, command, false, 1, []);
+      await this.contributeArtifactShard(artifactBatch, workingDir, command, false, 1, []);
       return infrastructureResult(start, errMsg(error));
     } finally {
       report?.dispose();
@@ -1224,7 +1225,7 @@ export class TestExecutor {
 
   // Contribute one shard to the open artifact batch (no-op when the run carries no handle, e.g. a
   // command-driven run). Every invocation contributes exactly once: success or spawn failure.
-  private contributeArtifactShard(
+  private async contributeArtifactShard(
     artifactBatch: number | undefined,
     workingDir: string,
     command: string,
@@ -1232,15 +1233,17 @@ export class TestExecutor {
     exitCode: number,
     details: ScenarioResult[],
     artifactTarget?: ArtifactCaptureTarget
-  ): void {
+  ): Promise<void> {
     if (artifactBatch === undefined) { return; }
     const workspaceRoot = this.workspaceRootFor(workingDir);
+    const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
     this.artifactSinks.get(artifactBatch)?.contributeShard(artifactBatch, {
       workingDir,
       command: this.commandSummary(command, workspaceRoot),
       success,
       exitCode,
-      details: scopeArtifactDetails(details, artifactTarget, workingDir),
+      details: scoped,
+      fileVersions: await captureFileVersions(scoped, workspaceRoot),
       workspaceRoot,
       invocation: artifactTarget?.scenario,
     });
@@ -1296,7 +1299,7 @@ export class TestExecutor {
     this.context?.runResultStore?.ingest(scenarioResults);
     // Same seam feeds the richer artifact store. The shard carries already-parsed details before
     // the enclosing temporary-report lifetime ends.
-    this.contributeArtifactShard(
+    await this.contributeArtifactShard(
       artifactBatch,
       workingDir,
       command,

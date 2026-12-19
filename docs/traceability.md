@@ -89,7 +89,7 @@ Open the **Specwright** view in the Activity Bar, then open **Traceability**. It
 
 - **Workspace** contains the existing by-test or by-feature-file grouping, local mappings, untraced scenarios, available remote tests, and run badges.
 - **Repository** mirrors each synced project's read-only Xray Test Repository folders. A folder preview includes mapped scenarios from that folder and every descendant folder, with duplicates removed. A partial or empty catalogue has no run action.
-- **Test Sets** lists read-only remote Test Sets with their summary, remote member count, locally runnable scenario count, remote-only count, and expandable members.
+- **Test Sets** shows synced membership first. Expand a set to see its members. The counts show how many tests belong to the set, how many scenarios can run locally, and how many tests are remote only. Empty sets show **No tests** and offer only Open and Copy. A partial sync marks membership as incomplete. Custom names stay visible. To see an older generated name such as `APEX Test Set (2 tests)`, hover over the key or search for the name.
 
 Workspace shows:
 
@@ -155,7 +155,7 @@ For an unlinked scenario, the same picker can offer **Create new Xray test from 
 These actions make remote changes and always ask for confirmation:
 
 - **Create tests** creates one Xray Cucumber test for each selected untraced scenario. The scenario name and its current Gherkin are sent to Xray, then Specwright adds the returned test tag locally. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for what is left out of the text that is sent.
-- The Test Set and Test Plan icon pairs create a new container or add the selected tests to an existing one. Hover an icon to see its current action and state. Adding to an existing container asks for its exact key, verifies that it is the expected container type in the selected project, and names the key, project, site, and selected count before writing.
+- The Test Set and Test Plan icon pairs create a new container or add the selected tests to an existing one. Hover an icon to see its current action and state. A new Test Set defaults to the project and `Test Set` without a member count. Its confirmation still names the selected count, while its success message reports only the created key. Adding to an existing container asks for its exact key, verifies that it is the expected container type in the selected project, and names the key, project, site, and selected count before writing.
 - **Create Execution** creates an empty remote Test Execution in the selected project. It has no results until you publish a run to it later.
 
 **Create tests** offers the same optional existing Test Set and Test Plan choices as single-scenario creation. Each chosen target receives one membership request containing the issue IDs returned by the successful creates. Membership does not wait for sync. An association failure keeps the created tests and local tags and reports the failed target separately. Missing returned IDs are named; unreadable added counts and cancellation after a request starts require inspecting the target before retrying. Cancellation or an unknown membership outcome stops further association requests and names targets that were not attempted. Specwright never retries creation or membership automatically. Adapters without existing-container support keep the create-only flow.
@@ -241,7 +241,13 @@ Specwright can capture Playwright evidence such as screenshots, traces, and vide
 
 Jira credentials are required for issue uploads. If `issue` or `both` is selected without Jira credentials, Specwright falls back to embedding the evidence in the Xray payload and tells you that it did so.
 
-`playwrightBddRunner.xray.reportGlob` suggests run-level report bundles, such as Playwright HTML reports and trace archives. Chosen run-level files always upload to the Jira execution issue after a successful result import, so they require Jira credentials. An attachment failure does not undo a successful import; use the retry action to upload only the pending files instead of importing results again.
+`playwrightBddRunner.xray.reportGlob` suggests run-level report bundles, such as Playwright HTML reports and trace archives. Chosen run-level files upload to the Jira execution issue after a successful result import. The Publish dialog displays the Jira site's per-file limit, up to 2 GiB. If Jira does not report a usable limit, Specwright uses 5 MiB per file. Both run-level files and evidence routed to the issue follow that limit. Evidence embedded in Xray still has a 5 MiB per-file limit and a 25 MiB total limit.
+
+Rename files that contain Jira's unsupported characters (`\`, `/`, `"`, `%`, `:`, `$`, `?`, and `*`) before attaching them. The dialog marks files it cannot attach. If an optional issue evidence file cannot be prepared for upload, publishing continues and reports the skipped evidence. Use the retry action for refused uploads. It checks the current Jira limit and uploads pending files without repeating the result import. If an upload outcome is unknown, check the Jira issue for the named file. The other pending files remain available to retry.
+
+Specwright keeps sealed attachment copies in local extension storage and prunes copies older than seven days during attachment operations. The local storage limit is 4 GiB across up to 100 files, including pending files. Each publish dialog accepts up to 64 choices.
+
+When Jira attachments upload, VS Code shows one cancellable notification for the batch. It names the active file, file number, transferred bytes, and overall progress. Specwright verifies each sealed copy before uploading it, then waits for Jira's response before marking the batch complete. The Publish tab mirrors preparation, import, and upload status while its form is busy. Retrying pending files shows the native notification only and never imports the results again.
 
 Attachment sealing currently requires an operating-system no-follow file-open primitive. Windows does not expose the required primitive to this extension, so attachment sealing and upload are unavailable there. Specwright refuses the operation instead of following a link whose target could change during confirmation. Result publishing without attachments remains available.
 
@@ -249,7 +255,7 @@ Only attach material you are permitted to send to Xray or Jira. Test artifacts c
 
 ## Scenario Outlines in Xray
 
-Specwright treats a Scenario Outline as one Xray test from creation through publishing. An outline is never converted into an Xray dataset or a parameterized test; it stays Gherkin text.
+A Scenario Outline stays Gherkin text when Specwright creates or pushes its Xray definition. Its results can link to the outline's test and to separately tagged Examples blocks.
 
 ### Create a test from an outline
 
@@ -267,16 +273,18 @@ Push refuses to write when the remote test is not one it can safely rewrite. It 
 
 ### Publish example rows
 
-The outline is published as one test in the execution, and the rows you ran appear inside its Xray test run. The shape depends on the publishing mode:
+Each mapped outline or Examples block publishes to its own test key in the execution. An Examples block with its own `@TEST_…` tag owns its rows. The outline's test key covers the remaining blocks. A broad run can publish those tests together, with each test's status calculated from its own rows. Rerunning a mapped Examples block and adding that run to an existing execution sends results for that block's key only.
 
-- **Add to existing execution** sends each row as an iteration of the test, carrying the row's status and duration.
+- **Add to existing execution** sends the status for each test key and includes the reported rows' titles, statuses, and durations in the import request. Check the Test Run status for each key in Xray. Xray can accept the append for Cucumber tests and omit individual rows and timings from the Test Run.
 - **Create new execution** sends each row as its own scenario entry in a Cucumber report, named `Outline name (row title)`, and Xray folds those entries into the same test run.
 
-Either way the test run's status aggregates the rows, so one failing row fails the test run in Xray. Rows carry the row title Playwright reports, normally `Example #1`, `Example #2`, and so on. When adding to an existing execution, each row also carries a synthetic `example` parameter holding that same title, so the title appears among the iteration's parameters in Xray. The column values from the Examples table are not sent.
+One failing row fails its Xray test run. Specwright uses the source file and row line from the report to find the mapping captured at run start. Rows stay local when their source location cannot be resolved, their scenario unit has several test keys, or their test key belongs to several scenario units. Rows carry the title Playwright reports, normally `Example #1`, `Example #2`, and so on. When adding to an existing execution, each row also carries a synthetic `example` parameter with that title.
+
+Rerun a batch recorded by an earlier version to capture separate results for its tagged Examples blocks.
 
 ### Read the counts
 
-The Testing view counts each Examples row as an individual test. Xray counts the outline as one test case. Run all five rows of a five-row outline and you see five tests locally and one test with five rows inside its Xray test run. Because you can also run a single Examples row, only the rows that ran are reported: run two of the five and the Xray test run holds those two. The two tools count different units of the same run.
+The Testing view counts each Examples row as an individual test. Run all five rows of an outline with one key and you see five tests locally and one Test Run status in Xray. Run two of those rows and the publish calculates the status from those two rows.
 
 ## Settings reference
 

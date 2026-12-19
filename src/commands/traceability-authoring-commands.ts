@@ -217,7 +217,8 @@ export class TraceabilityAuthoringCommands {
       return;
     }
     const { adapter, seam, project } = target;
-    const summary = (await this.containerSummary(kind, project, `${keys.length} ${plural(keys.length, "test")}`))?.trim();
+    const countDetail = kind === "Test Set" ? undefined : `${keys.length} ${plural(keys.length, "test")}`;
+    const summary = (await this.containerSummary(kind, project, countDetail))?.trim();
     if (summary === undefined || summary === "") {
       return;
     }
@@ -243,7 +244,7 @@ export class TraceabilityAuthoringCommands {
         outcome.created,
         kind,
         adapter.label,
-        (key) => `Created ${kind} ${key} holding ${keys.length} ${plural(keys.length, "test")}.`
+        (key) => `Created ${kind} ${key}${countDetail ? ` holding ${countDetail}` : ""}.`
       );
       this.deps.scheduleProjectSync(project);
     } catch (error) {
@@ -316,11 +317,11 @@ export class TraceabilityAuthoringCommands {
     }
   }
 
-  private containerSummary(kind: string, project: string, detail: string): Thenable<string | undefined> {
+  private containerSummary(kind: string, project: string, detail?: string): Thenable<string | undefined> {
     return vscode.window.showInputBox({
       title: `Create ${kind}`,
       prompt: `Name the ${kind} to create in ${project}.`,
-      value: `${project} ${kind} (${detail})`,
+      value: `${project} ${kind}${detail ? ` (${detail})` : ""}`,
       validateInput: (text) => (text.trim() === "" ? `The ${kind} needs a name.` : undefined),
     });
   }

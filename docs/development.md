@@ -37,7 +37,29 @@ VS Code declarations may resolve above the declared `^1.99.0` floor. VSCE valida
 
 Changes to executable resolution need a real Extension Host test on Windows, macOS, and Linux. Put a temporary fixture beneath the checkout when it needs the checkout's installed dependency, so normal package resolution can find the parent `node_modules` without a temp-to-checkout junction. Run the configured command through the production command runner and assert its generated output.
 
-For Xray snapshot boundary changes, run the populated catalogue case in `traceability-view-client.test.ts`. Its GraphQL pages contain 3,000 rich tests, cross the validated adapter and cached organization, and must render the named `SHOP-301` set and `Smoke` repository folder in the bundled client. The same case then syncs two retained Test Sets with 9,998 cached members each and a new set, validates that live and persisted organization snapshots share the 20,000-item bound, and shows `SHOP-302` with incomplete cached membership and a truncated project in the bundled tree. Run the `webview-client.test.ts` All Projects case too: it syncs 30,000 rich tests and more than 20,000 explicit keys across three projects, crosses the validated boundary, and must render the named `SHOP-10000` test when the board filters the full catalogue. Its Matrix page controls must reach later rows. The Xray adapter contract test checks explicit key scopes and verified absences beyond 20,000, including an empty test map. A count of passing contract tests alone does not prove the rendered path.
+For Xray snapshot boundary changes, run the populated catalogue case in `traceability-view-client.test.ts`. Its GraphQL pages contain 3,000 rich tests, cross the validated adapter and cached organization, and must render the empty `SHOP-300` beside the populated `SHOP-301` set and `Smoke` repository folder in the bundled client. The empty set must say `No tests`, expose open and copy but no expand button or run control, and retain its stale generated count only in the hover text. Expanding `SHOP-301` must show a real member. The same case then syncs two retained Test Sets with 9,998 cached members each and a new set, validates that live and persisted organization snapshots share the 20,000-item bound, and shows `SHOP-302` with incomplete cached membership and a truncated project in the bundled tree. Cover complete empty, complete populated, and incomplete Test Sets. Membership facts or incomplete status must precede any inline summary. An exact legacy generated summary such as `APEX Test Set (2 tests)` stays searchable in the tooltip. Arbitrary custom summaries stay inline. Run the `webview-client.test.ts` All Projects case too: it syncs 30,000 rich tests and more than 20,000 explicit keys across three projects, crosses the validated boundary, and must render the named `SHOP-10000` test when the board filters the full catalogue. Its Matrix page controls must reach later rows. The Xray adapter contract test checks explicit key scopes and verified absences beyond 20,000, including an empty test map. A count of passing contract tests alone does not prove the rendered path.
+
+### Live Xray status check
+
+Use a disposable Xray Cloud project with a fresh Test Execution and five Cucumber tests. Record the test keys and their saved Gherkin before publishing. Exercise the production JSON importer with the original Playwright results. Check that each iteration sends its duration as a JSON number in nanoseconds. Xray Cloud rejected quoted durations with HTTP 400 during live validation.
+
+1. Map two scenarios, one passing and one failing. Map an outline with two passing rows to a third key. Give two other `Examples` blocks in that outline their own keys. Fail one of the first block's two rows and pass the other block.
+2. Run the whole feature and choose **Add to existing execution**. In Xray, check that each key has one Test Run. In the order above, expect PASSED, FAILED, PASSED, FAILED, PASSED. Record the Test Run IDs using [getTestRuns](https://us.xray.cloud.getxray.app/doc/graphql/gettestruns.doc.html) filtered by the execution's issue ID.
+3. Fix the failure in the tagged block, rerun just that block and publish to the same execution. Read the runs again. Only the fourth status should change to PASSED. Check that the five run IDs and all saved test definitions are unchanged. Keep this check open if only the outgoing request or import response is available.
+
+Check row visibility separately using the Test Run's `examples` and `iterations` fields. Both were empty for Cucumber tests in the live append check even though the test statuses updated.
+
+After removing temporary fixtures, sync again and clear the Coverage Board filters. Confirm each expected key appears once under **Mapped** with one runnable link and none remain under **Available**. Compare the keys from a real Playwright run with the expected keys before publishing. Keep this live check optional and independent of CI.
+
+### Jira attachment acceptance
+
+Read the site's attachment settings and check that **Browse** shows the same per-file limit. Exercise the picker with a file exactly at the limit and another one byte over it. The second file must be identified before publishing. Use a small controlled limit for the boundary check.
+
+On a disposable Test Execution where Jira allows more than 25 MiB, upload a uniquely named synthetic ZIP larger than 25 MiB through the production snapshot and upload path. Read the issue back, check that the filename appears once, then download the attachment and compare its byte count and SHA-256 digest with the original. If the upload result is uncertain, check the issue before trying again. A successful POST alone does not establish that the saved file is intact.
+
+For retry changes, simulate a refusal, an interrupted response, and a file that never started in the same batch. Confirm that Retry sends only the refused and unstarted files, and that the user can identify which file to check in Jira. Verify that retrying attachments leaves the original Xray import untouched. Simulate a storage error during retry and reload the saved state. Neither confirmed uploads nor files with an uncertain outcome should be sent again.
+
+For upload progress, run `attachment-progress.test.ts` with `SPECWRIGHT_PROGRESS_UI=1` on a host that supports attachment sealing. Pause consumption of a real multipart body partway through a named file. Check the visible VS Code notification for the filename, byte progress and a partially filled bar. Hold the response after the body ends and verify that the notification waits for Jira. In a second batch, click **Cancel** during the first upload and check that the request stops and the second file stays pending. Also exercise the bundled Publish tab through Browse and confirm that preparation and upload messages disappear when publishing settles.
 
 ### Windows cancellation acceptance
 
@@ -61,7 +83,7 @@ For Debug retry policy, pass the executor's structured `startDebugging` argument
 
 Release only from protected `main` and protect tags matching `v*` in the repository settings. The workflow cannot administer or prove those rules with its token, so verify both rules before the first release and after repository-policy changes. The workflow uses read-only repository permissions; only the tag-only promotion job receives `actions: read`, `id-token: write`, and `attestations: write`.
 
-CI and the devcontainer use the exact Node toolchain in [.node-version](../.node-version): Node `24.21.0`. Dependabot checks npm and GitHub Actions dependencies weekly. Repository maintainers own dependency alerts, Dependabot update pull requests, and quarterly review of the Node pin. GitHub's Security and Dependabot surfaces are the routing points for those alerts and updates; Dependabot does not update `.node-version`, and this repository does not name an individual or team owner in source control.
+The devcontainer and release jobs use Node `26.15.1` from [.node-version](../.node-version). CI quality also runs Node `24.21.0` from `.github/node-version-24` on Linux, Windows, and macOS. Linux runs coverage on both pins. Windows and macOS run unit tests. Dependabot checks npm and GitHub Actions dependencies weekly. Repository maintainers own dependency alerts, Dependabot update pull requests, and quarterly review of the Node pin. GitHub's Security and Dependabot surfaces are the routing points for those alerts and updates. Dependabot does not update `.node-version`, and this repository does not name an individual or team owner in source control.
 
 Release preparation is supported on macOS and Linux hosts with a POSIX-compatible shell. `release.mjs` invokes `/bin/bash` and shell command strings, so it is not a supported Windows release host. Windows and macOS remain native CI quality lanes; containers do not replace native test coverage or any native signing verification.
 
@@ -152,9 +174,9 @@ Use a disposable workspace. Captures must contain no personal paths, accounts, c
 
 ## DevContainer
 
-The DevContainer gives you a consistent Node 24.21.0 environment. To use it: install VS Code's "Dev Containers" extension, then run **Dev Containers: Reopen in Container** from the command palette. The container runs `npm ci` automatically on first start.
+The DevContainer gives you a consistent Node 26.15.1 environment. To use it: install VS Code's "Dev Containers" extension, then run **Dev Containers: Reopen in Container** from the command palette. The container runs `npm ci` automatically on first start.
 
-The base image is pinned as `node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20`, the verified multi-architecture OCI index for that tag. Re-verify the tag and index digest with the official Node image registry before updating either value, then update the Dockerfile and release contract test together.
+The base image is pinned as `node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214`, the verified multi-architecture OCI index for that tag. Re-verify the tag and index digest with the official Node image registry before updating either value, then update the Dockerfile and release contract test together.
 
 Useful when:
 - Your host node version diverges from the project's target.
@@ -252,7 +274,7 @@ snippets/gherkin.code-snippets            # contributed Gherkin snippets
 scripts/
   build/esbuild.cjs                       # bundler config
   release.mjs                             # release / version-bump script
-.devcontainer/                            # consistent Node 24.21.0 container
+.devcontainer/                            # consistent Node 26.15.1 container
 ```
 
 ## Architectural notes

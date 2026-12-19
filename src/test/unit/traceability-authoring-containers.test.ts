@@ -254,14 +254,14 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     expect(sets).toEqual([]);
   });
 
-  it("defaults the name to the project and the count, and creates nothing when the prompt is dismissed", async () => {
+  it("defaults a Test Set name to the project without claiming a member count", async () => {
     const input = vi.spyOn(vscode.window, "showInputBox").mockResolvedValue(undefined as never);
     const confirm = vi.spyOn(vscode.window, "showWarningMessage");
     const { commands, sets } = containerRig();
 
     await commands.createTestSet();
 
-    expect(input.mock.calls[0]?.[0]).toMatchObject({ value: "CALC Test Set (2 tests)" });
+    expect(input.mock.calls[0]?.[0]).toMatchObject({ value: "CALC Test Set" });
     expect(confirm).not.toHaveBeenCalled();
     expect(sets).toEqual([]);
   });
@@ -289,7 +289,7 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     expect(plans).toEqual([]);
   });
 
-  it("sends one Test Set holding the checked tests' issue ids and reports the created key", async () => {
+  it("sends one Test Set holding the checked tests' issue ids and reports only the created key", async () => {
     nameAndConfirm("Test Set");
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const progress = vi.spyOn(vscode.window, "withProgress");
@@ -306,7 +306,7 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     });
     expect(signals).toHaveLength(1);
     expect(signals[0]?.aborted).toBe(false);
-    expect(String(info.mock.calls.at(-1)?.[0])).toBe("Created Test Set CALC-90 holding 2 tests.");
+    expect(String(info.mock.calls.at(-1)?.[0])).toBe("Created Test Set CALC-90.");
   });
 
   it("routes the plan verb to its own seam, trimming the name it was given", async () => {

@@ -192,7 +192,7 @@ describe("TraceabilityViewProvider", () => {
       .filter((message) => (message as { body: { type: string } }).body.type === "chunk")
       .flatMap((message) => (message as { body: { rows: Array<{ label: string; description?: string }> } }).body.rows)
       .filter((row) => row.label === label);
-    expect(rowsFor("CALC-10").at(-1)?.description).toContain("1 remote members · 1 runnable locally · 0 remote only");
+    expect(rowsFor("CALC-10").at(-1)?.description).toContain("1 remote member · 1 runnable locally · 0 remote only");
 
     await (provider as unknown as { previewOrganizationRun(node: unknown): Promise<void> })
       .previewOrganizationRun({ kind: "testSet", testSetKey: "CALC-10", testKey: "CALC-10" });

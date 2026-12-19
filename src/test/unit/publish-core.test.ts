@@ -16,7 +16,7 @@ import {
 } from "../../traceability/publish-core";
 import { projectFromKey } from "../../xray/xray-adapter";
 import { buildArtifactResults } from "../../traceability/run-artifact-store";
-import { refIdentity, sameScenario } from "../../traceability/scenario-ref";
+import { sameScenario } from "../../traceability/scenario-ref";
 import type {
   BatchSelection,
   PreflightDecision,
@@ -134,6 +134,21 @@ describe("publishableResults", () => {
     expect(result.excludedCount).toBe(1);
   });
 
+  it("keeps an unnamed mapped Examples block when preflight excludes the untraced outline rows", () => {
+    const file = "features/calc.feature";
+    const outline = ref(file, 3, "Divide", "outline");
+    const block = ref(file, 9, "Divide", "examplesBlock");
+    const result = publishableResults(
+      artifact(
+        [makeResult(outline), makeResult(block, { testKey: "CALC-2" })],
+        [{ scenario: outline, state: "unmapped", outcome: "exclude" }]
+      )
+    );
+
+    expect(result.publishable.map((entry) => entry.testKey)).toEqual(["CALC-2"]);
+    expect(result.excludedCount).toBe(1);
+  });
+
   it("honors an Examples-block exclusion after capture normalizes it to an outline result", () => {
     const block: ScenarioRef = {
       ...ref("features/calc.feature", 5, "Divide · edge cases", "examplesBlock"),
@@ -180,21 +195,11 @@ describe("publishableResults", () => {
 });
 
 describe("publishableResults: outline exclusion (capture-path faithful)", () => {
-  it("drops an excluded outline even though the captured ref and the preflight ref differ by line", () => {
+  it("drops an excluded outline whose captured rows resolve to the same declaration as preflight", () => {
     const feature = "/repo/features/math.feature";
     const declLine = 5;
     const exampleRowLine = 11;
 
-    // Capture path: buildOutlineResult keys the result ref off the first example ROW line.
-    const details: ScenarioResult[] = [
-      { featurePath: feature, lineNumber: exampleRowLine, scenarioName: "Example #1", outlineName: "Divide", status: "passed" },
-      { featurePath: feature, lineNumber: exampleRowLine + 1, scenarioName: "Example #2", outlineName: "Divide", status: "passed" },
-    ];
-    const captured = buildArtifactResults(details, undefined, () => "MATH-1");
-    expect(captured).toHaveLength(1);
-    const capturedRef = captured[0]!.scenario;
-
-    // Preflight path: the model/resolveBatchSelection ref is keyed off the outline DECLARATION line.
     const excludeRef: ScenarioRef = {
       filePath: feature,
       line: declLine,
@@ -202,10 +207,12 @@ describe("publishableResults: outline exclusion (capture-path faithful)", () => 
       kind: "outline",
       outlineName: "Divide",
     };
-
-    // The mismatch that motivates fuzzy matching: strict identity misses it, fuzzy sameScenario catches it.
-    expect(refIdentity(capturedRef)).not.toBe(refIdentity(excludeRef));
-    expect(sameScenario(capturedRef, excludeRef)).toBe(true);
+    const details: ScenarioResult[] = [
+      { featurePath: feature, lineNumber: exampleRowLine, scenarioName: "Example #1", outlineName: "Divide", status: "passed" },
+      { featurePath: feature, lineNumber: exampleRowLine + 1, scenarioName: "Example #2", outlineName: "Divide", status: "passed" },
+    ];
+    const captured = buildArtifactResults(details, undefined, () => ({ scenario: excludeRef, testKey: "MATH-1" }));
+    expect(captured.map((result) => result.scenario)).toEqual([excludeRef]);
 
     const result = publishableResults(
       artifact(captured, [{ scenario: excludeRef, testKey: "MATH-1", state: "duplicate-mapping", outcome: "exclude" }])
@@ -287,7 +294,7 @@ describe("publishDialogSubtitle", () => {
       unmappedCount: 1,
     };
     expect(publishDialogSubtitle(summary, 3)).toBe(
-      "1 scenario · 1 passed · 0 failed · 2 skipped · 2 excluded by preflight · 1 unmapped not publishable · 3 changed since run (create mode)"
+      "1 scenario · 1 passed · 0 failed · 2 skipped · 2 excluded by preflight · 1 unmapped not publishable · 3 changed or unverified (rerun before creating an execution)"
     );
   });
 });

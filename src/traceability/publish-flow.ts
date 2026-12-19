@@ -4,15 +4,21 @@ import {
   ResultPublishingCapability,
   RunArtifact,
 } from "./contracts";
+import { randomUUID } from "node:crypto";
 import {
+  type AttachmentReservation,
+  type PublishLedger,
   isOutcomeUnknownEntry,
   LedgerEntry,
+  PublishLedgerPersistenceError,
+  publicationIdentity,
   type OutcomeUnknownLedgerEntry,
   type PendingAttachment,
 } from "./publish-ledger";
 import { normalizeProjectKeys } from "./project-scope";
 import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg, scrubJwtLike } from "../utils/text";
+import { isJiraAttachmentFilenameAllowed } from "../webview/jira-attachment-policy";
 import {
   defaultPublishSummary,
   derivePublishProject,
@@ -56,6 +62,7 @@ export interface RepublishNotice {
   readonly mode?: "create-new" | "append" | undefined;
   readonly outcomeUnknown?: boolean | undefined;
   readonly operationId?: string | undefined;
+  readonly attachmentWarning?: string | undefined;
 }
 
 // The pending-attachments banner (§ point 4): the run's prior publish left files that failed to
@@ -63,6 +70,7 @@ export interface RepublishNotice {
 export interface PendingAttachmentsNotice {
   readonly target: string;
   readonly count: number;
+  readonly publicationId?: string | undefined;
 }
 
 // One selectable run in the dialog's newest-first dropdown, carrying everything that re-derives when it
@@ -120,8 +128,93 @@ export interface PublishRunSources {
   priorEntryFor(artifactId: string): LedgerEntry | undefined;
 }
 
+export interface AttachmentUploadResult {
+  readonly uploaded?: readonly PendingAttachment[] | undefined;
+  readonly failed: readonly PendingAttachment[];
+  readonly cancelled: readonly PendingAttachment[];
+  // A sealed snapshot was deleted or failed its integrity check. It has no bytes a retry could send.
+  readonly unrecoverable?: readonly { readonly file: PendingAttachment; readonly reason: string }[] | undefined;
+  readonly blocked?: readonly { readonly file: PendingAttachment; readonly reason: string }[] | undefined;
+  readonly unknown?: {
+    readonly file: PendingAttachment;
+    readonly operationId: string;
+    readonly undispatched: readonly PendingAttachment[];
+  } | undefined;
+}
+
+export function pendingAttachmentRetry(result: AttachmentUploadResult): PendingAttachment[] {
+  return [...result.failed, ...result.cancelled, ...(result.unknown?.undispatched ?? [])];
+}
+
+export function pendingAttachmentsFor(result: AttachmentUploadResult): PendingAttachment[] {
+  return [...pendingAttachmentRetry(result), ...(result.blocked?.map(({ file }) => file) ?? [])];
+}
+
+export function attachmentUploadNotes(result: AttachmentUploadResult): string[] {
+  const notes = result.blocked?.map(({ file, reason }) => `${file.name}. ${reason}`) ?? [];
+  notes.push(...(result.unrecoverable?.map(({ file, reason }) => `${file.name}. ${reason}`) ?? []));
+  if (result.unknown !== undefined) {
+    const { file, operationId } = result.unknown;
+    notes.push(`${file.name} upload outcome unknown. Check the Jira issue for this file. Reference ${operationId}.`);
+  }
+  return notes;
+}
+
+export type ReserveAttachmentRetry = (file: PendingAttachment) => Promise<AttachmentReservation>;
+
+export async function retryPendingAttachments(deps: {
+  ledger: PublishLedger;
+  entry: LedgerEntry;
+  upload: (files: readonly PendingAttachment[], reserveRetry: ReserveAttachmentRetry) => Promise<AttachmentUploadResult>;
+  discard: (files: readonly PendingAttachment[]) => void;
+}): Promise<{ remaining: number; uploaded: number; retryable: number; notes: string[] }> {
+  const { entry, ledger } = deps;
+  const { artifactId, site, pendingAttachments } = entry;
+  const identity = publicationIdentity(entry);
+  const reserve: ReserveAttachmentRetry = (file) => ledger.reservePendingAttachment(artifactId, site, identity, file.ref);
+  const notes: string[] = [];
+  const files: PendingAttachment[] = [];
+  let uploaded = 0;
+  let retryable = 0;
+  try {
+    for (const file of pendingAttachments) {
+      if (isJiraAttachmentFilenameAllowed(file.name)) {
+        files.push(file);
+        continue;
+      }
+      const reservation = await reserve(file);
+      await reservation.unrecoverable();
+      deps.discard([file]);
+      notes.push(`${file.name} has characters Jira rejects. Rename the original file and attach it directly in Jira.`);
+    }
+    if (files.length) {
+      const upload = await deps.upload(files, reserve);
+      notes.push(...attachmentUploadNotes(upload));
+      uploaded = upload.uploaded?.length ?? 0;
+      retryable = pendingAttachmentRetry(upload).length;
+    }
+  } catch (error) {
+    if (!(error instanceof PublishLedgerPersistenceError)) {throw error;}
+    notes.push("Check Jira before retrying. Specwright could not update pending attachment recovery.", scrubJwtLike(error.message));
+  }
+  const remaining = ledger.findPublication(artifactId, site, identity)?.pendingAttachments.length ?? 0;
+  return { remaining, uploaded, retryable, notes };
+}
+
+function attachmentWarning(entry: LedgerEntry): string | undefined {
+  const notes: string[] = [];
+  if (entry.inFlightAttachments?.length) {
+    const names = entry.inFlightAttachments.map((file) => file.name).join(", ");
+    notes.push(`Check Jira for ${names} before retrying.`);
+  }
+  if (entry.unpreparedEvidence) {
+    notes.push(`Evidence files left unprepared: ${entry.unpreparedEvidence}. Attach the originals directly in Jira.`);
+  }
+  return notes.length ? notes.join(" ") : undefined;
+}
+
 export interface PublishFlowDeps extends PublishRunSources {
-  publishing: ResultPublishingCapability;
+  publishing: Pick<ResultPublishingCapability, "publish">;
   // The run to open on: Run Locally and Publish passes the run it just sealed; Publish Last Run omits it
   // and the newest publishable run wins.
   preselectId?: string | undefined;
@@ -145,12 +238,20 @@ export interface PublishFlowDeps extends PublishRunSources {
   attachFiles(
     executionKey: string,
     files: readonly PendingAttachment[],
-    signal?: AbortSignal,
-    operationId?: string
-  ): Promise<{ readonly failed: readonly PendingAttachment[]; readonly cancelled: readonly PendingAttachment[] }>;
-  sealAttachments(files: readonly string[]): Promise<readonly PendingAttachment[]> | readonly PendingAttachment[];
+    signal: AbortSignal | undefined,
+    operationId: string | undefined,
+    attachmentPolicy: Pick<PublishAttachmentsModel, "available" | "uploadLimitBytes">,
+    reserveRetry?: ReserveAttachmentRetry | undefined,
+  ): Promise<AttachmentUploadResult>;
+  sealAttachments(files: readonly string[], uploadLimitBytes: number, signal?: AbortSignal,
+    evidence?: { version?: string | undefined; index: number; total: number }): Promise<readonly PendingAttachment[]> | readonly PendingAttachment[];
+  reportStatus?(text: string): void;
   discardAttachments?(files: readonly PendingAttachment[]): void;
   recordPublish(entry: LedgerEntry): Promise<void> | void;
+  // Present only at the production boundary. It makes the initial post-import upload use the same
+  // exact-entry reservation as a later Retry action.
+  reserveAttachments?(entry: LedgerEntry): ReserveAttachmentRetry;
+  persistPreparedAttachment?(entry: LedgerEntry, file: PendingAttachment): Promise<void> | void;
   // No publishable run exists; the message/toast the caller shows instead of an empty dialog.
   reportNoRuns(): void;
   reportSuccess(outcome: PublishOutcome, request: PublishRequest, attachedCount: number): void;
@@ -161,8 +262,9 @@ export interface PublishFlowDeps extends PublishRunSources {
     outcome: PublishOutcome,
     request: PublishRequest,
     attachedCount: number,
-    failed: readonly PendingAttachment[],
-    artifactId: string
+    upload: AttachmentUploadResult,
+    artifactId: string,
+    publicationId: string,
   ): void;
   reportFailure(error: unknown): void;
   // `landed` is present once the import has succeeded: the execution exists on the server whatever the
@@ -218,6 +320,7 @@ function buildRunOption(
             } : {
               target: executionLabel(prior.executionRef ?? ""),
               publishedAt: prior.publishedAt,
+              attachmentWarning: attachmentWarning(prior),
               // The banner describes a prior PUBLISH, and `prior` is looked up by a run's artifact id,
               // which a standalone execution create can never carry (its id is namespaced), so the two
               // publish modes stay exhaustive here.
@@ -226,7 +329,10 @@ function buildRunOption(
           }
         : {}),
       ...(prior && !isOutcomeUnknownEntry(prior) && prior.pendingAttachments.length > 0
-        ? { pendingAttachments: { target: executionLabel(prior.executionRef ?? ""), count: prior.pendingAttachments.length } }
+        ? { pendingAttachments: {
+            target: executionLabel(prior.executionRef ?? ""), count: prior.pendingAttachments.length,
+            publicationId: publicationIdentity(prior),
+          } }
         : {}),
     },
   };
@@ -262,13 +368,6 @@ interface ConfirmedPublish {
   readonly attachments: readonly PendingAttachment[];
 }
 
-export class LandedAttachmentPreparationError extends Error {
-  constructor(public readonly outcome: PublishOutcome, cause: unknown) {
-    super(`Results were published to ${executionLabel(outcome.ref.key)}, but local attachment sealing failed: ${cause instanceof Error ? cause.message : String(cause)}`);
-    this.name = "LandedAttachmentPreparationError";
-  }
-}
-
 export class OutcomeUnknownRecoveryPersistenceError extends Error {
   public readonly operationId: string;
   public readonly persistenceCause: string;
@@ -295,7 +394,7 @@ function ledgerEntryFor(
   outcome: PublishOutcome,
   pendingAttachments: readonly PendingAttachment[]
 ): LedgerEntry {
-  const summary = summarizePublishable(publishableResults(artifact));
+  const summary = outcome.counts ?? summarizePublishable(publishableResults(artifact));
   return {
     artifactId: artifact.id,
     executionRef: outcome.ref.key,
@@ -357,7 +456,8 @@ async function confirmAndPublish(
     }
     let attachments: readonly PendingAttachment[] | undefined;
     try {
-      attachments = await deps.sealAttachments(dialog.attachments);
+      attachments = await deps.sealAttachments(dialog.attachments, model.attachments.uploadLimitBytes, deps.signal);
+      try {deps.reportStatus?.("Importing results…");} catch { /* optional status */ }
       return {
         artifact,
         dialog,
@@ -444,91 +544,108 @@ export async function runPublishFlow(deps: PublishFlowDeps): Promise<void> {
   if (confirmed === undefined) {
     return;
   }
-  const { artifact, dialog, outcome } = confirmed;
-
-  // Dedupe by absolute path (exact match, mirroring the dialog's own `seenPaths`) so a run-level pick
-  // that also happens to be an issue-routed evidence file uploads exactly once.
-  const evidencePaths = (outcome.issueEvidenceFiles ?? []).filter((file) => !dialog.attachments.includes(file));
-  let evidenceFiles: readonly PendingAttachment[] = [];
-  try {
-    evidenceFiles = evidencePaths.length === 0 ? [] : await deps.sealAttachments(evidencePaths);
-  } catch (error) {
+  const { artifact, dialog } = confirmed;
+  const warnings = [...confirmed.outcome.warnings];
+  const uploadable = hasExecutionRef(confirmed.outcome.ref.key);
+  const evidencePaths = new Set(confirmed.outcome.issueEvidenceFiles ?? []);
+  for (const selected of dialog.attachments) {evidencePaths.delete(selected);}
+  const files = [...confirmed.attachments];
+  // The confirmed Xray execution is durable before optional evidence preparation begins. Each automatic
+  // evidence snapshot joins this exact record immediately after sealing, never in a final bulk replace.
+  const checkpoint = {
+    ...ledgerEntryFor(deps, artifact, dialog.request, confirmed.outcome, files),
+    ...(evidencePaths.size ? { unpreparedEvidence: evidencePaths.size } : {}),
+    ...(deps.reserveAttachments === undefined ? {} : { publicationId: confirmed.outcome.operationId ?? randomUUID() }),
+  };
+  const reserveRetry = uploadable ? deps.reserveAttachments?.(checkpoint) : undefined;
+  if (reserveRetry !== undefined) {
     try {
-      await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, confirmed.attachments));
-    } catch (persistenceError) {
-      deps.discardAttachments?.(confirmed.attachments);
-      deps.reportFailure(persistenceError);
+      await deps.recordPublish(checkpoint);
+    } catch (error) {
+      deps.reportFailure(new Error(
+        `Results may have been published, but recovery state was not saved. Confirm ${confirmed.outcome.ref.key} in Xray and Jira before retrying attachments. ${scrubJwtLike(errMsg(error))}`
+      ));
       return;
     }
-    deps.reportFailure(new LandedAttachmentPreparationError(outcome, error));
-    return;
   }
-  const files = [...confirmed.attachments, ...evidenceFiles];
-  // An unnamed execution has no issue to upload to, and files recorded as pending against it could never
-  // be replayed, so the upload is skipped whole rather than attempted and ledgered as unrecoverable work.
-  const uploadable = hasExecutionRef(outcome.ref.key);
-  let failed: readonly PendingAttachment[] = [];
-  let cancelled: readonly PendingAttachment[] = [];
-  if (uploadable && files.length > 0) {
-    try {
-      const upload = outcome.operationId === undefined
-        ? await deps.attachFiles(outcome.ref.key, files, deps.signal)
-        : await deps.attachFiles(outcome.ref.key, files, deps.signal, outcome.operationId);
-      failed = upload.failed;
-      cancelled = upload.cancelled;
-    } catch (error) {
-      if (error instanceof RemoteOutcomeUnknownError) {
-        deps.discardAttachments?.(files);
-        try {
-          await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, []));
-        } catch (persistenceError) {
-          deps.reportFailure(persistenceError);
+  let skipped = 0;
+  let handled = 0;
+  let firstSkip: string | undefined;
+  if (uploadable && attachments.available) {
+    for (const evidencePath of evidencePaths) {
+      if (deps.signal?.aborted) {break;}
+      try {
+        const sealed = await deps.sealAttachments([evidencePath], attachments.uploadLimitBytes, deps.signal, {
+          version: confirmed.outcome.issueEvidenceVersions?.get(evidencePath), index: handled + 1, total: evidencePaths.size,
+        });
+        if (reserveRetry !== undefined) {
+          for (const file of sealed) {await deps.persistPreparedAttachment?.(checkpoint, file);}
+        }
+        files.push(...sealed);
+      } catch (error) {
+        if (error instanceof PublishLedgerPersistenceError) {
+          deps.reportFailure(new Error(
+            `Results may have been published, but recovery state was not saved. Confirm ${confirmed.outcome.ref.key} in Xray and Jira before retrying attachments. ${scrubJwtLike(errMsg(error))}`
+          ));
           return;
         }
-        deps.reportFailure(error);
-        return;
+        if (deps.signal?.aborted) {break;}
+        skipped += 1;
+        firstSkip ??= scrubJwtLike(errMsg(error));
       }
-      // The import already landed; an upload fault is recoverable, never a rollback. Treat every file
-      // as pending so Retry/resume can replay them. A cancelled upload can surface as a throw too, and
-      // only the signal separates the two.
-      if (deps.signal?.aborted) {
-        cancelled = files;
-      } else {
-        failed = files;
-      }
+      handled += 1;
+    }
+    const unsealed = evidencePaths.size - handled;
+    if (unsealed > 0 && deps.signal?.aborted) {
+      warnings.push(`Skipped ${unsealed} Jira evidence ${unsealed === 1 ? "file" : "files"} because attachment preparation was cancelled.`);
+    }
+  } else if (evidencePaths.size > 0 || (!uploadable && files.length > 0)) {
+    const reason = uploadable ? attachments.reason ?? "Jira attachments are unavailable" : "there is no issue to attach them to";
+    warnings.push(`attachments not uploaded: ${reason}`);
+  }
+  if (firstSkip !== undefined) {
+    warnings.push(skipped === 1 ? `Skipped Jira evidence: ${firstSkip}` : `Skipped ${skipped} Jira evidence files. First failure: ${firstSkip}`);
+  }
+  let upload: AttachmentUploadResult = { failed: [], cancelled: [] };
+  if (uploadable && files.length > 0) {
+    try {
+      upload = reserveRetry === undefined
+        ? await deps.attachFiles(confirmed.outcome.ref.key, files, deps.signal, confirmed.outcome.operationId, attachments)
+        : await deps.attachFiles(confirmed.outcome.ref.key, files, deps.signal, confirmed.outcome.operationId, attachments, reserveRetry);
+    } catch {
+      // No attachment was dispatched when preparation of the upload itself failed.
+      upload = deps.signal?.aborted ? { failed: [], cancelled: files } : { failed: files, cancelled: [] };
     }
   }
-  const pending = [...failed, ...cancelled];
+  warnings.push(...attachmentUploadNotes(upload));
+  const outcome = warnings.length === confirmed.outcome.warnings.length
+    ? confirmed.outcome
+    : { ...confirmed.outcome, warnings };
+  const pending = pendingAttachmentsFor(upload);
 
-  try {
-    await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, pending));
-  } catch (error) {
-    deps.discardAttachments?.(files);
-    deps.reportFailure(error);
-    return;
+  if (reserveRetry === undefined) {
+    try {
+      await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, pending));
+    } catch (error) {
+      deps.discardAttachments?.(files);
+      deps.reportFailure(error);
+      return;
+    }
   }
 
-  const attachedCount = uploadable ? files.length - pending.length : 0;
+  const attachedCount = uploadable ? upload.uploaded?.length ??
+    (files.length - pending.length - Number(upload.unknown !== undefined) - (upload.unrecoverable?.length ?? 0)) : 0;
   // A cancel that also left a failure behind is still one interrupted upload, so it reports once, over
   // the whole pending set the ledger took.
-  if (cancelled.length > 0) {
+  if (upload.cancelled.length > 0 || deps.signal?.aborted) {
+    if (!uploadable) {deps.discardAttachments?.(files);}
     deps.reportCancelled({ outcome, request: dialog.request, pending });
     return;
   }
-  if (failed.length > 0) {
-    deps.reportPartialAttachments(outcome, dialog.request, attachedCount, failed, artifact.id);
+  if (pending.length > 0 || upload.unknown !== undefined || upload.unrecoverable?.length) {
+    deps.reportPartialAttachments(outcome, dialog.request, attachedCount, upload, artifact.id, publicationIdentity(checkpoint));
     return;
   }
   deps.discardAttachments?.(files);
-  // The skip rides the outcome's own notes channel, which is where the toast already reads its honest
-  // asides from, so a publish that quietly kept the user's files cannot look like a clean one. The lead
-  // has already named the missing reference, so the note only has to say what it cost.
-  const skipped = !uploadable && files.length > 0;
-  deps.reportSuccess(
-    skipped
-      ? { ...outcome, warnings: [...outcome.warnings, "attachments not uploaded: there is no issue to attach them to"] }
-      : outcome,
-    dialog.request,
-    attachedCount
-  );
+  deps.reportSuccess(outcome, dialog.request, attachedCount);
 }

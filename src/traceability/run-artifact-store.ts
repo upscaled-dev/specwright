@@ -6,9 +6,10 @@ import {
   isAbsolutePathKey,
   normalizePathKey,
 } from "../utils/playwright-json-parser";
+import { readFileVersion } from "./file-version";
 import { Logger } from "../utils/logger";
 import { EXECUTION_LIMITS } from "../core/execution-limits";
-import type { ScenarioRef } from "./scenario-ref";
+import { refIdentity, scenarioRefFromResult, type ScenarioRef } from "./scenario-ref";
 import {
   BatchSelection,
   PreflightDecision,
@@ -17,6 +18,7 @@ import {
   RunArtifactOutcome,
   RunArtifactResult,
   RunArtifactState,
+  RunStep,
   RunArtifactStore as RunArtifactStoreContract,
   ShardInfo,
 } from "./contracts";
@@ -26,7 +28,7 @@ import {
 export type ArtifactKeyResolver = (
   scenario: ScenarioRef,
   invocation?: ScenarioRef
-) => string | undefined;
+) => { scenario: ScenarioRef; testKey: string } | undefined;
 
 // Produces a resolver frozen over the snapshot as it stands NOW. `beginBatch` calls this once, so a
 // sync landing mid-batch cannot split an artifact's test keys across shards.
@@ -74,6 +76,7 @@ export interface ShardCapture {
   readonly exitCode: number;
   readonly details: readonly ScenarioResult[];
   readonly workspaceRoot?: string | undefined;
+  readonly fileVersions?: ReadonlyMap<string, string> | undefined;
   readonly invocation?: ScenarioRef | undefined;
 }
 
@@ -103,132 +106,142 @@ function evidenceRef(absPath: string, workspaceRoot: string | undefined): string
   return rel !== "" && !rel.startsWith("..") ? rel : undefined;
 }
 
-function addEvidence(target: Set<string>, detail: ScenarioResult, workspaceRoot: string | undefined): void {
-  for (const attachment of detail.attachmentPaths ?? []) {
-    const ref = evidenceRef(attachment, workspaceRoot);
-    if (ref !== undefined) {target.add(ref);}
-  }
-}
-
-function groupKey(detail: ScenarioResult): string {
-  const featurePath = normalizePathKey(detail.featurePath);
-  return detail.outlineName !== undefined
-    ? `outline\u0000${featurePath}\u0000${detail.outlineName}`
-    : `scenario\u0000${featurePath}\u0000${detail.lineNumber ?? ""}\u0000${detail.scenarioName}`;
-}
-
-// A plain scenario, collapsing any multi-project/repeat-each entries (worst outcome wins).
-function buildScenarioResult(
-  rep: ScenarioResult,
-  group: readonly ScenarioResult[],
-  workspaceRoot: string | undefined
-): RunArtifactResult {
-  let outcome = detailOutcome(rep);
-  let durationMs = 0;
-  let attempts = 1;
-  let flaky = false;
-  const evidence = new Set<string>();
-  for (const detail of group) {
-    outcome = worst(outcome, detailOutcome(detail));
-    durationMs = Math.max(durationMs, detail.durationMs ?? 0);
-    attempts = Math.max(attempts, detail.attempts ?? 1);
-    flaky = flaky || (detail.flaky ?? false);
-    addEvidence(evidence, detail, workspaceRoot);
-  }
-  const scenario: ScenarioRef = {
-    filePath: normalizePathKey(rep.featurePath),
-    line: rep.lineNumber ?? 0,
-    name: rep.scenarioName,
-    kind: "scenario",
-  };
-  return { scenario, outcome, durationMs, attempts, flaky, evidenceRefs: [...evidence] };
-}
-
-// A Scenario Outline, one iteration per example row (multi-project rows of the same example merge).
-function buildOutlineResult(
-  rep: ScenarioResult,
-  outlineName: string,
-  group: readonly ScenarioResult[],
-  workspaceRoot: string | undefined
-): RunArtifactResult {
-  const byExample = new Map<string, ScenarioResult[]>();
-  for (const detail of group) {
-    const existing = byExample.get(detail.scenarioName);
-    if (existing) {existing.push(detail);} else {byExample.set(detail.scenarioName, [detail]);}
-  }
-
-  const iterations: RunArtifactIteration[] = [];
-  let outcome: RunArtifactOutcome | undefined;
-  let durationMs = 0;
-  let attempts = 1;
-  let flaky = false;
-  const evidence = new Set<string>();
-
-  for (const [name, entries] of byExample) {
-    const first = entries[0];
-    if (first === undefined) {continue;}
-    let iterOutcome = detailOutcome(first);
-    let iterDuration = 0;
-    let iterAttempts = 1;
-    for (const detail of entries) {
-      iterOutcome = worst(iterOutcome, detailOutcome(detail));
-      iterDuration = Math.max(iterDuration, detail.durationMs ?? 0);
-      iterAttempts = Math.max(iterAttempts, detail.attempts ?? 1);
-      flaky = flaky || (detail.flaky ?? false);
-      addEvidence(evidence, detail, workspaceRoot);
+// Capture only metadata here. The report paths can be reused by the next run.
+export async function captureFileVersions(
+  details: readonly ScenarioResult[], root: string | undefined
+): Promise<Map<string, string>> {
+  const versions = new Map<string, string>();
+  for (const detail of details) {
+    for (const file of [detail.featurePath, ...detail.attachmentPaths ?? []]) {
+      const key = normalizePathKey(file);
+      if (versions.has(key) || evidenceRef(key, root) === undefined) {continue;}
+      versions.set(key, await readFileVersion(file) ?? "missing");
     }
-    iterations.push({ name, outcome: iterOutcome, durationMs: iterDuration, attempts: iterAttempts });
-    outcome = outcome === undefined ? iterOutcome : worst(outcome, iterOutcome);
-    durationMs += iterDuration;
-    attempts = Math.max(attempts, iterAttempts);
   }
-
-  const scenario: ScenarioRef = {
-    filePath: normalizePathKey(rep.featurePath),
-    line: rep.lineNumber ?? 0,
-    name: outlineName,
-    kind: "outline",
-    outlineName,
-  };
-  return {
-    scenario,
-    outcome: outcome ?? "skipped",
-    durationMs,
-    attempts,
-    flaky,
-    iterations,
-    evidenceRefs: [...evidence],
-  };
+  return versions;
 }
 
-// Fold one invocation's parsed scenarios into artifact results: outline example rows collapse into
-// a single result carrying per-iteration data, plain scenarios into one result each. `resolveKey`
-// threads the scenario→testKey mapping so a mapped scenario's result carries its key (badge parity
-// and, later, the publish set); an unmapped scenario simply runs without one.
+type OutcomeSummary = {
+  steps?: RunStep[];
+  outcome: RunArtifactOutcome;
+  durationMs: number;
+  attempts: number;
+};
+
+function addOutcome(summary: OutcomeSummary, detail: ScenarioResult): void {
+  const outcome = worst(summary.outcome, detailOutcome(detail));
+  if (outcome === detailOutcome(detail) && detail.steps?.length) {
+    summary.steps = detail.steps.map(({ status, durationMs }) => ({ status, durationMs }));
+  } else if (outcome !== summary.outcome) {
+    delete summary.steps;
+  }
+  summary.outcome = outcome;
+  summary.durationMs = Math.max(summary.durationMs, detail.durationMs ?? 0);
+  summary.attempts = Math.max(summary.attempts, detail.attempts ?? 1);
+}
+
+interface ResultGroup extends OutcomeSummary {
+  readonly scenario: ScenarioRef;
+  readonly testKey: string | undefined;
+  readonly evidence: Set<string>;
+  readonly versions: Map<string, string>;
+  readonly sourceVersion: string | undefined;
+  readonly root: string | undefined;
+  readonly iterations: Map<number | string, OutcomeSummary & { name: string; refs: Set<string> }> | undefined;
+  flaky: boolean;
+}
+
+// Group report rows by their mapped owner before folding attempts and evidence. Keeping the groups
+// open across invocations lets an Examples block collected one row at a time publish as one test.
+class ArtifactResults {
+  private readonly groups = new Map<string, ResultGroup>();
+
+  public add(
+    details: readonly ScenarioResult[],
+    workspaceRoot: string | undefined,
+    resolveKey?: ArtifactKeyResolver,
+    invocation?: ScenarioRef,
+    versions?: ReadonlyMap<string, string>
+  ): void {
+    for (const detail of details) {
+      const report = scenarioRefFromResult(detail);
+      const mapped = resolveKey?.(report, invocation);
+      const scenario = mapped?.scenario ?? invocation ?? { ...report, name: report.outlineName ?? report.name };
+      const id = `${refIdentity(scenario)}\u0000${mapped?.testKey ?? ""}`;
+      let group = this.groups.get(id);
+      if (group === undefined) {
+        group = {
+          scenario,
+          testKey: mapped?.testKey,
+          outcome: "passed",
+          durationMs: 0,
+          attempts: 1,
+          flaky: false,
+          evidence: new Set(),
+          versions: new Map(),
+          root: workspaceRoot,
+          sourceVersion: versions?.get(normalizePathKey(scenario.filePath)),
+          iterations: scenario.kind === "scenario" ? undefined : new Map(),
+        };
+        this.groups.set(id, group);
+      }
+      addOutcome(group, detail);
+      group.flaky ||= detail.flaky ?? false;
+      const refs: string[] = [];
+      for (const file of detail.attachmentPaths ?? []) {
+        const ref = evidenceRef(file, workspaceRoot);
+        if (ref === undefined || group.root !== workspaceRoot) {continue;}
+        refs.push(ref);
+        group.evidence.add(ref);
+        const version = versions?.get(normalizePathKey(file));
+        if (version && !group.versions.has(ref)) {group.versions.set(ref, version);}
+      }
+
+      if (group.iterations !== undefined) {
+        // Source lines distinguish rows even when a substituted outline title is identical.
+        const row = report.line > 0 ? report.line : report.name;
+        let iteration = group.iterations.get(row);
+        if (iteration === undefined) {
+          iteration = { name: report.name, refs: new Set(), outcome: "passed", durationMs: 0, attempts: 1 };
+          group.iterations.set(row, iteration);
+        }
+        addOutcome(iteration, detail);
+        for (const ref of refs) {iteration.refs.add(ref);}
+      }
+    }
+  }
+
+  public build(): RunArtifactResult[] {
+    return [...this.groups.values()].map((group) => {
+      const iterations: RunArtifactIteration[] | undefined = group.iterations && [...group.iterations.values()].map(({ refs, ...row }) =>
+        (refs.size ? { ...row, evidenceRefs: [...refs] } : row)
+      );
+      return {
+        scenario: group.scenario,
+        ...(group.steps && !iterations ? { steps: group.steps } : {}),
+        ...(group.sourceVersion ? { sourceVersion: group.sourceVersion } : {}),
+        ...(group.evidence.size && group.root ? { evidenceRoot: group.root } : {}),
+        ...(group.versions.size ? { evidenceVersions: Object.fromEntries(group.versions) } : {}),
+        ...(group.testKey !== undefined ? { testKey: group.testKey } : {}),
+        outcome: group.outcome,
+        attempts: group.attempts,
+        flaky: group.flaky,
+        durationMs: iterations ? iterations.reduce((sum, row) => sum + row.durationMs, 0) : group.durationMs,
+        ...(iterations ? { iterations } : {}),
+        evidenceRefs: [...group.evidence],
+      };
+    });
+  }
+}
+
 export function buildArtifactResults(
   details: readonly ScenarioResult[],
   workspaceRoot: string | undefined,
   resolveKey?: ArtifactKeyResolver
 ): RunArtifactResult[] {
-  const groups = new Map<string, ScenarioResult[]>();
-  for (const detail of details) {
-    const key = groupKey(detail);
-    const existing = groups.get(key);
-    if (existing) {existing.push(detail);} else {groups.set(key, [detail]);}
-  }
-
-  const results: RunArtifactResult[] = [];
-  for (const group of groups.values()) {
-    const rep = group[0];
-    if (rep === undefined) {continue;}
-    const result =
-      rep.outlineName !== undefined
-        ? buildOutlineResult(rep, rep.outlineName, group, workspaceRoot)
-        : buildScenarioResult(rep, group, workspaceRoot);
-    const testKey = resolveKey?.(result.scenario);
-    results.push(testKey !== undefined ? { ...result, testKey } : result);
-  }
-  return results;
+  const results = new ArtifactResults();
+  results.add(details, workspaceRoot, resolveKey);
+  return results.build();
 }
 
 // Accumulates one batch: shards contribute at the capture seams, `seal` produces the immutable
@@ -236,7 +249,7 @@ export function buildArtifactResults(
 // cancel wins over that.
 export class ArtifactBuilder {
   private readonly shards: ShardInfo[] = [];
-  private readonly results: RunArtifactResult[] = [];
+  private readonly results = new ArtifactResults();
   private invocationFailed = false;
 
   constructor(
@@ -252,17 +265,11 @@ export class ArtifactBuilder {
       exitCode: capture.exitCode,
       success: capture.success,
     });
-    const resolveKey = this.resolveKey
-      ? (scenario: ScenarioRef) => this.resolveKey?.(scenario, capture.invocation)
-      : undefined;
     const details = scopeArtifactDetails(capture.details, undefined, capture.workingDir);
-    const results = buildArtifactResults(details, capture.workspaceRoot, resolveKey);
     const invocation = capture.invocation
       ? { ...capture.invocation, filePath: normalizePathKey(capture.invocation.filePath) }
       : undefined;
-    this.results.push(...results.map((result) => (
-      invocation ? { ...result, scenario: invocation } : result
-    )));
+    this.results.add(details, capture.workspaceRoot, this.resolveKey, invocation, capture.fileVersions);
     if (details.length === 0 && (!capture.success || capture.invocation !== undefined)) {
       this.invocationFailed = true;
     }
@@ -274,7 +281,7 @@ export class ArtifactBuilder {
     return {
       id: randomUUID(),
       createdAt: Date.now(),
-      results: this.results,
+      results: this.results.build(),
       shards: this.shards,
       selection: this.selection,
       preflight: [...this.decisions],
@@ -285,23 +292,76 @@ export class ArtifactBuilder {
 
 const KNOWN_STATES: readonly RunArtifactState[] = ["complete", "partial", "cancelled"];
 
-// workspaceState is a boundary: an artifact written by an older build (or hand-corrupted) is dropped
-// silently rather than trusted: this is a publish buffer, so a missing element costs nothing.
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function strings(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function optionalText(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function validScenario(value: unknown): boolean {
+  return record(value) && typeof value["filePath"] === "string" && typeof value["name"] === "string" &&
+    Number.isSafeInteger(value["line"]) && typeof value["kind"] === "string" && ["scenario", "outline", "examplesBlock"].includes(value["kind"]) &&
+    optionalText(value["outlineName"]) && optionalText(value["examplesBlockName"]);
+}
+
+function validSelection(value: unknown): boolean {
+  if (!record(value) || !optionalText(value["tagExpression"])) {return false;}
+  const scenarios = value["scenarios"];
+  switch (value["kind"]) {
+    case "all-mapped": return optionalText(value["project"]);
+    case "suite": return true;
+    case "scenario": return validScenario(value["scenario"]);
+    case "feature": return typeof value["filePath"] === "string";
+    case "folder": return typeof value["folderPath"] === "string";
+    case "tag-expression": return typeof value["expression"] === "string";
+    case "test-plan-derived": return typeof value["planKey"] === "string";
+    case "repository-folder":
+    case "test-set":
+    case "multi-select":
+      return Array.isArray(scenarios) && scenarios.every(validScenario) &&
+        (value["kind"] !== "test-set" || typeof value["testSetKey"] === "string") &&
+        (value["kind"] !== "repository-folder" || (typeof value["projectKey"] === "string" && typeof value["folderPath"] === "string"));
+    default: return false;
+  }
+}
+
+function validOutcome(value: Record<string, unknown>): boolean {
+  const steps = value["steps"];
+  return typeof value["outcome"] === "string" && Object.hasOwn(OUTCOME_SEVERITY, value["outcome"]) &&
+    Number.isFinite(value["durationMs"]) && Number.isSafeInteger(value["attempts"]) &&
+    (steps === undefined || (Array.isArray(steps) && steps.every((step: unknown) => record(step) &&
+      (step["status"] === "passed" || step["status"] === "failed") &&
+      (step["durationMs"] === undefined || Number.isFinite(step["durationMs"])))));
+}
+
+function validResult(value: unknown): boolean {
+  if (!record(value) || !validScenario(value["scenario"]) || !validOutcome(value)) {return false;}
+  const versions = value["evidenceVersions"];
+  const rows = value["iterations"];
+  return optionalText(value["testKey"]) && typeof value["flaky"] === "boolean" && strings(value["evidenceRefs"]) &&
+    optionalText(value["sourceVersion"]) && optionalText(value["evidenceRoot"]) &&
+    (versions === undefined || (record(versions) && strings(Object.values(versions)))) &&
+    (rows === undefined || (Array.isArray(rows) && rows.every((row: unknown) => record(row) &&
+      typeof row["name"] === "string" && validOutcome(row) && (row["evidenceRefs"] === undefined || strings(row["evidenceRefs"])))));
+}
+
+// A malformed persisted run must not prevent opening the other runs.
 function isValidArtifact(value: unknown): value is RunArtifact {
-  if (typeof value !== "object" || value === null) {return false;}
-  const artifact = value as Record<string, unknown>;
-  const selection = artifact["selection"];
-  return (
-    typeof artifact["id"] === "string" &&
-    typeof artifact["createdAt"] === "number" &&
-    typeof selection === "object" &&
-    selection !== null &&
-    typeof (selection as { kind?: unknown }).kind === "string" &&
-    Array.isArray(artifact["results"]) &&
-    Array.isArray(artifact["shards"]) &&
-    Array.isArray(artifact["preflight"]) &&
-    KNOWN_STATES.includes(artifact["state"] as RunArtifactState)
-  );
+  if (!record(value) || !validSelection(value["selection"])) {return false;}
+  const { id, createdAt, results, shards, preflight, state } = value;
+  return typeof id === "string" && Number.isFinite(createdAt) && KNOWN_STATES.includes(state as RunArtifactState) &&
+    Array.isArray(results) && results.every(validResult) &&
+    Array.isArray(shards) && shards.every((shard: unknown) => record(shard) && typeof shard["workingDir"] === "string"
+      && typeof shard["command"] === "string" && Number.isInteger(shard["exitCode"]) && typeof shard["success"] === "boolean") &&
+    Array.isArray(preflight) && preflight.every((decision: unknown) => record(decision) &&
+      validScenario(decision["scenario"]) && optionalText(decision["testKey"]) && typeof decision["state"] === "string" &&
+      (decision["outcome"] === "exclude" || decision["outcome"] === "local-only"));
 }
 
 function deepFreeze<T>(value: T): T {
@@ -354,7 +414,14 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     this.artifacts = candidates
       .filter(isValidArtifact)
       .slice(0, RunArtifactStore.MAX)
-      .map((artifact) => deepFreeze(artifact));
+      .map((artifact) => deepFreeze({
+        ...artifact,
+        // Old runs retain their status and key for append. They cannot certify today's Gherkin or files.
+        results: artifact.results.map((result) => (result.sourceVersion ? result : {
+          ...result, sourceVersion: "unverified",
+          evidenceVersions: Object.fromEntries(result.evidenceRefs.map((ref) => [ref, "unverified"])),
+        })),
+      }));
     const pruned = pruneArtifacts(this.artifacts, RunArtifactStore.MAX);
     if (pruned || this.artifacts.length !== candidates.length) {this.save();}
   }

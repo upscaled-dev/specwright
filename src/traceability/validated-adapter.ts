@@ -446,6 +446,10 @@ function outcome(value: unknown, budget: ValidationBudget): value is PublishOutc
   return nonEmptyText(value["ref"]["key"], budget)
     && nonNegativeNumber(value["imported"], budget)
     && texts(value["warnings"], budget)
+    && optional(value["counts"], budget, (counts, b): counts is NonNullable<PublishOutcome["counts"]> => object(counts, b)
+      && ["total", "passed", "failed", "skipped"].every((field) => nonNegativeNumber(counts[field], b))
+      && counts["total"] === value["imported"])
+    && optional(value["issueEvidenceVersions"], budget, (versions, b): versions is ReadonlyMap<string, string> => b.map(versions, nonEmptyText, nonEmptyText))
     && optional(value["issueEvidenceFiles"], budget, texts)
     && optional(value["operationId"], budget, text);
 }

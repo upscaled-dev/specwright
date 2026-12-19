@@ -22,7 +22,7 @@ import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { xrayBaseUrl } from "../../xray/xray-region";
 
 const NOOP_PUBLISH_SUPPORT: XrayPublishSupport = {
-  resolveSteps: () => undefined,
+  createStepResolver: () => () => undefined,
   workspaceRootFor: () => undefined,
 };
 

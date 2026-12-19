@@ -587,7 +587,7 @@ describe("traceability linkScenario command", () => {
         credentials,
         () => Promise.resolve(connected("acme.atlassian.net")),
         memento(),
-        { resolveSteps: () => undefined, workspaceRootFor: () => undefined },
+        { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined },
         trustedWorkspace()
       ).create({ config, logger: Logger.create() });
       const metadata = adapter.metadata!;

@@ -24,7 +24,7 @@ import {
 // The extension-side wiring the publish capability's create path needs: resolve a scenario's current
 // step text (FeatureParser) and the owning workspace root for the cucumber `uri` relativization.
 export interface XrayPublishSupport {
-  resolveSteps: StepResolver;
+  createStepResolver: () => StepResolver;
   workspaceRootFor: (filePath: string) => string | undefined;
 }
 
@@ -148,7 +148,7 @@ export function createXrayAdapterFactory(
         resolveTestContainer: (kind, key, signal) => client.resolveTestContainer(kind, key, signal),
         site: () => normalizeSiteUrl(ctx.config.xraySiteUrl),
         jiraCredentials: () => credentialStore.getJiraCredentials(ctx.config.xraySiteUrl),
-        resolveSteps: publishSupport.resolveSteps,
+        createStepResolver: publishSupport.createStepResolver,
         workspaceRootFor: publishSupport.workspaceRootFor,
         attachTo: () => ctx.config.xrayAttachTo,
         executionIssueType: () => ctx.config.xrayExecutionIssueType,

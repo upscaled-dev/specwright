@@ -18,11 +18,14 @@ import {
   INTEGRATION_ADAPTER_CAPABILITIES,
 } from "../../traceability/adapter-contract";
 import { RunResultStore } from "../../traceability/run-result-store";
-import { FeatureParser } from "../../parsers/feature-parser";
+import { FeatureParser, isOutlineExampleRow } from "../../parsers/feature-parser";
 import { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import { Logger } from "../../utils/logger";
 import type { ExtensionConfig } from "../../core/extension-config";
+import { RunArtifactStore, scopeArtifactDetails } from "../../traceability/run-artifact-store";
+import { artifactCaptureTarget } from "../../traceability/batch-selection";
+import { createXrayResultPublishing } from "../../xray/xray-result-publishing";
 
 interface TreeViewCounters {
   createCount: number;
@@ -737,8 +740,8 @@ describe("TraceabilitySubsystem lifecycle", () => {
     };
     const snapshot: TraceabilitySnapshot = {
       links: [
-        { testKey: "CALC-1", scenario: outline, reqKeys: [] },
-        { testKey: "CALC-2", scenario: block, reqKeys: [] },
+        { testKey: "CALC-1", scenario: outline, reqKeys: [], resultLines: [6] },
+        { testKey: "CALC-2", scenario: block, reqKeys: [], resultLines: [10] },
       ],
       untraced: [],
       orphans: [],
@@ -753,7 +756,7 @@ describe("TraceabilitySubsystem lifecycle", () => {
 
     const resolve = subsystem.captureKeyResolver();
 
-    expect(resolve({ ...outline, line: 10 }, block)).toBe("CALC-2");
+    expect(resolve({ ...outline, line: 10 }, block)?.testKey).toBe("CALC-2");
     await subsystem.shutdown();
   });
 
@@ -771,8 +774,8 @@ describe("TraceabilitySubsystem lifecycle", () => {
     };
     const snapshot: TraceabilitySnapshot = {
       links: [
-        { testKey: "CALC-1", scenario: outline, reqKeys: [] },
-        { testKey: "CALC-2", scenario: block, reqKeys: [] },
+        { testKey: "CALC-1", scenario: outline, reqKeys: [], resultLines: [6] },
+        { testKey: "CALC-2", scenario: block, reqKeys: [], resultLines: [10] },
       ],
       untraced: [],
       orphans: [],
@@ -787,9 +790,10 @@ describe("TraceabilitySubsystem lifecycle", () => {
     const resolve = subsystem.captureKeyResolver();
     const result = { ...outline, line: 10 };
 
-    expect(resolve(result)).toBe("CALC-1");
-    expect(resolve(result, outline)).toBe("CALC-1");
-    expect(resolve(result, block)).toBe("CALC-2");
+    expect(resolve(result)?.testKey).toBe("CALC-2");
+    expect(resolve(result, outline)).toBeUndefined();
+    expect(resolve(result, block)?.testKey).toBe("CALC-2");
+    expect(resolve(result, result)?.testKey).toBe("CALC-2");
     await subsystem.shutdown();
   });
 
@@ -1691,6 +1695,127 @@ Scenario: Untagged by test
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it.each(["feature run", "targeted Examples rerun", "feature run with a shared test key"])("appends disjoint Xray statuses from a %s", async (mode) => {
+    const targeted = mode === "targeted Examples rerun";
+    const sharedKey = mode === "feature run with a shared test key";
+    const file = path.join(dir, "checkout.feature");
+    const source = [
+      "Feature: Checkout",
+      "  @TEST_CALC-1",
+      "  Scenario: Show the cart",
+      "    Given a cart",
+      "  @TEST_CALC-2",
+      "  Scenario Outline: Pay",
+      "    Given a <method> payment",
+      "    Examples: Regular",
+      "      | method |",
+      "      | cash   |",
+      "    @TEST_CALC-3",
+      "    Examples: Card",
+      "      | method    |",
+      "      | credit    |",
+      "      | debit     |",
+      sharedKey ? "    @TEST_CALC-3" : "    @TEST_CALC-4",
+      "    Examples: Voucher",
+      "      | method  |",
+      "      | voucher |",
+    ].join("\n");
+    fs.writeFileSync(file, source);
+    const { config } = makeConfig();
+    const { subsystem, discovery } = build(config);
+    vi.spyOn(discovery, "discoverTestFiles").mockResolvedValue([file]);
+    await subsystem.applyCurrent();
+    await subsystem.rebuildNow();
+    try {
+      const specDir = path.join(dir, ".features-gen");
+      const specFile = "checkout.feature.spec.js";
+      const specs = [
+        { title: "Show the cart", pickleLine: 3, status: "passed" },
+        { title: "Example #1", pickleLine: 10, status: "passed" },
+        { title: "Example #2", pickleLine: 14, status: "failed" },
+        { title: "Example #3", pickleLine: 15, status: "passed" },
+        { title: "Example #4", pickleLine: 19, status: sharedKey ? "passed" : "skipped" },
+      ].map((spec, index) => ({ ...spec, pwTestLine: index + 2 }));
+      fs.mkdirSync(specDir);
+      fs.writeFileSync(path.join(specDir, specFile), [
+        "// Generated from: checkout.feature",
+        "const bddFileData = [ // bdd-data-start",
+        ...specs.map(({ pwTestLine, pickleLine }) => `${JSON.stringify({ pwTestLine, pickleLine, tags: [] })},`),
+        "]; // bdd-data-end",
+      ].join("\n"));
+      const reports = specs.map(({ title, pwTestLine, status }) => ({
+        title,
+        line: pwTestLine,
+        file: specFile,
+        tests: [{ results: [{ status, duration: 2 }] }],
+      }));
+      const logger = Logger.create();
+      const details = PlaywrightJsonParser.create(logger).parse(JSON.stringify({
+        config: { rootDir: specDir, configFile: path.join(dir, "playwright.config.ts") },
+        suites: [{
+          title: "Checkout",
+          specs: reports.slice(0, 1),
+          suites: [{ title: "Pay", specs: reports.slice(1) }],
+        }],
+      }));
+      const artifacts = new RunArtifactStore(fakeMemento(), logger);
+      artifacts.setKeyResolver(() => subsystem.captureKeyResolver());
+      const links = subsystem.getSnapshot()!.links;
+      const card = links.find((link) => link.testKey === "CALC-3")!.scenario;
+      const batch = artifacts.beginBatch(targeted
+        ? { kind: "scenario", scenario: card }
+        : { kind: "feature", filePath: file });
+      const shard = { workingDir: dir, workspaceRoot: dir, command: "playwright test", success: false, exitCode: 1 };
+      if (!targeted) {
+        artifacts.contributeShard(batch, { ...shard, details });
+      } else {
+        const rows = FeatureParser.create().parseFeatureFile(file)!.scenarios.filter(isOutlineExampleRow);
+        const target = artifactCaptureTarget(card, rows, links.map((link) => link.scenario));
+        for (const line of target.resultLines ?? []) {
+          artifacts.contributeShard(batch, {
+            ...shard,
+            details: scopeArtifactDetails(details, { ...target, resultLines: [line] }, dir),
+            invocation: card,
+          });
+        }
+      }
+
+      const postJson = vi.fn(() => Promise.resolve({ status: 200, ok: true, body: { key: "CALC-100" } }));
+      const publishing = createXrayResultPublishing({
+        transport: { postJson, postMultipart: vi.fn() },
+        resolveTestContainer: vi.fn(),
+        site: () => "example.atlassian.net",
+        jiraCredentials: () => Promise.resolve(undefined),
+        createStepResolver: () => vi.fn(),
+        workspaceRootFor: () => dir,
+        attachTo: () => "evidence",
+        executionIssueType: () => "Test Execution",
+        logger,
+      });
+      await publishing.publish(artifacts.sealBatch(batch, "complete")!, { mode: "append", executionKey: "CALC-100" });
+
+      const iteration = (name: string, status: string) => ({
+        name, status, duration: 2000000, parameters: [{ name: "example", value: name }],
+      });
+      const cardResult = {
+        testKey: "CALC-3", status: "FAILED", iterations: [iteration("Example #2", "FAILED"), iteration("Example #3", "PASSED")],
+      };
+      const voucherResult = {
+        testKey: "CALC-4", status: "TODO", iterations: [iteration("Example #4", "TODO")],
+      };
+      expect(postJson).toHaveBeenCalledExactlyOnceWith("/import/execution", {
+        testExecutionKey: "CALC-100",
+        tests: targeted ? [cardResult] : [
+          { testKey: "CALC-1", status: "PASSED" },
+          { testKey: "CALC-2", status: "PASSED", iterations: [iteration("Example #1", "PASSED")] },
+          ...(sharedKey ? [] : [cardResult, voucherResult]),
+        ],
+      }, undefined, expect.any(String));
+    } finally {
+      await subsystem.shutdown();
+    }
+  });
+
   it("derives projects from test AND requirement tags, so a requirements-first workspace is never empty", async () => {
     const file = path.join(dir, "calc.feature");
     fs.writeFileSync(file, FEATURE, "utf-8");
@@ -1707,7 +1832,7 @@ Scenario: Untagged by test
     expect(subsystem.knownTestKeys()).toEqual(["CALC-1"]);
     expect(subsystem.getActiveAdapter()?.id).toBe("xray");
     const linked = subsystem.getSnapshot()!.links[0]!;
-    expect(subsystem.captureKeyResolver()(linked.scenario)).toBe("CALC-1");
+    expect(subsystem.captureKeyResolver()(linked.scenario)?.testKey).toBe("CALC-1");
     await subsystem.shutdown();
   });
 

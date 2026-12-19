@@ -7,6 +7,7 @@ import {
   type PublishRunOption,
   type PublishTarget,
 } from "../protocol";
+import { formatAttachmentSize, jiraAttachmentProblem } from "../jira-attachment-policy";
 
 export function installPublish(): void {
   interface ResultList extends HTMLElement {
@@ -86,14 +87,14 @@ export function installPublish(): void {
     return "Per-test evidence rides the result payload (xray.attachTo).";
   }
   function attachHintText(att: PublishAttachmentsModel): string {
-    return `${evidenceStreamLine(att.evidenceStream)  } These run-level files always attach to the execution's Jira issue.`;
+    return `${evidenceStreamLine(att.evidenceStream)} These files attach to the execution's Jira issue. Upload limit per file is ${formatAttachmentSize(att.uploadLimitBytes)} (${att.uploadLimitBytes.toLocaleString()} bytes).`;
   }
   function renderBanners(run: MutableRun): void {
     banners.textContent = '';
     if (run.republish) {
       const div = document.createElement('div');
       div.className = 'banner';
-      div.textContent = republishText(run.republish);
+      div.textContent = [republishText(run.republish), run.republish.attachmentWarning].filter(Boolean).join(" ");
       banners.appendChild(div);
     }
     if (run.pendingAttachments) {
@@ -109,7 +110,8 @@ export function installPublish(): void {
       btn.setAttribute('aria-busy', String(btn.disabled));
       btn.addEventListener('click', () => {
         if (pendingBusy.has(run.id)) {return;}
-        window.__spec.post('publish', { type: 'attachPending', runId: run.id });
+        const publicationId = run.pendingAttachments?.publicationId;
+        window.__spec.post('publish', { type: 'attachPending', runId: run.id, ...(publicationId ? { publicationId } : {}) });
       });
       div.appendChild(span);
       div.appendChild(btn);
@@ -119,6 +121,7 @@ export function installPublish(): void {
   // Switching runs re-derives everything the selected run owns: subtitle, project prefill + hint,
   // the summary default, the plan prefill, and both banners.
   function applyRun(run: MutableRun): void {
+    publishButton.disabled = pendingBusy.has(run.id);
     subtitle.textContent = run.subtitle;
     projectInput.value = run.project.value;
     projectHint.hidden = !run.project.fromDerivation && !run.project.fromScope;
@@ -129,12 +132,6 @@ export function installPublish(): void {
     renderBanners(run);
   }
 
-  function formatSize(bytes: number): string {
-    if (bytes >= 1024 * 1024) { return `${(bytes / (1024 * 1024)).toFixed(1)  } MB`; }
-    if (bytes >= 1024) { return `${Math.round(bytes / 1024)  } KB`; }
-    return `${bytes  } B`;
-  }
-
   function addAttachmentRow(file: AttachmentSuggestion): void {
     if (seenPaths.has(file.path)) { return; }
     if (seenPaths.size >= WEBVIEW_ATTACHMENT_LIMIT) {
@@ -143,14 +140,14 @@ export function installPublish(): void {
       return;
     }
     seenPaths.add(file.path);
-    const over = file.size > attachModel.uploadLimitBytes;
+    const problem = jiraAttachmentProblem(file, attachModel.uploadLimitBytes);
     const row = document.createElement('li');
     row.className = 'attach-row';
     const check = document.createElement('input');
     check.type = 'checkbox';
     check.className = 'attach-check';
-    check.checked = !over;
-    check.disabled = over;
+    check.checked = problem === undefined;
+    check.disabled = problem !== undefined;
     check.dataset["path"] = file.path;
     check.setAttribute('aria-label', `Attach ${file.name}`);
     const name = document.createElement('span');
@@ -158,14 +155,14 @@ export function installPublish(): void {
     name.textContent = file.name;
     const size = document.createElement('span');
     size.className = 'size';
-    size.textContent = formatSize(file.size);
+    size.textContent = formatAttachmentSize(file.size);
     row.appendChild(check);
     row.appendChild(name);
     row.appendChild(size);
-    if (over) {
+    if (problem !== undefined) {
       const warn = document.createElement('span');
       warn.className = 'over';
-      warn.textContent = 'over limit';
+      warn.textContent = problem;
       row.appendChild(warn);
     }
     attachList.appendChild(row);
@@ -282,8 +279,9 @@ export function installPublish(): void {
     emptyBox.hidden = which === 'busy' || runs.length > 0;
     busyBox.hidden = which !== 'busy';
     fields.disabled = !selected;
-    publishButton.disabled = !selected;
-    cancelButton.disabled = !live;
+    publishButton.disabled = !selected || pendingBusy.has(selectedRunId);
+    cancelButton.disabled = which === 'idle';
+    cancelButton.textContent = which === 'busy' ? 'Cancel publish' : 'Cancel';
     runSelect.disabled = which === 'busy' || runs.length === 0;
   }
 
@@ -455,7 +453,12 @@ export function installPublish(): void {
       show('idle');
     } else if (msg.type === 'publish-busy') {
       acceptingUpdates = !msg.busy;
+      if (msg.busy && visible === 'busy') {
+        busyBox.textContent = msg.text ?? 'Publishing…';
+        return;
+      }
       if (msg.busy) {clearSearchTimers();}
+      busyBox.textContent = msg.busy ? (msg.text ?? 'Publishing…') : 'Publishing…';
       show(msg.busy ? 'busy' : (runs.length === 0 ? 'empty' : 'form'));
     } else if (msg.type === 'search-result') {
       if (!acceptingUpdates) {return;}
@@ -474,13 +477,16 @@ export function installPublish(): void {
     } else if (msg.type === 'pending-busy') {
       if (msg.busy) {pendingBusy.add(msg.runId);} else {pendingBusy.delete(msg.runId);}
       const run = findRun(msg.runId);
-      if (acceptingUpdates && run && msg.runId === selectedRunId) {renderBanners(run);}
+      if (acceptingUpdates && run && msg.runId === selectedRunId) {
+        publishButton.disabled = msg.busy;
+        renderBanners(run);
+      }
     } else if (msg.type === 'pending-result') {
       if (!acceptingUpdates) {return;}
       const run = findRun(msg.runId);
       if (run) {
         run.pendingAttachments = msg.remaining > 0 && run.pendingAttachments
-          ? { target: run.pendingAttachments.target, count: msg.remaining }
+          ? { ...run.pendingAttachments, count: msg.remaining }
           : undefined;
         if (msg.runId === selectedRunId) { renderBanners(run); }
       }

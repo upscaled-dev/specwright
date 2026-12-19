@@ -30,6 +30,7 @@ function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision
     return false;
   }
   const excluded = decision.scenario;
+  // Older artifacts could record an Examples block as an outline row.
   if (
     result.testKey !== undefined
     && result.testKey === decision.testKey
@@ -37,6 +38,10 @@ function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision
     && excluded.kind === "examplesBlock"
   ) {
     return true;
+  }
+  if (result.scenario.kind === "examplesBlock" || excluded.kind === "examplesBlock") {
+    return result.scenario.kind === excluded.kind &&
+      result.scenario.line === excluded.line && sameScenario(result.scenario, excluded);
   }
   if (result.scenario.kind === "scenario" && excluded.kind === "scenario" && result.scenario.line > 0 && excluded.line > 0) {
     return result.scenario.line === excluded.line && sameScenario(result.scenario, excluded);
@@ -50,9 +55,13 @@ function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision
 // explicit exclusion is counted as such, never as merely unmapped.
 //
 // A different frozen test key rules out a different mapping first. Plain scenario results retain their
-// declaration line, so exclusions cannot take out a same-titled sibling. Outlines stay title-tolerant:
-// preflight records the declaration line while capture records an example-row line.
+// declaration line, so exclusions cannot take out a same-titled sibling. Canonical Examples blocks
+// also use their declaration line. Older artifacts can still carry an example-row line for outlines.
+const reconciled = new WeakMap<RunArtifact, PublishableResults>();
+
 export function publishableResults(artifact: RunArtifact): PublishableResults {
+  const cached = reconciled.get(artifact);
+  if (cached) {return cached;}
   const exclusions = artifact.preflight.filter((decision) => decision.outcome === "exclude");
   const publishable: PublishableResult[] = [];
   let excludedCount = 0;
@@ -69,7 +78,9 @@ export function publishableResults(artifact: RunArtifact): PublishableResults {
     }
     publishable.push({ ...result, testKey });
   }
-  return { publishable, excludedCount, unmappedCount };
+  const results = { publishable, excludedCount, unmappedCount };
+  if (Object.isFrozen(artifact)) {reconciled.set(artifact, results);}
+  return results;
 }
 
 export interface PublishableSummary {
@@ -115,7 +126,7 @@ export function summarizePublishable(reconciled: PublishableResults): Publishabl
 }
 
 // The View 3 subtitle: the publishable-set outcome tally, then the honest not-publishable notes
-// ("N excluded by preflight · M unmapped not publishable · K changed since run (create mode)").
+// ("N excluded by preflight · M unmapped not publishable · K changed or unverified (rerun before creating an execution)").
 // `changedSinceRun` is create-mode-only (scenarios whose source no longer resolves), surfaced as a
 // note because the radio can still switch to append, which publishes everything.
 export function publishDialogSubtitle(summary: PublishableSummary, changedSinceRun: number): string {
@@ -144,7 +155,7 @@ export function publishDialogSubtitle(summary: PublishableSummary, changedSinceR
     notes.push(`${summary.unmappedCount} unmapped not publishable`);
   }
   if (changedSinceRun > 0) {
-    notes.push(`${changedSinceRun} changed since run (create mode)`);
+    notes.push(`${changedSinceRun} changed or unverified (rerun before creating an execution)`);
   }
   return [...head, ...notes].join(" · ");
 }

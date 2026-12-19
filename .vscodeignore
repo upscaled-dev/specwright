@@ -21,6 +21,7 @@ AGENTS.md
 CLAUDE.md
 
 # Build/test artifacts
+.local/**
 dist/*.vsix
 out/**
 coverage/**

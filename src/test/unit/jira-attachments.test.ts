@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it, expect, vi } from "vitest";
 import * as vscode from "vscode";
 import { Logger, LogLevel } from "../../utils/logger";
@@ -8,8 +11,10 @@ import {
   uploadJiraAttachments,
 } from "../../xray/jira-attachments";
 import { EVIDENCE_MAX_FILE_BYTES } from "../../traceability/evidence-resolution";
-import { RemoteOutcomeUnknownError, WorkspaceTrust } from "../../core/workspace-trust";
-import { AttachmentSpool, type AttachmentSnapshot } from "../../traceability/attachment-spool";
+import { formatAttachmentSize, JIRA_ATTACHMENT_MAX_BYTES } from "../../webview/jira-attachment-policy";
+import { WorkspaceTrust } from "../../core/workspace-trust";
+import { AttachmentSnapshotError, AttachmentSpool, type AttachmentSnapshot } from "../../traceability/attachment-spool";
+import { PublishLedger } from "../../traceability/publish-ledger";
 
 const EMAIL = "me@example.com";
 const TOKEN = "jira-api-token-must-never-be-logged";
@@ -33,11 +38,7 @@ function capturingLogger(): { logger: Logger; lines: string[] } {
 }
 
 function response(status: number, body: unknown): Response {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    text: (): Promise<string> => Promise.resolve(typeof body === "string" ? body : JSON.stringify(body)),
-  } as unknown as Response;
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
 }
 
 type TestUploadDeps = Omit<Partial<Parameters<typeof uploadJiraAttachments>[0]>, "files" | "spool"> & {
@@ -49,6 +50,8 @@ interface TestUploadResult {
   readonly uploaded: readonly string[];
   readonly failed: readonly string[];
   readonly cancelled: readonly string[];
+  readonly unknown?: { readonly name: string; readonly operationId: string; readonly undispatched: readonly string[] };
+  readonly unrecoverable?: readonly { readonly name: string; readonly reason: string }[];
 }
 
 const upload = async ({ files, readSnapshot, ...over }: TestUploadDeps): Promise<TestUploadResult> => {
@@ -62,8 +65,13 @@ const upload = async ({ files, readSnapshot, ...over }: TestUploadDeps): Promise
   }));
   const pathsByRef = new Map(snapshots.map((snapshot, index) => [snapshot.ref, paths[index]!]));
   const spool = {
-    read: (snapshot: AttachmentSnapshot): Buffer =>
-      readSnapshot?.(pathsByRef.get(snapshot.ref)!) ?? Buffer.from("bytes"),
+    openSnapshot: (snapshot: AttachmentSnapshot) => {
+      const bytes = readSnapshot?.(pathsByRef.get(snapshot.ref)!) ?? Buffer.from("bytes");
+      return Promise.resolve({
+        async *chunks() {yield bytes;},
+        close: () => Promise.resolve(),
+      });
+    },
     discard: () => 1,
   } as unknown as AttachmentSpool;
   const result = await uploadJiraAttachments({
@@ -78,18 +86,152 @@ const upload = async ({ files, readSnapshot, ...over }: TestUploadDeps): Promise
     ...over,
   });
   const toPaths = (items: readonly AttachmentSnapshot[]): string[] => items.map((item) => pathsByRef.get(item.ref)!);
-  return { uploaded: toPaths(result.uploaded), failed: toPaths(result.failed), cancelled: toPaths(result.cancelled) };
+  const { unknown } = result;
+  return {
+    uploaded: toPaths(result.uploaded), failed: toPaths(result.failed), cancelled: toPaths(result.cancelled),
+    ...(unknown === undefined ? {} : {
+      unknown: { name: unknown.file.name, operationId: unknown.operationId, undispatched: toPaths(unknown.undispatched) },
+    }),
+    ...(result.unrecoverable === undefined ? {} : {
+      unrecoverable: result.unrecoverable.map(({ file, reason }) => ({ name: file.name, reason })),
+    }),
+  };
 };
 
 describe("uploadJiraAttachments", () => {
-  it("reports a snapshot as pending when no spool can read it", async () => {
+  it.each([
+    { body: {} }, { body: [null] }, { body: [{}] }, { body: [{ id: " " }] }, { body: [{ id: 42, filename: "other.zip" }] },
+    { body: [{ id: 42, size: 6 }] }, { body: [{ id: 42, note: "a".repeat(65536) }] }, { body: '[{"id":42' },
+  ])("retains an uncertain write for an invalid attachment response %#", async ({ body }) => {
+    const fetchImpl = vi.fn(() => Promise.resolve(response(200, body)));
+    const result = await upload({ fetchImpl });
+    expect(result.unknown?.name).toBe("report.zip");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("never restores a confirmed file after a local persistence failure", async () => {
+    const restore = vi.fn();
+    const reserveRetry = () => Promise.resolve({ restore, confirm: () => Promise.reject(new Error("storage failed")),
+      uncertain: vi.fn(), unrecoverable: vi.fn() });
+    const fetchImpl = vi.fn(() => Promise.resolve(response(200, [{ id: 42, filename: "report.zip", size: 5 }])));
+    const result = await upload({ reserveRetry, fetchImpl });
+    expect(result.unknown?.name).toBe("report.zip");
+    expect(restore).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("uploads the original name and bytes of a report larger than 25 MiB when Jira allows it", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "jira-attachment-upload-"));
+    try {
+      const name = "report suite – browser.zip";
+      const source = path.join(root, name);
+      const content = Buffer.alloc(25 * 1024 * 1024 + 1, 0xc9);
+      content.write("PK\u0003\u0004");
+      fs.writeFileSync(source, content);
+      const logger = capturingLogger().logger;
+      const spool = new AttachmentSpool(root, logger, Date.now, { noFollowFlag: process.platform === "win32" ? fs.constants.UV_FS_O_FILEMAP : fs.constants.O_NOFOLLOW });
+      const meta = { enabled: true, uploadLimit: 100 * 1024 * 1024 };
+      const files = await spool.seal([source], attachmentUploadLimit(meta));
+      fs.writeFileSync(source, "changed after confirmation");
+      let received: File | undefined;
+      const result = await uploadJiraAttachments({
+        site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files, logger, spool, meta,
+        fetchImpl: async (_url, init) => {
+          const headers = new Headers(init.headers);
+          const body = await new Response(init.body).arrayBuffer();
+          expect(Number(headers.get("Content-Length"))).toBe(body.byteLength);
+          const form = await new Response(body, { headers }).formData();
+          received = form.get("file") as File;
+          return response(200, [{ id: "1", filename: name, size: content.length }]);
+        },
+      });
+      expect(result).toEqual({ uploaded: files, failed: [], cancelled: [], blocked: [] });
+      expect(received?.name).toBe(name);
+      expect(Buffer.from(await received!.arrayBuffer()).equals(content)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a snapshot pending when the spool is temporarily unavailable", async () => {
     const file: AttachmentSnapshot = { ref: "unavailable", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1 };
     const fetchImpl = vi.fn<FetchLike>();
     const result = await uploadJiraAttachments({ site: SITE, credentials: { email: EMAIL, token: TOKEN },
       issueKey: "XNP-9", files: [file], logger: capturingLogger().logger, fetchImpl,
     });
-    expect(result).toEqual({ uploaded: [], failed: [file], cancelled: [] });
+    expect(result).toMatchObject({ uploaded: [], failed: [file], cancelled: [] });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("keeps transient local access failures pending without reserving or discarding", async () => {
+    const file: AttachmentSnapshot = { ref: "00000000-0000-4000-8000-000000000000", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1 };
+    const access = Object.assign(new Error("temporarily unavailable"), { code: "EACCES" });
+    const reserveRetry = vi.fn();
+    const discard = vi.fn();
+    const result = await uploadJiraAttachments({
+      site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files: [file], logger: capturingLogger().logger,
+      spool: { openSnapshot: () => Promise.reject(access), discard } as unknown as AttachmentSpool,
+      reserveRetry,
+    });
+    expect(result).toMatchObject({ failed: [file], cancelled: [] });
+    expect(reserveRetry).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+  });
+
+  it("discards only a missing or corrupt local copy with direct-Jira recovery guidance", async () => {
+    const file: AttachmentSnapshot = { ref: "00000000-0000-4000-8000-000000000000", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1 };
+    const unrecoverable = vi.fn(async () => undefined);
+    const discard = vi.fn();
+    const result = await uploadJiraAttachments({
+      site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files: [file], logger: capturingLogger().logger,
+      spool: { openSnapshot: () => Promise.reject(new AttachmentSnapshotError("changed")), discard } as unknown as AttachmentSpool,
+      reserveRetry: async () => ({ restore: async () => undefined, confirm: async () => undefined, unrecoverable, uncertain: async () => undefined }),
+    });
+    expect(result.unrecoverable).toEqual([{ file, reason: "Local copy missing or corrupt. Attach the original file directly in Jira." }]);
+    expect(unrecoverable).toHaveBeenCalledOnce();
+    expect(discard).toHaveBeenCalledWith([file]);
+  });
+
+  it("keeps the durable ledger pending during verification and marks it in flight only at dispatch", async () => {
+    const file: AttachmentSnapshot = { ref: "00000000-0000-4000-8000-000000000000", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1 };
+    const stored = new Map<string, unknown>();
+    const memento = {
+      get: <T>(key: string) => stored.get(key) as T | undefined,
+      update: async (key: string, value: unknown) => {stored.set(key, value);},
+    } as unknown as vscode.Memento;
+    const ledger = new PublishLedger(memento, capturingLogger().logger);
+    await ledger.record({ artifactId: "run-1", executionRef: "XNP-9", site: SITE, account: "client", publishedAt: 1,
+      publicationId: "publish-1", pendingAttachments: [file] });
+    let releaseVerification!: () => void;
+    const verification = new Promise<void>((resolve) => {releaseVerification = resolve;});
+    let releaseResponse!: () => void;
+    const responseReady = new Promise<void>((resolve) => {releaseResponse = resolve;});
+    let dispatchStarted!: () => void;
+    const dispatch = new Promise<void>((resolve) => {dispatchStarted = resolve;});
+    const uploadPromise = uploadJiraAttachments({
+      site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files: [file], logger: capturingLogger().logger,
+      spool: {
+        openSnapshot: async () => {
+          await verification;
+          return { async *chunks() {yield Buffer.from("bytes");}, close: async () => undefined };
+        },
+        discard: () => 1,
+      } as unknown as AttachmentSpool,
+      reserveRetry: (snapshot) => ledger.reservePendingAttachment("run-1", SITE, "publish-1", snapshot.ref),
+      fetchImpl: async () => {
+        dispatchStarted();
+        await responseReady;
+        return response(200, [{ id: "1", filename: "report.zip", size: 5 }]);
+      },
+    });
+
+    await Promise.resolve();
+    expect(new PublishLedger(memento, capturingLogger().logger).findPublication("run-1", SITE, "publish-1")?.pendingAttachments).toEqual([file]);
+    releaseVerification();
+    await dispatch;
+    expect(ledger.findPublication("run-1", SITE, "publish-1")).toMatchObject({ pendingAttachments: [], inFlightAttachments: [file] });
+    releaseResponse();
+    await expect(uploadPromise).resolves.toMatchObject({ uploaded: [file] });
   });
 
   it("cancels the current and remaining files when cancellation arrives while reading a snapshot", async () => {
@@ -106,11 +248,11 @@ describe("uploadJiraAttachments", () => {
     let url = "";
     let headers: Record<string, string> = {};
     let body: FormData | undefined;
-    const fetchImpl: FetchLike = (u, init) => {
+    const fetchImpl: FetchLike = async (u, init) => {
       url = u;
       headers = init.headers as Record<string, string>;
-      body = init.body as FormData;
-      return Promise.resolve(response(200, [{ id: "1" }]));
+      body = await new Response(init.body, { headers: new Headers(init.headers) }).formData();
+      return response(200, [{ id: "1" }]);
     };
 
     const result = await upload({ fetchImpl });
@@ -122,11 +264,28 @@ describe("uploadJiraAttachments", () => {
     expect(await (body?.get("file") as Blob).text()).toBe("bytes");
   });
 
+  it("quarantines an HTML or empty-success response instead of discarding the only snapshot", async () => {
+    const discard = vi.fn();
+    const file: AttachmentSnapshot = { ref: "00000000-0000-4000-8000-000000000000", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1 };
+    const spool = {
+      openSnapshot: async () => ({ async *chunks() {yield Buffer.from("bytes");}, close: async () => undefined }),
+      discard,
+    } as unknown as AttachmentSpool;
+
+    const result = await uploadJiraAttachments({
+      site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files: [file], spool,
+      logger: capturingLogger().logger, fetchImpl: () => Promise.resolve(response(200, "<html>sign in</html>")),
+    });
+
+    expect(result).toMatchObject({ unknown: { file, undispatched: [] } });
+    expect(discard).not.toHaveBeenCalled();
+  });
+
   it("isolates a per-file failure: the 4xx file fails, the others upload", async () => {
-    const fetchImpl: FetchLike = (_u, init) => {
-      const body = init.body as FormData;
-      const file = body.get("file") as { name?: string } | null;
-      return Promise.resolve(file?.name === "bad.zip" ? response(413, "too large") : response(200, [{ id: "1" }]));
+    const fetchImpl: FetchLike = async (_u, init) => {
+      const body = await new Response(init.body, { headers: new Headers(init.headers) }).formData();
+      const file = body.get("file") as File | null;
+      return file?.name === "bad.zip" ? response(413, "too large") : response(200, [{ id: "1" }]);
     };
 
     const result = await upload({ files: ["/ws/ok.zip", "/ws/bad.zip", "/ws/ok2.zip"], fetchImpl });
@@ -162,7 +321,7 @@ describe("uploadJiraAttachments", () => {
       calls += 1;
       return Promise.resolve(calls === 1 ? response(429, "rate limited") : response(200, [{ id: "1" }]));
     };
-    await expect(upload({ fetchImpl })).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+    await expect(upload({ fetchImpl })).resolves.toMatchObject({ unknown: { name: "report.zip" } });
     expect(calls).toBe(1);
   });
 
@@ -172,7 +331,7 @@ describe("uploadJiraAttachments", () => {
       calls += 1;
       return Promise.resolve(response(503, "unavailable"));
     };
-    await expect(upload({ fetchImpl })).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+    await expect(upload({ fetchImpl })).resolves.toMatchObject({ unknown: { name: "report.zip" } });
     expect(calls).toBe(1);
   });
 
@@ -188,9 +347,9 @@ describe("uploadJiraAttachments", () => {
       };
 
       const pending = upload({ fetchImpl });
-      const rejected = expect(pending).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+      const unknown = expect(pending).resolves.toMatchObject({ unknown: { name: "report.zip" } });
       await vi.advanceTimersByTimeAsync(61_000);
-      await rejected;
+      await unknown;
       expect(calls).toBe(1);
     } finally {
       vi.useRealTimers();
@@ -203,7 +362,7 @@ describe("uploadJiraAttachments", () => {
       calls += 1;
       return Promise.reject(new Error("ECONNRESET"));
     };
-    await expect(upload({ fetchImpl })).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+    await expect(upload({ fetchImpl })).resolves.toMatchObject({ unknown: { name: "report.zip" } });
     expect(calls).toBe(1);
   });
 
@@ -217,16 +376,27 @@ describe("uploadJiraAttachments", () => {
     const result = await upload({
       fetchImpl,
       logger,
-      readSnapshot: () => {
-        throw new Error(`ENOENT ${TOKEN} /private/customer/report.zip`);
-      },
+      readSnapshot: () => {throw Object.assign(new Error(`ENOENT ${TOKEN} /private/customer/report.zip`), { code: "ENOENT" });},
     });
-    expect(result.failed).toEqual(["/ws/report.zip"]);
+    expect(result.unrecoverable?.map(({ name }) => name)).toEqual(["report.zip"]);
     expect(called).toBe(false);
     const emitted = lines.join("\n");
-    expect(emitted).toContain("Attachment skipped: evidence snapshot unreadable");
+    expect(emitted).toContain("Attachment skipped: local copy missing or corrupt");
     expect(emitted).not.toContain(TOKEN);
     expect(emitted).not.toContain("/private/customer/report.zip");
+  });
+
+  it("retains the missing-file notice when a later upload is uncertain", async () => {
+    const result = await upload({
+      files: ["/ws/missing.zip", "/ws/next.zip", "/ws/last.zip"],
+      readSnapshot: (file) => {
+        if (file.endsWith("missing.zip")) {throw new AttachmentSnapshotError("Missing bytes");}
+        return Buffer.from("bytes");
+      },
+      fetchImpl: () => Promise.resolve(new Response(null, { status: 200 })),
+    });
+    expect(result.unrecoverable?.map(({ name }) => name)).toEqual(["missing.zip"]);
+    expect(result.unknown).toMatchObject({ name: "next.zip", undispatched: ["/ws/last.zip"] });
   });
 
   it("never logs the token", async () => {
@@ -254,7 +424,7 @@ describe("uploadJiraAttachments: cancellation", () => {
 
     await started;
     const disposal = trust.dispose();
-    await expect(pending).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+    await expect(pending).resolves.toMatchObject({ unknown: { name: "a.zip", undispatched: ["/ws/b.zip"] } });
     await disposal;
   });
 
@@ -273,6 +443,37 @@ describe("uploadJiraAttachments: cancellation", () => {
     expect(result).toEqual({ uploaded: [], failed: [], cancelled: FILES });
   });
 
+  it("keeps a confirmed first upload and cancels the undispatched tail", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const fetchImpl: FetchLike = () => {
+      calls += 1;
+      controller.abort();
+      return Promise.resolve(response(200, [{ id: "1" }]));
+    };
+
+    await expect(upload({ files: FILES, fetchImpl, signal: controller.signal })).resolves.toEqual({
+      uploaded: ["/ws/a.zip"], failed: [], cancelled: ["/ws/b.zip"],
+    });
+    expect(calls).toBe(1);
+  });
+
+  it("does not dispatch an upload when cancellation arrives after durable retry reservation", async () => {
+    const controller = new AbortController();
+    const restore = vi.fn(async () => undefined);
+    const reserveRetry = vi.fn(async () => {
+      controller.abort();
+      return { restore, confirm: vi.fn(async () => undefined), unrecoverable: vi.fn(async () => undefined), uncertain: vi.fn(async () => undefined) };
+    });
+    const fetchImpl = vi.fn<FetchLike>();
+
+    await expect(upload({ files: FILES, fetchImpl, signal: controller.signal, reserveRetry, operationId: "after-reservation" }))
+      .resolves.toEqual({ uploaded: [], failed: [], cancelled: FILES });
+    expect(reserveRetry).toHaveBeenCalledOnce();
+    expect(restore).toHaveBeenCalledOnce();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("marks the dispatched file outcome unknown on caller abort: no retry, no next upload", async () => {
     const controller = new AbortController();
     let calls = 0;
@@ -287,12 +488,12 @@ describe("uploadJiraAttachments: cancellation", () => {
       fetchImpl,
       signal: controller.signal,
       operationId: "upload-aborted",
-    })).rejects.toMatchObject({ operationId: "upload-aborted" });
+    })).resolves.toMatchObject({ unknown: { name: "a.zip", operationId: "upload-aborted", undispatched: ["/ws/b.zip"] } });
 
     expect(calls).toBe(1);
   });
 
-  it("stops mid-list: the uploaded file stands, the file the abort landed on and the rest are cancelled", async () => {
+  it("keeps the confirmed upload and the undispatched tail when the current upload becomes ambiguous", async () => {
     const controller = new AbortController();
     let calls = 0;
     const fetchImpl: FetchLike = () => {
@@ -309,7 +510,10 @@ describe("uploadJiraAttachments: cancellation", () => {
       fetchImpl,
       signal: controller.signal,
       operationId: "upload-mid-list",
-    })).rejects.toMatchObject({ operationId: "upload-mid-list" });
+    })).resolves.toMatchObject({
+      uploaded: ["/ws/a.zip"], cancelled: [],
+      unknown: { name: "b.zip", operationId: "upload-mid-list", undispatched: ["/ws/c.zip"] },
+    });
 
     expect(calls).toBe(2);
   });
@@ -329,7 +533,7 @@ describe("uploadJiraAttachments: cancellation", () => {
     };
 
     await expect(upload({ files: FILES, fetchImpl, sleep, signal: controller.signal }))
-      .rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+      .resolves.toMatchObject({ unknown: { name: "a.zip", undispatched: ["/ws/b.zip"] } });
     expect(calls).toBe(1);
     expect(sleepSignals).toEqual([]);
   });
@@ -349,7 +553,7 @@ describe("fetchJiraAttachmentMeta", () => {
   });
 
   it.each([429, 503])("retries a read-only metadata HTTP %i response and uses the recovered limit", async (status) => {
-    const fetchImpl = vi.fn().mockResolvedValueOnce({ ...response(status, "retry"), headers: new Headers({ "retry-after": "1" }) })
+    const fetchImpl = vi.fn().mockResolvedValueOnce(new Response("retry", { status, headers: { "retry-after": "1" } }))
       .mockResolvedValueOnce(response(200, { enabled: true, uploadLimit: 1234 }));
     const sleep = vi.fn(async () => undefined);
     await expect(fetchJiraAttachmentMeta({ ...deps(fetchImpl), sleep, random: () => 0 })).resolves.toEqual({ enabled: true, uploadLimit: 1234 });
@@ -412,11 +616,19 @@ describe("fetchJiraAttachmentMeta", () => {
 });
 
 describe("attachmentUploadLimit", () => {
+  it("formats the Jira maximum in gibibytes for attachment errors", () => {
+    expect(formatAttachmentSize(JIRA_ATTACHMENT_MAX_BYTES)).toBe("2 GiB");
+  });
+
   it("uses the site limit when known", () => {
     expect(attachmentUploadLimit({ enabled: true, uploadLimit: 123 })).toBe(123);
   });
 
-  it("falls back to the evidence file cap when the limit is unknown", () => {
-    expect(attachmentUploadLimit({ enabled: true })).toBe(EVIDENCE_MAX_FILE_BYTES);
+  it.each([undefined, NaN, Infinity, 0, -1, 3.5])("falls back when the reported limit is %s bytes", (uploadLimit) => {
+    expect(attachmentUploadLimit({ enabled: true, uploadLimit })).toBe(EVIDENCE_MAX_FILE_BYTES);
+  });
+
+  it("caps a larger reported limit at Jira Cloud's maximum", () => {
+    expect(attachmentUploadLimit({ enabled: true, uploadLimit: JIRA_ATTACHMENT_MAX_BYTES + 1 })).toBe(JIRA_ATTACHMENT_MAX_BYTES);
   });
 });

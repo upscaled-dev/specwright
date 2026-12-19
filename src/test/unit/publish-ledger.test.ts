@@ -238,6 +238,65 @@ describe("PublishLedger", () => {
     expect(Array.isArray(memento.store.get("specwright.publishLedger"))).toBe(true);
   });
 
+  it("atomically reserves one exact publication reference across concurrent retries and survives reload", async () => {
+    const memento = fakeMemento();
+    const ledger = new PublishLedger(memento, logger);
+    const first = snapshot("first");
+    const old = snapshot("old");
+    await ledger.record(entry({
+      artifactId: "run-1", executionRef: "XNP-2", publicationId: "publish-new", pendingAttachments: [first],
+    }));
+    await ledger.record(entry({
+      artifactId: "run-1", executionRef: "XNP-1", publicationId: "publish-old", pendingAttachments: [old],
+    }));
+
+    const [winner, duplicate] = await Promise.allSettled([
+      ledger.reservePendingAttachment("run-1", "acme.atlassian.net", "publish-new", first.ref),
+      ledger.reservePendingAttachment("run-1", "acme.atlassian.net", "publish-new", first.ref),
+    ]);
+    expect(winner.status).toBe("fulfilled");
+    expect(duplicate.status).toBe("rejected");
+    expect(ledger.findPublication("run-1", "acme.atlassian.net", "publish-new")).toMatchObject({
+      pendingAttachments: [], inFlightAttachments: [first],
+    });
+    expect(ledger.findPublication("run-1", "acme.atlassian.net", "publish-old")?.pendingAttachments).toEqual([old]);
+
+    await (winner as PromiseFulfilledResult<import("../../traceability/publish-ledger").AttachmentReservation>).value.confirm();
+    const reloaded = new PublishLedger(memento, logger);
+    expect(reloaded.findPublication("run-1", "acme.atlassian.net", "publish-new")).toMatchObject({
+      pendingAttachments: [], inFlightAttachments: [],
+    });
+    expect(reloaded.findPublication("run-1", "acme.atlassian.net", "publish-old")?.pendingAttachments).toEqual([old]);
+  });
+
+  it("keeps in-flight snapshots through cleanup and restores the original pending order after refusal", async () => {
+    const memento = fakeMemento();
+    const ledger = new PublishLedger(memento, logger);
+    const first = snapshot("first");
+    const second = snapshot("second");
+    await ledger.record(entry({ publicationId: "publish-1", pendingAttachments: [first, second] }));
+
+    const reservation = await ledger.reservePendingAttachment("run-1", "acme.atlassian.net", "publish-1", first.ref);
+    expect(ledger.pendingSnapshots()).toEqual([second, first]);
+    await reservation.restore();
+    expect(ledger.findPublication("run-1", "acme.atlassian.net", "publish-1")?.pendingAttachments).toEqual([first, second]);
+    await ledger.discardSnapshotRefs([second.ref]);
+    expect(ledger.pendingSnapshots()).toEqual([first]);
+  });
+
+  it("refuses stale publication reservations and does not append duplicate prepared files", async () => {
+    const ledger = new PublishLedger(fakeMemento(), logger);
+    const file = snapshot("once");
+    await ledger.record(entry({ publicationId: "publish-1" }));
+    await ledger.addPendingAttachment("run-1", "acme.atlassian.net", "publish-1", file);
+    await ledger.addPendingAttachment("run-1", "acme.atlassian.net", "publish-1", file);
+    expect(ledger.findPublication("run-1", "acme.atlassian.net", "publish-1")?.pendingAttachments).toEqual([file]);
+    await expect(ledger.addPendingAttachment("run-1", "acme.atlassian.net", "stale", file))
+      .rejects.toBeInstanceOf(PublishLedgerPersistenceError);
+    await expect(ledger.reservePendingAttachment("run-1", "acme.atlassian.net", "stale", file.ref))
+      .rejects.toBeInstanceOf(PublishLedgerPersistenceError);
+  });
+
   it("reloads a truthful outcome-unknown entry without inventing an execution key", async () => {
     const memento = fakeMemento();
     const ledger = new PublishLedger(memento, logger);

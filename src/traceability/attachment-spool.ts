@@ -1,13 +1,15 @@
+import { fileVersion } from "./file-version";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { FileHandle } from "node:fs/promises";
+import { JIRA_ATTACHMENT_MAX_BYTES, jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import type { Logger } from "../utils/logger";
 
-const MAX_SPOOL_BYTES = 100 * 1024 * 1024;
+const MAX_SPOOL_BYTES = 2 * JIRA_ATTACHMENT_MAX_BYTES;
 const MAX_SNAPSHOTS = 100;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_SNAPSHOT_BYTES = 25 * 1024 * 1024;
-const COPY_CHUNK_BYTES = 64 * 1024;
+const COPY_CHUNK_BYTES = 256 * 1024;
 const SNAPSHOT_REF = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface AttachmentSnapshot {
@@ -53,8 +55,30 @@ function identityOf(stat: fs.BigIntStats): FileIdentity {
   return { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
 }
 
-function sameFile(left: FileIdentity, right: FileIdentity): boolean {
-  return left.dev === right.dev && left.ino === right.ino && left.size === right.size;
+function sameContents(left: FileIdentity, right: FileIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size
+    && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+async function* readChunks(
+  file: FileHandle,
+  size: number,
+  signal?: AbortSignal,
+): AsyncGenerator<Buffer<ArrayBuffer>> {
+  let position = 0;
+  while (position < size) {
+    const bytes = Buffer.allocUnsafe(Math.min(COPY_CHUNK_BYTES, size - position));
+    let filled = 0;
+    while (filled < bytes.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(bytes, filled, bytes.length - filled, position + filled);
+      if (bytesRead === 0) {throw new AttachmentSnapshotError("The attachment was truncated while being read.");}
+      filled += bytesRead;
+    }
+    position += filled;
+    yield bytes;
+  }
+  signal?.throwIfAborted();
 }
 
 export interface AttachmentSpoolOptions {
@@ -63,11 +87,19 @@ export interface AttachmentSpoolOptions {
   readonly beforeOpen?: ((filePath: string) => void) | undefined;
 }
 
+export interface AttachmentSealProgress {
+  readonly name: string;
+  readonly index: number;
+  readonly total: number;
+  readonly copiedBytes: number;
+  readonly totalBytes: number;
+}
+
 export async function pruneAttachmentSpool(
   spool: AttachmentSpool,
   removeReferences: (refs: readonly string[]) => Promise<void>
 ): Promise<number> {
-  const candidates = spool.cleanupCandidates();
+  const candidates = await spool.cleanupCandidates();
   await removeReferences(candidates);
   return spool.deleteCandidates(candidates);
 }
@@ -85,11 +117,36 @@ export class AttachmentSpool {
     this.directory = path.join(storageRoot, "attachment-spool");
   }
 
-  public seal(paths: readonly string[]): AttachmentSnapshot[] {
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+  private get noFollow(): number | undefined {
+    if (this.options.noFollowFlag === null) {return undefined;}
+    return this.options.noFollowFlag ?? (process.platform === "win32" ? undefined : fs.constants.O_NOFOLLOW);
+  }
+
+  public get supported(): boolean {return Boolean(this.noFollow);}
+
+  public async seal(
+    paths: readonly string[],
+    uploadLimitBytes = JIRA_ATTACHMENT_MAX_BYTES,
+    signal?: AbortSignal,
+    onProgress?: (progress: AttachmentSealProgress) => void,
+    expectedVersion?: string,
+    reserved = new Map<string, number>(),
+  ): Promise<AttachmentSnapshot[]> {
+    signal?.throwIfAborted();
+    if (paths.length === 0) {return [];}
+    await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 });
     const sealed: AttachmentSnapshot[] = [];
     try {
-      for (const source of paths) {sealed.push(this.sealOne(source));}
+      for (const [offset, source] of paths.entries()) {
+        sealed.push(await this.sealOne(
+          source,
+          Math.min(uploadLimitBytes, JIRA_ATTACHMENT_MAX_BYTES),
+          reserved, expectedVersion, signal,
+          (copiedBytes, totalBytes, name) => {
+            try {onProgress?.({ name, index: offset + 1, total: paths.length, copiedBytes, totalBytes });} catch { /* optional progress */ }
+          }
+        ));
+      }
       return sealed;
     } catch (error) {
       this.discard(sealed);
@@ -97,32 +154,61 @@ export class AttachmentSpool {
     }
   }
 
-  public read(snapshot: AttachmentSnapshot): Buffer {
+  public async openSnapshot(
+    snapshot: AttachmentSnapshot,
+    signal?: AbortSignal,
+    onVerifyBytes?: (verifiedBytes: number) => void,
+  ): Promise<{
+    readonly chunks: (signal?: AbortSignal) => AsyncIterable<Buffer<ArrayBuffer>>;
+    readonly close: () => Promise<void>;
+  }> {
     if (!isAttachmentSnapshot(snapshot)) {throw new AttachmentSnapshotError("The attachment snapshot record is invalid.");}
-    if (snapshot.size > MAX_SNAPSHOT_BYTES) {throw new AttachmentSnapshotError("The attachment snapshot exceeds the safe per-file limit.");}
-    const { fd, before } = this.openVerified(this.snapshotPath(snapshot.ref));
+    if (snapshot.size > JIRA_ATTACHMENT_MAX_BYTES) {throw new AttachmentSnapshotError("The attachment snapshot exceeds Jira's maximum file size.");}
+    signal?.throwIfAborted();
+    const { file, before } = await this.openVerified(this.snapshotPath(snapshot.ref));
+    const changed = new AttachmentSnapshotError(`The sealed attachment ${snapshot.name} failed its integrity check.`);
+    const check = async (): Promise<void> => {
+      if (!sameContents(before, await this.identityOfFile(file))) {throw changed;}
+    };
     try {
       if (Number(before.size) !== snapshot.size) {
         throw new AttachmentSnapshotError(`The sealed attachment ${snapshot.name} changed or is unavailable.`);
       }
-      const content = Buffer.alloc(snapshot.size);
-      let offset = 0;
-      while (offset < content.length) {
-        const read = fs.readSync(fd, content, offset, content.length - offset, offset);
-        if (read === 0) {break;}
-        offset += read;
+      const hash = crypto.createHash("sha256");
+      // Keep one digest per chunk so a later write cannot replace bytes between verification and upload.
+      const chunkDigests: Buffer[] = [];
+      let verifiedBytes = 0;
+      for await (const chunk of readChunks(file, snapshot.size, signal)) {
+        hash.update(chunk);
+        chunkDigests.push(crypto.createHash("sha256").update(chunk).digest());
+        verifiedBytes += chunk.length;
+        try {onVerifyBytes?.(verifiedBytes);} catch { /* optional progress */ }
       }
-      const after = this.identityOfFd(fd);
-      if (offset !== content.length || !sameFile(before, after) || crypto.createHash("sha256").update(content).digest("hex") !== snapshot.sha256) {
-        throw new AttachmentSnapshotError(`The sealed attachment ${snapshot.name} failed its integrity check.`);
+      if (snapshot.size === 0) {
+        try {onVerifyBytes?.(0);} catch { /* optional progress */ }
       }
-      return content;
-    } finally {
-      fs.closeSync(fd);
+      await check();
+      if (hash.digest("hex") !== snapshot.sha256) {throw changed;}
+      return {
+        async *chunks(uploadSignal) {
+          await check();
+          let index = 0;
+          for await (const chunk of readChunks(file, snapshot.size, uploadSignal)) {
+            const digest = crypto.createHash("sha256").update(chunk).digest();
+            if (chunkDigests[index++]?.equals(digest) !== true) {throw changed;}
+            yield chunk;
+          }
+          await check();
+        },
+        close: () => file.close(),
+      };
+    } catch (error) {
+      await file.close();
+      throw error;
     }
   }
 
-  public discard(snapshots: readonly AttachmentSnapshot[]): number {
+  public discard(snapshots: readonly Pick<AttachmentSnapshot, "ref">[]): number {
     let removed = 0;
     for (const snapshot of snapshots) {
       try {
@@ -140,8 +226,8 @@ export class AttachmentSpool {
     return removed;
   }
 
-  public cleanupCandidates(): string[] {
-    const entries = this.entries();
+  public async cleanupCandidates(): Promise<string[]> {
+    const entries = await this.entries();
     const expired = entries.filter((entry) => this.now() - entry.modifiedAt > MAX_AGE_MS);
     const expiredRefs = new Set(expired.map((entry) => entry.ref));
     const remaining = entries
@@ -175,102 +261,128 @@ export class AttachmentSpool {
     return removed;
   }
 
-  private sealOne(source: string): AttachmentSnapshot {
-    const { fd: sourceFd, before } = this.openVerified(source);
+  private async sealOne(
+    source: string,
+    uploadLimitBytes: number,
+    reserved: Map<string, number>,
+    expected: string | undefined,
+    signal?: AbortSignal,
+    onProgress?: (copiedBytes: number, totalBytes: number, name: string) => void,
+  ): Promise<AttachmentSnapshot> {
+    signal?.throwIfAborted();
+    const { file, before } = await this.openVerified(source);
     const size = Number(before.size);
+    const name = path.basename(source);
     try {
-      if (!Number.isSafeInteger(size) || size > MAX_SNAPSHOT_BYTES) {
-        throw new AttachmentSnapshotError(`Attachment ${path.basename(source)} exceeds the ${MAX_SNAPSHOT_BYTES} byte safe limit.`);
+      if (expected && expected !== fileVersion(before)) {
+        throw new AttachmentSnapshotError(`${name} changed after the test run.`);
       }
-      const current = this.entries();
-      const currentBytes = current.reduce((total, item) => total + item.size, 0);
-      if (current.length + 1 > MAX_SNAPSHOTS || currentBytes + size > MAX_SPOOL_BYTES) {
-        throw new AttachmentSnapshotError("The attachment spool is full. Discard pending attachments before adding more.");
-      }
+      const problem = jiraAttachmentProblem({ name, size }, uploadLimitBytes);
+      if (problem !== undefined) {throw new AttachmentSnapshotError(`${name}: ${problem}`);}
       const ref = crypto.randomUUID();
       const destination = this.snapshotPath(ref);
-      const destinationFd = fs.openSync(
-        destination,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-        0o400
-      );
-      const hash = crypto.createHash("sha256");
-      const chunk = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
-      let offset = 0;
-      let failure: unknown;
+      const target = await fs.promises.open(destination, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o400);
       try {
-        while (offset < size) {
-          const requested = Math.min(chunk.length, size - offset);
-          const read = fs.readSync(sourceFd, chunk, 0, requested, offset);
-          if (read === 0) {break;}
-          fs.writeSync(destinationFd, chunk, 0, read, offset);
-          hash.update(chunk.subarray(0, read));
-          offset += read;
-        }
-        fs.fsyncSync(destinationFd);
-        const after = this.identityOfFd(sourceFd);
-        if (offset !== size || !sameFile(before, after) || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
-          throw new AttachmentSnapshotError(`Attachment ${path.basename(source)} changed while it was being sealed.`);
+        try {
+          // Reserve logical bytes before measuring so concurrent seals account for this copy.
+          await target.truncate(size);
+          const current = await this.entries(reserved);
+          const currentBytes = current.reduce((total, item) => total + item.size, 0);
+          if (current.length > MAX_SNAPSHOTS || currentBytes > MAX_SPOOL_BYTES) {
+            throw new AttachmentSnapshotError("Local attachment storage is full (4 GiB or 100 files). Discard pending attachments before adding more.");
+          }
+          const hash = crypto.createHash("sha256");
+          let position = 0;
+          if (size === 0) {
+            try {onProgress?.(0, size, name);} catch { /* optional progress */ }
+          }
+          for await (const chunk of readChunks(file, size, signal)) {
+            hash.update(chunk);
+            let written = 0;
+            while (written < chunk.length) {
+              signal?.throwIfAborted();
+              const { bytesWritten } = await target.write(chunk, written, chunk.length - written, position + written);
+              if (bytesWritten === 0) {throw new AttachmentSnapshotError("Could not write the local attachment copy.");}
+              written += bytesWritten;
+            }
+            position += chunk.length;
+            try {onProgress?.(position, size, name);} catch { /* optional progress */ }
+          }
+          await target.sync();
+          const after = await this.identityOfFile(file);
+          signal?.throwIfAborted();
+          if (position !== size || !sameContents(before, after)) {
+            throw new AttachmentSnapshotError(`Attachment ${name} changed while it was being sealed.`);
+          }
+          reserved.set(ref, size);
+          return { ref, name, size, sha256: hash.digest("hex"), createdAt: this.now() };
+        } finally {
+          await target.close();
         }
       } catch (error) {
-        failure = error;
-      } finally {
-        fs.closeSync(destinationFd);
+        this.discard([{ ref }]);
+        throw error;
       }
-      if (failure !== undefined) {
-        try {fs.unlinkSync(destination);} catch { /* best effort after a failed seal */ }
-        throw failure;
-      }
-      return { ref, name: path.basename(source), size, sha256: hash.digest("hex"), createdAt: this.now() };
     } finally {
-      fs.closeSync(sourceFd);
+      await file.close();
     }
   }
 
-  private openVerified(filePath: string): { readonly fd: number; readonly before: FileIdentity } {
-    const lstat = fs.lstatSync(filePath, { bigint: true });
+  private async openVerified(filePath: string): Promise<{ readonly file: FileHandle; readonly before: FileIdentity }> {
+    const lstat = await fs.promises.lstat(filePath, { bigint: true });
     if (!lstat.isFile()) {throw new AttachmentSnapshotError("Only regular, non-linked files can be attached.");}
-    const noFollow = this.options.noFollowFlag === null
-      ? undefined
-      : this.options.noFollowFlag ?? (process.platform === "win32" ? undefined : fs.constants.O_NOFOLLOW);
+    const noFollow = this.noFollow;
     this.options.beforeOpen?.(filePath);
     if (noFollow === undefined || noFollow === 0) {
-      throw new AttachmentSnapshotError(
+      throw new Error(
         "This platform cannot open attachment files without following links, so attachment sealing is disabled."
       );
     }
-    const fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollow);
+    const file = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | noFollow);
     try {
-      const before = this.identityOfFd(fd);
-      const lstatIdentity = identityOf(lstat);
-      if (!sameFile(lstatIdentity, before)) {
+      const before = await this.identityOfFile(file);
+      if (!sameContents(identityOf(lstat), before)) {
         throw new AttachmentSnapshotError("The attachment was replaced while it was being opened.");
       }
-      return { fd, before };
+      return { file, before };
     } catch (error) {
-      fs.closeSync(fd);
+      await file.close();
       throw error;
     }
   }
 
-  private identityOfFd(fd: number): FileIdentity {
-    const stat = fs.fstatSync(fd, { bigint: true });
+  private async identityOfFile(file: FileHandle): Promise<FileIdentity> {
+    const stat = await file.stat({ bigint: true });
     if (!stat.isFile()) {throw new AttachmentSnapshotError("Only regular files can be attached.");}
     return identityOf(stat);
   }
 
-  private entries(): SpoolEntry[] {
+  // Only reuse sizes for immutable files this batch has sealed. Always count reservations
+  // from other windows, including a concurrent copy that has not yet finished.
+  private async entries(reserved?: ReadonlyMap<string, number>): Promise<SpoolEntry[]> {
+    let files: fs.Dirent[];
     try {
-      return fs.readdirSync(this.directory, { withFileTypes: true }).flatMap((entry) => {
-        if (!entry.isFile() || !SNAPSHOT_REF.test(entry.name)) {return [];}
-        try {
-          const stat = fs.lstatSync(this.snapshotPath(entry.name));
-          return stat.isFile() ? [{ ref: entry.name, size: stat.size, modifiedAt: stat.mtimeMs }] : [];
-        } catch {return [];}
-      });
+      files = await fs.promises.readdir(this.directory, { withFileTypes: true });
     } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : (() => {throw error;})();
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {return [];}
+      throw error;
     }
+    const entries: SpoolEntry[] = [];
+    for (const { name: ref } of files) {
+      if (!SNAPSHOT_REF.test(ref)) {continue;}
+      const size = reserved?.get(ref);
+      if (size !== undefined) {
+        entries.push({ ref, size, modifiedAt: 0 });
+        continue;
+      }
+      try {
+        const stat = await fs.promises.lstat(this.snapshotPath(ref));
+        if (stat.isFile()) {entries.push({ ref, size: stat.size, modifiedAt: stat.mtimeMs });}
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {throw error;}
+      }
+    }
+    return entries;
   }
 
   private snapshotPath(ref: string): string {

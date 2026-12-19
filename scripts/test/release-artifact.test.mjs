@@ -26,6 +26,17 @@ const JOB_PERMISSION_ALLOWLIST = new Map([["ci.yml:promote", [
   "id-token: write",
   "attestations: write",
 ]]]);
+const CI_QUALITY_MATRIX = {
+  os: ["ubuntu-latest", "windows-latest", "macos-latest"],
+  node: [
+    { file: ".node-version", suffix: "" },
+    { file: ".github/node-version-24", suffix: " Node 24" },
+  ],
+};
+const CI_QUALITY_NODE_PINS = new Map([
+  [".node-version", "26.15.1"],
+  [".github/node-version-24", "24.21.0"],
+]);
 let generatedReleaseSbom;
 
 function releaseSbom() {
@@ -143,7 +154,11 @@ function assertWorkflowSupplyPolicy(workflows) {
           if (step.uses.startsWith("actions/setup-node@")) {
             setupNode = index;
             assert.ok(isRecord(step.with), `${filename}: ${name} setup-node needs inputs`);
-            assert.equal(step.with["node-version-file"], ".node-version", `${filename}: ${name} setup-node must use .node-version`);
+            assert.equal(
+              step.with["node-version-file"],
+              filename === "ci.yml" && name === "quality" ? "${{ matrix.node.file }}" : ".node-version",
+              `${filename}: ${name} setup-node must use its approved Node version file`
+            );
           }
         }
         if (firstNodeRun === -1 && isNodeRun(step.run)) firstNodeRun = index;
@@ -154,6 +169,35 @@ function assertWorkflowSupplyPolicy(workflows) {
       }
     }
   }
+}
+
+function assertCiQualityNodeMatrix(workflow) {
+  const quality = loadPolicyYaml(workflow).jobs?.quality;
+  assert.ok(isRecord(quality), "ci.yml must contain the quality job");
+  assert.equal(
+    quality.name,
+    "Quality${{ matrix.node.suffix }} (${{ matrix.os }})"
+  );
+  assert.deepEqual(quality.strategy?.matrix, CI_QUALITY_MATRIX);
+
+  for (const [filename, version] of CI_QUALITY_NODE_PINS) {
+    assert.equal(readFileSync(resolve(REPO_ROOT, filename), "utf8").trim(), version, `${filename} must pin ${version}`);
+  }
+
+  const setupNode = quality.steps.find((step) => typeof step.uses === "string" && step.uses.startsWith("actions/setup-node@"));
+  assert.ok(setupNode, "quality must set up Node");
+  assert.equal(quality.steps.some((step) => Object.hasOwn(step.with ?? {}, "node-version")), false, "quality must not override its Node pins");
+  assert.deepEqual(setupNode.with, {
+    "node-version-file": "${{ matrix.node.file }}",
+    cache: "npm",
+  });
+
+  const coverage = quality.steps.find((step) => step.name === "Unit coverage");
+  const tests = quality.steps.find((step) => step.name === "Unit tests");
+  assert.equal(coverage?.if, "runner.os == 'Linux'");
+  assert.equal(coverage?.run, "npm run test:coverage");
+  assert.equal(tests?.if, "runner.os != 'Linux'");
+  assert.equal(tests?.run, "npm test");
 }
 
 function assertDependencyAutomation(config) {
@@ -696,9 +740,10 @@ test("CI builds the candidate after its gates and promotes it without rebuilding
   const packageJson = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
   assertWorkflowSupplyPolicy(workflows);
   assertDependencyAutomation(dependabot);
+  assertCiQualityNodeMatrix(workflow);
   assert.equal(packageJson.devDependencies["js-yaml"], "5.4.3");
-  assert.equal(readFileSync(resolve(REPO_ROOT, ".node-version"), "utf8").trim(), "24.21.0");
-  assert.match(readFileSync(resolve(REPO_ROOT, ".devcontainer", "Dockerfile"), "utf8"), /^FROM node:24\.21\.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20$/mu);
+  assert.equal(readFileSync(resolve(REPO_ROOT, ".node-version"), "utf8").trim(), "26.15.1");
+  assert.match(readFileSync(resolve(REPO_ROOT, ".devcontainer", "Dockerfile"), "utf8"), /^FROM node:26\.15\.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214$/mu);
   assert.throws(
     () => assertDependencyAutomation(dependabot.replace("package-ecosystem: github-actions", "package-ecosystem: pip")),
     /github-actions updates must run weekly/u
@@ -734,6 +779,14 @@ test("CI builds the candidate after its gates and promotes it without rebuilding
   assert.throws(
     () => assertDependencyAutomation(dependabot.replace("labels:\n", "ignore:\n      - dependency-name: \"**\"\n    labels:\n")),
     /cannot ignore every dependency/u
+  );
+  assert.throws(
+    () => assertCiQualityNodeMatrix(workflow.replace("file: .github/node-version-24", "file: .github/node-version-22")),
+    assert.AssertionError
+  );
+  assert.throws(
+    () => assertCiQualityNodeMatrix(workflow.replace("node-version-file: ${{ matrix.node.file }}", "node-version: 24.21.0\n          node-version-file: ${{ matrix.node.file }}")),
+    assert.AssertionError
   );
   assert.match(workflow, /package:\r?\n[\s\S]*?needs: \[quality, integration\]/u);
   assert.match(workflow, /run: npm run package:release[\s\S]*?run: xvfb-run -a npm run test:vsix[\s\S]*?run: npm run verify:release/u);

@@ -7,7 +7,7 @@ import {
   ResultPublishingCapability,
   RunArtifact,
 } from "../traceability/contracts";
-import { hasExecutionRef, publishableResults, PublishableResult } from "../traceability/publish-core";
+import { hasExecutionRef, publishableResults, PublishableResult, summarizePublishable } from "../traceability/publish-core";
 import {
   EmbeddedEvidence,
   EvidenceEmbedder,
@@ -18,6 +18,7 @@ import {
   resolveEvidencePath,
   summarizeEvidenceSkips,
 } from "../traceability/evidence-resolution";
+import { normalizePathKey } from "../utils/playwright-json-parser";
 import { Logger } from "../utils/logger";
 import { XrayJiraCredentials } from "./xray-credential-store";
 import {
@@ -28,6 +29,7 @@ import {
   StepResolver,
   XrayJsonImporter,
 } from "./execution-importers";
+import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { randomUUID } from "node:crypto";
 import { JiraIssueKind, searchJiraIssues, JiraIssueSearchResult } from "./jira-issue-search";
 import { IssueTypeResolution, resolveExecutionIssueType } from "./jira-issue-types";
@@ -72,7 +74,7 @@ export interface XrayResultPublishingDeps {
   jiraCredentials: () => Promise<XrayJiraCredentials | undefined>;
   // Create-mode source resolution + the owning workspace root (per feature, multi-root aware) for the
   // cucumber `uri` relativization AND for resolving evidence refs against their shard's run folder.
-  resolveSteps: StepResolver;
+  createStepResolver: () => StepResolver;
   workspaceRootFor: (filePath: string) => string | undefined;
   // Where per-result evidence goes: `evidence` = in the payload, `issue` = uploaded to the execution
   // issue, `both`. Read fresh each publish so a settings change mid-session is honored.
@@ -110,6 +112,7 @@ function toPublishTarget(issue: { key: string; summary: string }): PublishTarget
 interface EvidencePlan {
   readonly evidenceFor: EvidenceForResult;
   readonly issueFiles: readonly string[];
+  readonly versions: Map<string, string>;
   readonly notes: readonly string[];
 }
 
@@ -117,12 +120,6 @@ interface EvidenceStreams {
   readonly embed: boolean;
   readonly issue: boolean;
   readonly issueFallback: boolean;
-}
-
-interface ResolvedRefs {
-  readonly embeds: EmbeddedEvidence[];
-  readonly issueFiles: string[];
-  readonly missing: EvidenceSkip[];
 }
 
 function evidenceStreams(mode: AttachTo, jiraAvailable: boolean): EvidenceStreams {
@@ -135,66 +132,52 @@ function evidenceStreams(mode: AttachTo, jiraAvailable: boolean): EvidenceStream
   };
 }
 
-function resolveRefs(
-  result: PublishableResult,
-  roots: readonly string[],
-  fsImpl: EvidenceFs,
-  embedder: EvidenceEmbedder,
-  streams: EvidenceStreams
-): ResolvedRefs {
-  const embeds: EmbeddedEvidence[] = [];
-  const issueFiles: string[] = [];
-  const missing: EvidenceSkip[] = [];
-  for (const ref of result.evidenceRefs) {
-    const abs = resolveEvidencePath(ref, roots, fsImpl.exists);
-    if (abs === undefined) {
-      missing.push({ ref, reason: "missing" });
-      continue;
-    }
-    if (streams.embed) {
-      const embedded = embedder.embed(ref, abs);
-      if (embedded !== undefined) {
-        embeds.push(embedded);
-      }
-    }
-    if (streams.issue) {
-      issueFiles.push(abs);
-    }
-  }
-  return { embeds, issueFiles, missing };
-}
-
-// One resolution pass over the publishable set, split by the `attachTo` mode: `evidence`/`both` reads
-// + base64-embeds under the shared size budget; `issue`/`both` resolves refs to absolute paths for the
-// post-import Jira upload. Missing files are noted once regardless of stream, never a crash.
-//
-// `jiraAvailable` guards the issue stream: without Jira credentials there is no destination for the
-// upload, so an `issue`/`both` mode FALLS BACK to embedding in the payload (never silently loses the
-// evidence and never leaves un-clearable `pendingAttachments`), with an honest surfaced note.
-function planEvidence(
+async function planEvidence(
   artifact: RunArtifact,
   results: readonly PublishableResult[],
   deps: XrayResultPublishingDeps,
-  jiraAvailable: boolean
-): EvidencePlan {
-  const fsImpl = deps.evidenceFs ?? nodeEvidenceFs;
-  const roots = evidenceRoots(
-    artifact.shards.map((shard) => shard.workingDir),
-    deps.workspaceRootFor
-  );
+  jiraAvailable: boolean,
+  mode: PublishRequest["mode"],
+  signal?: AbortSignal
+): Promise<EvidencePlan> {
+  const files = deps.evidenceFs ?? nodeEvidenceFs;
+  const roots = evidenceRoots(artifact.shards.map((shard) => shard.workingDir), deps.workspaceRootFor);
   const streams = evidenceStreams(deps.attachTo(), jiraAvailable);
-  const embedder = new EvidenceEmbedder(fsImpl);
+  const embedder = new EvidenceEmbedder(files);
   const perResult = new Map<PublishableResult, EmbeddedEvidence[]>();
-  const issueFiles: string[] = [];
+  const issueFiles = new Set<string>();
+  const versions = new Map<string, string>();
   const missing: EvidenceSkip[] = [];
-
   for (const result of results) {
-    const resolved = resolveRefs(result, roots, fsImpl, embedder, streams);
-    if (resolved.embeds.length > 0) {
-      perResult.set(result, resolved.embeds);
+    const root = result.evidenceRoot ?? deps.workspaceRootFor(result.scenario.filePath);
+    const candidates = root ? roots.filter((candidate) => normalizePathKey(candidate) === normalizePathKey(root)) : roots;
+    const rowRefs = mode === "create-new" && result.iterations?.length
+      ? new Set(result.iterations.flatMap((row) => row.evidenceRefs ?? []))
+      : undefined;
+    const embeds: EmbeddedEvidence[] = [];
+    for (const ref of result.evidenceRefs) {
+      signal?.throwIfAborted();
+      const abs = await resolveEvidencePath(ref, candidates, files.exists);
+      if (!abs) {
+        missing.push({ ref, reason: "missing" });
+        continue;
+      }
+      const version = await files.version?.(abs);
+      const captured = result.evidenceVersions?.[ref];
+      if ((captured && captured !== version) || (files.version && !version)) {
+        missing.push({ ref, reason: "changed" });
+        continue;
+      }
+      if (streams.embed && (!rowRefs || rowRefs.has(ref))) {
+        const embedded = await embedder.embed(ref, abs, version, signal);
+        if (embedded) {embeds.push({ ...embedded, ref });}
+      }
+      if (streams.issue) {
+        issueFiles.add(abs);
+        if (version) {versions.set(abs, version);}
+      }
     }
-    issueFiles.push(...resolved.issueFiles);
-    missing.push(...resolved.missing);
+    perResult.set(result, embeds);
   }
 
   const notes: string[] = [];
@@ -205,7 +188,7 @@ function planEvidence(
   if (skipNote !== undefined) {
     notes.push(skipNote);
   }
-  return { evidenceFor: (result) => perResult.get(result) ?? [], issueFiles, notes };
+  return { evidenceFor: (result) => perResult.get(result) ?? [], issueFiles: [...issueFiles], versions, notes };
 }
 
 // A successful createmeta listing that lacks the execution type is proof the create would 400
@@ -287,12 +270,18 @@ async function publishCreate(
       issueTypeName = resolution.name;
     }
   }
-  const plan = planEvidence(artifact, results, deps, credentials !== undefined);
+  const resolve = deps.createStepResolver();
+  const resolutions = new Map(results.map((result) => [
+    result.scenario, resolve(result.scenario, result.sourceVersion),
+  ]));
+  const accepted = results.filter((result) => resolutions.get(result.scenario) !== undefined);
+  const dropped = results.length - accepted.length;
+  const plan = await planEvidence(artifact, accepted, deps, credentials !== undefined, request.mode, signal);
   const payload = cucumberImporter.buildPayload({
     artifact,
-    results,
+    results: accepted,
     request,
-    resolveSteps: deps.resolveSteps,
+    resolveSteps: (scenario) => resolutions.get(scenario),
     workspaceRootFor: deps.workspaceRootFor,
     evidenceFor: plan.evidenceFor,
     issueTypeName,
@@ -309,11 +298,22 @@ async function publishCreate(
       project: request.project,
     });
   }
-  if (payload.droppedChangedCount > 0) {
-    warnings.push(`${payload.droppedChangedCount} scenario(s) changed since the run and were not published.`);
+  if (dropped > 0) {
+    warnings.push(`${dropped} scenario(s) changed since the run and were not published.`);
+  }
+  if (accepted.some((result) => (result.iterations ?? [result]).some((row) =>
+    (row.outcome === "failed" || row.outcome === "timed-out") && !row.steps?.some((step) => step.status === "failed")))) {
+    warnings.push("Some failures lacked step details. Their first step represents the scenario failure.");
+  }
+  if (accepted.some((result) => result.iterations?.length && result.evidenceRefs.length && !result.iterations.some((row) => row.evidenceRefs?.length))) {
+    warnings.push("Skipped row embeddings without a known example. See the execution for any issue attachments.");
   }
   warnings.push(...plan.notes);
-  return { ref, imported: results.length - payload.droppedChangedCount, warnings, issueEvidenceFiles: plan.issueFiles, operationId };
+  const { passed, failed, skipped, total } = summarizePublishable({ publishable: accepted, excludedCount: 0, unmappedCount: 0 });
+  return {
+    ref, imported: total, counts: { passed, failed, skipped, total }, warnings,
+    issueEvidenceFiles: plan.issueFiles, issueEvidenceVersions: plan.versions, operationId,
+  };
 }
 
 async function publishAppend(
@@ -325,14 +325,19 @@ async function publishAppend(
   jiraAvailable: boolean,
   operationId: string
 ): Promise<PublishOutcome> {
-  const plan = planEvidence(artifact, results, deps, jiraAvailable);
+  const plan = await planEvidence(artifact, results, deps, jiraAvailable, request.mode, signal);
+  signal?.throwIfAborted();
   const payload = xrayJsonImporter.buildPayload({ results, request, evidenceFor: plan.evidenceFor });
   const response = await xrayJsonImporter.import(deps.transport, payload, signal, operationId);
+  if (response.key && canonicalizeXrayKey(response.key) !== canonicalizeXrayKey(request.executionKey)) {
+    throw new RemoteOutcomeUnknownError("Xray import", operationId, "Xray returned a different execution key.");
+  }
   return {
     ref: { kind: "execution", key: executionKeyOf(response, request) },
     imported: results.length,
     warnings: [...plan.notes],
     issueEvidenceFiles: plan.issueFiles,
+    issueEvidenceVersions: plan.versions,
     operationId,
   };
 }

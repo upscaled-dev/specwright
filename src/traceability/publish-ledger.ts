@@ -4,6 +4,13 @@ import { isAttachmentSnapshot, type AttachmentSnapshot } from "./attachment-spoo
 
 export type PendingAttachment = AttachmentSnapshot;
 
+export interface AttachmentReservation {
+  restore(): Promise<void>;
+  confirm(): Promise<void>;
+  unrecoverable(): Promise<void>;
+  uncertain(): Promise<void>;
+}
+
 // One recorded publish. `account` is the non-secret clientId (§7, never derived from a secret);
 // `site` scopes the entry so a stale-site key never confuses the current connection. `executionRef`
 // is the created/appended execution KEY (the browse-link identity). `pendingAttachments` are opaque
@@ -23,6 +30,14 @@ export interface LedgerEntry {
   readonly account: string;
   readonly publishedAt: number;
   readonly pendingAttachments: readonly PendingAttachment[];
+  // A publish operation is distinct from its run: a later republish of the same run must never let an
+  // old Retry action select its attachments. New entries persist this identity; older records derive a
+  // stable identity from their immutable fields below.
+  readonly publicationId?: string | undefined;
+  // Count only. Never persist absolute evidence paths as instructions to read on restart.
+  readonly unpreparedEvidence?: number | undefined;
+  // After dispatch, keep uncertain copies for inspection and never retry them automatically.
+  readonly inFlightAttachments?: readonly PendingAttachment[] | undefined;
   readonly operationId?: string | undefined;
   readonly summary?: string | undefined;
   // `created-empty` is a standalone execution create: no run behind it, no results, nothing attached.
@@ -70,6 +85,23 @@ export function findLedgerEntry(
   return entries.find((entry) => entry.artifactId === artifactId && entry.site === site);
 }
 
+export function publicationIdentity(entry: LedgerEntry): string {
+  return entry.publicationId
+    ?? entry.operationId
+    ?? `${entry.artifactId}\u0000${entry.site}\u0000${entry.publishedAt}\u0000${entry.executionRef ?? ""}`;
+}
+
+export function findLedgerPublication(
+  entries: readonly LedgerEntry[],
+  artifactId: string,
+  site: string,
+  publicationId: string,
+): LedgerEntry | undefined {
+  return entries.find((entry) =>
+    entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+  );
+}
+
 // Replaces the pending list of the NEWEST matching entry only (order preserved); the resume/retry
 // routine records which files are still pending after a replay. A republished run has one entry per
 // publish (recordPublish prepends), so touching only the first match keeps an earlier publish's
@@ -88,8 +120,11 @@ function isOptional(value: unknown, guard: (value: unknown) => boolean): boolean
   return value === undefined || guard(value);
 }
 
-interface StoredPublishedLedgerEntry extends Omit<LedgerEntry, "pendingAttachments"> {
+interface StoredPublishedLedgerEntry extends Omit<LedgerEntry, "pendingAttachments" | "inFlightAttachments"> {
   readonly pendingAttachments: readonly (AttachmentSnapshot | string)[];
+  // Count only. Never persist absolute evidence paths as instructions to read on restart.
+  readonly unpreparedEvidence?: number | undefined;
+  readonly inFlightAttachments?: readonly (AttachmentSnapshot | string)[] | undefined;
 }
 
 type StoredLedgerEntry = StoredPublishedLedgerEntry | OutcomeUnknownLedgerEntry;
@@ -107,6 +142,10 @@ function isValidEntry(value: unknown): value is StoredLedgerEntry {
     typeof entry["publishedAt"] === "number" &&
     Array.isArray(entry["pendingAttachments"]) &&
     entry["pendingAttachments"].every((item) => typeof item === "string" || isAttachmentSnapshot(item)) &&
+    (entry["inFlightAttachments"] === undefined ||
+      (Array.isArray(entry["inFlightAttachments"]) && entry["inFlightAttachments"].every(isAttachmentSnapshot))) &&
+    isOptional(entry["unpreparedEvidence"], (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0) &&
+    isOptional(entry["publicationId"], (v) => typeof v === "string") &&
     isOptional(entry["operationId"], (v) => typeof v === "string")
   );
   if (!common) {return false;}
@@ -149,7 +188,13 @@ export class PublishLedger {
     this.entries = entries.map((entry): LedgerEntry => {
       return entry.kind === "outcome-unknown"
         ? entry as OutcomeUnknownLedgerEntry
-        : { ...entry, pendingAttachments: entry.pendingAttachments.filter(isAttachmentSnapshot) };
+        : {
+            ...entry,
+            pendingAttachments: entry.pendingAttachments.filter(isAttachmentSnapshot),
+            ...(entry.inFlightAttachments === undefined
+              ? {}
+              : { inFlightAttachments: entry.inFlightAttachments.filter(isAttachmentSnapshot) }),
+          } as LedgerEntry;
     });
     if (legacyCount > 0) {
       this.logger.warn("Discarded legacy pending attachment paths; select the files again", { discarded: legacyCount });
@@ -170,6 +215,10 @@ export class PublishLedger {
     return findLedgerEntry(this.entries, artifactId, site);
   }
 
+  public findPublication(artifactId: string, site: string, publicationId: string): LedgerEntry | undefined {
+    return findLedgerPublication(this.entries, artifactId, site, publicationId);
+  }
+
   // Entries for the current site only; the tree/board never renders another site's keys.
   public entriesForSite(site: string): LedgerEntry[] {
     return this.entries.filter((entry) => entry.site === site);
@@ -178,8 +227,14 @@ export class PublishLedger {
   public record(entry: LedgerEntry): Promise<AttachmentSnapshot[]> {
     return this.update((current) => {
       const next = withLedgerEntry(current, entry);
-      const retained = new Set(next.flatMap((item) => item.pendingAttachments.map((snapshot) => snapshot.ref)));
-      const evicted = current.flatMap((item) => item.pendingAttachments).filter((snapshot) => !retained.has(snapshot.ref));
+      const retained = new Set(next.flatMap((item) => [
+        ...item.pendingAttachments.map((snapshot) => snapshot.ref),
+        ...(item.inFlightAttachments ?? []).map((snapshot) => snapshot.ref),
+      ]));
+      const evicted = current.flatMap((item) => [
+        ...item.pendingAttachments,
+        ...(item.inFlightAttachments ?? []),
+      ]).filter((snapshot) => !retained.has(snapshot.ref));
       return { next, result: evicted };
     });
   }
@@ -199,8 +254,78 @@ export class PublishLedger {
     });
   }
 
+  /**
+   * Reserves one exact pending reference in the same persisted mutation that marks it in flight. A
+   * competing retry therefore sees it absent and cannot send duplicate bytes. The returned transitions
+   * only ever touch that same entry/reference, so a newer publication cannot be overwritten by a stale
+   * notification.
+   */
+  public reservePendingAttachment(
+    artifactId: string,
+    site: string,
+    publicationId: string,
+    ref: string,
+  ): Promise<AttachmentReservation> {
+    return this.update((current) => {
+      const index = current.findIndex((entry) =>
+        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+      );
+      const entry = current[index];
+      const pendingIndex = entry?.pendingAttachments.findIndex((item) => item.ref === ref) ?? -1;
+      const file = entry?.pendingAttachments[pendingIndex];
+      if (index < 0 || file === undefined) {
+        throw new PublishLedgerPersistenceError("The attachment is no longer pending for this publication.");
+      }
+      const next = current.map((candidate, candidateIndex) => {
+        if (candidateIndex !== index) {return candidate;}
+        return {
+          ...candidate,
+          pendingAttachments: candidate.pendingAttachments.filter((item) => item.ref !== ref),
+          inFlightAttachments: [...(candidate.inFlightAttachments ?? []), file],
+        };
+      });
+      return {
+        next,
+        result: this.reservation(artifactId, site, publicationId, file, pendingIndex),
+      };
+    });
+  }
+
+  public addPendingAttachment(
+    artifactId: string,
+    site: string,
+    publicationId: string,
+    file: AttachmentSnapshot,
+  ): Promise<void> {
+    return this.update((current) => {
+      const index = current.findIndex((entry) =>
+        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+      );
+      const entry = current[index];
+      if (index < 0 || entry === undefined) {
+        throw new PublishLedgerPersistenceError("The publication is no longer available for attachment recovery.");
+      }
+      const alreadyTracked = [...entry.pendingAttachments, ...(entry.inFlightAttachments ?? [])]
+        .some((item) => item.ref === file.ref);
+      const next = alreadyTracked
+        ? [...current]
+        : current.map((candidate, candidateIndex) => {
+            if (candidateIndex !== index) {return candidate;}
+            return {
+              ...candidate,
+              pendingAttachments: [...candidate.pendingAttachments, file],
+              unpreparedEvidence: Math.max(0, (candidate.unpreparedEvidence ?? 0) - 1),
+            };
+          });
+      return { next, result: undefined };
+    });
+  }
+
   public pendingSnapshots(): AttachmentSnapshot[] {
-    return this.entries.flatMap((entry) => entry.pendingAttachments.filter(isAttachmentSnapshot));
+    return this.entries.flatMap((entry) => [
+      ...entry.pendingAttachments.filter(isAttachmentSnapshot),
+      ...(entry.inFlightAttachments ?? []).filter(isAttachmentSnapshot),
+    ]);
   }
 
   public async discardSnapshotRefs(refs: readonly string[]): Promise<void> {
@@ -210,6 +335,7 @@ export class PublishLedger {
       next: current.map((entry) => ({
         ...entry,
         pendingAttachments: entry.pendingAttachments.filter((item) => !removed.has(item.ref)),
+        inFlightAttachments: entry.inFlightAttachments?.filter((item) => !removed.has(item.ref)),
       })),
       result: undefined,
     }));
@@ -221,7 +347,10 @@ export class PublishLedger {
   public clear(): Promise<{ readonly removed: number; readonly snapshots: readonly AttachmentSnapshot[] }> {
     return this.update((current) => ({
       next: [],
-      result: { removed: current.length, snapshots: current.flatMap((entry) => entry.pendingAttachments) },
+      result: { removed: current.length, snapshots: current.flatMap((entry) => [
+        ...entry.pendingAttachments,
+        ...(entry.inFlightAttachments ?? []),
+      ]) },
     }));
   }
 
@@ -236,6 +365,44 @@ export class PublishLedger {
     });
     this.mutation = task.then(() => undefined, () => undefined);
     return task;
+  }
+
+  private reservation(
+    artifactId: string,
+    site: string,
+    publicationId: string,
+    file: AttachmentSnapshot,
+    pendingIndex: number,
+  ): AttachmentReservation {
+    const transition = (to: "pending" | "discard" | "uncertain"): Promise<void> => this.update((current) => {
+      const index = current.findIndex((entry) =>
+        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+      );
+      const entry = current[index];
+      if (index < 0 || entry === undefined || !(entry.inFlightAttachments ?? []).some((item) => item.ref === file.ref)) {
+        throw new PublishLedgerPersistenceError("The attachment reservation is no longer active for this publication.");
+      }
+      const next = current.map((candidate, candidateIndex) => {
+        if (candidateIndex !== index) {return candidate;}
+        return {
+          ...candidate,
+          inFlightAttachments: candidate.inFlightAttachments?.filter((item) => item.ref !== file.ref),
+          ...(to === "pending" ? {
+            pendingAttachments: [
+              ...candidate.pendingAttachments.slice(0, pendingIndex), file, ...candidate.pendingAttachments.slice(pendingIndex),
+            ],
+          } : {}),
+        };
+      });
+      return { next, result: undefined };
+    });
+    return {
+      restore: () => transition("pending"),
+      confirm: () => transition("discard"),
+      unrecoverable: () => transition("discard"),
+      // The in-flight durable record is intentionally retained after an uncertain response.
+      uncertain: () => Promise.resolve(),
+    };
   }
 
   private async persist(entries: readonly LedgerEntry[]): Promise<void> {
