@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.8.0] - 2026-12-20
 ### Added
 
 - Publish shows cancellable Jira attachment preparation and upload progress, including the active file, transferred bytes, and overall progress.
