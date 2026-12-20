@@ -39,6 +39,12 @@ const supportedSpool = (
   { noFollowFlag: TEST_READ_CAPABILITY_FLAG }
 );
 
+// Windows file mapping can reject truncating writes. Preserve length and set a deterministic mtime.
+function replaceBytesInPlace(file: string, bytes: string): void {
+  fs.writeFileSync(file, bytes, { flag: "r+" });
+  fs.utimesSync(file, 1, 1);
+}
+
 async function snapshotBytes(spool: AttachmentSpool, snapshot: AttachmentSnapshot): Promise<Buffer> {
   const verified = await spool.openSnapshot(snapshot);
   try {
@@ -96,10 +102,13 @@ describe("AttachmentSpool", () => {
     const root = tempRoot(); const storage = path.join(root, "storage");
     const source = path.join(root, "report.zip"); fs.writeFileSync(source, "first");
     const spool = supportedSpool(storage);
+    const sourceVersion = await readFileVersion(source);
 
     await expect(spool.seal([source], JIRA_ATTACHMENT_MAX_BYTES, undefined, () => {
-      fs.writeFileSync(source, "changed");
+      replaceBytesInPlace(source, "other");
     })).rejects.toThrow("changed while it was being sealed");
+    expect(fs.readFileSync(source, "utf8")).toBe("other");
+    expect(await readFileVersion(source)).not.toBe(sourceVersion);
     expect(fs.readdirSync(path.join(storage, "attachment-spool"))).toEqual([]);
   });
 
@@ -109,11 +118,14 @@ describe("AttachmentSpool", () => {
     const spool = supportedSpool(storage);
     const [snapshot] = await spool.seal([source]);
     const sealed = path.join(storage, "attachment-spool", snapshot!.ref);
+    const sealedVersion = await readFileVersion(sealed);
 
     await expect(spool.openSnapshot(snapshot!, undefined, () => {
       fs.chmodSync(sealed, 0o600);
-      fs.writeFileSync(sealed, "other");
+      replaceBytesInPlace(sealed, "other");
     })).rejects.toThrow("failed its integrity check");
+    expect(fs.readFileSync(sealed, "utf8")).toBe("other");
+    expect(await readFileVersion(sealed)).not.toBe(sealedVersion);
   });
 
   it("rejects a snapshot whose file size changed", async () => {
