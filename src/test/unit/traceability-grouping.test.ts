@@ -69,7 +69,7 @@ describe("traceability grouping toggle contributions", () => {
     const sync = pkg.contributes.menus["view/title"]!.find(
       (e) => e.command === "playwrightBddRunner.traceability.sync"
     );
-    expect(sync?.group).toBe("navigation@2");
+    expect(sync?.group).toBe("navigation@3");
   });
 
   it("gates the palette entry on the traceability panel being enabled", () => {

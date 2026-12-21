@@ -37,7 +37,7 @@ The Steps panel groups definitions by keyword, highlights unmatched and unused s
 
 ### Review failures in Defects
 
-Right-click a failed test in **Testing** and choose **Open Defects**, or run **Specwright: Open Defects** to browse runs. Specwright prepares a draft with the steps, expected result, final error and available evidence. Edit the template, check the screenshots and logs you want to include, then copy or export the report offline. Nothing is filed automatically.
+Right-click a failed test in **Testing** and choose **Open Defects**, or use the bug icon in the Testing or Traceability toolbar to browse runs. **Specwright: Open Defects** is also available from the Command Palette. Specwright prepares a draft with the steps, expected result, final error and available evidence. Edit the template, check the screenshots and logs you want to include, then copy or export the report offline. Nothing is filed automatically.
 
 Connect **Jira Cloud** to create a bug or link an existing issue. You can use Defects without Xray.
 

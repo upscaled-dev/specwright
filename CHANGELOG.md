@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open **Defects** from the Traceability toolbar, including before connecting to Xray.
 
 ## [0.9.0] - 2026-12-21
 ### Added

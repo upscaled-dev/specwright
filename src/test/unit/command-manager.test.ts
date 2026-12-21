@@ -539,11 +539,16 @@ describe("command contributions ↔ handler registrations parity", () => {
     }]);
   });
 
-  it("offers Defects in Testing and forwards the selected test item", async () => {
+  it("keeps Defects entry points in Testing and forwards the selected test item", async () => {
     expect(pkg.contributes.menus["testing/item/context"]?.find(({ command }) => command === "playwrightBddRunner.showDefects"))
       .toMatchObject({ when: "controllerId == playwrightBddRunner" });
-    expect(pkg.contributes.menus["view/title"]?.find(({ command }) => command === "playwrightBddRunner.showDefects"))
-      .toMatchObject({ when: "view == workbench.view.testing" });
+    const testingToolbarDefects = pkg.contributes.menus["view/title"]?.find((entry) =>
+      entry.command === "playwrightBddRunner.showDefects" &&
+      entry.when === "view == workbench.view.testing"
+    );
+    expect(testingToolbarDefects).toMatchObject({ group: "navigation@3" });
+    expect(pkg.contributes.commands.find(({ command }) => command === "playwrightBddRunner.showDefects"))
+      .toMatchObject({ icon: "$(bug)" });
     const open = vi.fn();
     const handlers = captureHandlers(makeContext({ defects: { open } }));
     const item = { uri: vscode.Uri.file("/checkout.feature"), range: new vscode.Range(5, 0, 5, 0) };
@@ -847,20 +852,25 @@ describe("command contributions ↔ handler registrations parity", () => {
       .toBe("view == playwrightBddRunner.traceability");
   });
 
-  it("keeps Coverage Board, Sync, and Find as primary traceability title actions", () => {
+  it("keeps Coverage Board, Defects, Sync, and Find as primary traceability title actions", () => {
     const viewTitle = pkg.contributes.menus["view/title"]!;
     const slots = viewTitle
       .filter((e) =>
-        e.command?.startsWith("playwrightBddRunner.traceability.") &&
+        e.when?.includes("view == playwrightBddRunner.traceability") &&
         e.group?.startsWith("navigation")
       )
       .map((e) => [e.command, e.group] as const);
 
     expect(slots).toEqual([
-      ["playwrightBddRunner.traceability.sync", "navigation@2"],
       ["playwrightBddRunner.traceability.openBoard", "navigation@1"],
-      ["playwrightBddRunner.traceability.find", "navigation@3"],
+      ["playwrightBddRunner.showDefects", "navigation@2"],
+      ["playwrightBddRunner.traceability.sync", "navigation@3"],
+      ["playwrightBddRunner.traceability.find", "navigation@4"],
     ]);
+    expect(viewTitle.find((entry) =>
+      entry.command === "playwrightBddRunner.showDefects" &&
+      entry.when === "view == playwrightBddRunner.traceability"
+    )).toBeDefined();
     expect(viewTitle.find((entry) => entry.command === "playwrightBddRunner.traceability.find")?.when)
       .toBe("view == playwrightBddRunner.traceability");
     expect(pkg.contributes.commands.find((entry) => entry.command === "playwrightBddRunner.traceability.find"))
@@ -905,10 +915,10 @@ describe("command contributions ↔ handler registrations parity", () => {
     const iconOf = (command: string): string | undefined =>
       pkg.contributes.commands.find((c) => c.command === command)?.icon;
     const icons = pkg.contributes.menus["view/title"]!
-      .filter((e) => e.command?.startsWith("playwrightBddRunner.traceability."))
+      .filter((e) => e.when?.includes("view == playwrightBddRunner.traceability"))
       .map((e) => iconOf(e.command!));
 
-    expect(icons).toEqual(["$(list-tree)", "$(sync)", "$(play-circle)", "$(cloud-upload)", "$(plug)", "$(clear-all)", "$(project)", "$(search)"]);
+    expect(icons).toEqual(["$(list-tree)", "$(project)", "$(bug)", "$(sync)", "$(play-circle)", "$(cloud-upload)", "$(plug)", "$(clear-all)", "$(search)"]);
     expect(new Set(icons).size).toBe(icons.length);
   });
 

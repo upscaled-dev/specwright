@@ -6,6 +6,8 @@ Traceability starts with tags in your `.feature` files. Specwright uses them to 
 
 To report a failed scenario or update a Jira bug without Xray, use [Defects and Jira Cloud](defects.md). Defects and Traceability can use the same saved Jira credentials for a site. Disconnecting from Xray also removes those Jira credentials.
 
+Use the bug icon in the Traceability toolbar to open Defects. It remains available before connecting to Xray.
+
 ## Choose the right action
 
 The guide labels actions by where their effects go.

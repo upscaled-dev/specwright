@@ -1140,9 +1140,19 @@
           "group": "playwrightBddRunner@1"
         },
         {
+          "command": "playwrightBddRunner.traceability.openBoard",
+          "when": "view == playwrightBddRunner.traceability",
+          "group": "navigation@1"
+        },
+        {
+          "command": "playwrightBddRunner.showDefects",
+          "when": "view == playwrightBddRunner.traceability",
+          "group": "navigation@2"
+        },
+        {
           "command": "playwrightBddRunner.traceability.sync",
           "when": "view == playwrightBddRunner.traceability && playwrightBddRunner.traceability.connected",
-          "group": "navigation@2"
+          "group": "navigation@3"
         },
         {
           "command": "playwrightBddRunner.traceability.runAndPublishAllMapped",
@@ -1165,14 +1175,9 @@
           "group": "playwrightBddRunner@5"
         },
         {
-          "command": "playwrightBddRunner.traceability.openBoard",
-          "when": "view == playwrightBddRunner.traceability",
-          "group": "navigation@1"
-        },
-        {
           "command": "playwrightBddRunner.traceability.find",
           "when": "view == playwrightBddRunner.traceability",
-          "group": "navigation@3"
+          "group": "navigation@4"
         }
       ],
       "view/item/context": [
