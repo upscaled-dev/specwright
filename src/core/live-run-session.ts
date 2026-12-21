@@ -64,6 +64,7 @@ function compactResult(result: ScenarioResult): ScenarioResult {
   const compact: ScenarioResult = { ...result };
   delete compact.steps;
   delete compact.attachmentPaths;
+  delete compact.finalAttachmentPaths;
   delete compact.errorStack;
   if (compact.errorMessage !== undefined) {
     compact.errorMessage = truncate(compact.errorMessage, BRIEF_ERROR_CHARS);

@@ -1,9 +1,15 @@
+import { replaceBounded } from "../utils/text";
+
 /** Apply one Examples row using the same placeholder substitution Gherkin uses for pickles. */
 export function substituteOutlineValues(
   text: string,
   headers: readonly string[],
-  values: readonly string[]
+  values: readonly string[],
+  limit?: number
 ): string {
+  if (limit !== undefined) {
+    return replaceBounded(text, /<([^<>]+)>/g, limit, (token) => values[headers.indexOf(token[1] ?? "")] ?? token[0]);
+  }
   let substituted = text;
   for (const [index, value] of values.entries()) {
     const header = headers[index];

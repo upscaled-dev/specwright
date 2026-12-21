@@ -344,6 +344,7 @@ describe("command contributions ↔ handler registrations parity", () => {
     visible: [
       "playwrightBddRunner.diagnoseWorkspace",
       "playwrightBddRunner.discoverTests",
+      "playwrightBddRunner.showDefects",
       "playwrightBddRunner.runAllTests",
       "playwrightBddRunner.runScenario",
       "playwrightBddRunner.debugScenario",
@@ -531,11 +532,23 @@ describe("command contributions ↔ handler registrations parity", () => {
   });
 
   it("scopes test grouping to this Testing controller", () => {
-    expect(pkg.contributes.menus["testing/item/context"]).toEqual([{
+    expect(pkg.contributes.menus["testing/item/context"]?.filter(({ submenu }) => submenu !== undefined)).toEqual([{
       submenu: "playwrightBddRunner.organizationSubmenu",
       when: "controllerId == playwrightBddRunner",
       group: "playwrightBddRunner@1",
     }]);
+  });
+
+  it("offers Defects in Testing and forwards the selected test item", async () => {
+    expect(pkg.contributes.menus["testing/item/context"]?.find(({ command }) => command === "playwrightBddRunner.showDefects"))
+      .toMatchObject({ when: "controllerId == playwrightBddRunner" });
+    expect(pkg.contributes.menus["view/title"]?.find(({ command }) => command === "playwrightBddRunner.showDefects"))
+      .toMatchObject({ when: "view == workbench.view.testing" });
+    const open = vi.fn();
+    const handlers = captureHandlers(makeContext({ defects: { open } }));
+    const item = { uri: vscode.Uri.file("/checkout.feature"), range: new vscode.Range(5, 0, 5, 0) };
+    await handlers.get("playwrightBddRunner.showDefects")?.(item);
+    expect(open).toHaveBeenCalledExactlyOnceWith(item);
   });
 
   it("uses the same concise test-grouping labels in commands, submenu, and Quick Pick", async () => {
@@ -696,6 +709,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       logger,
       executionGateway: { execute } as never,
       testExecutor: { discoverFeatureFiles: vi.fn().mockResolvedValue([]) } as never,
+      defects: { open: () => {vscode.window.showInformationMessage("Defects");} },
     }));
 
     try {

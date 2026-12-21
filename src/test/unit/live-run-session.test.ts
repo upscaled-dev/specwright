@@ -121,6 +121,29 @@ describe("openLiveRunSession", () => {
     } finally {handle!.stream.finish();}
   });
 
+  it("recovers the final unexpected pass as a logical failure when the JSON report omits it", () => {
+    const handle = openLiveRunSession({
+      liveReportPath: path.join(root, "live.jsonl"), reporterPath: "/extension/reporter.js",
+      progress: {}, onError: () => undefined,
+    })!;
+    const caseRecord: LiveTestEndRecord = {
+      kind: "test-end", file: specPath, line: 7, title: "Checkout should fail", titlePath: [],
+      status: "passed", expectedStatus: "failed", retry: 1, retries: 1, durationMs: 10, projectName: "chromium",
+      completed: 1, total: 1,
+    };
+    fs.writeFileSync(handle.env[LIVE_REPORT_FILE_ENV]!, [
+      { kind: "run-begin", rootDir: root, total: 1 },
+      { ...caseRecord, retry: 0 },
+      caseRecord,
+      { kind: "run-end" },
+    ].map((entry) => JSON.stringify(entry)).join("\n"));
+    handle.stream.finish();
+    const recovered = handle.recoverResults([]);
+    expect(recovered).toMatchObject([{ status: "failed", unexpectedPass: true, attempts: 2, projectName: "chromium" }]);
+    expect(recovered[0]?.finalAttempt).toBeUndefined();
+    expect(recovered[0]?.finalAttachmentPaths).toBeUndefined();
+  });
+
   it("replaces failed counters when the same logical scenario retry passes", () => {
     const statuses: LiveRunStatus[] = [];
     const results: ScenarioResult[] = [];

@@ -60,6 +60,9 @@ const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   enableStepLiteralPromotion: (c) => c.stepLiteralPromotionMode,
   enableTableFormatting: (c) => c.tableFormattingMode,
   collapseMarkdownExportSections: (c) => c.collapseMarkdownExportSections,
+  "defects.environment": (c) => c.defectsEnvironment,
+  "defects.suiteId": (c) => c.defectsSuiteId,
+  "defects.projects": (c) => c.defectsProjects,
   "traceability.enablePanel": (c) => c.enableTraceabilityPanel,
   "traceability.provider": (c) => c.traceabilityProvider,
   "traceability.testTagPrefix": (c) => c.traceabilityTestTagPrefix,
@@ -73,6 +76,22 @@ const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   "xray.reportGlob": (c) => c.xrayReportGlob,
   "xray.attachTo": (c) => c.xrayAttachTo,
 };
+
+describe("Defects tracking settings", () => {
+  it("uses repository workspace settings and ignores user-level tracking defaults", () => {
+    const config = defaultsOnlyConfig();
+    const inspect = vi.spyOn(config, "inspect");
+    inspect.mockImplementation((key) => ({ key, globalValue: "unrelated-suite" } as never));
+    const defects = ExtensionConfig.create(config, false);
+    expect(defects.defectsSuiteId).toBe("");
+    expect(defects.defectsProjects).toEqual([]);
+    inspect.mockImplementation((key) => ({
+      key, workspaceValue: key === "defects.suiteId" ? "checkout" : ["SHOP", "PAY"],
+    } as never));
+    expect(defects.defectsSuiteId).toBe("checkout");
+    expect(defects.defectsProjects).toEqual(["SHOP", "PAY"]);
+  });
+});
 
 describe("ExtensionConfig defaults vs package.json", () => {
   const declared = declaredDefaults();
@@ -119,11 +138,12 @@ describe("package.json setting organization", () => {
     }> };
   }).contributes.configuration;
 
-  it("uses the stable Execution, Authoring, Compatibility, and Xray order", () => {
+  it("uses the stable Execution, Authoring, Compatibility, Defects, and Xray order", () => {
     expect(groups.map(({ title, order }) => [title, order])).toEqual([
       ["Specwright: Execution", 10],
       ["Specwright: Authoring", 20],
       ["Specwright: Compatibility", 30],
+      ["Specwright: Defects", 35],
       ["Specwright: Xray", 40],
     ]);
   });

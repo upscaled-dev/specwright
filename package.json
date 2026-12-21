@@ -90,7 +90,8 @@
     "test result publishing"
   ],
   "activationEvents": [
-    "workspaceContains:**/*.feature"
+    "workspaceContains:**/*.feature",
+    "onWebviewPanel:playwrightBddRunner.defects"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -422,6 +423,36 @@
       },
       {
         "type": "object",
+        "title": "Specwright: Defects",
+        "order": 35,
+        "properties": {
+          "playwrightBddRunner.defects.environment": {
+            "order": 10,
+            "type": "string",
+            "scope": "resource",
+            "default": "",
+            "description": "Optional environment label captured in new defect drafts for this workspace folder."
+          },
+          "playwrightBddRunner.defects.suiteId": {
+            "order": 20,
+            "type": "string",
+            "scope": "window",
+            "default": "",
+            "description": "Repository ID for shared Jira defect tracking. Use 1 to 32 lowercase letters, digits, or internal hyphens."
+          },
+          "playwrightBddRunner.defects.projects": {
+            "order": 30,
+            "type": "array",
+            "scope": "window",
+            "items": { "type": "string" },
+            "maxItems": 12,
+            "default": [],
+            "description": "Jira project keys for shared defect tracking. Set this and the suite ID in workspace settings to enable tracking."
+          }
+        }
+      },
+      {
+        "type": "object",
         "title": "Specwright: Xray",
         "order": 40,
         "properties": {
@@ -538,6 +569,12 @@
       }
     ],
     "commands": [
+      {
+        "command": "playwrightBddRunner.showDefects",
+        "title": "Open Defects",
+        "category": "Specwright",
+        "icon": "$(bug)"
+      },
       {
         "command": "playwrightBddRunner.openSupportSnapshot",
         "title": "Open Support Snapshot",
@@ -1076,6 +1113,11 @@
       ],
       "view/title": [
         {
+          "command": "playwrightBddRunner.showDefects",
+          "when": "view == workbench.view.testing",
+          "group": "navigation@3"
+        },
+        {
           "command": "playwrightBddRunner.refreshStepsPanel",
           "when": "view == playwrightBddRunner.stepsExplorer",
           "group": "navigation@1"
@@ -1180,6 +1222,11 @@
         }
       ],
       "testing/item/context": [
+        {
+          "command": "playwrightBddRunner.showDefects",
+          "when": "controllerId == playwrightBddRunner",
+          "group": "playwrightBddRunner@2"
+        },
         {
           "submenu": "playwrightBddRunner.organizationSubmenu",
           "when": "controllerId == playwrightBddRunner",

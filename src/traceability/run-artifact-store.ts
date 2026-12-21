@@ -80,6 +80,12 @@ export interface ShardCapture {
   readonly invocation?: ScenarioRef | undefined;
 }
 
+interface RunCaptureObserver {
+  begin(handle: number): void;
+  addShard(handle: number, capture: ShardCapture): Promise<void>;
+  seal(handle: number, artifact: RunArtifact): Promise<void>;
+}
+
 const OUTCOME_SEVERITY: Record<RunArtifactOutcome, number> = {
   passed: 0,
   skipped: 1,
@@ -407,7 +413,8 @@ export class RunArtifactStore implements RunArtifactStoreContract {
 
   constructor(
     private readonly memento: Memento,
-    private readonly logger: Logger
+    private readonly logger: Logger,
+    private readonly captureObserver?: RunCaptureObserver
   ) {
     const stored = memento.get<unknown>(RunArtifactStore.STORAGE_KEY);
     const candidates = Array.isArray(stored) ? stored : [];
@@ -439,12 +446,16 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     this.openBuilder = new ArtifactBuilder(selection, this.keyResolverFactory?.(), decisions);
     this.openHandle = this.nextHandle;
     this.nextHandle += 1;
+    this.captureObserver?.begin(this.openHandle);
     return this.openHandle;
   }
 
-  public contributeShard(handle: number, capture: ShardCapture): void {
+  public contributeShard(handle: number, capture: ShardCapture): void | Promise<void> {
     if (handle !== this.openHandle) {return;}
     this.openBuilder?.addShard(capture);
+    return this.captureObserver?.addShard(handle, capture).catch(() => {
+      this.logger.warn("Could not capture details for Defects.");
+    });
   }
 
   public sealBatch(handle: number, state: RunArtifactState): RunArtifact | undefined {
@@ -453,6 +464,9 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     this.openBuilder = undefined;
     this.openHandle = undefined;
     const sealed = builder.seal(state);
+    this.captureObserver?.seal(handle, sealed).catch(() => {
+      this.logger.warn("Could not save this run in Defects.");
+    });
     this.append(sealed);
     return this.artifacts.find((artifact) => artifact.id === sealed.id);
   }

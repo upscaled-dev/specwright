@@ -39,6 +39,9 @@ export const REMOTE_OPERATION_POLICY: Readonly<Record<RemoteOperationName, Remot
   "jira.issues.read": READ,
   "jira.projects.read": READ,
   "jira.profile.read": READ,
+  "jira.issue.create": { class: "non-idempotent-write", budget: "write", attempts: 1, idempotencyKey: false },
+  "jira.issue.labels.update": { class: "non-idempotent-write", budget: "write", attempts: 1, idempotencyKey: false },
+  "jira.issue.transition": { class: "non-idempotent-write", budget: "write", attempts: 1, idempotencyKey: false },
 };
 
 export interface OperationIdentity {

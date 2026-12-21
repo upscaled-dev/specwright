@@ -175,7 +175,7 @@ export interface JiraAttachmentUploadDeps {
   sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
   random?: (() => number) | undefined;
   signal?: AbortSignal | undefined;
-  spool?: AttachmentSpool | undefined;
+  spool?: Pick<AttachmentSpool, "openSnapshot" | "discard"> | undefined;
   operationId?: string | undefined;
   meta?: JiraAttachmentMeta | undefined;
   // Retry reserves the file in durable state before dispatch and restores it after a definite failure.

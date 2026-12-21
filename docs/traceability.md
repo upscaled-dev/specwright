@@ -4,6 +4,8 @@
 
 Traceability starts with tags in your `.feature` files. Specwright uses them to show mapped and untraced scenarios, sync Xray metadata, run your tests locally, and optionally publish their results. It does not run tests in Jira or Xray; tests always run through your local Playwright setup.
 
+To report a failed scenario or update a Jira bug without Xray, use [Defects and Jira Cloud](defects.md). Defects and Traceability can use the same saved Jira credentials for a site. Disconnecting from Xray also removes those Jira credentials.
+
 ## Choose the right action
 
 The guide labels actions by where their effects go.
@@ -87,7 +89,7 @@ Changing a local tag updates the local mapping automatically. It does not requir
 
 Open the **Specwright** view in the Activity Bar, then open **Traceability**. Its three tabs separate local mapping from remote organization:
 
-- **Workspace** contains the existing by-test or by-feature-file grouping, local mappings, untraced scenarios, available remote tests, and run badges.
+- **Workspace** shows local mappings, untraced scenarios, available remote tests and run badges. Use **Specwright: Toggle Grouping** to switch between Xray tests and feature files.
 - **Repository** mirrors each synced project's read-only Xray Test Repository folders. A folder preview includes mapped scenarios from that folder and every descendant folder, with duplicates removed. A partial or empty catalogue has no run action.
 - **Test Sets** shows synced membership first. Expand a set to see its members. The counts show how many tests belong to the set, how many scenarios can run locally, and how many tests are remote only. Empty sets show **No tests** and offer only Open and Copy. A partial sync marks membership as incomplete. Custom names stay visible. To see an older generated name such as `APEX Test Set (2 tests)`, hover over the key or search for the name.
 
@@ -98,11 +100,11 @@ Workspace shows:
 - **Available Xray tests:** synced tests in a catalogued project that no local scenario maps to.
 - Local run badges, plus synced remote summaries and status where available.
 
+![Workspace grouped by feature file with three untraced scenarios, four passes and a failed payment outline](../images/traceability.png)
+
 The panel keeps the last synced snapshot locally. It does not continually poll Xray. When the cache reaches `playwrightBddRunner.xray.cacheTtlMinutes`, it is marked stale; it remains display-only until you run **Specwright: Sync Traceability** again.
 
 Repository and Test Set reads use the same project sync scope and offline cache identity as metadata: Xray endpoint, account, and workspace. An ordinary sync intentionally bounds projects and Test Set hydration, and reports omitted projects instead of implying complete coverage. Large membership lists are marked incomplete instead of being presented as exact. Previously cached member details can remain visible after a partial sync, but are marked last-known and incomplete. Choosing **Run Set and publish** refreshes that one Test Set to exact membership before showing confirmation. If refresh fails, is cancelled, remains incomplete, exceeds the supported limit, or resolves to no local scenarios, nothing runs.
-
-![Traceability panel with mapped tests, untraced scenarios, and local result badges](../images/traceability.png)
 
 Use **Select Projects to Sync** to choose which projects Sync refreshes:
 
@@ -182,7 +184,7 @@ Before running, Specwright checks for unmapped scenarios, invalid or duplicate m
 
 Runs started from the Testing view are recorded too, not only the ones started from **Run Locally and Publish…**. Running at any level there records one run alongside the Traceability badges it updates: a single Examples row, a scenario, a feature node, a tag group, a multi-selection, or the whole view. Debug runs started from the Testing view are recorded on the same path. Specwright keeps the last 10 runs in the workspace and drops older ones.
 
-The plain run commands do not record. A run started with CodeLens in the feature editor, from the editor or Explorer context menus, or from a Command Palette run command such as **Run All Tests** leaves no run to publish afterwards. The Testing view and **Run Locally and Publish…** are the two paths that record one.
+**Specwright: Run All Tests** also records a run. Wait until **Workspace** shows the mapped scenarios before starting the run so Specwright can resolve their test keys.
 
 Use **Specwright: Publish Last Run…** to return to a recorded run. Its dropdown offers the runs that can still be published, which means all of the following hold:
 
@@ -201,7 +203,7 @@ In the **Publish** tab:
 3. For a new execution, provide a project key and summary; you can optionally add a Test Plan key and environments. For an existing execution, enter or search for its key.
 4. Review the result summary and attachments, then choose **Publish**.
 
-![Coverage Board Publish tab](../images/publish-xray.png)
+![The Publish tab shows five mapped scenarios ready for a new execution and excludes the three untraced scenarios in Workspace](../images/publish-xray.png)
 
 Creating a new execution imports results as a new Xray Test Execution. Appending imports results into the execution you selected. Publishing does not launch a remote test run.
 

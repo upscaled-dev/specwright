@@ -1,0 +1,120 @@
+# Defects and Jira Cloud
+
+After a test fails, open **Defects** to review a prepared bug report. You can keep it local, send it to Jira Cloud, or use an existing Jira issue to collect evidence from several testers. Xray is optional.
+
+## Review a failed run
+
+1. Right-click a failed scenario or Examples row in **Testing** and choose **Open Defects** to find its latest recorded failure. To browse runs, use the bug icon in the Testing toolbar or **Specwright: Open Defects** in the Command Palette.
+2. Select a run and a failure from **Run history**. Search by run or scenario, narrow the date range, or use **Filters** for Playwright project and environment. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
+3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. **Preview** shows the description before you send it.
+4. Review **Evidence**. Select a filename to preview it where supported. Uncheck anything you want to leave out, or use **Add files**. Check screenshots, logs and error text for sensitive data.
+5. Choose **Copy** for Markdown on the clipboard or **Export** to save `defect.md` and the checked files in a new folder. Both work offline. You can also [send the report to Jira](#send-a-report-to-jira).
+
+![The Visa draft shows the checkout error from attempt 2. The screenshot and log are selected and error-context.md is unchecked.](../images/defects-review.png)
+
+Defects uses the final attempt. In this run, Visa and Amex failed twice. Debit passed on retry, so it stays out of the failure list. Cancelled runs do not generate failure drafts. Specwright saves edits automatically in this workspace. If saving fails, keep the editor open and retry the action.
+
+### Customize the template
+
+Choose **Edit template** and save a description for this workspace. Saving a blank template restores the default. A description you edited directly keeps your changes.
+
+![Edit defect template with placeholders for steps, expected and actual results, and run details](../images/defects-template.png)
+
+```markdown
+## Steps to reproduce
+{{steps}}
+
+## Expected
+{{expected}}
+
+## Actual
+{{actual}}
+
+## Run details
+{{context}}
+```
+
+`{{expected}}` uses the scenario's `Then` steps when available. You can also use `{{scenario}}`, `{{project}}` and `{{environment}}` individually. Here, `{{project}}` means the Playwright project. The **Project** field under **New bug** takes a Jira project key.
+
+## Send a report to Jira
+
+In a trusted workspace, choose **Connect Jira Cloud**. Enter the site host, such as `acme.atlassian.net`, and use saved Jira credentials or enter your Atlassian email and API token. Specwright stores credentials in VS Code Secret Storage. Keep tokens out of workspace settings.
+
+Review the checked files **before** choosing a submit action. Creating or linking a bug can upload those files immediately. Clear every checkbox to send no evidence.
+
+| Goal | Action | What changes |
+| --- | --- | --- |
+| Report a new problem | Choose **New bug**, enter the Jira project key and optionally a priority, then choose **Create bug**. | Jira receives the summary and description. Specwright saves the issue key, registers tracking for configured projects and uploads checked files once ready. |
+| Use a known ticket | Choose **Link existing**, enter its key and submit. | Specwright verifies the issue, saves the association locally and sends checked files. The existing issue description stays intact. Use **Share with team** to add tracking labels separately. |
+| Contribute to a suggested bug | Select a row under **Associated defects**. Check the key on the submit button, for example **Link failure to SHOP-305**, then click it. | Specwright links this failure to the selected issue, confirms its tracking labels and sends checked files. |
+| Add evidence later | Open the linked failure, check the additional files and choose **Attach selected**. | Specwright skips files already confirmed or marked **Check Jira** for that report. |
+
+## Enable team tracking
+
+Use the same Jira site, suite ID and project list across checkouts. Set both values below in **Workspace** settings before running the tests. In a single-folder project, add them to `.vscode/settings.json`. In a multi-root workspace, put them inside the `settings` object of the shared `.code-workspace` file. User settings alone do not enable tracking.
+
+```json
+{
+  "playwrightBddRunner.defects.suiteId": "checkout",
+  "playwrightBddRunner.defects.projects": ["SHOP", "PAY"]
+}
+```
+
+When both settings are valid, **Failed runs** and **Tracked defects** appear as tabs. Only issues in the configured Jira projects can be shared with this suite.
+
+Give each scenario or outline a unique case ID with one `@SW_CASE_` tag directly above it. For an outline, add a `sw_example_id` column. Each ID in that column must be unique across the outline's Examples tables.
+
+```gherkin
+Feature: Checkout
+  @SW_CASE_pay-card
+  Scenario Outline: Pay with <card>
+    When I pay with <card>
+    Then I receive a receipt
+
+    Examples:
+      | card | sw_example_id |
+      | Visa | visa          |
+      | Amex | amex          |
+```
+
+Use 1 to 32 lowercase ASCII letters, digits or internal hyphens for each suite, case and example ID. Keep the IDs stable when you rename a scenario, move the file or reorder examples. The IDs appear in Jira labels, so use names that are safe to share.
+
+For the Visa row, Specwright adds `sw-checkout`, `sw1.checkout.pay-card` and `sw1.checkout.pay-card.visa` while preserving unrelated labels. A later failure of the Amex row will not match the Visa issue. Each tester needs access to the relevant issues. Registering associations requires permission to edit **Labels**.
+
+Specwright captures IDs during the run. If the ID was missing or ambiguous, use **Link existing**. **Share with team** can register an older linked issue in the suite without an exact case match. Run the test again after adding IDs to capture them.
+
+### When someone has already reported the bug
+
+Select a failure to see matching open and resolved issues under **Associated defects**. Compare the key, summary, status and reporter. Specwright checks again when you choose **Create bug**. If a new match appears, it pauses creation and keeps your draft and evidence choices. Select that issue to contribute, or choose **Create bug** again for a separate problem.
+
+The check is advisory. Jira search can lag, and an unavailable check can still allow creation. Coordinate ownership with your team. Specwright never automatically links, merges or closes issues.
+
+## Follow a tracked issue
+
+Open **Tracked defects** to search by key, summary or case and filter by Jira project, status or assignee. Select an issue to see its resolution, priority, associated cases and recent Jira activity. **Review failure** opens a matching local run when one is available. A teammate with a clean checkout can still see the Jira issue.
+
+![The Visa issue is marked Fixed. Review failure opens the original run, and Jira activity shows the attachments and status change.](../images/defects-tracked.png)
+
+- **Jira to VS Code.** Choose **Refresh** to pull changes. Check the last sync time. The list holds up to 200 issues. An incomplete refresh keeps previously confirmed entries where space permits.
+- **VS Code to Jira.** Choose **Update status**, select an available transition and provide a resolution if prompted. Confirm the issue and action. Specwright checks the workflow again and reads back the result. If the issue changed during review, choose again. Use **Complete in Jira** for unsupported forms.
+
+A passing rerun leaves the Jira status alone. Resolving a ticket leaves the recorded failure intact.
+
+## Keep or clean up runs
+
+**Pin run** protects up to eight runs from automatic cleanup. Defects keeps up to 30 runs within its storage limit, removing older unedited runs first and protecting unresolved Jira actions. Use **Clean up run** for one run or **Manage runs** to select several. Check pending Jira actions before confirming removal.
+
+Cleanup removes local drafts and review records. Test output files, published results and Jira issues remain in place. Pinning keeps the record only. Export evidence before rerunning if Playwright may replace the files.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| **Tracked defects** is missing | Check both [workspace settings](settings.md#defects). Connect to the same Jira site as your teammates. |
+| A known bug is missing | Check the project list, Jira permissions and suite label. For an exact match, check the scenario tag and example ID captured by that run. Clear filters and refresh. |
+| **Tracking pending** | The issue already exists. Check that Jira allows editing Labels. **Retry tracking** retries labels only. Use **Attach selected** afterwards for pending files, or **Keep local association** to stop retrying tracking. |
+| **Check Jira** or an uncertain result | Inspect the issue before retrying. For an uncertain create, find the issue and use **Link existing** with its key. For an uncertain upload, check the filename in Jira. For a status change, review Jira activity before choosing **I checked Jira**. |
+| A file is unavailable | A rerun may have removed or replaced it. Review the current file before adding it again. Defects accepts 16 files per failure, up to 5 MiB each and 25 MiB per export or upload batch. Jira may impose a smaller limit. |
+| Jira is offline or access is denied | Continue editing or exporting locally. Offline, a saved list for the same account and scope can be restored for up to seven days. Jira changes are disabled until the connection recovers. Access denial clears cached issue details. |
+
+**Disconnect Jira** clears the local tracking cache and the saved Jira email and token for the site. This also affects Jira actions in [Xray traceability](traceability.md) that use those credentials. The Xray client ID and secret remain saved.

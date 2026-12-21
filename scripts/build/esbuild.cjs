@@ -59,6 +59,7 @@ async function main() {
       "coverage-board": "src/webview/coverage-board.ts",
       "traceability-view": "src/webview/traceability-view.ts",
       "xray-setup": "src/webview/xray-setup.ts",
+      "defects": "src/webview/defects.ts",
     },
     bundle: true,
     format: "iife",

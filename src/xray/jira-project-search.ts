@@ -112,7 +112,7 @@ function basicAuthValue(credentials: XrayJiraCredentials): string {
   return Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
 }
 
-function basicAuthHeader(credentials: XrayJiraCredentials): string {
+export function jiraBasicAuthHeader(credentials: XrayJiraCredentials): string {
   return `Basic ${basicAuthValue(credentials)}`;
 }
 
@@ -175,7 +175,7 @@ class JiraProjectSearch {
     this.fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
     this.sleep = deps.sleep ?? abortableRemoteSleep;
     this.random = deps.random ?? Math.random;
-    this.authHeader = basicAuthHeader(deps.credentials);
+    this.authHeader = jiraBasicAuthHeader(deps.credentials);
   }
 
   public async run(): Promise<JiraProjectSearchResult> {
@@ -305,7 +305,7 @@ export async function fetchJiraIdentity(
       try {
         const fetched = await fetchImpl(`https://${deps.site}/rest/api/3/myself`, {
           method: "GET",
-          headers: { Accept: "application/json", Authorization: basicAuthHeader(deps.credentials) },
+          headers: { Accept: "application/json", Authorization: jiraBasicAuthHeader(deps.credentials) },
           signal: controller.signal,
         });
         const bodyText = await fetched.text();

@@ -96,6 +96,10 @@ Specwright keeps only the newest 256 KiB from stdout and stderr as diagnostic ta
 - Missing step-definition suggestions are surfaced when `bddgen` skips scenarios for missing steps.
 - If a feature is outside your `playwright-bdd` `features` glob, Specwright explains why the targeted run produced no result.
 
+## Review a failure
+
+Right-click a failed test in **Testing** and choose **Open Defects**. To compare runs, open **Specwright: Open Defects** from the Command Palette. A test that passed on retry has no failure draft. For a final failure, check the steps, error and available evidence before [exporting a report or linking a Jira bug](defects.md).
+
 ## Stop a run
 
 Use VS Code's **Stop** action in the Testing view. For a feature or scenario run started from CodeLens or an editor menu, use **Cancel** in its progress notification. Specwright ends the Playwright process tree and marks tests that did not run as skipped. A deliberately stopped run is shown as cancelled, not failed. A debug run stops the same way, and its debug session ends with it.
@@ -111,6 +115,7 @@ Palette run and debug commands use the active `.feature` file. If none is open, 
 | Discover tests | **Discover Tests** |
 | Run tests | **Run All Tests**, **Run All Tests in Parallel**, **Run Feature File**, **Run Scenario**, **Run Scenario with Tags**, **Run Feature File with Tags** |
 | Debug tests | **Debug Scenario** |
+| Review failures and tracked Jira bugs | **Open Defects** |
 | Change the Testing view | **Group tests by**: **Tags**, **File**, **Scenario type**, **None**, or **Feature** |
 | Inspect the extension | **Show Test Output**, **Validate Configuration** |
 

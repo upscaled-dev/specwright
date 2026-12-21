@@ -177,11 +177,14 @@ export class LiveRunStream {
     const source = this.resolveSource(specPath, record.line);
     const outlineName = bddOutlineName(record.title, record.titlePath.at(-2));
     const attempts = record.retry + 1;
+    const status = toScenarioStatus(record);
     return {
       featurePath: source?.featurePath ?? specPath,
       ...(source?.lineNumber === undefined ? {} : { lineNumber: source.lineNumber }),
       scenarioName: record.title,
-      status: toScenarioStatus(record),
+      status,
+      ...(status === "failed" && record.retry < record.retries ? { finalAttempt: false } : {}),
+      ...(record.status === "passed" && record.expectedStatus === "failed" ? { unexpectedPass: true } : {}),
       durationMs: record.durationMs,
       ...(record.errorMessage === undefined ? {} : { errorMessage: record.errorMessage }),
       ...(record.errorStack === undefined ? {} : { errorStack: record.errorStack }),

@@ -22,7 +22,9 @@ import { XrayCredentialStore } from "./xray-credential-store";
 // A Jira/Xray issue key: a project part (which may itself contain hyphens/underscores), then a
 // trailing `-<number>`. The project is everything before that last `-<number>`, so JIRA_KEY_SHAPE
 // and projectFromKey agree on multi-segment keys like AB-CD-123.
-export const JIRA_KEY_SHAPE = /^[A-Za-z][A-Za-z0-9_-]*-\d+$/;
+const JIRA_PROJECT_KEY = "[A-Za-z][A-Za-z0-9_-]*";
+export const JIRA_PROJECT_KEY_SHAPE = new RegExp(`^${JIRA_PROJECT_KEY}$`);
+export const JIRA_KEY_SHAPE = new RegExp(`^${JIRA_PROJECT_KEY}-\\d+$`);
 
 /** `CALC-1043` → `CALC`, `AB-CD-123` → `AB-CD`: everything before the trailing `-<number>`. */
 export function projectFromKey(key: string): string {

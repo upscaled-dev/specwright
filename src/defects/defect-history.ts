@@ -1,0 +1,399 @@
+import { randomUUID } from "node:crypto";
+import * as path from "node:path";
+import { EventEmitter, type Memento } from "vscode";
+import type { FeatureParser } from "../parsers/feature-parser";
+import { substituteOutlineValues } from "../parsers/outline-values";
+import type { RunArtifact } from "../traceability/contracts";
+import type { ShardCapture } from "../traceability/run-artifact-store";
+import type { ParsedFeature } from "../types";
+import { normalizePathKey, type ScenarioResult } from "../utils/playwright-json-parser";
+import { replaceBounded } from "../utils/text";
+import { DEFECT_ATTACHMENT_LIMIT, DEFECT_SUMMARY_LIMIT, DEFECT_TEXT_LIMIT, type DefectCase, type DefectField, type DefectRunRow } from "../webview/defects-protocol";
+import { captureDefectFile, inFolder, readDefectFile, type DefectFile } from "./defect-evidence";
+import type { DefectCases } from "./defect-cases";
+
+const STORAGE_KEY = "specwright.defects.v1";
+const MAX_RUNS = 30;
+const MAX_PINNED_RUNS = 8;
+const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
+const MAX_RUN_BYTES = 256 * 1024;
+const SOURCE_BYTES = 256 * 1024;
+const SOURCES_PER_SHARD = 100;
+
+export const DEFAULT_DEFECT_TEMPLATE = [
+  "## Steps to reproduce", "{{steps}}", "",
+  "## Expected result", "{{expected}}", "",
+  "## Actual result", "{{actual}}", "",
+  "## Run context", "{{context}}",
+].join("\n");
+
+export interface DefectDraft {
+  readonly summary?: string | undefined;
+  readonly description?: string | undefined;
+  readonly project?: string | undefined;
+  readonly priority?: string | undefined;
+  readonly issue?: string | undefined;
+  readonly mode?: "create" | "link" | undefined;
+  readonly skipped?: readonly string[] | undefined;
+  readonly added?: readonly DefectFile[] | undefined;
+}
+
+export interface DefectReport {
+  readonly site: string;
+  readonly id?: string | undefined;
+  readonly key?: string | undefined;
+  readonly kind: "creating" | "created" | "linked";
+  readonly tracking?: { readonly suite: string; readonly pending: boolean } | undefined;
+  readonly attached?: readonly string[] | undefined;
+  readonly attachmentInFlight?: string | undefined;
+  readonly uncertainAttachments?: readonly string[] | undefined;
+}
+
+export interface CapturedFailure {
+  readonly id: string;
+  readonly name: string;
+  readonly project?: string | undefined;
+  readonly environment?: string | undefined;
+  readonly attempt: number;
+  readonly outcome: "failed" | "timed-out";
+  readonly error: string;
+  readonly failedStep?: string | undefined;
+  readonly source: string;
+  readonly sourceRoot?: string | undefined;
+  readonly sourceLine?: number | undefined;
+  readonly steps: readonly string[];
+  readonly teamCase?: { readonly suite: string; readonly identity: DefectCase } | undefined;
+  readonly evidence: readonly DefectFile[];
+  readonly draft?: DefectDraft | undefined;
+  readonly report?: DefectReport | undefined;
+}
+
+export interface DefectRun {
+  readonly id: string;
+  readonly name: string;
+  readonly createdAt: number;
+  readonly count: number;
+  readonly omitted: number;
+  readonly failures: readonly CapturedFailure[];
+  readonly pinned: boolean;
+  readonly status: DefectRunRow["status"];
+}
+
+type History = {
+  readonly runs: readonly DefectRun[];
+  readonly template?: string | undefined;
+  readonly retentionNotice?: "full" | "draft-cleaned" | undefined;
+};
+
+interface DraftEdit {
+  readonly runId: string;
+  readonly failureId: string;
+  readonly field: DefectField;
+  readonly value: string;
+}
+
+type CapturedRun = {
+  handle: number;
+  failures: CapturedFailure[];
+  count: number;
+  omitted: number;
+  bytes: number;
+  unfinished: boolean;
+  suite?: string | undefined;
+  cases?: Promise<DefectCases | undefined> | undefined;
+  sourceScan?: AbortController | undefined;
+};
+
+function titleFor(artifact: RunArtifact): string {
+  const selection = artifact.selection;
+  switch (selection.kind) {
+    case "scenario": return selection.scenario.name;
+    case "feature": return path.basename(selection.filePath);
+    case "folder": return path.basename(selection.folderPath);
+    case "tag-expression": return selection.expression;
+    case "multi-select": return "Selected tests";
+    case "all-mapped": return "Mapped tests";
+    case "suite": return "Test suite";
+    case "repository-folder": return selection.folderPath;
+    case "test-set": return selection.testSetKey;
+    case "test-plan-derived": return selection.planKey;
+  }
+}
+
+function expectation(steps: readonly string[]): string {
+  let then = false;
+  return steps.flatMap((step) => {
+    if (/^(Given|When)\s/i.test(step)) {then = false;}
+    if (/^Then\s/i.test(step)) {then = true;}
+    return then && /^(Then|And|But|\*)\s/i.test(step) ? [step.replace(/^\S+\s+/, "")] : [];
+  }).join("\n");
+}
+
+export function defectText(failure: CapturedFailure, template: string): { summary: string; description: string } {
+  const values = new Map(Object.entries({
+    scenario: failure.name,
+    steps: failure.steps.map((step, index) => `${index + 1}. ${step}`).join("\n") || "No Gherkin steps were recorded.",
+    expected: expectation(failure.steps) || "Describe the expected result.",
+    actual: failure.error,
+    project: failure.project ?? "",
+    environment: failure.environment ?? "",
+    context: [
+      failure.project && `Project: ${failure.project}`,
+      failure.environment && `Environment: ${failure.environment}`,
+      `Attempt: ${failure.attempt}`,
+      failure.source && `Source: ${failure.source}${failure.sourceLine ? `:${failure.sourceLine}` : ""}`,
+    ].filter(Boolean).join("\n"),
+  }));
+  return {
+    summary: failure.draft?.summary ?? failure.name.replace(/[\r\n]+/g, " ").slice(0, DEFECT_SUMMARY_LIMIT),
+    description: failure.draft?.description ?? replaceBounded(template, /\{\{(\w+)\}\}/g, DEFECT_TEXT_LIMIT,
+      (token) => values.get(token[1] ?? "") ?? token[0]),
+  };
+}
+
+export function defectRunRows(runs: readonly DefectRun[]): DefectRunRow[] {
+  return runs.map(({ id, name, createdAt, count, omitted, pinned, status, failures }) => ({
+    id, name, createdAt, count, omitted, pinned, status,
+    failures: failures.map((failure) => ({
+      id: failure.id, name: failure.name, project: failure.project, environment: failure.environment, key: failure.report?.key,
+      status: failure.report?.kind === "created" ? "Created"
+        : failure.report?.kind === "linked" ? "Linked"
+          : failure.report?.kind === "creating" ? "Check Jira"
+            : failure.draft ? "Draft" : "Unreported",
+    })),
+  }));
+}
+
+function protectedRun(run: DefectRun): boolean {
+  return run.pinned || run.failures.some(({ report }) =>
+    report?.kind === "creating" || report?.tracking?.pending === true || report?.attachmentInFlight !== undefined ||
+    (report?.uncertainAttachments?.length ?? 0) > 0);
+}
+
+function hasDraft(run: DefectRun): boolean {
+  return run.failures.some(({ draft }) => draft !== undefined);
+}
+
+function historyBytes(runs: readonly DefectRun[]): number {
+  return Buffer.byteLength(JSON.stringify(runs));
+}
+
+function retain(runs: DefectRun[], keep: ReadonlySet<string>): { runs: DefectRun[]; removedDraft: boolean } {
+  let removedDraft = false;
+  while (runs.length > MAX_RUNS || historyBytes(runs) > MAX_HISTORY_BYTES) {
+    const evictable = [...runs].reverse().filter((run) => !keep.has(run.id) && !protectedRun(run));
+    const oldest = evictable.find((run) => !hasDraft(run)) ?? evictable[0];
+    if (!oldest) {throw new Error("Defects history is full. Unpin or clean up a saved run.");}
+    removedDraft ||= hasDraft(oldest);
+    runs.splice(runs.indexOf(oldest), 1);
+  }
+  return { runs, removedDraft };
+}
+
+export class DefectHistory {
+  private readonly emitter = new EventEmitter<"recorded" | "changed">();
+  public readonly onDidChange = this.emitter.event;
+  private current: History;
+  private capture: CapturedRun | undefined;
+  private pending: Promise<unknown> = Promise.resolve();
+  private draftRunIds = new Set<string>();
+
+  constructor(
+    private readonly state: Pick<Memento, "get" | "update">,
+    private readonly parser: Pick<FeatureParser, "parseFeatureContent">,
+    private readonly environment: (root: string | undefined) => string | undefined = () => undefined,
+    private readonly team?: { suite(): string | undefined; cases(signal: AbortSignal): Promise<DefectCases | undefined> },
+  ) {
+    const restored = state.get<History>(STORAGE_KEY);
+    this.current = Array.isArray(restored?.runs) ? restored : { runs: [] };
+  }
+
+  public list(): readonly DefectRun[] {return this.current.runs;}
+  public get template(): string {return this.current.template ?? DEFAULT_DEFECT_TEMPLATE;}
+  public get retentionNotice(): History["retentionNotice"] {return this.current.retentionNotice;}
+  public ready(): Promise<unknown> {return this.pending;}
+  public dispose(): void {this.capture?.sourceScan?.abort(); this.emitter.dispose();}
+  public protectUnsavedDrafts(runIds: Iterable<string>): void {this.draftRunIds = new Set(runIds);}
+
+  public begin(handle: number): void {
+    this.capture?.sourceScan?.abort();
+    const suite = this.team?.suite();
+    const sourceScan = suite ? new AbortController() : undefined;
+    const cases = sourceScan ? this.team?.cases(sourceScan.signal).catch(() => undefined) : undefined;
+    this.capture = { handle, count: 0, omitted: 0, bytes: 0, failures: [], unfinished: false, suite, sourceScan, cases };
+  }
+
+  public async addShard(handle: number, shard: ShardCapture): Promise<void> {
+    const capture = this.capture;
+    if (handle !== capture?.handle) {return;}
+    capture.count += shard.details.length;
+    const parsed = new Map<string, Promise<ParsedFeature | null>>();
+    const environment = this.environment(shard.workspaceRoot)?.trim().slice(0, 160);
+    const { suite } = capture;
+    const cases = shard.details.some(({ status }) => status === "failed") ? await capture.cases : undefined;
+    for (const result of shard.details) {
+      if (result.outcome === "interrupted" || result.finalAttempt === false) {
+        capture.unfinished = true;
+        continue;
+      }
+      if (result.status !== "failed") {continue;}
+      if (capture.bytes >= MAX_RUN_BYTES) {capture.omitted += 1; continue;}
+      const failure = await this.captureFailure(result, shard, parsed, environment, suite, cases);
+      const bytes = Buffer.byteLength(JSON.stringify(failure));
+      if (capture.bytes + bytes > MAX_RUN_BYTES) {
+        capture.bytes = MAX_RUN_BYTES;
+        capture.omitted += 1;
+        continue;
+      }
+      capture.bytes += bytes;
+      capture.failures.push(failure);
+    }
+  }
+
+  public async seal(handle: number, artifact: RunArtifact): Promise<void> {
+    const capture = this.capture;
+    if (handle !== capture?.handle) {return;}
+    this.capture = undefined;
+    capture.sourceScan?.abort();
+    const cancelled = artifact.state === "cancelled";
+    const failures = cancelled ? [] : capture.failures;
+    const status = cancelled ? "cancelled" : failures.length || capture.omitted ? "failed"
+      : artifact.state === "partial" || capture.unfinished ? "partial" : "passed";
+    await this.update((history) => {
+      const run = {
+        id: artifact.id, name: titleFor(artifact).slice(0, 255), createdAt: artifact.createdAt, count: capture.count,
+        omitted: cancelled ? 0 : capture.omitted, failures, pinned: false, status,
+      } satisfies DefectRun;
+      try {
+        const { runs, removedDraft } = retain([run, ...history.runs], new Set([run.id, ...this.draftRunIds]));
+        return { ...history, runs, retentionNotice: removedDraft ? "draft-cleaned" : undefined };
+      } catch {
+        return { ...history, retentionNotice: "full" };
+      }
+    }, "recorded");
+  }
+
+  public pin(runId: string): Promise<void> {
+    return this.editRun(runId, (run, history) => {
+      if (!run.pinned && history.runs.filter(({ pinned }) => pinned).length >= MAX_PINNED_RUNS) {
+        throw new Error(`Unpin a run before pinning another. Defects can pin up to ${MAX_PINNED_RUNS} runs.`);
+      }
+      return { ...run, pinned: !run.pinned };
+    });
+  }
+
+  public remove(runIds: readonly string[]): Promise<void> {
+    const ids = new Set(runIds);
+    return this.update((history) => ({ ...history, runs: history.runs.filter((run) => !ids.has(run.id)), retentionNotice: undefined }));
+  }
+
+  public setTemplate(template: string): Promise<void> {
+    return this.update((history) => ({ ...history, template: template.trim() ? template : undefined }));
+  }
+
+  public editFields(changes: readonly DraftEdit[]): Promise<void> {
+    const drafts = new Map<string, Map<string, DefectDraft>>();
+    for (const { runId, failureId, field, value } of changes) {
+      const byFailure = drafts.get(runId) ?? new Map<string, DefectDraft>();
+      byFailure.set(failureId, { ...byFailure.get(failureId), [field]: value });
+      drafts.set(runId, byFailure);
+    }
+    return this.update((history) => {
+      const revised = history.runs.map((run) => {
+        const edits = drafts.get(run.id);
+        if (!edits) {return run;}
+        return { ...run, failures: run.failures.map((failure) => {
+          const draft = edits.get(failure.id);
+          return draft ? { ...failure, draft: { ...failure.draft, ...draft } } : failure;
+        }) };
+      });
+      const { runs, removedDraft } = retain(revised, new Set([...drafts.keys(), ...this.draftRunIds]));
+      return { ...history, runs, ...(removedDraft ? { retentionNotice: "draft-cleaned" } : {}) };
+    });
+  }
+
+  public editFailure(runId: string, failureId: string, edit: (failure: CapturedFailure) => CapturedFailure): Promise<void> {
+    return this.editRun(runId, (run) => {
+      if (!run.failures.some(({ id }) => id === failureId)) {throw new Error("This failure is no longer in Defects.");}
+      return { ...run, failures: run.failures.map((failure) => (failure.id === failureId ? edit(failure) : failure)) };
+    });
+  }
+
+  private editRun(runId: string, edit: (run: DefectRun, history: History) => DefectRun): Promise<void> {
+    return this.update((history) => {
+      const run = history.runs.find(({ id }) => id === runId);
+      if (!run) {throw new Error("This run is no longer in Defects.");}
+      const edited = edit(run, history);
+      const { runs, removedDraft } = retain(history.runs.map((entry) => (entry === run ? edited : entry)), new Set([runId, ...this.draftRunIds]));
+      return { ...history, runs, ...(removedDraft ? { retentionNotice: "draft-cleaned" } : {}) };
+    });
+  }
+
+  private update(change: (history: History) => History, notification: "recorded" | "changed" = "changed"): Promise<void> {
+    const save = this.pending.catch(() => undefined).then(async () => {
+      const next = change(this.current);
+      await this.state.update(STORAGE_KEY, next);
+      this.current = next;
+      this.emitter.fire(notification);
+    });
+    this.pending = save;
+    return save;
+  }
+
+  private async captureFailure(
+    result: ScenarioResult, shard: ShardCapture, parsed: Map<string, Promise<ParsedFeature | null>>, environment?: string,
+    suite?: string, cases?: DefectCases,
+  ): Promise<CapturedFailure> {
+    const root = shard.workspaceRoot;
+    const file = result.featurePath;
+    const sourceRoot = root && inFolder(root, file) ? root : undefined;
+    const line = result.lineNumber;
+    const reportSteps = result.steps?.map(({ title }) => title) ?? [];
+    const parsedFeature = await this.readSource(file, sourceRoot, shard.fileVersions?.get(normalizePathKey(file)), parsed);
+    const scenario = parsedFeature?.scenarios.find((entry) => entry.lineNumber === line);
+    const identity = scenario ? cases?.at(file, scenario) : undefined;
+    const example = scenario && "exampleValues" in scenario ? scenario.exampleValues : undefined;
+    const sourceSteps = scenario ? [...scenario.backgroundSteps ?? [], ...scenario.steps] : [];
+    const steps = (sourceSteps.length ? sourceSteps : reportSteps).slice(0, 50).map((step) =>
+      (example ? substituteOutlineValues(step, example.headers, example.values, 350) : step.slice(0, 350)));
+    const evidence = await Promise.all((result.finalAttachmentPaths ?? []).slice(0, DEFECT_ATTACHMENT_LIMIT).map(async (attachment) => {
+      const version = shard.fileVersions?.get(normalizePathKey(attachment));
+      return root && version ? captureDefectFile(attachment, root, version) : undefined;
+    }));
+    const name = result.outlineName && scenario?.isScenarioOutline
+      ? example && /<[^>]+>/.test(scenario.outlineName)
+        ? substituteOutlineValues(scenario.outlineName, example.headers, example.values, DEFECT_SUMMARY_LIMIT)
+        : scenario.name
+      : result.outlineName ? `${result.outlineName} (${result.scenarioName})` : result.scenarioName;
+    const outcome = result.outcome === "timed-out" ? "timed-out" : "failed";
+    const error = result.unexpectedPass ? "Expected to fail but passed." :
+      [result.errorMessage?.trim(), result.errorStack?.trim()].find(Boolean)
+        ?? (outcome === "timed-out" ? "The test timed out." : "No error message was recorded.");
+    return {
+      id: randomUUID(), name: name.slice(0, 255), project: result.projectName?.slice(0, 160),
+      environment: result.environment ?? environment,
+      attempt: result.attempts ?? 1, outcome, sourceRoot, sourceLine: line,
+      source: sourceRoot ? path.relative(sourceRoot, file).slice(0, 1024) : path.basename(file),
+      steps,
+      ...(suite && identity ? { teamCase: { suite, identity } } : {}),
+      error: error.slice(0, 6_000),
+      failedStep: result.steps?.find(({ status }) => status === "failed")?.title.slice(0, 350),
+      evidence: evidence.filter((entry) => entry !== undefined),
+    };
+  }
+
+  private readSource(
+    file: string, root: string | undefined, version: string | undefined,
+    parsed: Map<string, Promise<ParsedFeature | null>>
+  ): Promise<ParsedFeature | null> | undefined {
+    if (!root || !version || path.extname(file).toLowerCase() !== ".feature") {return undefined;}
+    const cached = parsed.get(file);
+    if (cached) {return cached;}
+    if (parsed.size >= SOURCES_PER_SHARD) {return undefined;}
+    const analysis = readDefectFile({ id: "", file, root, version, size: 0 }, SOURCE_BYTES)
+      .then((data) => (data ? this.parser.parseFeatureContent(data.toString("utf8"), { deferExampleSubstitution: true }) : null))
+      .catch(() => null);
+    parsed.set(file, analysis);
+    return analysis;
+  }
+}

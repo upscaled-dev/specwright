@@ -1,6 +1,6 @@
 # Specwright
 
-**BDD authoring, test execution, and traceability for `playwright-bdd` in VS Code.**
+**BDD authoring, test execution, defect reporting, and traceability for `playwright-bdd` in VS Code.**
 
 Write Gherkin scenarios, keep them connected to their step definitions, and run or debug the exact test you are editing. Specwright brings authoring and Playwright results together in VS Code.
 
@@ -35,13 +35,27 @@ The Steps panel groups definitions by keyword, highlights unmatched and unused s
 
 ![Browse step definitions and their usage in the Steps panel](images/bdd-steps.png)
 
+### Review failures in Defects
+
+Right-click a failed test in **Testing** and choose **Open Defects**, or run **Specwright: Open Defects** to browse runs. Specwright prepares a draft with the steps, expected result, final error and available evidence. Edit the template, check the screenshots and logs you want to include, then copy or export the report offline. Nothing is filed automatically.
+
+Connect **Jira Cloud** to create a bug or link an existing issue. You can use Defects without Xray.
+
+![Defects preview of a declined Visa payment with the failed step, checkout screenshot and log selected](images/defects-review.png)
+
+#### Track defects with your team
+
+With [team tracking enabled](docs/defects.md#enable-team-tracking), **Failed runs** shows bugs already associated with the selected scenario or example. If a teammate reports one while you are drafting, **Create bug** checks again and shows the new match without losing your edits. You can attach your evidence to that issue or report a separate problem.
+
+Open **Tracked defects** to find issues after local run cleanup, check Jira activity, and update a status from VS Code. Use **Refresh** to see changes made in Jira.
+
 ### Connect scenarios to Xray Cloud
 
 **Experimental.** The Traceability panel maps tagged scenarios to Xray Cloud tests, shows coverage in VS Code, and supports local-run publishing workflows. It can be evaluated with an existing Jira/Xray project, including a trial tenant when the account has the required permissions. No standalone sample project is required.
 
 The Xray guide clearly identifies actions that only change your workspace, actions that read remote data, and actions that can create, update, attach, or publish remote Jira/Xray records.
 
-![Traceability panel showing mapped and untraced scenarios](images/traceability.png)
+![Traceability groups scenarios by feature file while the Coverage Board previews the mapped results for a new Xray execution](images/publish-xray.png)
 
 ## Quick start
 
@@ -57,6 +71,7 @@ Specwright uses your existing `playwright-bdd` and Playwright configuration. If 
 | If you want to… | Start here |
 | --- | --- |
 | Run, debug, filter, stop, or interpret a test | [Run and debug tests](docs/runs.md) |
+| Report a failure or find a bug a teammate already filed | [Defects and Jira Cloud](docs/defects.md) |
 | Fix a missing or ambiguous step | [Author feature files](docs/features.md) |
 | Find, insert, generate, or export steps | [Use the Steps panel](docs/features.md#steps-panel) |
 | Configure a monorepo, package-manager command, or custom output directory | [Settings](docs/settings.md) |
@@ -72,6 +87,7 @@ Specwright uses your existing `playwright-bdd` and Playwright configuration. If 
 - Format Gherkin data tables and promote literal values to reusable step parameters.
 - Organize discovered tests by feature, tag, file, scenario type, or as a flat list.
 - Export step and scenario catalogs as Markdown.
+- Prepare a bug report offline or track it with your team in Jira Cloud.
 - Use experimental Xray Cloud traceability from within VS Code.
 
 ## Compatibility and prerequisites
@@ -92,6 +108,7 @@ Specwright writes diagnostics to a VS Code log output channel. Use **Developer: 
 - [Getting started](docs/getting-started.md)
 - [Run and debug tests](docs/runs.md)
 - [Author feature files and manage steps](docs/features.md)
+- [Defects and Jira Cloud](docs/defects.md)
 - [Xray traceability](docs/traceability.md)
 - [Settings and workspace configuration](docs/settings.md)
 - [Troubleshooting](docs/troubleshooting.md)

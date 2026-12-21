@@ -200,6 +200,8 @@ describe("LiveRunStream", () => {
     stream!.finish();
 
     expect(ended.map(({ result }) => result.status)).toEqual(["passed", "failed"]);
+    expect(ended[0]?.result.unexpectedPass).toBeUndefined();
+    expect(ended[1]?.result).toMatchObject({ unexpectedPass: true, finalAttempt: false });
     expect(ended[1]?.result.flaky).toBeUndefined();
   });
 

@@ -62,7 +62,7 @@ export class FeatureParser {
    * @param content - Feature file content
    * @returns Parsed feature data with line number information
    */
-  public parseFeatureContent(content: string): ParsedFeature | null {
+  public parseFeatureContent(content: string, options?: { readonly deferExampleSubstitution: true }): ParsedFeature | null {
     try {
       const lines = content.split("\n");
       const featureInfo = this.extractFeatureInfo(lines);
@@ -73,7 +73,7 @@ export class FeatureParser {
       }
 
       // Pass featureLineNumber to extractScenarios
-      const scenarios = this.extractScenarios(lines, featureInfo.lineNumber);
+      const scenarios = this.extractScenarios(lines, featureInfo.lineNumber, options?.deferExampleSubstitution ?? false);
 
       return {
         feature: featureInfo.name,
@@ -119,7 +119,7 @@ export class FeatureParser {
    * @param lines - Feature file lines
    * @returns Array of scenarios with expanded examples
    */
-  private extractScenarios(lines: string[], featureLineNumber: number): Scenario[] {
+  private extractScenarios(lines: string[], featureLineNumber: number, deferExampleSubstitution: boolean): Scenario[] {
     interface ExamplesBlock {
       name?: string;
       tags: string[];
@@ -137,6 +137,7 @@ export class FeatureParser {
       gherkin: string;
       tags: string[];
       filePath: string;
+      scenarioTags?: string[];
       isScenarioOutline: boolean;
       featureLineNumber: number;
       ruleName?: string;
@@ -267,6 +268,7 @@ export class FeatureParser {
           this.logger.warn(`Empty ${isOutline ? "scenario outline" : "scenario"} name at line ${lineNumber}`);
         }
 
+        const scenarioTags = consumeTags();
         const scenario: ScenarioDraft = {
           name: name || (isOutline ? "Unnamed Scenario Outline" : "Unnamed Scenario"),
           line: lineNumber,
@@ -276,7 +278,8 @@ export class FeatureParser {
           // Captured here because the raw lines are only in hand at parse time, and this text (not a
           // reconstruction from `steps`) is what the drift badge and the push both compare.
           gherkin: scenarioGherkinSlice(lines, lineNumber),
-          tags: [...featureTags, ...consumeTags()],
+          tags: [...featureTags, ...scenarioTags],
+          ...(scenarioTags.length ? { scenarioTags } : {}),
           filePath: "",
           isScenarioOutline: isOutline,
           featureLineNumber,
@@ -356,6 +359,7 @@ export class FeatureParser {
         steps: draft.steps,
         gherkin: draft.gherkin,
         tags: draft.tags,
+        ...(draft.scenarioTags ? { scenarioTags: draft.scenarioTags } : {}),
         filePath: draft.filePath,
         isScenarioOutline: false,
         featureLineNumber: draft.featureLineNumber,
@@ -379,6 +383,7 @@ export class FeatureParser {
           steps: outline.scenario.steps,
           gherkin: outline.scenario.gherkin,
           tags: outline.scenario.tags,
+          ...(outline.scenario.scenarioTags ? { scenarioTags: outline.scenario.scenarioTags } : {}),
           filePath: outline.scenario.filePath,
           isScenarioOutline: true,
           featureLineNumber: outline.scenario.featureLineNumber,
@@ -423,6 +428,7 @@ export class FeatureParser {
             // which is also what a push of that outline would send.
             gherkin: outline.scenario.gherkin,
             tags: mergedTags,
+            ...(outline.scenario.scenarioTags ? { scenarioTags: outline.scenario.scenarioTags } : {}),
             filePath: "",
             isScenarioOutline: true,
             outlineLineNumber: outline.outlineLineNumber,
@@ -430,7 +436,9 @@ export class FeatureParser {
             featureLineNumber,
             examplesBlockLineNumber: block.blockLineNumber,
           };
-          if (titleHasPlaceholders) {
+          if (deferExampleSubstitution) {
+            exampleScenario.exampleValues = { headers: block.headers, values: row };
+          } else if (titleHasPlaceholders) {
             exampleScenario.substitutedName = substituteOutlineValues(
               outline.scenario.name,
               block.headers,

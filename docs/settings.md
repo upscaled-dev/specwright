@@ -2,7 +2,7 @@
 
 All settings use the `playwrightBddRunner.*` prefix. Open VS Code Settings with `Cmd+,` on macOS or `Ctrl+,` on Windows and Linux, then search for **Specwright**. You can also add settings to `.vscode/settings.json`.
 
-The current namespace remains the compatibility surface while a portable settings schema is still pending. There is no alternate namespace or migration to apply. Settings are grouped under Execution, Authoring, Compatibility, and Xray in VS Code's Settings editor; use the tables below to choose a setting without exposing workspace paths or credentials in a screenshot.
+The current namespace remains the compatibility surface while a portable settings schema is still pending. There is no alternate namespace or migration to apply. VS Code groups these settings under Execution, Authoring, Compatibility, Defects and Xray.
 
 Use the defaults first. Most projects only need a change when they use a different package manager, a monorepo, non-standard step directories, or a custom `playwright-bdd` output directory.
 
@@ -54,6 +54,18 @@ The following settings accept `auto`, `on`, or `off` and default to `auto`:
 
 `auto` enables the feature unless [Cucumber (Gherkin) Full Support](https://marketplace.visualstudio.com/items?itemName=alexkrechik.cucumberautocomplete) is installed. That avoids duplicate completions, hover cards, references, diagnostics, and formatting. Choose `on` to keep both extensions active, or `off` to disable the Specwright feature.
 
+## Defects
+
+You can prepare reports, create Jira bugs and link existing issues without configuring team tracking. To enable **Tracked defects**, set both `defects.suiteId` and `defects.projects` at workspace level. See [team setup and example IDs](defects.md#enable-team-tracking).
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `defects.environment` | empty | Fallback environment label for new failures when the Playwright project supplies none. Can vary by workspace folder. |
+| `defects.suiteId` | empty | Stable ID shared across checkouts. Use 1 to 32 lowercase ASCII letters, digits or internal hyphens. |
+| `defects.projects` | `[]` | Up to 12 Jira project keys to search for this suite. The first key fills **Project** unless `xray.defaultProjectKey` is in the list. |
+
+The Defects project list is independent of `xray.syncProjectKeys`. Use **Connect Jira Cloud** in Defects to enter credentials.
+
 ## Xray
 
 Xray support is experimental and available only for Xray Cloud. See [Xray traceability](traceability.md) before enabling remote workflows.
@@ -68,7 +80,7 @@ Xray support is experimental and available only for Xray Cloud. See [Xray tracea
 | `xray.apiRegion` | `global` | Your Xray Cloud tenant is hosted in `us`, `eu`, or `au` rather than the global API region. It must match the tenant's region. |
 | `xray.syncProjectKeys` | empty list | **Select Projects to Sync** saves the checked projects here. Ordinary Sync refreshes only those projects; an explicitly saved empty list syncs nothing. Reset the setting to derive projects automatically. Loading a project by name can still fetch it for that operation. |
 | `xray.cacheTtlMinutes` | `15` | You need a longer or shorter freshness window for synced metadata. Stale data remains visible until you sync again. |
-| `xray.defaultProjectKey` | empty | You want a project preselected when creating an Xray Test Execution. |
+| `xray.defaultProjectKey` | empty | Prefills the project for a new Xray Test Execution or Jira bug. With team tracking enabled, the key must be in `defects.projects` to prefill a bug. |
 | `xray.executionIssueType` | `Test Execution` | Your Jira project maps Xray Test Executions to another standard-level work type. |
 | `xray.reportGlob` | `playwright-report/**`, `test-results/**/*.zip` | You want different run-level report bundles suggested in the Publish dialog. Selected bundles are attached to the Jira execution issue after a successful import. |
 | `xray.attachTo` | `evidence` | You want per-test evidence sent as Xray evidence, Jira issue attachments, or both. Valid values: `evidence`, `issue`, and `both`. |

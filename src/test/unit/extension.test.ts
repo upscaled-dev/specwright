@@ -106,7 +106,7 @@ describe("activate", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
       activationEvents: string[];
     };
-    expect(manifest.activationEvents).toEqual(["workspaceContains:**/*.feature"]);
+    expect(manifest.activationEvents).toEqual(["workspaceContains:**/*.feature", "onWebviewPanel:playwrightBddRunner.defects"]);
   });
 
   it("does not discover tests while activation wires the provider", async () => {

@@ -77,6 +77,22 @@ export function truncate(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
+export function replaceBounded(
+  text: string, tokens: RegExp, limit: number, replacement: (match: RegExpMatchArray) => string
+): string {
+  let output = "";
+  let cursor = 0;
+  for (const match of text.matchAll(tokens)) {
+    const index = match.index;
+    output += text.slice(cursor, Math.min(index, cursor + limit - output.length));
+    if (output.length === limit) {return output;}
+    output += replacement(match).slice(0, limit - output.length);
+    if (output.length === limit) {return output;}
+    cursor = index + match[0].length;
+  }
+  return output + text.slice(cursor, cursor + limit - output.length);
+}
+
 const SERVER_TEXT_MAX = 300;
 
 // A server's own words on their way to the output channel or a message. Scrubbed before the clip so a

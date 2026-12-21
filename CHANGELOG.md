@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open **Defects** from Testing to review final failures, customize the report template, select evidence and export a draft offline.
+- Create or link Jira Cloud bugs without Xray. Optional team tracking shows existing reports for the same scenario or example, checks again before creation and lets testers refresh or update Jira status from VS Code.
 
 ## [0.8.0] - 2026-12-20
 ### Added

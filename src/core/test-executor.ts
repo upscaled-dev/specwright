@@ -155,7 +155,7 @@ export class TestExecutor {
   private shellRunner: ShellRunner;
   private readonly mirror: BreakpointMirror;
   private readonly artifactSinks = new Map<number, {
-    contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void;
+    contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void | Promise<void>;
   }>();
 
   public static create(
@@ -226,7 +226,7 @@ export class TestExecutor {
 
   public registerArtifactSink(
     handle: number,
-    sink: { contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void }
+    sink: { contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void | Promise<void> }
   ): { dispose(): void } {
     if (this.artifactSinks.has(handle)) {throw new Error(`Artifact batch ${handle} is already registered.`);}
     this.artifactSinks.set(handle, sink);
@@ -1237,7 +1237,7 @@ export class TestExecutor {
     if (artifactBatch === undefined) { return; }
     const workspaceRoot = this.workspaceRootFor(workingDir);
     const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
-    this.artifactSinks.get(artifactBatch)?.contributeShard(artifactBatch, {
+    await this.artifactSinks.get(artifactBatch)?.contributeShard(artifactBatch, {
       workingDir,
       command: this.commandSummary(command, workspaceRoot),
       success,

@@ -257,6 +257,10 @@ VS Code window, move that `execution-admission` directory to a backup
 location, then reopen VS Code and retry. Keeping the backup makes the repair
 reversible and preserves the records for diagnosis.
 
+## A defect is missing or a Jira action is pending
+
+See [Defects troubleshooting](defects.md#troubleshooting) for missing associations, unavailable evidence, **Tracking pending** and **Check Jira**. If Jira may have created the issue, verify the key before submitting another report.
+
 ## Xray reports that a project needs administrator attention
 
 Repeated Xray project-health or reindex errors come from the Xray/Jira project

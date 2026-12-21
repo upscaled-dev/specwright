@@ -223,6 +223,18 @@ export class ExtensionConfig {
     return this.config.get<string>("xray.siteUrl", "");
   }
 
+  public get defectsEnvironment(): string {
+    return this.config.get<string>("defects.environment", "");
+  }
+
+  public get defectsSuiteId(): string {
+    return this.config.inspect?.<string>("defects.suiteId")?.workspaceValue ?? "";
+  }
+
+  public get defectsProjects(): readonly string[] {
+    return this.config.inspect?.<string[]>("defects.projects")?.workspaceValue ?? [];
+  }
+
   public get xrayApiRegion(): string {
     return this.config.get<string>("xray.apiRegion", "global");
   }

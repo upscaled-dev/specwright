@@ -35,6 +35,7 @@ interface ScenarioBase {
    */
   gherkin?: string | undefined;
   tags?: string[] | undefined;
+  scenarioTags?: string[] | undefined;
   filePath: string;
   featureLineNumber?: number | undefined;
   ruleName?: string | undefined;
@@ -58,6 +59,7 @@ export interface OutlineExampleRow extends ScenarioBase {
    * Unset when the title has none (those generated tests are titled "Example #N" instead).
    */
   substitutedName?: string | undefined;
+  exampleValues?: { readonly headers: readonly string[]; readonly values: readonly string[] } | undefined;
 }
 
 export interface OutlineStub extends ScenarioBase {
@@ -176,6 +178,7 @@ export interface PlaywrightBddExtensionContext {
   workspaceTrust: import("../core/workspace-trust").WorkspaceTrust;
   attachmentSpoolRoot?: string | undefined;
   extensionUri?: import("vscode").Uri | undefined;
+  defects?: Pick<import("../defects/defects-panel").DefectsPanel, "open"> | undefined;
   bddgenDiagnostics?: import("../providers/bddgen-diagnostics-provider").BddgenDiagnosticsProvider | undefined;
   traceabilityAdapter: import("../traceability/contracts").TraceabilityAdapter;
   // Badge-feeding subset of the run-artifact seam (§3.5): the ephemeral JSON report parsed after an

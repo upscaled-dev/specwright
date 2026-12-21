@@ -23,7 +23,7 @@ When changing the unit-test runner, first run the installed BDD outline targetin
 
 Coverage enforces 95% floors for statements, branches, functions, and lines across the existing source scope, including unexecuted files. Browser client tests use source maps from the same Vite-transformed modules as the coverage provider so bundled execution counts against the original TypeScript. Keep source-level coverage tests distinct from production-bundle producer-to-consumer acceptance tests.
 
-Browser-client tests use jsdom 30 on the pinned development Node runtime. When updating it, first run `webview-client.test.ts`, `traceability-view-client.test.ts`, and `xray-setup-client.test.ts` with their populated bundled rendering and keyboard/focus checks. Then run the consumers of `helpers/board-panel-driver.ts` to cover real host-to-client actions. Keep the existing assertions and accessibility checks intact; follow with the complete gate and production bundle comparison.
+Browser-client tests use jsdom 30 on the pinned development Node runtime. When updating it, first run `webview-client.test.ts`, `traceability-view-client.test.ts`, `defects-client.test.ts` and `xray-setup-client.test.ts` with their populated bundled rendering and keyboard/focus checks. Then run the consumers of `helpers/board-panel-driver.ts` to cover real host-to-client actions. Keep the existing assertions and accessibility checks intact. Follow with the complete gate and production bundle comparison.
 
 Before implementing story navigation, establish whether the destination is a local feature scenario or a tracker requirement. Verify a named destination through actual source data, bundled rendering, and the host action. For a remote story, begin with the remote response and sync it through the real source client and adapter. An installed package or version alone does not prove behavior in the user's active window; keep the reported case open until that behavior is observed.
 
@@ -38,6 +38,21 @@ VS Code declarations may resolve above the declared `^1.99.0` floor. VSCE valida
 Changes to executable resolution need a real Extension Host test on Windows, macOS, and Linux. Put a temporary fixture beneath the checkout when it needs the checkout's installed dependency, so normal package resolution can find the parent `node_modules` without a temp-to-checkout junction. Run the configured command through the production command runner and assert its generated output.
 
 For Xray snapshot boundary changes, run the populated catalogue case in `traceability-view-client.test.ts`. Its GraphQL pages contain 3,000 rich tests, cross the validated adapter and cached organization, and must render the empty `SHOP-300` beside the populated `SHOP-301` set and `Smoke` repository folder in the bundled client. The empty set must say `No tests`, expose open and copy but no expand button or run control, and retain its stale generated count only in the hover text. Expanding `SHOP-301` must show a real member. The same case then syncs two retained Test Sets with 9,998 cached members each and a new set, validates that live and persisted organization snapshots share the 20,000-item bound, and shows `SHOP-302` with incomplete cached membership and a truncated project in the bundled tree. Cover complete empty, complete populated, and incomplete Test Sets. Membership facts or incomplete status must precede any inline summary. An exact legacy generated summary such as `APEX Test Set (2 tests)` stays searchable in the tooltip. Arbitrary custom summaries stay inline. Run the `webview-client.test.ts` All Projects case too: it syncs 30,000 rich tests and more than 20,000 explicit keys across three projects, crosses the validated boundary, and must render the named `SHOP-10000` test when the board filters the full catalogue. Its Matrix page controls must reach later rows. The Xray adapter contract test checks explicit key scopes and verified absences beyond 20,000, including an empty test map. A count of passing contract tests alone does not prove the rendered path.
+
+### Defects acceptance
+
+Run the focused tests with `npm test -- src/test/unit/defect`. The [bundled editor tests](../src/test/unit/defects-client.test.ts) exercise the path from Playwright results through local history and the webview protocol. The [tracking tests](../src/test/unit/defect-tracking.test.ts) cover Jira responses, case matching, cache isolation and interrupted requests.
+
+**Local workflow.** With Xray and team tracking off, run a Scenario Outline in Testing. Give each attempt a distinct screenshot. Let two rows fail twice and a third pass on retry. Open **Specwright: Open Defects** and check that only the two final failures have drafts. Verify the substituted steps, error and final screenshot for each. Uncheck a file and confirm **Export** omits it. Edit a summary, rerun and verify the edit belongs to the original run. Open Defects from the other failed row in Testing and confirm it selects the right draft. Clean up one run and check that the other run and original files remain.
+
+**Controlled Jira checks.** Delay a case search and an issue detail request, then navigate away. Verify cancellation at the HTTP boundary and reload the interrupted detail by returning to **Tracked defects**. Refresh repeatedly during one repository scan and confirm only one scan runs. After a populated refresh, return a partial page and check that prior issues remain visible with an incomplete notice. Check that a rejected upload can be retried without creating a second issue and that an uncertain write is never replayed automatically. Test offline reads, then disconnect or deny access and restart offline. The prior account's issue titles must be absent.
+
+**Live Jira Cloud acceptance remains open.** The three-profile desktop check used real Playwright runs and a controlled Jira service. Verify the following with separate accounts in a designated Jira Cloud sandbox before claiming live interoperability. Use synthetic evidence and leave Xray disabled.
+
+1. Configure [the same suite and project keys](defects.md#enable-team-tracking) in two checkouts with different paths. Use the Visa and Amex rows from the guide. Open Visa in one profile, edit the draft and leave only a log checked.
+2. In the second profile, create a Visa bug with a screenshot. Verify the labels and file on the Jira issue. Once the issue is searchable, choose **Create bug** in the first profile. Its draft and checkbox selection must survive. Link the displayed key and verify one issue with both files. Check that Amex does not inherit the Visa match.
+3. Use **Share with team** on a manually linked issue in the second project. Verify that unrelated labels survive and a run without an ID produces a suite entry without an exact match. Check discovery across projects and multiple search pages. With Labels editing denied, verify **Tracking pending**, restore access and retry only the labels.
+4. Clean up both local histories. In a clean profile, find the original issue, verify both attachments in activity and choose **Update status**. Change the issue from another account before confirmation. The stale action must stop. Pick a fresh transition with a resolution, confirm it, then check the status in Jira and after **Refresh** in the other profile. Verify that an unsupported required field sends the tester to Jira.
 
 ### Live Xray status check
 
@@ -157,7 +172,7 @@ The script refuses a dirty tree, missing commit, or existing tag. If an artifact
 
 Protected references, GitHub alert routing, workflow-artifact access, real promotion, publication, rollback, native signing, and the Core/runtime matrix remain external release gates. Record evidence for each in the release change before publishing.
 
-The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 31 files. Update it deliberately when shipping a new packaged file; the package-content gate checks the inventory rather than relying on a fixed historical count. Source: [scripts/release.mjs](../scripts/release.mjs) and [scripts/release-artifact.mjs](../scripts/release-artifact.mjs).
+The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 32 files. Update it deliberately when shipping a new packaged file; the package-content gate checks the inventory rather than relying on a fixed historical count. Source: [scripts/release.mjs](../scripts/release.mjs) and [scripts/release-artifact.mjs](../scripts/release-artifact.mjs).
 
 ## Marketplace media acceptance
 
@@ -212,6 +227,14 @@ src/
     test-discovery-manager.ts             # globs + caches .feature files
     test-organization.ts                  # 5 tree-grouping strategies
     provider-registry.ts                  # owns lifecycle of reactive providers
+  defects/
+    defect-history.ts                     # workspace runs, drafts and action receipts
+    defect-cases.ts                       # case and example IDs captured at execution
+    defect-reports.ts                     # create, link, share and attach evidence
+    defect-tracking.ts                    # scoped Jira snapshots and refresh lifecycle
+    defects-panel.ts                      # editor, draft saves and local actions
+    defects-team-panel.ts                 # association checks and workflow choices
+    jira-defect-tracking.ts               # Jira search, labels, activity and transitions
   generators/step-stub-generator.ts       # pure: parameter inference, keyword normalization, stub formatting
   exporters/
     steps-markdown.ts                     # pure: renders the Export Steps catalog
@@ -263,6 +286,10 @@ src/
     working-dir.ts                        # per-run cwd inference + drive-letter canonicalization
     discovery-excludes.ts                 # shared built-in discovery excludes
     cucumber-autocomplete-detector.ts     # checks for alexkrechik.cucumberautocomplete
+  webview/
+    defects.ts                            # run selection, draft and evidence controls
+    defects-team.ts                       # tracked issues and associated defects
+    defects-protocol.ts                   # host and client messages
   test/
     __mocks__/vscode.ts                   # vitest mock of `vscode`
     unit/*.test.ts                        # vitest unit tests

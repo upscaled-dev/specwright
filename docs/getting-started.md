@@ -106,6 +106,7 @@ own step directory. See the [monorepo settings example](settings.md#use-pnpm-in-
 
 - [Run and debug tests](runs.md) for targeting, Test Explorer, breakpoints,
   parallel runs, and test output.
+- [Defects and Jira Cloud](defects.md) to review a failure, export evidence or track a bug with your team.
 - [Author feature files and manage steps](features.md) for navigation,
   diagnostics, generated step stubs, the Steps panel, and exports.
 - [Settings reference](settings.md) for commands, discovery, reporters, and

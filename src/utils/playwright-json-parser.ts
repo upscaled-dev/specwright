@@ -80,14 +80,22 @@ export interface ScenarioResult {
   steps?: StepResult[] | undefined;
   /** Finer-grained outcome, present only when it diverges from `status` (timed-out/interrupted). */
   outcome?: ScenarioOutcome | undefined;
+  /** False for a live failure with retries still available. */
+  finalAttempt?: boolean | undefined;
+  /** The final attempt passed despite Playwright expecting it to fail. */
+  unexpectedPass?: true | undefined;
   /** Attempts (retries) for this entry; present only when >1. */
   attempts?: number | undefined;
   /** Passed on retry (a failing attempt preceded a passing final one); present only when true. */
   flaky?: boolean | undefined;
   /** Absolute paths to Playwright evidence attachments; present only when non-empty. */
   attachmentPaths?: string[] | undefined;
+  /** Attachments attributable to the final attempt alone. */
+  finalAttachmentPaths?: string[] | undefined;
   /** Playwright project that produced this entry, when the reporter identifies it. */
   projectName?: string | undefined;
+  /** Optional environment provided by the reporting Playwright project. */
+  environment?: string | undefined;
   /** This entry combines outcomes from multiple Playwright projects. */
   multipleProjects?: boolean | undefined;
 }
@@ -101,7 +109,7 @@ export interface StepResult {
 }
 
 interface RawPlaywrightReport {
-  config?: { rootDir?: string; configFile?: string };
+  config?: { rootDir?: string; configFile?: string; projects?: RawProject[] };
   suites?: RawSuite[];
   errors?: RawError[];
 }
@@ -122,6 +130,12 @@ export interface PlaywrightReportEvidence {
 interface ReportContext {
   rootDir?: string | undefined;
   baseDir?: string | undefined;
+  environments: ReadonlyMap<string, string>;
+}
+
+interface RawProject {
+  id?: string;
+  metadata?: { environment?: unknown };
 }
 
 /** Parsed once per generated spec: the source .feature it came from and pwTestLine→featureLine. */
@@ -161,6 +175,7 @@ interface RawResult {
 }
 
 interface RawTest {
+  projectId?: string;
   projectName?: string;
   annotations?: Array<{ type?: string; description?: string }>;
   expectedStatus?: string;
@@ -248,14 +263,34 @@ export class PlaywrightJsonParser {
   }
 
   private parseReport(raw: RawPlaywrightReport): ScenarioResult[] {
+    const environments = new Map<string, string>();
+    for (const project of Array.isArray(raw.config?.projects) ? raw.config.projects : []) {
+      const value = project?.metadata?.environment;
+      if (typeof project?.id === "string" && typeof value === "string" && value.trim()) {
+        environments.set(project.id, value.trim().slice(0, 160));
+      }
+    }
     const ctx: ReportContext = {
       rootDir: raw.config?.rootDir,
       baseDir: raw.config?.configFile ? path.dirname(raw.config.configFile) : raw.config?.rootDir,
+      environments,
     };
 
     const results: ScenarioResult[] = [];
     for (const suite of raw.suites ?? []) {
       this.walkSuite(suite, results, ctx);
+    }
+    const owners = new Map<string, number>();
+    for (const result of results) {
+      for (const file of result.attachmentPaths ?? []) {
+        const key = normalizePathKey(file);
+        owners.set(key, (owners.get(key) ?? 0) + 1);
+      }
+    }
+    for (const result of results) {
+      if (result.finalAttachmentPaths) {
+        result.finalAttachmentPaths = result.finalAttachmentPaths.filter((file) => owners.get(normalizePathKey(file)) === 1);
+      }
     }
     return results;
   }
@@ -375,7 +410,10 @@ export class PlaywrightJsonParser {
     const outlineName = bddOutlineName(scenarioName, enclosingSuiteTitle);
 
     for (const test of spec.tests ?? []) {
-      acc.push(this.buildResult(spec, test, scenarioName, resolved, outlineName));
+      const result = this.buildResult(spec, test, scenarioName, resolved, outlineName);
+      const environment = test.projectId ? ctx.environments.get(test.projectId) : undefined;
+      if (environment) {result.environment = environment;}
+      acc.push(result);
     }
   }
 
@@ -397,6 +435,7 @@ export class PlaywrightJsonParser {
     const stack = lastResult?.error?.stack;
     const outcome = lastResult ? detailedOutcome(lastResult.status) : "skipped";
     const status = this.aggregateStatus(test);
+    const unexpectedPass = lastResult?.status?.toLowerCase() === "passed" && test.expectedStatus?.toLowerCase() === "failed";
     const flaky =
       status === "passed" &&
       attempts.length > 1 &&
@@ -404,6 +443,10 @@ export class PlaywrightJsonParser {
         resolveTestStatus(attempt.status, test.expectedStatus) === "failed"
       );
     const attachmentPaths = collectPlaywrightAttachmentPaths(attempts);
+    const previousPaths = new Set(collectPlaywrightAttachmentPaths(attempts.slice(0, -1)).map(normalizePathKey));
+    const finalAttachmentPaths = status === "failed" && (outcome === "failed" || outcome === "timed-out" || unexpectedPass) && lastResult
+      ? collectPlaywrightAttachmentPaths([lastResult]).filter((file) => !previousPaths.has(normalizePathKey(file)))
+      : [];
 
     return {
       scenarioName,
@@ -416,9 +459,11 @@ export class PlaywrightJsonParser {
       ...(stack !== undefined ? { errorStack: stripAnsi(stack) } : {}),
       ...(steps.length > 0 ? { steps } : {}),
       ...(outcome === "timed-out" || outcome === "interrupted" ? { outcome } : {}),
+      ...(unexpectedPass ? { unexpectedPass: true } : {}),
       ...(attempts.length > 1 ? { attempts: attempts.length } : {}),
       ...(flaky ? { flaky } : {}),
       ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
+      ...(finalAttachmentPaths.length > 0 ? { finalAttachmentPaths } : {}),
       ...(test.projectName !== undefined ? { projectName: test.projectName } : {}),
     };
   }
