@@ -99,7 +99,7 @@ export class DefectsTeamView {
     this.tab = tab === "tracked" && this.state ? "tracked" : "failed";
     element("failed-view").hidden = this.tab !== "failed";
     element("tracked-view").hidden = this.tab !== "tracked";
-    for (const id of ["search", "run-status", "date-range", "filters", "copy", "export", "submit"]) {
+    for (const id of ["search", "run-status", "date-range", "copy", "export", "submit"]) {
       element(id).hidden = this.tab === "tracked";
     }
     element("failed-tab").setAttribute("aria-pressed", String(this.tab === "failed"));

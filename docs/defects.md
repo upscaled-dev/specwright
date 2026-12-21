@@ -5,7 +5,7 @@ After a test fails, open **Defects** to review a prepared bug report. You can ke
 ## Review a failed run
 
 1. Right-click a failed scenario or Examples row in **Testing** and choose **Open Defects** to find its latest recorded failure. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
-2. Select a run and a failure from **Run history**. Search by run or scenario, narrow the date range, or use **Filters** for Playwright project and environment. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
+2. Select a run and a failure from **Run history**. Search by run, scenario, Playwright project, environment or issue key, or narrow the date range. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
 3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. **Preview** shows the description before you send it.
 4. Review **Evidence**. Select a filename to preview it where supported. Uncheck anything you want to leave out, or use **Add files**. Check screenshots, logs and error text for sensitive data.
 5. Choose **Copy** for Markdown on the clipboard or **Export** to save `defect.md` and the checked files in a new folder. Both work offline. You can also [send the report to Jira](#send-a-report-to-jira).

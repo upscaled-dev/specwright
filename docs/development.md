@@ -156,17 +156,28 @@ git push origin v0.1.1
 
 The main workflow creates `specwright-<commit>` only after the quality, exact-version integration, package-content, installed-VSIX smoke, and digest gates pass. Push the release tag only after that hosted candidate exists. The tag workflow fails closed unless the tag matches the package version, its commit is on `main`, and a successful main CI run retained the matching candidate. It downloads that candidate without rebuilding, verifies the manifest commit and version plus the VSIX and SBOM digests, attests the same VSIX, and retains the unchanged set as `specwright-<tag>`.
 
-Download `specwright-<tag>` and verify the VSIX against the checksum, SBOM, and manifest in that same download, then publish that VSIX. The local digest printed above identifies the local build and will not match the hosted build: `vsce` embeds timestamps, so each package run produces a distinct digest. Do not rebuild between hosted testing, tag promotion, download, and publication.
+Download `specwright-<tag>` and verify the VSIX against the checksum, SBOM, and manifest in that same download. Each `vsce` build embeds timestamps, so the local and hosted digests differ. Keep the promoted files unchanged through publication.
 
 ```bash
 node scripts/release-artifact.mjs --verify \
   --out specwright-0.1.1.vsix \
   --commit "$(git rev-parse v0.1.1^{})" \
   --version 0.1.1
-npx vsce publish --packagePath specwright-0.1.1.vsix
 ```
 
 The verification command checks the checksum filename and digest, manifest schema, source commit, component version and digest, and SBOM filename and digest before publication.
+
+### Publish a stable GitHub release
+
+Tag promotion stores a workflow artifact. GitHub's **Latest** link changes when you publish a GitHub Release.
+
+1. Draft a release for the existing tag. Summarize changes since the previous published release, including any intervening tags.
+2. Attach the four verified files from the promoted download. Check the VSIX, checksum, SBOM and manifest against the uploaded files before publishing.
+3. Publish as **Latest**. Confirm that [the latest release](https://github.com/upscaled-dev/specwright/releases/latest) points to the intended tag and that all four downloads match the promoted files.
+
+Marketplace publication is a separate step. When authorized, run `npx vsce publish --packagePath specwright-0.1.1.vsix` with the same verified VSIX.
+
+### Release recovery
 
 The script refuses a dirty tree, missing commit, or existing tag. If an artifact gate fails after the release commit, no tag is created and the script removes the release commit again, so a rerun starts from the same version. Before push, delete an unwanted tag with `git tag -d v0.1.1` and remove its commit with `git reset --hard HEAD~1`. After publication, keep the previous promoted artifact set, revert the faulty change, cut a new patch, and provide the previous VSIX and checksum for explicit downgrade while the correction is validated. `npm run release:dry-run` exercises the release and rollback command plan without changing Git or package files. A real promotion, Marketplace rollback, artifact download, and protected-ref audit require authenticated repository administration and remain manual acceptance steps.
 

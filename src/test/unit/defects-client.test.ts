@@ -660,6 +660,9 @@ describe("Defects editor", () => {
         expect(description.value).toContain("The debit payment was declined");
         expect(description.value).toContain("Environment: Staging");
         expect(document.querySelector("#failures")?.textContent).not.toContain("gift");
+        expect(document.querySelector("#filters")).toBeNull();
+        expect(document.querySelector("#project-filter")).toBeNull();
+        expect(document.querySelector("#environment-filter")).toBeNull();
         expect(document.querySelector("#evidence-list")?.textContent).toContain("declined.png");
         expect(document.querySelector("#evidence-list")?.textContent).not.toContain("retry-one.png");
         await vi.waitFor(() => expect(document.querySelector<HTMLImageElement>("#screenshot")?.src).toMatch(/^data:image\/png;base64,/));
@@ -692,12 +695,10 @@ describe("Defects editor", () => {
         await vi.waitFor(() => expect(summary.value).toBe("Debit checkout still rejects the payment"));
         expect(new DefectHistory(state, FeatureParser.create(logger)).list()[0]?.failures[0]?.draft?.summary)
           .toBe("Debit checkout still rejects the payment");
-        set("project-filter", "Firefox");
+        set("search", "Firefox", "input");
         await vi.waitFor(() => expect(summary.value).toBe("Pay with credit"));
         expect(description.value).toBe("Keep this credit draft");
-        set("environment-filter", "Staging");
-        expect(content("runs")).toContain("No runs match");
-        set("project-filter", "");
+        set("search", "Staging", "input");
         await vi.waitFor(() => expect(summary.value).toBe("Debit checkout still rejects the payment"));
         set("search", "no matching scenario", "input");
         expect(content("runs")).toContain("No runs match");

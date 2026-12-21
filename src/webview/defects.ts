@@ -15,8 +15,6 @@ const search = element<HTMLInputElement>("search");
 const runStatus = element<HTMLSelectElement>("run-status");
 const dateRange = element<HTMLSelectElement>("date-range");
 const failureStatus = element<HTMLSelectElement>("failure-status");
-const projectFilter = element<HTMLSelectElement>("project-filter");
-const environmentFilter = element<HTMLSelectElement>("environment-filter");
 const summary = element<HTMLInputElement>("summary");
 const description = element<HTMLTextAreaElement>("description");
 const project = element<HTMLInputElement>("project");
@@ -88,19 +86,12 @@ function matchesFailure(failure: FailureRow, term: string): boolean {
   return [failure.name, failure.project, failure.environment, failure.key].some((text) => text?.toLowerCase().includes(term));
 }
 
-function matchesScope(failure: FailureRow): boolean {
-  return (!projectFilter.value || failure.project === projectFilter.value) &&
-    (!environmentFilter.value || failure.environment === environmentFilter.value);
-}
-
 function showRows(resetRun = false, keepEditing = false): void {
   const term = query();
   const cutoff = timestampCutoff(Number(dateRange.value));
   const visible = runs.filter((run) =>
     run.createdAt >= cutoff && (runStatus.value === "all" || run.status === runStatus.value) &&
-    ((!projectFilter.value && !environmentFilter.value && run.name.toLowerCase().includes(term)) ||
-      run.failures.some((failure) => matchesScope(failure) &&
-        (run.name.toLowerCase().includes(term) || matchesFailure(failure, term))))
+    (run.name.toLowerCase().includes(term) || run.failures.some((failure) => matchesFailure(failure, term)))
   );
   const run = (!resetRun ? visible.find(({ id }) => id === runId) : undefined) ?? visible[0];
   for (const id of cleanupIds) {
@@ -149,7 +140,6 @@ function showRows(resetRun = false, keepEditing = false): void {
   element("pin").textContent = run?.pinned ? "Unpin run" : "Pin run";
   element("failure-heading").textContent = run ? `Failures (${run.failures.length + run.omitted})` : "Failures";
   listedFailures = run?.failures.filter((failure) =>
-    matchesScope(failure) &&
     (failureStatus.value === "all" || failure.status === failureStatus.value ||
       (keepEditing && failureStatus.value === "Unreported" && failure.status === "Draft" && failure.id === editingFailureId)) &&
     (!term || run.name.toLowerCase().includes(term) || matchesFailure(failure, term))
@@ -289,17 +279,6 @@ function updateCleanupAction(): void {
   const remove = element<HTMLButtonElement>("remove-selected");
   remove.textContent = cleanupIds.size ? `Clean up selected runs (${cleanupIds.size})…` : "Clean up selected runs…";
   remove.disabled = controlsLocked() || cleanupIds.size === 0;
-}
-
-function setScopeOptions(): void {
-  const failures = runs.flatMap((run) => run.failures);
-  for (const [select, field] of [[projectFilter, "project"], [environmentFilter, "environment"]] as const) {
-    const selected = select.value;
-    select.options.length = 1;
-    const values = new Set(failures.map((row) => row[field]).filter((entry) => entry !== undefined));
-    for (const value of [...values].sort()) {select.add(new Option(value, value));}
-    select.selectedIndex = Math.max(0, [...select.options].findIndex((option) => option.value === selected));
-  }
 }
 
 function drawDescription(): void {
@@ -488,8 +467,6 @@ search.addEventListener("input", () => showRows());
 runStatus.addEventListener("change", () => showRows(true));
 dateRange.addEventListener("change", () => showRows(true));
 failureStatus.addEventListener("change", () => showRows());
-projectFilter.addEventListener("change", () => showRows());
-environmentFilter.addEventListener("change", () => showRows());
 
 function focusFailure(target: { readonly runId: string; readonly failureId: string }): void {
   team.showTab("failed");
@@ -498,8 +475,6 @@ function focusFailure(target: { readonly runId: string; readonly failureId: stri
   runStatus.value = "failed";
   dateRange.value = "0";
   failureStatus.value = "all";
-  projectFilter.value = "";
-  environmentFilter.value = "";
   runId = target.runId;
   updateSelection(target.failureId);
   showRows();
@@ -518,7 +493,6 @@ window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => 
         : "History is full. Clean up a saved run to record another.";
       element("connection").textContent = site ? `Jira Cloud · ${site}` : "Connect Jira Cloud";
       element("disconnect").hidden = !site;
-      setScopeOptions();
       showRows(false, true);
       actionButtons();
       break;

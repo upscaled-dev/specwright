@@ -26,9 +26,6 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   header { position: sticky; top: 0; z-index: 1 }
   header h1 { font-size: 1.55em; margin: 0 8px 0 0 }
   header input { width: min(28em, 38vw) }
-  #filters { position: relative }
-  #filters summary { cursor: pointer; padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px }
-  #filters > div { position: absolute; padding: 12px; min-width: 190px; background: var(--vscode-editor-background); border: 1px solid var(--border) }
   footer { position: sticky; bottom: 0; border-top: 1px solid var(--border); border-bottom: 0 }
   #status { flex: 1; color: var(--muted) }
   #connection { margin-inline-start: auto }
@@ -122,10 +119,6 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   <select id="date-range" aria-label="Date range">
     <option value="0">All dates</option><option value="1">Today</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option>
   </select>
-  <details id="filters"><summary>Filters</summary><div>
-    <label class="field">Playwright project<select id="project-filter"><option value="">All projects</option></select></label>
-    <label class="field">Environment<select id="environment-filter"><option value="">All environments</option></select></label>
-  </div></details>
   <button id="connection" class="text">Connect Jira Cloud</button>
   <button id="disconnect" class="text" hidden>Disconnect Jira</button>
 </header>
