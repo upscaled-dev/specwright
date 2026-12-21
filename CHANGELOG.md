@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.9.2] - 2026-12-21
 ### Changed
 
 - Removed the Playwright project and environment dropdowns from Defects. You can still search for either value.
