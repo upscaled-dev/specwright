@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.9.0] - 2026-12-21
 ### Added
 
 - Open **Defects** from Testing to review final failures, customize the report template, select evidence and export a draft offline.
