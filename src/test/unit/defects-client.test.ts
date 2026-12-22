@@ -87,6 +87,245 @@ function mount(
 }
 
 describe("Defects editor", () => {
+  it("starts new bugs with editable examples and sends the real Markdown report to Jira", async () => {
+    const logger = Logger.create();
+    const state = memoryState();
+    const history = new DefectHistory(state, FeatureParser.create(logger));
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defects-markdown-"));
+    const example = "## Impact\nExample: Customers cannot complete checkout with a saved card.\n\n";
+    const anotherExample = "## Impact\nExample: Checkout fails with 2 items in the cart.\n\n";
+    const distinctExample = "## Impact\nExample: Checkout fails with 3 items in the cart.\n\n";
+    const diagnostics = "Payment declined\n```\n    at pay (checkout.ts:27:10)";
+    const matchingDiagnostic = `Gateway response\n~~~~~~\n${example}${anotherExample}Follow-up diagnostic.`;
+    const unsupported = '![receipt](https://example.com/receipt.png) [retry](javascript:alert(1)) <img src="https://example.com/track">';
+    const details = PlaywrightJsonParser.create(logger).parse(JSON.stringify({ suites: [{ specs: ["Pay with a discount", "Refund a payment", "Check a matching diagnostic"].map((title) => ({
+      file: path.join(root, "checkout.spec.ts"), title,
+      tests: [{ results: [{ status: "failed", error: { message: title === "Check a matching diagnostic"
+        ? matchingDiagnostic : diagnostics } }] }],
+    })) }] }));
+    const diagnosticTemplate = "   ```text  \n   {{actual}}  \n  `````  ";
+    const template = ["## Reproduce {{scenario}}", "", "2. Apply **SAVE10**", "3. Press *Pay*", "", "- Check `cart.total`",
+      "", "## Diagnostic", "", diagnosticTemplate, "", unsupported].join("\n");
+    await history.setTemplate(template);
+    history.begin(1);
+    await history.addShard(1, { workingDir: root, command: "playwright test", success: false, exitCode: 1, details });
+    await history.seal(1, { id: "checkout", createdAt: Date.now(), results: [], shards: [], preflight: [],
+      selection: { kind: "suite" }, state: "complete" });
+    const config = makeConfig();
+    const project = vi.spyOn(config, "xrayDefaultProjectKey", "get").mockReturnValue("SHOP");
+    await state.update("specwright.defects.jiraSite", "acme.atlassian.net");
+    const { dom, creds, dispose } = mount(history, state, root, logger, config);
+    let issueNumber = 41;
+    const transport = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ key: `SHOP-${++issueNumber}` }, { status: 201 }));
+    const clipboard = vi.spyOn(vscode.env.clipboard, "writeText");
+    const exportFolder = vi.spyOn(vscode.window, "showOpenDialog").mockResolvedValue([vscode.Uri.file(root)]);
+    vi.stubGlobal("fetch", transport);
+    try {
+      await creds.setJiraCredentials("acme.atlassian.net", "tester@example.com", "test-token");
+      dom.window.eval(await browserClientCode("defects"));
+      const document = dom.window.document;
+      const button = (id: string) => document.querySelector<HTMLButtonElement>(`#${id}`)!;
+      const summary = document.querySelector<HTMLInputElement>("#summary")!;
+      const description = document.querySelector<HTMLTextAreaElement>("#description")!;
+      const setDescription = (text: string): void => {
+        description.value = text;
+        description.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      };
+      await vi.waitFor(() => expect(summary.value).toBe("Pay with a discount"));
+      const impactHint = document.querySelector<HTMLElement>("#description-example-hint")!;
+      const fence = "`".repeat(4);
+      const generated = template.replace("{{scenario}}", summary.value)
+        .replace(diagnosticTemplate, `${fence}text\n${diagnostics}\n${fence}`);
+      expect(description.value).toBe(example + generated);
+      expect(description.readOnly).toBe(false);
+      expect(impactHint.hidden).toBe(false);
+      button("link-mode").click();
+      expect(description.value).toBe(generated);
+      button("new-bug").click();
+      expect(description.value).toBe(example + generated);
+      setDescription(`QA verified this on staging.\n\n${description.value}`);
+      setDescription(`${description.value}\n\nConfirmed with the billing team.`);
+      let expectedMarkdown = `QA verified this on staging.\n\n${generated}\n\nConfirmed with the billing team.`;
+      await vi.waitFor(() => expect(history.list()[0]?.failures[0]?.draft?.description).toBe(expectedMarkdown));
+      expect(description.value).toContain(example);
+      const generatedName = "Pay with a discount";
+      const nameStart = description.value.indexOf(generatedName);
+      description.setSelectionRange(nameStart, nameStart + generatedName.length);
+      document.querySelector<HTMLButtonElement>("#description-formatting [data-markdown-format=bold]")?.click();
+      expectedMarkdown = expectedMarkdown.replace(`Reproduce ${generatedName}`, `Reproduce **${generatedName}**`);
+      await vi.waitFor(() => expect(history.list()[0]?.failures[0]?.draft?.description).toBe(expectedMarkdown));
+      button("template").click();
+      const templateDialog = document.querySelector<HTMLDialogElement>("#template-dialog")!;
+      await vi.waitFor(() => expect(templateDialog.open).toBe(true));
+      const templateDisclosure = templateDialog.querySelector("details")!;
+      templateDisclosure.querySelector("summary")?.click();
+      await vi.waitFor(() => expect(templateDisclosure.querySelector("h2")?.textContent).toBe("Reproduce {{scenario}}"));
+      expect(templateDisclosure.querySelector("pre code")?.textContent?.trim()).toBe("{{actual}}");
+      const templateText = templateDialog.querySelector("textarea")!;
+      templateText.value = "```\n```";
+      templateText.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      expect(templateDisclosure.querySelector("pre code")?.textContent).toBe("");
+      templateDialog.close();
+      button("preview-view").click();
+      const preview = document.querySelector<HTMLElement>("#description-preview")!;
+      expect(impactHint.hidden).toBe(true);
+      expect(document.querySelector<HTMLElement>("#description-formatting")?.hidden).toBe(true);
+      expect(preview.querySelector("h2")?.textContent).toBe("Reproduce Pay with a discount");
+      expect(preview.querySelector("h2 strong")?.textContent).toBe(generatedName);
+      expect(preview.querySelector("ol")?.start).toBe(2);
+      expect(preview.querySelector("ol li strong")?.textContent).toBe("SAVE10");
+      expect(preview.querySelector("ol li em")?.textContent).toBe("Pay");
+      expect(preview.querySelector("ul li code")?.textContent).toBe("cart.total");
+      expect(preview.querySelector("pre code")?.textContent).toBe(diagnostics);
+      expect(preview.querySelector("a, img, script, iframe")).toBeNull();
+      expect(preview.textContent).toContain(unsupported);
+      expect(preview.textContent).not.toContain("Customers cannot complete checkout");
+      expect(preview.textContent).toContain("Confirmed with the billing team.");
+
+      dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: { type: "status", busy: false, text: "Ready" } }));
+      button("edit-view").click();
+      const descriptionBold = document.querySelector<HTMLButtonElement>("#description-formatting [data-markdown-format=bold]")!;
+      expect(descriptionBold.disabled).toBe(false);
+      const confirmation = "Confirmed with the billing team.";
+      const confirmationStart = description.value.indexOf(confirmation);
+      description.setSelectionRange(confirmationStart, confirmationStart + confirmation.length);
+      descriptionBold.click();
+      expectedMarkdown = expectedMarkdown.replace(confirmation, `**${confirmation}**`);
+      await vi.waitFor(() => expect(history.list()[0]?.failures[0]?.draft?.description).toBe(expectedMarkdown));
+
+      const expectedExport = `# Pay with a discount\n\n${expectedMarkdown}\n`;
+      button("copy").click();
+      await vi.waitFor(() => expect(clipboard).toHaveBeenCalledExactlyOnceWith(expectedExport));
+      button("export").click();
+      await vi.waitFor(() => expect(document.querySelector("#status")?.textContent).toContain("Exported to"));
+      const exported = (await fs.readdir(root)).find((name) => name.startsWith("specwright-defect-"))!;
+      expect(await fs.readFile(path.join(root, exported, "defect.md"), "utf8")).toBe(expectedExport);
+      await vi.waitFor(() => expect(button("submit").disabled).toBe(false));
+      button("submit").click();
+      await vi.waitFor(() => expect(document.querySelector("#status")?.textContent).toContain("Created SHOP-42"));
+      expect(transport).toHaveBeenCalledOnce();
+      const [endpoint, request] = transport.mock.calls[0]!;
+      expect([endpoint, request.method]).toEqual(["https://acme.atlassian.net/rest/api/3/issue", "POST"]);
+      expect(JSON.parse(String(request.body)) as unknown).toMatchObject({ fields: { summary: summary.value, description: {
+        type: "doc", version: 1, content: [
+          { type: "paragraph", content: [{ type: "text", text: "QA verified this on staging." }] },
+          { type: "heading", attrs: { level: 2 }, content: [
+            { type: "text", text: "Reproduce " },
+            { type: "text", text: "Pay with a discount", marks: [{ type: "strong" }] },
+          ] },
+          { type: "orderedList", attrs: { order: 2 }, content: [
+            { type: "listItem", content: [{ type: "paragraph", content: [
+              { type: "text", text: "Apply " }, { type: "text", text: "SAVE10", marks: [{ type: "strong" }] },
+            ] }] },
+            { type: "listItem", content: [{ type: "paragraph", content: [
+              { type: "text", text: "Press " }, { type: "text", text: "Pay", marks: [{ type: "em" }] },
+            ] }] },
+          ] },
+          { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [
+            { type: "text", text: "Check " }, { type: "text", text: "cart.total", marks: [{ type: "code" }] },
+          ] }] }] },
+          { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Diagnostic" }] },
+          { type: "codeBlock", attrs: { language: "text" }, content: [{ type: "text", text: diagnostics }] },
+          { type: "paragraph", content: [
+            { type: "text", text: "![receipt](https://example.com/receipt.png)" }, { type: "text", text: " " },
+            { type: "text", text: "[retry](javascript:alert(1))" }, { type: "text", text: " " },
+            { type: "text", text: '<img src="https://example.com/track">' },
+          ] },
+          { type: "paragraph", content: [{ type: "text", text: "Confirmed with the billing team.", marks: [{ type: "strong" }] }] },
+        ],
+      } } });
+      expect(description.value).toBe(expectedMarkdown);
+      button("next").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Refund a payment"));
+      button("edit-view").click();
+      expect(description.value).toContain(example);
+      const original = description.value;
+      setDescription(description.value.replace("saved card.", "saved card. Please investigate."));
+      expect(impactHint.hidden).toBe(true);
+      setDescription(original);
+      expect(impactHint.hidden).toBe(false);
+      setDescription(description.value.replace("Example: Customers cannot complete checkout with a saved card.", "Refunds stay pending overnight."));
+      button("previous").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Pay with a discount"));
+      button("next").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Refund a payment"));
+      expect(description.value).toContain("## Impact\nRefunds stay pending overnight.");
+      expect(impactHint.hidden).toBe(true);
+      setDescription("");
+      button("previous").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Pay with a discount"));
+      button("next").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Refund a payment"));
+      expect(description.value).toBe("");
+      await history.setTemplate("## Log\n\n  ~~~text  \n  {{actual}}\n   ~~~~  \n\n## Environment\nStaging");
+      button("next").click();
+      await vi.waitFor(() => expect(summary.value).toBe("Check a matching diagnostic"));
+      const matchingReport = description.value.slice(distinctExample.length);
+      expect(description.value).toBe(distinctExample + matchingReport);
+      expect(matchingReport).toContain(`~~~~~~~text\n${matchingDiagnostic}\n~~~~~~~`);
+      const notesBefore = "Captured at 09:15.\n\n";
+      const notesAfter = "\n\nVerified on a second browser.";
+      setDescription(notesBefore + description.value);
+      setDescription(description.value + notesAfter);
+      button("preview-view").click();
+      expect([...preview.querySelectorAll("h2")].map(({ textContent }) => textContent)).toEqual(["Log", "Environment"]);
+      expect([...preview.querySelectorAll("pre code")].map(({ textContent }) => textContent)).toEqual([matchingDiagnostic]);
+      expect(preview.textContent).toContain("Captured at 09:15.");
+      expect(preview.textContent).toContain("Verified on a second browser.");
+      const matchingMarkdown = `# Check a matching diagnostic\n\n${notesBefore}${matchingReport}${notesAfter}\n`;
+      button("copy").click();
+      await vi.waitFor(() => expect(clipboard).toHaveBeenLastCalledWith(matchingMarkdown));
+
+      button("edit-view").click();
+      const editedExample = "## Impact\nCustomers are unable to authorize a payment.\n\n";
+      setDescription(description.value.replace(distinctExample, editedExample));
+      const editedMarkdown = `# Check a matching diagnostic\n\n${notesBefore}${editedExample}${matchingReport}${notesAfter}\n`;
+      button("export").click();
+      await vi.waitFor(() => expect(document.querySelector("#status")?.textContent).toContain("Exported to"));
+      const secondExport = (await fs.readdir(root)).find((name) => name.startsWith("specwright-defect-") && name !== exported)!;
+      expect(await fs.readFile(path.join(root, secondExport, "defect.md"), "utf8")).toBe(editedMarkdown);
+
+      setDescription(description.value.replace(editedExample, ""));
+      button("preview-view").click();
+      expect([...preview.querySelectorAll("pre code")].map(({ textContent }) => textContent)).toEqual([matchingDiagnostic]);
+      button("edit-view").click();
+      const diagnosticWithoutOriginal = matchingDiagnostic.replace(example, "");
+      setDescription(`${notesBefore}${distinctExample}${matchingReport.replace(example, "")}${notesAfter}`);
+      expect(impactHint.hidden).toBe(false);
+      button("preview-view").click();
+      expect([...preview.querySelectorAll("h2")].map(({ textContent }) => textContent)).toEqual(["Log", "Environment"]);
+      expect([...preview.querySelectorAll("pre code")].map(({ textContent }) => textContent)).toEqual([diagnosticWithoutOriginal]);
+      await vi.waitFor(() => expect(button("submit").disabled).toBe(false));
+      button("submit").click();
+      await vi.waitFor(() => expect(document.querySelector("#status")?.textContent).toContain("Created SHOP-43"));
+      expect(JSON.parse(String(transport.mock.calls[1]?.[1].body)) as unknown).toMatchObject({ fields: { description: {
+        type: "doc", content: [
+          { type: "paragraph", content: [{ type: "text", text: "Captured at 09:15." }] },
+          { type: "heading", content: [{ type: "text", text: "Log" }] },
+          { type: "codeBlock", content: [{ type: "text", text: diagnosticWithoutOriginal }] },
+          { type: "heading", content: [{ type: "text", text: "Environment" }] },
+          { type: "paragraph", content: [{ type: "text", text: "Staging" }] },
+          { type: "paragraph", content: [{ type: "text", text: "Verified on a second browser." }] },
+        ],
+      } } });
+      const search = document.querySelector<HTMLInputElement>("#search")!;
+      search.value = "no matched runs";
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      expect(document.querySelector<HTMLElement>("#review-fields")?.hidden).toBe(true);
+      expect(button("submit").disabled).toBe(true);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(history.list()[0]?.failures).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+      clipboard.mockRestore();
+      exportFolder.mockRestore();
+      project.mockRestore();
+      await dispose();
+      history.dispose();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("blocks copying a stale draft after a failed save and retries the unsaved edit", async () => {
     const logger = Logger.create();
     const state = memoryState();
@@ -481,6 +720,8 @@ describe("Defects editor", () => {
       expect([excluded.disabled, included.disabled, field("description").disabled, field("project").disabled,
         field("priority").disabled, field("issue").disabled, button("add").disabled, button("new-bug").disabled,
         button("link-mode").disabled, button("template").disabled, button("save-template").disabled]).toEqual(new Array(11).fill(true));
+      expect(document.querySelector<HTMLButtonElement>("#description-formatting [data-markdown-format=bold]")?.disabled).toBe(true);
+      expect(document.querySelector<HTMLButtonElement>("[data-markdown-target=template][data-markdown-format=bold]")?.disabled).toBe(true);
       excluded.click();
       included.click();
       expect(excluded.checked).toBe(false);
@@ -691,13 +932,18 @@ describe("Defects editor", () => {
         await vi.waitFor(() => expect(summary.value).toBe("Pay with credit"));
 
         set("description", "Keep this credit draft", "input");
+        description.setSelectionRange(10, 16);
+        document.querySelector<HTMLButtonElement>("#description-formatting [data-markdown-format=bold]")?.click();
+        click("preview-view");
+        expect(document.querySelector("#description-preview strong")?.textContent).toBe("credit");
+        click("edit-view");
         click("previous");
         await vi.waitFor(() => expect(summary.value).toBe("Debit checkout still rejects the payment"));
         expect(new DefectHistory(state, FeatureParser.create(logger)).list()[0]?.failures[0]?.draft?.summary)
           .toBe("Debit checkout still rejects the payment");
         set("search", "Firefox", "input");
         await vi.waitFor(() => expect(summary.value).toBe("Pay with credit"));
-        expect(description.value).toBe("Keep this credit draft");
+        expect(description.value).toBe("Keep this **credit** draft");
         set("search", "Staging", "input");
         await vi.waitFor(() => expect(summary.value).toBe("Debit checkout still rejects the payment"));
         set("search", "no matching scenario", "input");
@@ -705,6 +951,7 @@ describe("Defects editor", () => {
         const credit = { uri: vscode.Uri.file(filePath), range: new vscode.Range(8, 0, 8, 0) };
         open(credit);
         await vi.waitFor(() => expect(summary.value).toBe("Pay with credit"));
+        expect(description.value).toBe("Keep this **credit** draft");
         open({ uri: vscode.Uri.file(filePath), canResolveChildren: true });
         expect(content("failures")).toContain("Pay with debit");
         await vi.waitFor(() => expect(summary.value).toBe("Debit checkout still rejects the payment"));
@@ -728,11 +975,16 @@ describe("Defects editor", () => {
         click("template");
         await vi.waitFor(() => expect(document.querySelector<HTMLDialogElement>("#template-dialog")?.open).toBe(true));
         set("template-text", "Report {{scenario}} in {{environment}}\n{{actual}}");
+        const templateText = document.querySelector<HTMLTextAreaElement>("#template-text")!;
+        templateText.setSelectionRange(0, "Report".length);
+        document.querySelector<HTMLButtonElement>("[data-markdown-target=template][data-markdown-format=bold]")?.click();
+        document.querySelector<HTMLDetailsElement>("#template-preview-toggle summary")?.click();
+        await vi.waitFor(() => expect(document.querySelector("#template-preview strong")?.textContent).toBe("Report"));
         click("save-template");
-        await vi.waitFor(() => expect(history.template).toContain("Report {{scenario}}"));
-        expect(description.value).toBe("Keep this credit draft");
+        await vi.waitFor(() => expect(history.template).toContain("**Report** {{scenario}}"));
+        expect(description.value).toBe("Keep this **credit** draft");
         click("previous");
-        await vi.waitFor(() => expect(description.value).toContain("Report Pay with debit in Staging"));
+        await vi.waitFor(() => expect(description.value).toContain("**Report** Pay with debit in Staging"));
 
         const source = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue({ lineCount: 10 } as vscode.TextDocument);
         const reveal = vi.spyOn(vscode.window, "showTextDocument");
@@ -760,7 +1012,7 @@ describe("Defects editor", () => {
           includeScreenshot?.click();
           await vi.waitFor(() => expect(content("evidence-total")).toContain("1 selected"));
           click("copy");
-          await vi.waitFor(() => expect(clipboard).toHaveBeenCalledWith(expect.stringContaining("Report Pay with debit in Staging")));
+          await vi.waitFor(() => expect(clipboard).toHaveBeenCalledWith(expect.stringContaining("**Report** Pay with debit in Staging")));
           click("export");
           await vi.waitFor(() => expect(content("status")).toContain("Exported to"));
           const exported = (await fs.readdir(root)).find((name) => name.startsWith("specwright-defect-"))!;

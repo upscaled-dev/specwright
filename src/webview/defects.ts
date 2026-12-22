@@ -1,6 +1,9 @@
-import type {
-  DefectDetail, DefectField, DefectRunRow, DefectsClientMessage, DefectsHostMessage, FailureRow,
+import {
+  DEFECT_DESCRIPTION_EXAMPLE, type DefectDetail, type DefectField, type DefectRunRow, type DefectsClientMessage,
+  type DefectsHostMessage, type FailureRow,
 } from "./defects-protocol";
+import { renderDefectMarkdown } from "./defect-markdown-preview";
+import { applyMarkdownFormat, markdownFormats, type MarkdownFormat } from "./markdown-formatting";
 import { DefectsTeamView } from "./defects-team";
 
 const vscode = acquireVsCodeApi();
@@ -17,6 +20,8 @@ const dateRange = element<HTMLSelectElement>("date-range");
 const failureStatus = element<HTMLSelectElement>("failure-status");
 const summary = element<HTMLInputElement>("summary");
 const description = element<HTMLTextAreaElement>("description");
+const templateText = element<HTMLTextAreaElement>("template-text");
+const templatePreview = element<HTMLDetailsElement>("template-preview-toggle");
 const project = element<HTMLInputElement>("project");
 const priority = element<HTMLInputElement>("priority");
 const issue = element<HTMLInputElement>("issue");
@@ -38,6 +43,7 @@ let failureId: string | undefined;
 let detail: DefectDetail | undefined;
 let mode: "create" | "link" = "create";
 let previewDescription = false;
+let descriptionExample: string | undefined;
 let previewEvidenceId: string | undefined;
 let listedFailures: readonly FailureRow[] = [];
 let editingFailureId: string | undefined;
@@ -181,6 +187,7 @@ function updateSelection(id: string | undefined): void {
   fieldRevisions.clear();
   evidenceEdits.clear();
   detail = undefined;
+  descriptionExample = undefined;
   team.resetFailure();
   previewEvidenceId = undefined;
   element("review-fields").hidden = true;
@@ -238,8 +245,12 @@ function actionButtons(): void {
     element<HTMLButtonElement>(id).disabled = locked || (!trusted && (id === "add" || id === "connection"));
   }
   element<HTMLButtonElement>("new-bug").disabled = locked || detail?.report?.kind === "creating";
-  for (const field of [summary, description, project, priority, issue, element<HTMLTextAreaElement>("template-text")]) {
+  for (const field of [summary, description, project, priority, issue, templateText]) {
     field.disabled = locked;
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-markdown-format]")) {
+    const target = button.dataset["markdownTarget"] === "template" ? templateText : description;
+    button.disabled = locked || target.readOnly || (target === description && previewDescription);
   }
   for (const checkbox of document.querySelectorAll<HTMLInputElement>("#evidence-list input")) {
     checkbox.disabled = locked || checkbox.hasAttribute("data-unavailable");
@@ -264,6 +275,8 @@ function drawMode(): void {
   share.hidden = !hasKey || !team.suite || !site || detail?.report?.site !== site || Boolean(shared && !receipt?.pending);
   share.textContent = shared && receipt?.pending ? "Retry tracking" : "Share with team";
   element("keep-local").hidden = !receipt?.pending;
+  drawDescriptionExample();
+  drawDescription();
   actionButtons();
 }
 
@@ -284,16 +297,44 @@ function updateCleanupAction(): void {
 function drawDescription(): void {
   const view = element("description-preview");
   description.hidden = previewDescription;
+  element("description-formatting").hidden = previewDescription;
   view.hidden = !previewDescription;
   element("edit-view").setAttribute("aria-pressed", String(!previewDescription));
   element("preview-view").setAttribute("aria-pressed", String(previewDescription));
-  if (!previewDescription) {return;}
-  view.replaceChildren(...description.value.split(/\r?\n/).map((text) => {
-    const heading = /^#{1,6}\s+(.+)$/.exec(text);
-    const line = document.createElement(heading ? "h3" : "p");
-    line.textContent = (heading?.[1] ?? text) || "\u00a0";
-    return line;
-  }));
+  updateDescriptionHint();
+  if (previewDescription) {renderDefectMarkdown(view, withoutDescriptionExample(description.value));}
+  actionButtons();
+}
+
+function withoutDescriptionExample(text: string): string {
+  if (!descriptionExample) {return text;}
+  const offset = text.indexOf(descriptionExample);
+  if (offset < 0 || (offset > 0 && text[offset - 1] !== "\n")) {return text;}
+  const after = text.slice(offset + descriptionExample.length);
+  return after && !after.startsWith("\n") ? text : text.slice(0, offset) + after.replace(/^\n{1,2}/, "");
+}
+
+function drawDescriptionExample(): void {
+  if (detail?.report || team.issue || mode === "link") {
+    if (descriptionExample) {
+      description.value = withoutDescriptionExample(description.value);
+      descriptionExample = undefined;
+    }
+  } else if (detail?.offerDescriptionExample && !descriptionExample && !fieldRevisions.has("description")) {
+    descriptionExample = DEFECT_DESCRIPTION_EXAMPLE;
+    for (let items = 2; description.value.includes(descriptionExample); items += 1) {
+      descriptionExample = `## Impact\nExample: Checkout fails with ${items} items in the cart.`;
+    }
+    description.value = `${descriptionExample}\n\n${description.value}`;
+  }
+}
+
+function updateDescriptionHint(): void {
+  element("description-example-hint").hidden = previewDescription || description.value === withoutDescriptionExample(description.value);
+}
+
+function drawTemplatePreview(): void {
+  if (templatePreview.open) {renderDefectMarkdown(element("template-preview"), templateText.value);}
 }
 
 function previewFile(id: string, name: string): void {
@@ -317,10 +358,15 @@ function drawDetail(value: DefectDetail): void {
     mode = value.report?.kind === "creating" ? "link" : value.fields.mode;
   }
   for (const [field, input, text] of [
-    ["summary", summary, value.summary], ["description", description, value.description], ["project", project, value.fields.project],
+    ["summary", summary, value.summary], ["project", project, value.fields.project],
     ["priority", priority, value.fields.priority], ["issue", issue, value.fields.issue],
   ] as const) {
     if (value.editRevision >= (fieldRevisions.get(field) ?? 0)) {input.value = text;}
+  }
+  if (value.editRevision >= (fieldRevisions.get("description") ?? 0) &&
+      withoutDescriptionExample(description.value) !== value.description) {
+    descriptionExample = undefined;
+    description.value = value.description;
   }
   element("context").textContent = [value.name, value.project, value.environment, `Attempt ${value.attempt}`].filter(Boolean).join(" · ");
   element("review-fields").hidden = false;
@@ -334,7 +380,6 @@ function drawDetail(value: DefectDetail): void {
   source.disabled = !trusted;
   element("add").hidden = false;
   drawMode();
-  drawDescription();
   const list = element("evidence-list");
   list.replaceChildren();
   if (!value.evidence.length) {list.textContent = "No matching files were recorded.";}
@@ -387,8 +432,13 @@ function drawEvidenceTotal(): void {
   element("evidence-total").textContent = ids.size ? `${ids.size} selected · ${filesize(bytes)}` : "";
 }
 
+description.addEventListener("input", () => {
+  updateDescriptionHint();
+  setEdit("description", withoutDescriptionExample(description.value));
+});
+
 for (const [field, input] of [
-  ["summary", summary], ["description", description], ["project", project], ["priority", priority], ["issue", issue],
+  ["summary", summary], ["project", project], ["priority", priority], ["issue", issue],
 ] as const) {
   input.addEventListener("input", () => {
     if (field === "issue" && team.issue) {team.clearChoice(); mode = "link"; drawMode();}
@@ -450,8 +500,18 @@ element("share-with-team").addEventListener("click", () => {
   }
 });
 element("template").addEventListener("click", () => post({ type: "template" }));
+templatePreview.addEventListener("toggle", drawTemplatePreview);
+templateText.addEventListener("input", drawTemplatePreview);
+for (const button of document.querySelectorAll<HTMLButtonElement>("[data-markdown-format]")) {
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    const target = button.dataset["markdownTarget"] === "template" ? templateText : description;
+    const format = button.dataset["markdownFormat"] as MarkdownFormat | undefined;
+    if (format && markdownFormats.includes(format)) {applyMarkdownFormat(target, format);}
+  });
+}
 element("save-template").addEventListener("click", () => {
-  post({ type: "saveTemplate", text: element<HTMLTextAreaElement>("template-text").value });
+  post({ type: "saveTemplate", text: templateText.value });
   element<HTMLDialogElement>("template-dialog").close();
 });
 submit.addEventListener("click", () => {
@@ -512,7 +572,8 @@ window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => 
       break;
     case "template":
       if (controlsLocked()) {break;}
-      element<HTMLTextAreaElement>("template-text").value = message.text;
+      templateText.value = message.text;
+      drawTemplatePreview();
       element<HTMLDialogElement>("template-dialog").showModal();
       break;
     case "settled":

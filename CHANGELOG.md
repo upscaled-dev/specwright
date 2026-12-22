@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Format defect descriptions and templates with toolbar controls and Markdown previews. Jira reports retain supported formatting, and unchanged Impact examples stay out of submitted reports.
 
 ## [0.9.2] - 2026-12-21
 ### Changed

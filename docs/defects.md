@@ -6,7 +6,7 @@ After a test fails, open **Defects** to review a prepared bug report. You can ke
 
 1. Right-click a failed scenario or Examples row in **Testing** and choose **Open Defects** to find its latest recorded failure. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
 2. Select a run and a failure from **Run history**. Search by run, scenario, Playwright project, environment or issue key, or narrow the date range. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
-3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. **Preview** shows the description before you send it.
+3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. New bug descriptions include an editable **Impact** example alongside the details from the failure. Replace it with your own details, or leave it unchanged to omit it from **Preview**, **Copy**, **Export**, and Jira.
 4. Review **Evidence**. Select a filename to preview it where supported. Uncheck anything you want to leave out, or use **Add files**. Check screenshots, logs and error text for sensitive data.
 5. Choose **Copy** for Markdown on the clipboard or **Export** to save `defect.md` and the checked files in a new folder. Both work offline. You can also [send the report to Jira](#send-a-report-to-jira).
 
@@ -16,11 +16,13 @@ Defects uses the final attempt. In this run, Visa and Amex failed twice. Debit p
 
 ### Customize the template
 
-Choose **Edit template** and save a description for this workspace. Saving a blank template restores the default. A description you edited directly keeps your changes.
+Choose **Edit template** to customize the Markdown description for this workspace. The Description and template editors have a compact formatting toolbar for headings, bold, italic, lists and code, so you can format selected text without typing Markdown. With no selection, a control inserts a selected placeholder to replace. Open **Preview template** to check its formatting before saving. Saving a blank template restores the default. A description you edited directly keeps your changes.
+
+The description and template support headings, ordered and unordered lists, bold, italics, inline code, and fenced code blocks. Preview and Jira show the formatting. Raw HTML, links and images appear as text. **Copy** and **Export** retain the Markdown source.
 
 ![Edit defect template with placeholders for steps, expected and actual results, and run details](../images/defects-template.png)
 
-```markdown
+````markdown
 ## Steps to reproduce
 {{steps}}
 
@@ -28,11 +30,13 @@ Choose **Edit template** and save a description for this workspace. Saving a bla
 {{expected}}
 
 ## Actual
+```text
 {{actual}}
+```
 
 ## Run details
 {{context}}
-```
+````
 
 `{{expected}}` uses the scenario's `Then` steps when available. You can also use `{{scenario}}`, `{{project}}` and `{{environment}}` individually. Here, `{{project}}` means the Playwright project. The **Project** field under **New bug** takes a Jira project key.
 

@@ -1,4 +1,6 @@
 export const DEFECT_TEXT_LIMIT = 24_000;
+export const DEFECT_DESCRIPTION_EXAMPLE = "## Impact\nExample: Customers cannot complete checkout with a saved card.";
+export const DEFECT_DESCRIPTION_LIMIT = DEFECT_TEXT_LIMIT + DEFECT_DESCRIPTION_EXAMPLE.length + 2;
 export const DEFECT_SUMMARY_LIMIT = 255;
 export const DEFECT_ATTACHMENT_LIMIT = 16;
 
@@ -77,6 +79,7 @@ export interface DefectDetail {
   readonly editRevision: number;
   readonly summary: string;
   readonly description: string;
+  readonly offerDescriptionExample: boolean;
   readonly fields: {
     readonly project: string;
     readonly priority: string;
@@ -141,7 +144,7 @@ export type DefectsClientMessage =
   | ({ readonly type: "toggle"; readonly evidenceId: string; readonly selected: boolean } & Target);
 
 const fieldLimits: Readonly<Record<DefectField, number>> = {
-  summary: DEFECT_SUMMARY_LIMIT, description: DEFECT_TEXT_LIMIT, project: 64, priority: 100, issue: 90, mode: 6,
+  summary: DEFECT_SUMMARY_LIMIT, description: DEFECT_DESCRIPTION_LIMIT, project: 64, priority: 100, issue: 90, mode: 6,
 };
 
 function isId(value: unknown): value is string {

@@ -11,7 +11,7 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const PACKAGE_PATH = resolve(REPO_ROOT, "package.json");
 const CONTENTS_PATH = resolve(SCRIPT_DIR, "package-contents.json");
 const DIST_DIR = resolve(REPO_ROOT, "dist");
-const REQUIRED_SBOM_COMPONENTS = ["@vscode/codicons"];
+const REQUIRED_SBOM_COMPONENTS = ["@vscode/codicons", "marked"];
 
 // git resolves to git.exe and spawns directly on every platform. npm and npx are
 // .cmd shims on Windows, which Node refuses to spawn without a shell (EINVAL since
@@ -77,6 +77,20 @@ export function assertRequiredSbomComponents(sbom) {
   if (missing.length > 0) {
     throw new Error(`Release SBOM missing required components: ${missing.join(", ")}`);
   }
+}
+
+export function productionSbom() {
+  // npm's omit flag drops Marked because it is also in VSCE's dependency tree.
+  const sbom = JSON.parse(capture("npm", ["sbom", "--package-lock-only", "--sbom-format", "cyclonedx"]));
+  const components = sbom.components.filter(({ scope }) => scope === "required");
+  const refs = new Set([sbom.metadata.component["bom-ref"], ...components.map((component) => component["bom-ref"])]);
+  const dependencies = sbom.dependencies.filter(({ ref }) => refs.has(ref)).map((dependency) => ({
+    ...dependency,
+    dependsOn: dependency.dependsOn.filter((ref) => refs.has(ref)),
+  }));
+  const production = { ...sbom, components, dependencies };
+  assertRequiredSbomComponents(production);
+  return production;
 }
 
 export function artifactSet({ packageJson, commit, vsixPath, digest, sbomPath, sbomDigest }) {
@@ -187,15 +201,7 @@ export function createReleaseArtifact(requestedPath) {
   try {
     run("npx", ["vsce", "package", "--no-dependencies", "--out", paths.vsixPath]);
     const digest = sha256(paths.vsixPath);
-    const sbom = JSON.parse(capture("npm", [
-      "sbom",
-      "--package-lock-only",
-      "--sbom-format",
-      "cyclonedx",
-      "--omit",
-      "dev",
-    ]));
-    assertRequiredSbomComponents(sbom);
+    const sbom = productionSbom();
     writeFileSync(paths.sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
     const sbomDigest = sha256(paths.sbomPath);
     writeFileSync(paths.checksumPath, `${digest}  ${basename(paths.vsixPath)}\n`);

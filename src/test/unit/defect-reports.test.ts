@@ -119,7 +119,7 @@ describe("Jira defect associations", () => {
             description: { type: "doc", version: 1, content: expect.arrayContaining([
               { type: "heading", attrs: { level: 2 }, content: [{ type: "text", text: "Expected result" }] },
               { type: "paragraph", content: [{ type: "text", text: "the order confirmation is displayed" }] },
-              { type: "paragraph", content: [{ type: "text", text: "Checkout returned 409" }] },
+              { type: "codeBlock", attrs: { language: "text" }, content: [{ type: "text", text: "Checkout returned 409" }] },
             ]) } },
         });
         return Response.json({ key: "AB-CD-42" }, { status: 201 });

@@ -13,6 +13,7 @@ import {
   assertPackageContents,
   listedPackageFiles,
   pathsFor,
+  productionSbom,
   sha256,
   spawnPlan,
   verifyReleaseArtifact,
@@ -40,17 +41,7 @@ const CI_QUALITY_NODE_PINS = new Map([
 let generatedReleaseSbom;
 
 function releaseSbom() {
-  if (generatedReleaseSbom) {
-    return generatedReleaseSbom;
-  }
-  const args = ["sbom", "--package-lock-only", "--sbom-format", "cyclonedx", "--omit", "dev", "--json"];
-  const plan = spawnPlan("npm", args);
-  generatedReleaseSbom = JSON.parse(execFileSync(plan.file, plan.args, {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    shell: plan.shell,
-  }));
-  return generatedReleaseSbom;
+  return generatedReleaseSbom ??= productionSbom();
 }
 
 function writeReleaseSbom(path) {
@@ -274,12 +265,16 @@ test("assertPackageContents reports missing and unexpected files", () => {
   );
 });
 
-test("production SBOM includes bundled Codicons", () => {
+test("production SBOM includes bundled Codicons and Marked and excludes development dependencies", () => {
   const sbom = releaseSbom();
   const packageJson = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
   assert.equal(packageJson.dependencies["@vscode/codicons"], "^0.0.46-24");
   assertRequiredSbomComponents(sbom);
-  assert.ok(sbom.components.some((component) => component.name === "@vscode/codicons"));
+  assert.deepEqual(sbom.components.map(({ name }) => name).sort(), ["@vscode/codicons", "marked"]);
+  const root = sbom.metadata.component["bom-ref"];
+  const runtimeRefs = sbom.components.map((component) => component["bom-ref"]).sort();
+  assert.deepEqual(sbom.dependencies.find(({ ref }) => ref === root).dependsOn.sort(), runtimeRefs);
+  assert.deepEqual(sbom.dependencies.map(({ ref }) => ref).sort(), [root, ...runtimeRefs].sort());
 });
 
 test("packaged Codicons retain their license and inventory records", () => {
@@ -299,6 +294,13 @@ test("packaged Codicons retain their license and inventory records", () => {
   for (const file of ["dist/codicon.css", "dist/codicon.ttf", "THIRD_PARTY_LICENSES.md", "LICENSE"]) {
     assert.ok(inventory.includes(file), `package inventory is missing ${file}`);
   }
+});
+
+test("packaged Marked retains its copyright and license notices", () => {
+  const markedLicense = readFileSync(resolve(REPO_ROOT, "node_modules", "marked", "LICENSE"), "utf8")
+    .replaceAll("\r\n", "\n").split("## Marked\n\n")[1].replace(/^## /gmu, "### ").trim();
+  const thirdParty = readFileSync(resolve(REPO_ROOT, "THIRD_PARTY_LICENSES.md"), "utf8").replaceAll("\r\n", "\n");
+  assert.ok(thirdParty.includes(markedLicense));
 });
 
 test("artifactSet records one extensible component with the tested digest", () => {
@@ -389,34 +391,35 @@ test("verifyReleaseArtifact rejects a manifest that disagrees with the checksum 
   }
 });
 
-test("verifyReleaseArtifact rejects an SBOM without bundled Codicons", () => {
+test("verifyReleaseArtifact rejects an SBOM missing shipped components", () => {
   const directory = mkdtempSync(resolve(tmpdir(), "specwright-artifact-test-"));
   const artifact = resolve(directory, "specwright.vsix");
   const sbom = resolve(directory, "specwright.sbom.cdx.json");
   try {
     writeFileSync(artifact, "tested");
     const digest = sha256(artifact);
-    const withoutCodicons = {
-      ...releaseSbom(),
-      components: releaseSbom().components.filter((component) => component.name !== "@vscode/codicons"),
-    };
-    writeFileSync(sbom, `${JSON.stringify(withoutCodicons)}\n`);
     writeFileSync(`${artifact}.sha256`, `${digest}  specwright.vsix\n`);
-    writeFileSync(resolve(directory, "specwright.artifact-set.json"), JSON.stringify({
-      schemaVersion: 2,
-      source: { commit: "abc123" },
-      components: [{
-        kind: "vscode-extension",
-        version: "1.2.3",
-        artifact: { file: "specwright.vsix", sha256: digest },
-        sbom: { file: "specwright.sbom.cdx.json", sha256: sha256(sbom) },
-      }],
-    }));
-
-    assert.throws(
-      () => verifyReleaseArtifact(artifact, { commit: "abc123", version: "1.2.3" }),
-      /Release SBOM missing required components: @vscode\/codicons/u
-    );
+    for (const name of ["@vscode/codicons", "marked"]) {
+      const withoutComponent = {
+        ...releaseSbom(),
+        components: releaseSbom().components.filter((component) => component.name !== name),
+      };
+      writeFileSync(sbom, `${JSON.stringify(withoutComponent)}\n`);
+      writeFileSync(resolve(directory, "specwright.artifact-set.json"), JSON.stringify({
+        schemaVersion: 2,
+        source: { commit: "abc123" },
+        components: [{
+          kind: "vscode-extension",
+          version: "1.2.3",
+          artifact: { file: "specwright.vsix", sha256: digest },
+          sbom: { file: "specwright.sbom.cdx.json", sha256: sha256(sbom) },
+        }],
+      }));
+      assert.throws(
+        () => verifyReleaseArtifact(artifact, { commit: "abc123", version: "1.2.3" }),
+        { message: `Release SBOM missing required components: ${name}` }
+      );
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

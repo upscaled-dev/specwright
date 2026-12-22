@@ -19,11 +19,12 @@ const MAX_HISTORY_BYTES = 4 * 1024 * 1024;
 const MAX_RUN_BYTES = 256 * 1024;
 const SOURCE_BYTES = 256 * 1024;
 const SOURCES_PER_SHARD = 100;
+const TEMPLATE_TOKENS = /^ {0,3}(?<fence>(?<mark>`|~)\k<mark>{2,})(?<info>[^\r\n`~]*)\r?\n[ \t]*\{\{actual\}\}[ \t]*\r?\n {0,3}\k<fence>\k<mark>*[ \t]*(?=\r?$)|\{\{(?<field>\w+)\}\}/gm;
 
 export const DEFAULT_DEFECT_TEMPLATE = [
   "## Steps to reproduce", "{{steps}}", "",
   "## Expected result", "{{expected}}", "",
-  "## Actual result", "{{actual}}", "",
+  "## Actual result", "```text", "{{actual}}", "```", "",
   "## Run context", "{{context}}",
 ].join("\n");
 
@@ -146,8 +147,17 @@ export function defectText(failure: CapturedFailure, template: string): { summar
   }));
   return {
     summary: failure.draft?.summary ?? failure.name.replace(/[\r\n]+/g, " ").slice(0, DEFECT_SUMMARY_LIMIT),
-    description: failure.draft?.description ?? replaceBounded(template, /\{\{(\w+)\}\}/g, DEFECT_TEXT_LIMIT,
-      (token) => values.get(token[1] ?? "") ?? token[0]),
+    description: failure.draft?.description ?? replaceBounded(template, TEMPLATE_TOKENS, DEFECT_TEXT_LIMIT, (token) => {
+      const groups = token.groups ?? {};
+      const fence = groups["fence"];
+      if (!fence) {return values.get(groups["field"] ?? "") ?? token[0];}
+      let length = fence.length;
+      for (const [run] of failure.error.matchAll(fence.startsWith("`") ? /`{3,}/g : /~{3,}/g)) {
+        length = Math.max(length, run.length + 1);
+      }
+      const delimiter = fence.charAt(0).repeat(length);
+      return `${delimiter}${groups["info"]?.trim() ?? ""}\n${failure.error}\n${delimiter}`;
+    }),
   };
 }
 

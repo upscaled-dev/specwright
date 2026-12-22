@@ -1,5 +1,18 @@
 import { contentSecurityPolicy, escapeHtml } from "../utils/webview";
-import { DEFECT_SUMMARY_LIMIT, DEFECT_TEXT_LIMIT } from "../webview/defects-protocol";
+import { DEFECT_DESCRIPTION_LIMIT, DEFECT_SUMMARY_LIMIT, DEFECT_TEXT_LIMIT } from "../webview/defects-protocol";
+
+const markdownFormats = [
+  ["heading", "Heading level 2", "H2"], ["bold", "Bold", "B"], ["italic", "Italic", "<i>I</i>"],
+  ["bullet-list", "Bulleted list", "• List"], ["numbered-list", "Numbered list", "1. List"],
+  ["inline-code", "Inline code", "&lt;/&gt;"], ["code-block", "Code block", "{ }"],
+] as const;
+
+function markdownToolbar(label: string, target?: "template"): string {
+  const targetAttribute = target ? ` data-markdown-target="${target}"` : "";
+  const buttons = markdownFormats.map(([format, title, text]) => (
+    `<button type="button"${targetAttribute} data-markdown-format="${format}" title="${title}" aria-label="${title}">${text}</button>`)).join("");
+  return `<div${target ? "" : " id=\"description-formatting\""} class="markdown-toolbar" role="toolbar" aria-label="${label}">${buttons}</div>`;
+}
 
 export function renderDefectsDocument(script: string, nonce: string): string {
   return `<!DOCTYPE html>
@@ -84,9 +97,14 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   .review-nav { justify-content: space-between }
   .review-nav span { white-space: nowrap }
   #description { display: block; width: 100%; min-height: 15em; resize: vertical }
-  .preview { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 15em; padding: 8px;
+  .markdown-toolbar { display: flex; flex-wrap: wrap; gap: 4px; margin: -4px 0 8px }
+  .markdown-toolbar button { min-width: 30px; padding-inline: 7px }
+  .preview { overflow-wrap: anywhere; padding: 8px;
     border: 1px solid var(--border); border-radius: 4px }
-  .preview p { margin: 3px 0 }
+  .preview p, .preview li { white-space: pre-wrap }
+  .preview li p { margin: 0 }
+  .preview pre { overflow-x: auto; background: var(--vscode-textCodeBlock-background); padding: 8px }
+  details > summary { cursor: pointer }
   #screenshot, #video { width: 100%; max-height: 40vh; display: block; object-fit: contain; border: 1px solid var(--border); border-radius: 4px }
   #file-text { max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
   #evidence-list > div { display: flex; align-items: center; gap: 6px; box-shadow: 0 1px 0 var(--border); min-height: 30px }
@@ -167,8 +185,10 @@ export function renderDefectsDocument(script: string, nonce: string): string {
       <p id="check-jira" class="muted" hidden>Check Jira for the bug, then use Link existing to save its issue key.</p>
       <div class="bar"><span>Automated test failure</span><button id="template" class="text">Edit template</button></div>
       <label class="field">Summary<input id="summary" maxlength="${DEFECT_SUMMARY_LIMIT}"></label>
-      <div class="bar"><label for="description">Description</label><button id="edit-view" aria-pressed="true">Edit</button><button id="preview-view" aria-pressed="false">Preview</button></div>
-      <textarea id="description" maxlength="${DEFECT_TEXT_LIMIT}"></textarea>
+      <div class="bar"><label for="description">Description (Markdown)</label><button id="edit-view" aria-pressed="true">Edit</button><button id="preview-view" aria-pressed="false">Preview</button></div>
+      ${markdownToolbar("Description formatting")}
+      <textarea id="description" maxlength="${DEFECT_DESCRIPTION_LIMIT}" aria-describedby="description-example-hint"></textarea>
+      <p id="description-example-hint" class="muted" hidden>Replace the Impact example with your own details. The unchanged example is omitted from the report.</p>
       <div id="description-preview" class="preview" aria-label="Description preview" hidden></div>
     </div>
   </section>
@@ -223,7 +243,11 @@ export function renderDefectsDocument(script: string, nonce: string): string {
 <dialog id="template-dialog" aria-labelledby="template-heading">
   <h2 id="template-heading">Edit defect template</h2>
   <p>Use {{scenario}}, {{steps}}, {{expected}}, {{actual}}, {{context}}, {{project}}, or {{environment}}. A blank template restores the default.</p>
-  <label class="field">Template<textarea id="template-text" maxlength="${DEFECT_TEXT_LIMIT}"></textarea></label>
+  ${markdownToolbar("Template formatting", "template")}
+  <label class="field">Template (Markdown)<textarea id="template-text" maxlength="${DEFECT_TEXT_LIMIT}"></textarea></label>
+  <details id="template-preview-toggle"><summary>Preview template</summary>
+    <div id="template-preview" class="preview" aria-label="Template preview"></div>
+  </details>
   <form method="dialog" class="bar"><button>Cancel</button><button id="save-template" type="button" class="primary">Save template</button></form>
 </dialog>
 <dialog id="image-dialog" aria-label="Screenshot preview">

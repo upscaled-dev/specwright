@@ -1,5 +1,6 @@
 import type { Logger } from "../utils/logger";
 import { maskValues, serverMessageOf } from "../utils/text";
+import { defectMarkdown } from "../webview/defect-markdown";
 import { jiraAccessError, jiraBasicAuthHeader, jiraSecrets, type FetchLike, type JiraAccessMessages } from "../xray/jira-project-search";
 import {
   abortableRemoteSleep, operationIdentity, RetryableRemoteError, retryAfterMilliseconds, runRemoteOperation, type RemoteOperationName,
@@ -47,18 +48,6 @@ export function normalizeJiraBugDraft(draft: JiraBugDraft): JiraBugDraft {
   }
   if (!summary) {throw new Error("Enter a summary for the bug.");}
   return { project, summary, description: draft.description, priority: draft.priority.trim() };
-}
-
-function documentFor(description: string): object {
-  const content = description.split(/\r?\n/).map((line) => {
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    const text = heading?.[2] ?? line;
-    const children = text ? [{ type: "text", text }] : [];
-    return heading
-      ? { type: "heading", attrs: { level: heading[1]?.length }, content: children }
-      : { type: "paragraph", content: children };
-  });
-  return { type: "doc", version: 1, content };
 }
 
 async function readResponse(response: Response): Promise<unknown> {
@@ -153,7 +142,7 @@ export function createJiraBug(connection: DefectJiraConnection, draft: JiraBugDr
     project: { key: draft.project },
     issuetype: { name: "Bug" },
     summary: draft.summary,
-    description: documentFor(draft.description),
+    description: defectMarkdown(draft.description),
     ...(draft.priority ? { priority: { name: draft.priority } } : {}),
   });
 }

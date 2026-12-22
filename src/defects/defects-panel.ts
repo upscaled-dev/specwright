@@ -367,6 +367,7 @@ export class DefectsPanel implements vscode.Disposable {
     }
     this.post({ type: "detail", detail: {
       ...defectText({ ...current, draft }, this.history.template),
+      offerDescriptionExample: draft.description === undefined && current.report === undefined,
       runId, failureId: failure.id, editRevision: this.editRevision, fields: { mode: draft.mode ?? "create",
         project: draft.project ?? this.defaultProject(), priority: draft.priority ?? "", issue: draft.issue ?? "" },
       name: failure.name, project: failure.project, environment: failure.environment, attempt: failure.attempt,

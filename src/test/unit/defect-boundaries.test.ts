@@ -1,13 +1,15 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Lexer } from "marked";
 import { describe, expect, it, vi } from "vitest";
 import { captureDefectFile, inFolder, readDefectFile, screenshotType, usableDefectFile } from "../../defects/defect-evidence";
 import {
   createJiraBug, defectIssueKey, jiraCloudSite, normalizeJiraBugDraft, verifyDefectIssue,
 } from "../../defects/jira-defects";
 import { Logger } from "../../utils/logger";
-import { DEFECT_TEXT_LIMIT, parseDefectsClientMessage } from "../../webview/defects-protocol";
+import { defectMarkdown } from "../../webview/defect-markdown";
+import { DEFECT_DESCRIPTION_LIMIT, DEFECT_TEXT_LIMIT, parseDefectsClientMessage } from "../../webview/defects-protocol";
 
 describe("Defects message admission", () => {
   const target = { runId: "run-01", failureId: "failure-01" };
@@ -36,6 +38,86 @@ describe("Defects message admission", () => {
     expect(parseDefectsClientMessage({ type: "create", ...target, site: "acme.atlassian.net", project: "SHOP", credentials: "ignored",
       submissionId: 3, evidenceIds: ["same", "same"] }))
       .toEqual({ type: "create", ...target, site: "acme.atlassian.net", project: "SHOP", submissionId: 3, evidenceIds: ["same"] });
+  });
+
+  it("accepts the extra example space in a description edit and rejects anything larger", () => {
+    const message = { type: "edit", ...target, field: "description", revision: 1, value: "x".repeat(DEFECT_DESCRIPTION_LIMIT) };
+    expect(parseDefectsClientMessage(message)).toEqual(message);
+    expect(parseDefectsClientMessage({ ...message, value: `${message.value}x` })).toBeUndefined();
+  });
+});
+
+describe("Defect Markdown boundaries", () => {
+  it("maps nested lists, line breaks, and emphasis to ADF and preserves empty list items", () => {
+    const description = ["- # Heading in a list", "  - **bold and *italic* with `code`**", "-", "",
+      "First line\\", "Second line with \\* literal and ***__both__*** marks", "", "```", "```"].join("\r\n");
+    const { content } = defectMarkdown(description);
+    expect(content).toEqual([
+      { type: "bulletList", content: [
+        { type: "listItem", content: [
+          { type: "paragraph", content: [{ type: "text", text: "Heading in a list" }] },
+          { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [
+            { type: "text", text: "bold and ", marks: [{ type: "strong" }] },
+            { type: "text", text: "italic", marks: [{ type: "strong" }, { type: "em" }] },
+            { type: "text", text: " with ", marks: [{ type: "strong" }] },
+            { type: "text", text: "code", marks: [{ type: "code" }] },
+          ] }] }] },
+        ] },
+        { type: "listItem", content: [{ type: "paragraph", content: [] }] },
+      ] },
+      { type: "paragraph", content: [
+        { type: "text", text: "First line" }, { type: "hardBreak" }, { type: "text", text: "Second line with " },
+        { type: "text", text: "*" }, { type: "text", text: " literal and " },
+        { type: "text", text: "both", marks: [{ type: "em" }, { type: "strong" }] }, { type: "text", text: " marks" },
+      ] },
+      { type: "codeBlock", content: [] },
+    ]);
+  });
+
+  it.each([
+    ["-\n  - nested", "bulletList", "bulletList"],
+    ["1.\n   1. nested", "orderedList", "orderedList"],
+    ["-\n  1. nested", "bulletList", "orderedList"],
+    ["1.\n   - nested", "orderedList", "bulletList"],
+  ])("starts an empty parent with a paragraph before its nested list: %s", (source, parent, nested) => {
+    expect(defectMarkdown(source).content).toMatchObject([{ type: parent, content: [
+      { type: "listItem", content: [
+        { type: "paragraph", content: [] },
+        { type: nested, content: [{ type: "listItem", content: [
+          { type: "paragraph", content: [{ type: "text", text: "nested" }] },
+        ] }] },
+      ] },
+    ] }]);
+  });
+
+  it("keeps unsupported blocks literal and stops descending deeply nested lists", () => {
+    const { content } = defectMarkdown("> System notice **literal**\n\n    console.log('diagnostic')");
+    expect(content).toEqual([
+      { type: "paragraph", content: [{ type: "text", text: "> System notice **literal**" }] },
+      { type: "codeBlock", content: [{ type: "text", text: "console.log('diagnostic')" }] },
+    ]);
+    const nestedList = Array.from({ length: 18 }, (_, index) => `${"  ".repeat(index)}- Step ${index + 1}`).join("\n");
+    const nestedDocument = JSON.stringify(defectMarkdown(nestedList));
+    expect(nestedDocument).toContain('"text":"- Step 13"');
+    expect(nestedDocument).toContain("- Step 18");
+    expect(nestedDocument.match(/"type":"bulletList"/g)).toHaveLength(12);
+  });
+
+  it("bounds input and preserves it as text when Markdown nesting or lexing fails", () => {
+    const nested = `${"> ".repeat(20)}${"message ".repeat(DEFECT_DESCRIPTION_LIMIT)}`;
+    const lexer = vi.spyOn(Lexer, "lex").mockImplementationOnce(() => {throw new RangeError("Maximum call stack size exceeded");});
+    try {
+      expect(defectMarkdown(nested).content).toEqual([{ type: "paragraph", content: [
+        { type: "text", text: nested.slice(0, DEFECT_DESCRIPTION_LIMIT) },
+      ] }]);
+      expect(lexer).not.toHaveBeenCalled();
+      expect(defectMarkdown("## Heading\n<em>literal</em>").content).toEqual([{ type: "paragraph", content: [
+        { type: "text", text: "## Heading" }, { type: "hardBreak" }, { type: "text", text: "<em>literal</em>" },
+      ] }]);
+      expect(lexer).toHaveBeenCalledOnce();
+    } finally {
+      lexer.mockRestore();
+    }
   });
 });
 
