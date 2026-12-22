@@ -30,6 +30,7 @@ import {
   type ArtifactCaptureTarget,
 } from "../traceability/run-artifact-store";
 import { openLiveRunSession, type LiveRunHandle } from "./live-run-session";
+import { fileVersion } from "../traceability/file-version";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { TemporaryReport } from "./temporary-report";
 import {
@@ -87,6 +88,14 @@ function generationRequiredFailure(): string {
   return "An exact test target needs current generated specs, but " +
     "'playwrightBddRunner.bddgenCommand' is empty. Configure it to run bddgen, or ensure " +
     "'playwrightBddRunner.preRunCommand' produces current specs. No broader target was executed.";
+}
+
+function requireSourceVersion(options: TestExecutionOptions): void {
+  if (options.sourceVersion === undefined) {return;}
+  const source = fs.lstatSync(options.filePath, { bigint: true, throwIfNoEntry: false });
+  if (!source?.isFile() || fileVersion(source) !== options.sourceVersion) {
+    throw new Error("The feature changed after selecting the verification case. Select Verify fix again.");
+  }
 }
 
 function missingGeneratedSpecsFailure(filePath: string, action: "executed" | "launched"): string {
@@ -382,6 +391,15 @@ export class TestExecutor {
     const start = Date.now();
     const workingDir = this.getWorkingDirectory(options.filePath);
     const signal = options.signal;
+    const { bddgenCommand } = this.commandBuilder().buildScenarioCommandParts(options);
+    if (options.sourceVersion !== undefined) {
+      if (bddgenCommand === undefined) {
+        return infrastructureResult(start,
+          "Verify fix requires test generation for this run. Configure playwrightBddRunner.bddgenCommand and try again.");
+      }
+      try {requireSourceVersion(options);}
+      catch (error) {return infrastructureResult(start, errMsg(error));}
+    }
     const preRunFailure = await this.runPreRunHook(workingDir, signal, options.progress);
     if (preRunFailure) {
       if (signal?.aborted) {
@@ -416,7 +434,6 @@ export class TestExecutor {
 
     // Run bddgen first so the generated pickleLine→pwTestLine map is fresh before resolving an
     // exact spec target. A delegated, untagged run resolves from the existing generated spec.
-    const { bddgenCommand } = this.commandBuilder().buildScenarioCommandParts(options);
     if (bddgenCommand !== undefined) {
       try {
         reportRunProgress(options.progress, { phase: "generating" });
@@ -904,6 +921,7 @@ export class TestExecutor {
     options: TestExecutionOptions,
     specPaths?: readonly string[]
   ): TestExecutionOptions {
+    requireSourceVersion(options);
     if (options.specLineTargets !== undefined) {
       return options;
     }

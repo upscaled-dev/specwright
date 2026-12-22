@@ -176,8 +176,7 @@ export async function registerTrackedDefect(
 export async function trackedDefectDetail(
   connection: DefectJiraConnection, scope: DefectTrackingScope, id: string,
 ): Promise<{ issue: TrackedDefect; activity: readonly TrackedDefectActivity[]; notice?: string | undefined }> {
-  const { issue, files } = await readIssue(connection, scope, id, true);
-  if (!issue.labels.includes(suiteLabel(scope))) {throw new DefectOutsideScopeError("This issue is no longer tracked in this suite.");}
+  const { issue, files } = await readTrackedIssue(connection, scope, id, true);
   try {
     const history = await recentHistory(connection, issue.summary.id);
     return {
@@ -188,6 +187,19 @@ export async function trackedDefectDetail(
     if (connection.signal.aborted || (error instanceof DefectJiraAccessError && error.status === 401)) {throw error;}
     return { issue: issue.summary, activity: files, notice: "Jira change history could not be loaded. Open the issue in Jira to see more activity." };
   }
+}
+
+export async function readTrackedDefect(
+  connection: DefectJiraConnection, scope: DefectTrackingScope, id: string,
+): Promise<TrackedDefect> {
+  return (await readTrackedIssue(connection, scope, id)).issue.summary;
+}
+
+async function readTrackedIssue(connection: DefectJiraConnection, scope: DefectTrackingScope, id: string, details = false) {
+  const result = await readIssue(connection, scope, id, details);
+  const { issue } = result;
+  if (!issue.labels.includes(suiteLabel(scope))) {throw new DefectOutsideScopeError("This issue is no longer tracked in this suite.");}
+  return result;
 }
 
 async function recentHistory(connection: DefectJiraConnection, id: string): Promise<TrackedDefectActivity[]> {

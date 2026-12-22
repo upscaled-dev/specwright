@@ -1,6 +1,9 @@
-import type { DefectCase, DefectsClientMessage, DefectsHostMessage, TrackedDefect, TrackingState } from "./defects-protocol";
+import { trackedExecutionCases, type DefectCase, type DefectVerification, type DefectsClientMessage, type DefectsHostMessage,
+  type TrackedDefect, type TrackingState } from "./defects-protocol";
 
 type TrackedDetail = Extract<DefectsHostMessage, { type: "trackedDetail" }>;
+type Verification = Extract<DefectsHostMessage, { type: "verification" }>;
+type IssueAction = Extract<DefectsClientMessage, { id: string; epoch: number }>["type"];
 type Associated = Extract<DefectsHostMessage, { type: "associated" }>;
 type Target = Pick<Associated, "runId" | "failureId">;
 type Row = (name: string, metadata: string, selected: boolean, action: () => void) => HTMLButtonElement;
@@ -31,9 +34,11 @@ export class DefectsTeamView {
   private tab: "failed" | "tracked" = "failed";
   private selected: string | undefined;
   private detail: TrackedDetail | undefined;
+  private verification: DefectVerification | undefined;
   private associated: Associated | undefined;
   private choice: string | undefined;
   private locked = false;
+  private trusted = false;
   private readonly search = element<HTMLInputElement>("tracked-search");
   private readonly project = element<HTMLSelectElement>("tracked-project");
   private readonly status = element<HTMLSelectElement>("tracked-status");
@@ -59,6 +64,8 @@ export class DefectsTeamView {
     });
     element("tracked-open").addEventListener("click", () => this.issueAction("openTrackedIssue"));
     element("tracked-transition").addEventListener("click", () => this.issueAction("transitionIssue"));
+    element("tracked-verify").addEventListener("click", () => this.issueAction("verifyFix"));
+    element("tracked-verify-cancel").addEventListener("click", () => this.issueAction("cancelVerification"));
     element("clear-associated").addEventListener("click", () => {this.clearChoice(); this.changed();});
   }
 
@@ -71,6 +78,7 @@ export class DefectsTeamView {
     if (state?.epoch !== this.state?.epoch || state?.health === "denied") {
       this.resetFailure();
       this.detail = undefined;
+      this.verification = undefined;
       this.selected = undefined;
     }
     this.state = state;
@@ -107,10 +115,13 @@ export class DefectsTeamView {
     if (this.tab === "tracked") {this.drawList();}
   }
 
-  public controls(locked: boolean): void {
+  public controls(locked: boolean, trusted = this.trusted): void {
     this.locked = locked;
+    this.trusted = trusted;
     element<HTMLButtonElement>("tracked-refresh").disabled = this.state?.health === "loading" || this.state?.health === "disconnected";
     element<HTMLButtonElement>("tracked-transition").disabled = !this.writable || this.locked;
+    element<HTMLButtonElement>("tracked-verify").disabled =
+      !this.detail || !this.writable || this.locked || !this.trusted || this.verification?.state === "running";
     element<HTMLButtonElement>("clear-associated").disabled = locked;
     for (const button of document.querySelectorAll<HTMLButtonElement>("#associated-list button")) {
       button.disabled = !this.writable || this.locked;
@@ -121,6 +132,12 @@ export class DefectsTeamView {
     if (message.epoch !== this.epoch || message.id !== this.selected || !this.state?.issues.some(({ id }) => id === message.id)) {return;}
     this.detail = message;
     this.drawDetail(message.issue, message);
+  }
+
+  public showVerification(message: Verification): void {
+    if (message.epoch !== this.epoch || message.id !== this.selected || !this.writable) {return;}
+    this.verification = message.verification;
+    this.drawVerification();
   }
 
   public resetFailure(): void {
@@ -157,11 +174,17 @@ export class DefectsTeamView {
     const selected = issues.find(({ id }) => id === this.selected) ?? issues[0];
     const changed = this.selected !== selected?.id;
     this.selected = selected?.id;
-    if (changed) {this.detail = undefined;}
+    if (changed) {this.detail = undefined; this.verification = undefined;}
     element("tracked-list").replaceChildren(...issues.map((issue) => this.row(
       `${issue.key} · ${issue.title}`,
       [issue.status, issue.assignee || "Unassigned", issue.updated && timeOf(issue.updated)].filter(Boolean).join(" · "),
-      issue.id === this.selected, () => {this.selected = issue.id; this.detail = undefined; this.drawList(); this.issueAction("trackedIssue");},
+      issue.id === this.selected, () => {
+        if (this.selected !== issue.id) {this.verification = undefined;}
+        this.selected = issue.id;
+        this.detail = undefined;
+        this.drawList();
+        this.issueAction("trackedIssue");
+      },
     )));
     text("tracked-count", issues.length ? `${issues.length} of ${this.state?.issues.length} tracked defects` : "No defects match this view.");
     this.drawDetail(this.detail?.issue ?? selected, this.detail);
@@ -171,6 +194,7 @@ export class DefectsTeamView {
   private drawDetail(issue: TrackedDefect | undefined, detail: TrackedDetail | undefined): void {
     element("tracked-empty").hidden = Boolean(issue);
     element("tracked-detail").hidden = !issue;
+    this.drawVerification();
     if (!issue) {
       for (const id of ["tracked-open", "tracked-title", "tracked-issue-status", "tracked-local", "tracked-activity-notice"]) {text(id, "");}
       for (const id of ["tracked-metadata", "tracked-cases", "tracked-activity"]) {element(id).replaceChildren();}
@@ -184,9 +208,7 @@ export class DefectsTeamView {
       ["Resolution", issue.resolution || "Unresolved"], ["Reported by", issue.reporter || "Unknown"],
     ];
     element("tracked-metadata").replaceChildren(...metadata.flatMap(([label, value]) => [item("dt", label), item("dd", value)]));
-    const exactCases = new Set(issue.cases.filter(({ example }) => example !== undefined).map(({ id }) => id));
-    const cases = issue.cases.filter(({ id, example }) => example !== undefined || !exactCases.has(id));
-    element("tracked-cases").replaceChildren(...cases.map((identity) => item("li", this.caseLabel(identity))));
+    element("tracked-cases").replaceChildren(...trackedExecutionCases(issue).map((identity) => item("li", this.caseLabel(identity))));
     text("tracked-local", detail?.local ? `Failed in ${detail.local.name}` : "No matching local failure.");
     element("tracked-review").hidden = !detail?.local;
     text("tracked-activity-notice", detail?.notice ?? (detail?.activity?.length === 0 ? "No Jira activity was returned." : ""));
@@ -194,7 +216,48 @@ export class DefectsTeamView {
       item("li", [event.author, event.text, event.at && timeOf(event.at)].filter(Boolean).join(" · "))));
   }
 
-  private issueAction(type: "trackedIssue" | "openTrackedIssue" | "transitionIssue"): void {
+  private drawVerification(): void {
+    const verification = this.verification;
+    const comparison = element("verification-comparison");
+    element("tracked-verify-cancel").hidden = verification?.state !== "running";
+    comparison.hidden = verification?.state !== "complete";
+    this.controls(this.locked);
+    if (verification?.state !== "complete") {
+      text("verification-status", verification?.notice ?? "");
+      delete comparison.dataset["runId"];
+      element("verification-original").replaceChildren();
+      element("verification-current").replaceChildren();
+      return;
+    }
+    const { original, result, caseName, runId } = verification;
+    const outcome = result.outcome === "passed" && result.flaky ? "passed after retry" : result.outcome.replace("-", " ");
+    text("verification-status", `Verification ${outcome} · ${caseName}`);
+    comparison.dataset["runId"] = runId;
+    const evidence = item("ul", "");
+    evidence.append(...(original?.evidence ?? []).map(({ name, unavailable }) =>
+      item("li", unavailable ? `${name} (unavailable)` : name)));
+    element("verification-original").replaceChildren(...(original ? [
+      item("p", `${original.name} · ${original.outcome.replace("-", " ")}`),
+      item("p", `Project: ${original.project ?? "Unknown"} · Environment: ${original.environment ?? "Unknown"}`),
+      ...(original.failedStep ? [item("p", `Failed step: ${original.failedStep}`)] : []),
+      item("pre", original.error),
+      original.evidence.length ? evidence : item("p", "No original evidence files were captured."),
+    ] : [item("p", "Original local failure and evidence are unavailable.")]));
+    const project = result.multipleProjects ? "Multiple projects" : result.project ?? "Unknown";
+    const environment = result.mixedEnvironments ? "Mixed or unreported" : result.environment ?? "Unknown";
+    const projectChanged = original?.project &&
+      (result.multipleProjects === true || (result.project !== undefined && original.project !== result.project));
+    const environmentChanged = original?.environment &&
+      (result.mixedEnvironments === true || (result.environment !== undefined && original.environment !== result.environment));
+    element("verification-current").replaceChildren(
+      item("p", `${caseName} · ${outcome}`),
+      item("p", `Project: ${project}${projectChanged ? " (changed)" : ""} · Environment: ${environment}${environmentChanged ? " (changed)" : ""}`),
+      ...(result.failedStep ? [item("p", `Failed step: ${result.failedStep}`)] : []),
+      ...(result.error ? [item("pre", result.error)] : []),
+    );
+  }
+
+  private issueAction(type: IssueAction): void {
     if (this.selected && this.epoch) {this.post({ type, id: this.selected, epoch: this.epoch });}
   }
 

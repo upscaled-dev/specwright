@@ -4,6 +4,7 @@ import type { ScenarioRef } from "../traceability/scenario-ref";
 
 export type RunInitiator =
   | "test-explorer"
+  | "defects"
   | "code-lens"
   | "editor"
   | "explorer"

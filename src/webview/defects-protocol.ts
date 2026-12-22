@@ -24,6 +24,11 @@ export interface TrackedDefect {
   readonly cases: readonly DefectCase[];
 }
 
+export function trackedExecutionCases(issue: TrackedDefect): readonly DefectCase[] {
+  const outlines = new Set(issue.cases.filter(({ example }) => example !== undefined).map(({ id }) => id));
+  return issue.cases.filter(({ id, example }) => example !== undefined || !outlines.has(id));
+}
+
 export interface TrackedDefectActivity {
   readonly text: string;
   readonly author: string;
@@ -102,6 +107,24 @@ export interface DefectDetail {
   } | undefined;
 }
 
+interface VerificationContext {
+  readonly project?: string | undefined;
+  readonly environment?: string | undefined;
+}
+
+export type DefectVerification =
+  | { readonly state: "running" | "cancelled" | "unavailable"; readonly notice: string }
+  | { readonly state: "complete"; readonly caseName: string; readonly runId: string;
+      readonly original?: (VerificationContext & {
+        readonly name: string; readonly outcome: "failed" | "timed-out"; readonly error: string;
+        readonly failedStep?: string | undefined; readonly evidence: readonly { readonly name: string; readonly unavailable: boolean }[];
+      }) | undefined;
+      readonly result: VerificationContext & {
+        readonly outcome: "passed" | "failed" | "skipped" | "timed-out"; readonly error?: string | undefined;
+        readonly failedStep?: string | undefined; readonly multipleProjects?: boolean | undefined;
+        readonly mixedEnvironments?: boolean | undefined; readonly flaky: boolean;
+      } };
+
 export type DefectsHostMessage =
   | { readonly type: "state"; readonly runs: readonly DefectRunRow[]; readonly site?: string | undefined;
       readonly trusted: boolean; readonly retentionNotice?: "full" | "draft-cleaned" | undefined }
@@ -112,6 +135,7 @@ export type DefectsHostMessage =
   | { readonly type: "trackedDetail"; readonly epoch: number; readonly id: string; readonly issue?: TrackedDefect;
       readonly activity?: readonly TrackedDefectActivity[]; readonly notice?: string;
       readonly local?: { readonly runId: string; readonly failureId: string; readonly name: string } }
+  | { readonly type: "verification"; readonly epoch: number; readonly id: string; readonly verification: DefectVerification }
   | ({ readonly type: "associated"; readonly epoch: number; readonly issues: readonly TrackedDefect[];
       readonly notice: string } & Target)
   | { readonly type: "template"; readonly text: string }
@@ -128,7 +152,8 @@ export type DefectsClientMessage =
   | { readonly type: "ready" | "setup" | "disconnect" | "template" }
   | { readonly type: "trackingRefresh" }
   | { readonly type: "trackingTab"; readonly tab: "failed" | "tracked" }
-  | { readonly type: "trackedIssue" | "openTrackedIssue" | "transitionIssue"; readonly id: string; readonly epoch: number }
+  | { readonly type: "trackedIssue" | "openTrackedIssue" | "transitionIssue" | "verifyFix" | "cancelVerification";
+      readonly id: string; readonly epoch: number }
   | { readonly type: "saveTemplate"; readonly text: string }
   | { readonly type: "removeRuns"; readonly runIds: readonly string[] }
   | { readonly type: "pin" | "remove"; readonly runId: string }
@@ -167,7 +192,8 @@ export function parseDefectsClientMessage(value: unknown): DefectsClientMessage 
   const { type, runId, failureId, field, value: input, evidenceId, epoch, id, tab } = value as Record<string, unknown>;
   if (type === "ready" || type === "setup" || type === "disconnect" || type === "template" || type === "trackingRefresh") {return { type };}
   if (type === "trackingTab") {return tab === "failed" || tab === "tracked" ? { type, tab } : undefined;}
-  if (type === "trackedIssue" || type === "openTrackedIssue" || type === "transitionIssue") {
+  if (type === "trackedIssue" || type === "openTrackedIssue" || type === "transitionIssue" ||
+    type === "verifyFix" || type === "cancelVerification") {
     return typeof id === "string" && /^\d{1,24}$/.test(id) && positiveInt(epoch) ? { type, id, epoch } : undefined;
   }
   if (type === "saveTemplate") {

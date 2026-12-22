@@ -1058,6 +1058,20 @@ describe("LegacyDirectExecutionGateway", () => {
     ] });
   });
 
+  it("marks different or missing project environments as mixed", async () => {
+    const { gateway } = rig(vi.fn().mockResolvedValue(output([
+      { ...detail("A"), projectName: "chromium", environment: "QA" },
+      { ...detail("A"), projectName: "firefox", environment: "Staging" },
+      { ...detail("B"), projectName: "chromium", environment: "QA" },
+      { ...detail("B"), projectName: "firefox" },
+    ])));
+    const completion = await gateway.execute(intent());
+    expect(completion.results).toMatchObject([
+      { scenario: A, multipleProjects: true, environment: undefined, mixedEnvironments: true },
+      { scenario: B, multipleProjects: true, environment: undefined, mixedEnvironments: true },
+    ]);
+  });
+
   it("finishes immutable and releases admission when artifact sealing fails", async () => {
     const { gateway, store, logger } = rig();
     vi.mocked(store.sealBatch).mockImplementationOnce(() => {

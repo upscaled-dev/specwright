@@ -50,6 +50,9 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   #tracked-details h2 { margin-block: 10px }
   #tracked-details dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px }
   #tracked-details dd { margin: 0 }
+  #verification-comparison { display: flex; flex-wrap: wrap; gap: 16px }
+  #verification-comparison > div { flex: 1 1 200px; min-width: 0 }
+  #verification-comparison pre { white-space: pre-wrap; overflow-wrap: anywhere }
   #tracked-activity li { margin-bottom: 8px }
   #associated-defects { border-block-start: 1px solid var(--border); padding-block: 8px }
   #associated-defects .row { border: 1px solid var(--border) }
@@ -229,6 +232,13 @@ export function renderDefectsDocument(script: string, nonce: string): string {
       <hr><h3>Associated cases</h3>
       <ul id="tracked-cases"></ul>
       <p id="tracked-local" class="muted"></p><button id="tracked-review" class="text" hidden>Review failure</button>
+      <button id="tracked-verify" disabled>Verify fix</button>
+      <button id="tracked-verify-cancel" hidden>Cancel verification</button>
+      <p id="verification-status" role="status"></p>
+      <div id="verification-comparison" hidden>
+        <div><h3>Original failure</h3><div id="verification-original"></div></div>
+        <div><h3>Verification run</h3><div id="verification-current"></div></div>
+      </div>
       <hr><h3>Jira activity</h3>
       <p id="tracked-activity-notice" class="muted"></p>
       <ul id="tracked-activity"></ul>

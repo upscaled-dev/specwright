@@ -1,14 +1,18 @@
 import * as vscode from "vscode";
 import type { ExtensionConfig } from "../core/extension-config";
-import type { DefectCase, DefectsClientMessage, DefectsHostMessage, TrackedDefect } from "../webview/defects-protocol";
+import type { ExecutionGateway } from "../core/run-contracts";
+import type { WorkspaceTrust } from "../core/workspace-trust";
+import { trackedExecutionCases, type DefectCase, type DefectVerification, type DefectsClientMessage, type DefectsHostMessage,
+  type TrackedDefect } from "../webview/defects-protocol";
 import type { CapturedFailure, DefectHistory } from "./defect-history";
 import type { DefectCases } from "./defect-cases";
 import { DefectTracking } from "./defect-tracking";
 import { caseLabel, matchesDefectCase, trackingScope, type DefectTrackingScope } from "./defect-tracking-scope";
 import { DefectJiraAccessError, type DefectJiraConnection } from "./jira-defects";
+import { originalFailure, verifyDefectCase } from "./defect-verification";
 import {
   applyDefectTransition, DefectOutsideScopeError, mergeTrackedDefects, reviewDefectTransitions,
-  searchTrackedDefects, trackedDefectDetail, type TrackedDefectSearch,
+  readTrackedDefect, searchTrackedDefects, trackedDefectDetail, type TrackedDefectSearch,
 } from "./jira-defect-tracking";
 
 const TAB = "specwright.defects.tab";
@@ -19,8 +23,13 @@ const MATCH_CACHE_LIMIT = 8;
 type Target = { readonly runId: string; readonly failureId: string };
 type MatchSnapshot = { readonly identity: DefectCase; readonly issues: readonly TrackedDefect[] };
 type TransitionReceipt = { readonly version: string; readonly destination: string; readonly resolution?: string | undefined };
-type TeamMessage = Extract<DefectsClientMessage,
-  { type: "trackingRefresh" | "trackingTab" | "trackedIssue" | "openTrackedIssue" | "transitionIssue" }>;
+type IssueMessage = Extract<DefectsClientMessage, { id: string; epoch: number }>;
+type VerificationSupport = {
+  readonly gateway: ExecutionGateway;
+  readonly trust: WorkspaceTrust;
+  readonly environment: (file: string) => string | undefined;
+};
+type VerificationMessage = Extract<DefectsHostMessage, { type: "verification" }>;
 
 function matchingCase(failure: CapturedFailure, scope: DefectTrackingScope): DefectCase | undefined {
   return failure.teamCase?.suite === scope.suite ? failure.teamCase.identity : undefined;
@@ -38,13 +47,16 @@ export class DefectsTeamPanel {
   private detailId: string | undefined;
   private refreshing: Promise<void> | undefined;
   private tab: "failed" | "tracked" = "failed";
+  private verification: VerificationMessage | undefined;
+  private verificationRun: AbortController | undefined;
 
   constructor(
     private readonly state: vscode.Memento,
     private readonly config: ExtensionConfig,
     private readonly history: DefectHistory,
     private readonly post: (message: DefectsHostMessage) => void,
-    readCases: (signal: AbortSignal) => Promise<DefectCases | undefined>,
+    private readonly readCases: (signal: AbortSignal) => Promise<DefectCases | undefined>,
+    private readonly verificationSupport?: VerificationSupport,
   ) {
     this.tracking = new DefectTracking(state, () => this.postState(), readCases);
   }
@@ -61,6 +73,9 @@ export class DefectsTeamPanel {
     this.clearReads();
     this.detailId = undefined;
     this.refreshing = undefined;
+    this.verificationRun?.abort();
+    this.verificationRun = undefined;
+    this.verification = undefined;
     return this.tracking.reset(purge);
   }
 
@@ -177,13 +192,13 @@ export class DefectsTeamPanel {
       await this.state.update(TAB, this.tab);
       return true;
     }
-    if (message.type !== "trackedIssue" && message.type !== "openTrackedIssue" && message.type !== "transitionIssue") {return false;}
+    if (!("id" in message) || !("epoch" in message)) {return false;}
     await this.issueAction(message, panelSignal);
     return true;
   }
 
   private async issueAction(
-    message: Exclude<TeamMessage, { type: "trackingTab" | "trackingRefresh" }>, panelSignal: AbortSignal,
+    message: IssueMessage, panelSignal: AbortSignal,
   ): Promise<void> {
     const scope = this.scope;
     const connection = this.connection;
@@ -192,6 +207,16 @@ export class DefectsTeamPanel {
     if (!issue) {return;}
     if (message.type === "trackedIssue") {this.showIssue(issue.id); return;}
     if (message.type === "openTrackedIssue") {await this.openInJira(connection.site, issue.key); return;}
+    if (message.type === "verifyFix" || message.type === "cancelVerification") {
+      if (this.tab !== "tracked" || this.detailId !== issue.id) {return;}
+      if (message.type === "cancelVerification") {
+        if (this.verification?.id === issue.id) {this.verificationRun?.abort();}
+      } else {
+        this.admit(message.epoch);
+        this.startVerification(connection, scope, issue.id, message.epoch, panelSignal);
+      }
+      return;
+    }
     this.admit(message.epoch);
     this.cancelDetail();
     this.post({ type: "status", text: "Reviewing Jira transitions…", busy: true });
@@ -206,6 +231,72 @@ export class DefectsTeamPanel {
     } finally {
       if (!panelSignal.aborted) {this.post({ type: "status", text: status, busy: false });}
     }
+  }
+
+  private startVerification(
+    connection: DefectJiraConnection, scope: DefectTrackingScope, id: string, epoch: number, panelSignal: AbortSignal,
+  ): void {
+    const support = this.verificationSupport;
+    if (!support) {return;}
+    const post = (verification: DefectVerification): VerificationMessage => {
+      const message = { type: "verification", id, epoch, verification } satisfies VerificationMessage;
+      this.post(message);
+      return message;
+    };
+    if (this.verificationRun) {
+      if (this.verification?.id !== id) {
+        post({ state: "unavailable", notice: "A verification is already running." });
+      }
+      return;
+    }
+    const operation = new AbortController();
+    this.verificationRun = operation;
+    this.verification = post({ state: "running", notice: "Verifying fix…" });
+    const callerSignal = AbortSignal.any([operation.signal, panelSignal, connection.signal]);
+    support.trust.run(async (signal): Promise<DefectVerification> => {
+      const issue = await readTrackedDefect({ ...connection, signal }, scope, id);
+      const saved = trackedExecutionCases(issue);
+      const [first] = saved;
+      if (!first) {throw new Error("This issue has no exact saved case. Link a failure from the current case before verifying.");}
+      const identity = saved.length === 1 ? first : (await vscode.window.showQuickPick(
+        saved.map((entry) => ({ label: [entry.id, entry.example].filter(Boolean).join(" / "), entry })),
+        { title: `Verify fix for ${issue.key}`, placeHolder: "Choose a saved case or example" },
+      ))?.entry;
+      signal.throwIfAborted();
+      if (!identity || this.detailId !== id || this.tab !== "tracked") {
+        return { state: "cancelled", notice: "Verification was cancelled." };
+      }
+      const cases = await this.readCases(signal);
+      signal.throwIfAborted();
+      this.admit(epoch);
+      if (this.detailId !== id || this.tab !== "tracked") {return { state: "cancelled", notice: "Verification was cancelled." };}
+      if (!cases) {throw new Error("The current checkout could not be scanned for exact cases.");}
+      const exact = cases.exact(identity);
+      if (!exact?.sourceVersion) {
+        throw new Error(`The saved case ${[identity.id, identity.example].filter(Boolean).join(" / ")} is missing or ambiguous in this checkout. Restore a unique case and example ID or link a failure from the intended case.`);
+      }
+      const original = originalFailure(this.history.list(), connection.site, issue, scope.suite, identity);
+      return verifyDefectCase(support.gateway, { scenario: exact.scenario, sourceVersion: exact.sourceVersion },
+        original, support.environment(exact.scenario.filePath), signal);
+    }, callerSignal).catch(async (error: unknown): Promise<DefectVerification> => {
+      if (callerSignal.aborted) {return { state: "cancelled", notice: "Verification was cancelled." };}
+      await this.tracking.denied(error);
+      if (error instanceof DefectOutsideScopeError || (error instanceof DefectJiraAccessError && error.status === 404)) {
+        this.tracking.forget(id);
+      }
+      return { state: "unavailable", notice: error instanceof Error ? error.message.slice(0, 6_000) : "Could not verify the fix." };
+    }).then((verification) => {
+      if (this.verificationRun !== operation) {return;}
+      this.verificationRun = undefined;
+      if (connection.signal.aborted || panelSignal.aborted || epoch !== this.tracking.revision) {return;}
+      this.verification = post(operation.signal.aborted ? { state: "cancelled", notice: "Verification was cancelled." } : verification);
+    }).catch((error: unknown) => {
+      if (this.verificationRun === operation) {
+        this.verificationRun = undefined;
+        this.verification = post({ state: "unavailable", notice: "Could not verify the fix." });
+      }
+      this.reportReadFailure(error, callerSignal);
+    });
   }
 
   private postState(): void {
@@ -356,6 +447,7 @@ export class DefectsTeamPanel {
     }))[0] : undefined;
     this.post({ type: "trackedDetail", epoch: this.tracking.revision, id: issue.id, issue,
       ...(activity ? { activity } : {}), ...(notice ? { notice } : {}), ...(local ? { local } : {}) });
+    if (this.verification?.id === issue.id && this.verification.epoch === this.tracking.revision) {this.post(this.verification);}
   }
 
   private async transition(connection: DefectJiraConnection, scope: DefectTrackingScope, id: string): Promise<string> {

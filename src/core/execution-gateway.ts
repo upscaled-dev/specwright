@@ -102,6 +102,8 @@ function retainCase(
       attempts: detail.attempts ?? 1,
       flaky: detail.flaky ?? false,
       ...(detail.multipleProjects ? { multipleProjects: true } : {}),
+      ...(detail.projectName ? { project: detail.projectName.slice(0, 160) } : {}),
+      ...(detail.environment ? { environment: detail.environment.slice(0, 160) } : {}),
       ...(detail.errorMessage ? { errorMessage: detail.errorMessage } : {}),
       ...(errorStack ? { errorStack } : {}),
       ...(steps ? { steps } : {}),
@@ -150,12 +152,16 @@ function resolveAggregate(results: Iterable<ExecutionCaseResult>): ExecutionCase
     const worst = OUTCOME_SEVERITY[result.outcome] > OUTCOME_SEVERITY[aggregate.outcome]
       ? result
       : aggregate;
+    const mixedEnvironments = aggregate.mixedEnvironments === true || aggregate.environment !== result.environment;
     aggregate = Object.freeze({
       ...worst,
       durationMs: Math.max(aggregate.durationMs, result.durationMs),
       attempts: Math.max(aggregate.attempts, result.attempts),
       flaky: aggregate.flaky || result.flaky,
       multipleProjects: true,
+      project: undefined,
+      environment: mixedEnvironments ? undefined : result.environment,
+      ...(mixedEnvironments ? { mixedEnvironments: true } : {}),
     });
   }
   if (aggregate === undefined) {throw new Error("Cannot aggregate an empty result set.");}
@@ -555,7 +561,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         progress,
         target.tagExpression,
         scenarioScopes,
-        consume
+        consume,
+        target.sourceVersion
       );
       return;
     }
@@ -619,8 +626,23 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     progress: RunProgressObserver,
     tagExpression: string | undefined,
     scenarioScopes: readonly ScenarioRef[],
-    consume: (output: RunOutputResult) => Promise<boolean>
+    consume: (output: RunOutputResult) => Promise<boolean>,
+    sourceVersion?: string
   ): Promise<boolean> {
+    if (sourceVersion !== undefined) {
+      if (scenario.line <= 0 || scenario.kind === "examplesBlock") {
+        throw new Error("Verification requires an exact scenario or example row.");
+      }
+      const options = {
+        ...scenarioOptions(scenario, [], signal, artifactBatch, progress, tagExpression),
+        sourceLineTargets: [scenario.line],
+        sourceVersion,
+      };
+      const capture = { scenario, resultLines: [scenario.line] };
+      return consume(mode === "debug"
+        ? await this.executor.debugScenarioWithOutput(options, capture)
+        : await this.executor.runScenarioWithOutput(options, capture));
+    }
     const rows = this.outlineRows(scenario.filePath);
     const capture = artifactCaptureTarget(scenario, rows, scenarioScopes);
     const exactLines = scenario.kind === "examplesBlock" ? capture.resultLines : undefined;

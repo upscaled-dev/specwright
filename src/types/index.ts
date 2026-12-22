@@ -96,6 +96,7 @@ export interface TestExecutionOptions {
   specLineTargets?: readonly string[];
   /** Source example-row lines selected as one outline invocation after bddgen refreshes its maps. */
   sourceLineTargets?: readonly number[];
+  sourceVersion?: string;
   /**
    * Regex positional filters scoping a name-based `--grep` to the feature's generated specs.
    */

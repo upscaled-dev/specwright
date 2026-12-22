@@ -64,7 +64,8 @@ export interface ExecutionStepResult {
 export type RunMode = "run" | "debug";
 
 export type RunTarget =
-  | { readonly kind: "scenario"; readonly scenario: ExecutionCaseRef; readonly tagExpression?: string | undefined }
+  | { readonly kind: "scenario"; readonly scenario: ExecutionCaseRef; readonly tagExpression?: string | undefined;
+      readonly sourceVersion?: string | undefined }
   | { readonly kind: "scenarios"; readonly scenarios: readonly ExecutionCaseRef[] }
   // `titles` narrows a path target to named scenarios of that file, which is what makes a batched
   // selection precise: the path scopes the run to one feature, the titles to scenarios inside it.
@@ -125,6 +126,9 @@ export interface ExecutionCaseResult {
   readonly attempts: number;
   readonly flaky: boolean;
   readonly multipleProjects?: boolean | undefined;
+  readonly project?: string | undefined;
+  readonly environment?: string | undefined;
+  readonly mixedEnvironments?: boolean | undefined;
   readonly errorMessage?: string | undefined;
   readonly errorStack?: string | undefined;
   // Bulky, so it rides the live session's per-run detail budget; the Test Explorer summary renders

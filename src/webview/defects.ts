@@ -238,7 +238,7 @@ function actionButtons(): void {
   element<HTMLButtonElement>("disconnect").disabled = locked || !trusted;
   element<HTMLButtonElement>("share-with-team").disabled = locked || !trusted || !site || !team.writable;
   element<HTMLButtonElement>("keep-local").disabled = locked;
-  team.controls(locked);
+  team.controls(locked, trusted);
   element<HTMLButtonElement>("copy").disabled = !detail || locked;
   element<HTMLButtonElement>("export").disabled = !detail || locked;
   for (const id of ["add", "connection", "pin", "remove", "template", "save-template", "link-mode"]) {
@@ -566,6 +566,7 @@ window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => 
       break;
     case "trackingTab": team.showTab(message.tab); break;
     case "trackedDetail": team.showDetail(message); break;
+    case "verification": team.showVerification(message); break;
     case "associated":
       team.showAssociated(message, runId && failureId ? { runId, failureId } : undefined);
       drawMode();

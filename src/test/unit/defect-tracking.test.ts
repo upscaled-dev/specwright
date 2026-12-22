@@ -5,8 +5,12 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import type { Memento } from "vscode";
 import { WorkspaceTrust } from "../../core/workspace-trust";
+import { ExecutionFailure } from "../../core/execution-gateway";
+import type { ExecutionGateway, RunCompletion, RunIntent } from "../../core/run-contracts";
 import { DefectCases, executionCase, readDefectCases } from "../../defects/defect-cases";
 import { DefectsTeamPanel } from "../../defects/defects-team-panel";
+import { captureDefectFile } from "../../defects/defect-evidence";
+import { originalFailure, verifyDefectCase } from "../../defects/defect-verification";
 import { DefectTracking } from "../../defects/defect-tracking";
 import { associatedCases, trackingScope } from "../../defects/defect-tracking-scope";
 import type { CapturedFailure, DefectHistory, DefectRun } from "../../defects/defect-history";
@@ -14,8 +18,9 @@ import { locateDefectFailure, openDefectSource } from "../../defects/defect-navi
 import { applyDefectTransition, registerTrackedDefect, reviewDefectTransitions, searchTrackedDefects, trackedDefectDetail } from "../../defects/jira-defect-tracking";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { nodeEvidenceFs } from "../../traceability/evidence-resolution";
+import { readFileVersion } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
-import { parseDefectsClientMessage, type DefectsHostMessage } from "../../webview/defects-protocol";
+import { parseDefectsClientMessage, type DefectsHostMessage, type TrackedDefect } from "../../webview/defects-protocol";
 import { jiraBasicAuthHeader, type FetchLike } from "../../xray/jira-project-search";
 import { makeConfig } from "./helpers/test-executor-driver";
 
@@ -876,6 +881,264 @@ function deferred<T>() {
   const promise = new Promise<T>((accept) => {resolve = accept;});
   return { promise, resolve };
 }
+
+const verificationIdentity = { engine: "legacy-direct", schemaProfile: "test" } as const;
+
+function verificationGateway(run: ExecutionGateway["run"]): ExecutionGateway {
+  return {
+    running: false, run, debug: vi.fn(), cancel: vi.fn(), dispose: vi.fn(),
+    diagnose: async () => [], discover: async () => ({ cases: [], diagnostics: [] }),
+    prepare: async (intent: RunIntent) => ({ intent, identity: verificationIdentity, operationId: "verify-operation" }),
+  };
+}
+
+it("blocks ambiguous cases and cancels an admitted verification even when a pass arrives late", async () => {
+  const config = makeConfig();
+  vi.spyOn(config, "defectsSuiteId", "get").mockReturnValue("checkout");
+  vi.spyOn(config, "defectsProjects", "get").mockReturnValue(["SHOP"]);
+  const issue = wireIssue();
+  issue.fields.labels.push("sw1.checkout.pay-card");
+  const writes: Array<string | undefined> = [];
+  const connection = jira(async (url, init) => {
+    const route = new URL(url).pathname;
+    if (route.endsWith("/search/jql")) {return Response.json({ issues: [issue], isLast: true });}
+    if (init.method === "PUT" || init.method === "POST") {writes.push(init.method);}
+    if (route.endsWith("/changelog")) {return Response.json({ values: [] });}
+    return Response.json(issue);
+  });
+  const source = FeatureParser.create(logger).parseFeatureContent([
+    "Feature: Checkout", "@SW_CASE_pay-card", "Scenario Outline: Pay with <card>", "  Given I enter <card>",
+    "  Examples:", "    | card | sw_example_id |", "    | Visa | visa |", "    | Amex | amex |",
+  ].join("\n"), { deferExampleSubstitution: true })!;
+  const exact = new DefectCases();
+  exact.add("/checkout.feature", source, "version");
+  let cases = new DefectCases();
+  cases.add("/checkout.feature", source, "version");
+  cases.add("/duplicate.feature", source, "duplicate-version");
+  const run = deferred<RunCompletion>();
+  const execute = vi.fn<ExecutionGateway["run"]>(() => run.promise);
+  const messages: DefectsHostMessage[] = [];
+  const panel = new DefectsTeamPanel(storage() as Memento, config, { list: () => [] } as unknown as DefectHistory,
+    (message) => messages.push(message), async () => cases,
+    { gateway: verificationGateway(execute), trust: new WorkspaceTrust(() => true), environment: () => undefined });
+  const tracking = () => messages.filter((message) => message.type === "tracking").at(-1)?.tracking;
+  const verification = () => messages.filter((message) => message.type === "verification").at(-1)?.verification;
+  try {
+    panel.bind();
+    panel.connect(connection);
+    await vi.waitFor(() => expect(tracking()?.health).toBe("ready"));
+    const epoch = tracking()!.epoch;
+    await panel.receive({ type: "trackingTab", tab: "tracked" }, connection.signal);
+    await panel.receive({ type: "trackedIssue", id: issue.id, epoch }, connection.signal);
+    await panel.receive({ type: "verifyFix", id: issue.id, epoch }, connection.signal);
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "unavailable", notice: expect.stringContaining("missing or ambiguous") }));
+    expect(execute).not.toHaveBeenCalled();
+
+    cases = exact;
+    await panel.receive({ type: "verifyFix", id: issue.id, epoch }, connection.signal);
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledOnce());
+    const [prepared, options] = execute.mock.calls[0]!;
+    const [target] = prepared.intent.targets;
+    expect(prepared.intent.targets).toEqual([{ kind: "scenario", sourceVersion: "version",
+      scenario: { filePath: "/checkout.feature", line: 7, kind: "outline", name: "Pay with <card>", outlineName: "Pay with <card>" } }]);
+    if (target?.kind !== "scenario") {throw new Error("Verification requires a single scenario target.");}
+    await panel.receive({ type: "verifyFix", id: issue.id, epoch }, connection.signal);
+    await panel.receive({ type: "cancelVerification", id: issue.id, epoch }, connection.signal);
+    expect(options?.signal?.aborted).toBe(true);
+    run.resolve({
+      identity: verificationIdentity, state: "complete", output: "", passed: 1, failed: 0, durationMs: 1, artifactId: "late-run",
+      results: [{ scenario: target.scenario, outcome: "passed", attempts: 1, flaky: false, durationMs: 1 }],
+    });
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "cancelled" }));
+    expect(execute).toHaveBeenCalledOnce();
+    expect(writes).toEqual([]);
+  } finally {
+    await panel.reset(false);
+  }
+});
+
+it("checks saved case choice and current issue scope before admitting verification", async () => {
+  const config = makeConfig();
+  vi.spyOn(config, "defectsSuiteId", "get").mockReturnValue("checkout");
+  vi.spyOn(config, "defectsProjects", "get").mockReturnValue(["SHOP"]);
+  const first = wireIssue();
+  const second = { ...wireIssue("SHOP-306"), id: "30600" };
+  let labels = ["sw-checkout", "sw1.checkout.pay-card.visa", "sw1.checkout.pay-card.amex"];
+  const connection = jira(async (url) => {
+    const route = new URL(url).pathname;
+    if (route.endsWith("/search/jql")) {return Response.json({ issues: [first, second], isLast: true });}
+    if (route.endsWith("/changelog")) {return Response.json({ values: [] });}
+    return Response.json(route.endsWith(first.id) ? { ...first, fields: { ...first.fields, labels } } : second);
+  });
+  const picker = vi.spyOn(vscode.window, "showQuickPick");
+  const execute = vi.fn<ExecutionGateway["run"]>();
+  const messages: DefectsHostMessage[] = [];
+  const sourceScan = deferred<DefectCases>();
+  const read = vi.fn<(signal: AbortSignal) => Promise<DefectCases | undefined>>().mockResolvedValue(undefined);
+  const panel = new DefectsTeamPanel(storage() as Memento, config, { list: () => [] } as unknown as DefectHistory,
+    (message) => messages.push(message), read,
+    { gateway: verificationGateway(execute), trust: new WorkspaceTrust(() => true), environment: () => undefined });
+  const tracking = () => messages.filter((message) => message.type === "tracking").at(-1)?.tracking;
+  const verification = () => messages.filter((message) => message.type === "verification").at(-1)?.verification;
+  try {
+    panel.bind();
+    panel.connect(connection);
+    await vi.waitFor(() => expect(tracking()?.health).toBe("ready"));
+    const epoch = tracking()!.epoch;
+    await panel.receive({ type: "trackingTab", tab: "tracked" }, connection.signal);
+    await panel.receive({ type: "trackedIssue", id: first.id, epoch }, connection.signal);
+    await panel.receive({ type: "verifyFix", id: second.id, epoch }, connection.signal);
+    await panel.receive({ type: "verifyFix", id: first.id, epoch: epoch + 1 }, connection.signal);
+    expect(verification()).toBeUndefined();
+
+    const verify = () => panel.receive({ type: "verifyFix", id: first.id, epoch }, connection.signal);
+    picker.mockResolvedValueOnce(undefined);
+    await verify();
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "cancelled" }));
+    expect(picker.mock.calls[0]?.[0]).toEqual([
+      { label: "pay-card / visa", entry: { id: "pay-card", example: "visa" } },
+      { label: "pay-card / amex", entry: { id: "pay-card", example: "amex" } },
+    ]);
+
+    labels = ["sw-checkout"];
+    await verify();
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "unavailable", notice: expect.stringContaining("no exact saved case") }));
+
+    labels = first.fields.labels;
+    await verify();
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "unavailable", notice: expect.stringContaining("could not be scanned") }));
+
+    read.mockReturnValueOnce(sourceScan.promise);
+    const scans = read.mock.calls.length;
+    await verify();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(scans + 1));
+    await panel.receive({ type: "trackedIssue", id: second.id, epoch }, connection.signal);
+    await panel.receive({ type: "verifyFix", id: second.id, epoch }, connection.signal);
+    expect(verification()).toMatchObject({ state: "unavailable", notice: "A verification is already running." });
+    sourceScan.resolve(new DefectCases());
+    await vi.waitFor(() => expect(verification()).toMatchObject({ state: "cancelled" }));
+
+    await panel.receive({ type: "trackedIssue", id: first.id, epoch }, connection.signal);
+    labels = ["sw-other-suite", "sw1.checkout.pay-card.visa"];
+    await verify();
+    await vi.waitFor(() => expect(tracking()?.issues.map(({ id }) => id)).toEqual([second.id]));
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    picker.mockRestore();
+    await panel.reset(false);
+  }
+});
+
+it("requires a unique matching artifact result from the current complete run", async () => {
+  const scenario = { filePath: "/checkout.feature", line: 7, name: "Pay with <card>", kind: "outline" } as const;
+  const passed = { scenario, outcome: "passed", durationMs: 1, attempts: 1, flaky: false } as const;
+  const completion: RunCompletion = {
+    identity: verificationIdentity, state: "complete", output: "", passed: 1, failed: 0, durationMs: 1,
+    artifactId: "current-run", results: [passed],
+  };
+  const execute = vi.fn<ExecutionGateway["run"]>()
+    .mockResolvedValueOnce({ ...completion, results: [{ ...passed, scenario: { ...scenario, line: 8 } }] })
+    .mockResolvedValueOnce({ ...completion, results: [{ ...passed, scenario: { ...scenario, filePath: "/other.feature" } }] })
+    .mockResolvedValueOnce({ ...completion, artifactId: undefined })
+    .mockResolvedValueOnce({ ...completion, results: [] })
+    .mockResolvedValueOnce({ ...completion, results: [passed, passed] })
+    .mockResolvedValueOnce({ ...completion, results: [{ ...passed, outcome: "interrupted" }] })
+    .mockResolvedValueOnce({ ...completion, state: "cancelled" })
+    .mockResolvedValueOnce({ ...completion, state: "partial" })
+    .mockRejectedValueOnce(new ExecutionFailure({ ...completion, state: "partial", failure: "Playwright report unavailable" }))
+    .mockRejectedValueOnce(new Error("Execution admission rejected"));
+  const verify = () => verifyDefectCase(verificationGateway(execute), { scenario, sourceVersion: "version" }, undefined,
+    undefined, new AbortController().signal);
+  for (const reason of ["other row", "other file", "no artifact", "no result", "duplicate result", "interrupted result"]) {
+    await expect(verify(), reason).resolves.toMatchObject({ state: "unavailable", notice: expect.stringContaining("no unique result") });
+  }
+  await expect(verify()).resolves.toMatchObject({ state: "cancelled" });
+  await expect(verify()).resolves.toMatchObject({ state: "unavailable", notice: "Verification did not complete." });
+  await expect(verify()).resolves.toMatchObject({ state: "unavailable", notice: expect.stringContaining("Playwright report unavailable") });
+  await expect(verify()).rejects.toThrow("Execution admission rejected");
+});
+
+const visa = { id: "pay-card", example: "visa" };
+const linkedFailure: CapturedFailure = {
+  id: "linked-failure", name: "Pay with Visa", attempt: 2, outcome: "failed", error: "Gateway timeout",
+  failedStep: "Then a receipt is displayed", source: "checkout.feature", steps: [], evidence: [],
+  project: "Chromium", environment: "Staging", teamCase: { suite: "checkout", identity: visa },
+  report: { kind: "linked", id: "30500", key: "SHOP-305", site: "checkout.atlassian.net" },
+};
+
+it("finds the original Jira-linked failure for the same site, issue, case and example", () => {
+  const issue: TrackedDefect = {
+    id: "30500", key: "SHOP-305", project: "SHOP", title: "Checkout", cases: [visa], done: true,
+    priority: "", assignee: "", reporter: "", resolution: "Fixed", updated: "", status: "Done",
+  };
+  const { report } = linkedFailure;
+  const unrelated: CapturedFailure[] = [
+    { ...linkedFailure, report: undefined },
+    { ...linkedFailure, report: { ...report!, kind: "creating" } },
+    { ...linkedFailure, report: { ...report!, site: "other.atlassian.net" } },
+    { ...linkedFailure, report: { ...report!, id: "30600" } },
+    { ...linkedFailure, report: { ...report!, id: undefined, key: "SHOP-306" } },
+    { ...linkedFailure, teamCase: undefined },
+    { ...linkedFailure, teamCase: { suite: "refund", identity: visa } },
+    { ...linkedFailure, teamCase: { suite: "checkout", identity: { id: "refund", example: "visa" } } },
+    { ...linkedFailure, teamCase: { suite: "checkout", identity: { id: "pay-card", example: "amex" } } },
+  ];
+  const run = (id: string, failures: readonly CapturedFailure[]): DefectRun => ({
+    id, name: "Checkout", createdAt: Date.now(), count: failures.length, omitted: 0, status: "failed", pinned: false, failures,
+  });
+  const original = (runs: DefectRun[]) => originalFailure(runs, "checkout.atlassian.net", issue, "checkout", visa);
+  const unrelatedRun = run("other", unrelated);
+  expect(original([unrelatedRun])).toBeUndefined();
+  const earliest = { ...linkedFailure, id: "first-linked", report: { ...report!, id: undefined } };
+  const recent = [unrelatedRun, run("latest", [linkedFailure]), run("earlier", [earliest])];
+  expect(original(recent)).toBe(earliest);
+  const created = { ...linkedFailure, report: { ...report!, kind: "created" as const, key: "OLD-305" } };
+  expect(original([...recent, run("created", [created])])).toBe(created);
+});
+
+it("compares a distinct completed run with available and removed original evidence", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-verify-comparison-"));
+  try {
+    const filePath = path.join(root, "checkout.feature");
+    const errorLog = path.join(root, "gateway.log");
+    const removedLog = path.join(root, "trace.txt");
+    await Promise.all([fs.writeFile(filePath, "Feature: Checkout"), fs.writeFile(errorLog, "Timeout"),
+      fs.writeFile(removedLog, "Original trace")]);
+    const [errorRef, traceRef, sourceVersion] = await Promise.all([
+      captureDefectFile(errorLog, root), captureDefectFile(removedLog, root), readFileVersion(filePath),
+    ]);
+    const scenario = { filePath, line: 7, name: "Pay with Visa", kind: "outline" } as const;
+    const original = { ...linkedFailure, evidence: [errorRef!, traceRef!] };
+    const passed = { scenario, outcome: "passed", attempts: 1, flaky: false, durationMs: 1 } as const;
+    const completion: RunCompletion = {
+      identity: verificationIdentity, state: "complete", output: "", passed: 1, failed: 0, durationMs: 1,
+      artifactId: "passed", results: [{ ...passed, environment: "QA", project: "Firefox" }],
+    };
+    await fs.unlink(removedLog);
+    const execute = vi.fn<ExecutionGateway["run"]>().mockResolvedValueOnce(completion)
+      .mockResolvedValueOnce({ ...completion, artifactId: "mixed", passed: 0, failed: 1, results: [{
+        ...passed, outcome: "failed", mixedEnvironments: true, multipleProjects: true, errorStack: "Receipt failed",
+        steps: [{ title: "When I pay", status: "passed" }, { title: "Then receipt appears", status: "failed" }],
+      }] }).mockResolvedValue({ ...completion, results: [passed] });
+    const verify = (baseline?: CapturedFailure) => verifyDefectCase(verificationGateway(execute),
+      { scenario, sourceVersion: sourceVersion! }, baseline, "Workspace fallback", new AbortController().signal);
+    await expect(verify(original)).resolves.toMatchObject({
+      state: "complete", runId: "passed", caseName: "Pay with Visa",
+      original: { error: "Gateway timeout", failedStep: "Then a receipt is displayed", project: "Chromium", environment: "Staging",
+        evidence: [{ name: "gateway.log", unavailable: false }, { name: "trace.txt", unavailable: true }] },
+      result: { outcome: "passed", environment: "QA", project: "Firefox" },
+    });
+    await expect(verify()).resolves.toMatchObject({
+      state: "complete", runId: "mixed", original: undefined, result: { outcome: "failed", environment: undefined,
+        multipleProjects: true, mixedEnvironments: true, error: "Receipt failed", failedStep: "Then receipt appears" },
+    });
+    await expect(verify()).resolves.toMatchObject({ state: "complete", result: { environment: "Workspace fallback" } });
+    await fs.appendFile(filePath, "\n# edited");
+    await expect(verify()).resolves.toMatchObject({ state: "unavailable", notice: expect.stringContaining("feature changed") });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 it("navigates only recorded feature sources and leaves a missing source as a readable draft", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defect-navigation-"));

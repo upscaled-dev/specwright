@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Format defect descriptions and templates with toolbar controls and Markdown previews. Jira reports retain supported formatting, and unchanged Impact examples stay out of submitted reports.
+- Verify a fix from a tracked Jira issue by rerunning its saved case or example. Compare the result with the original local failure, review project and environment changes, and cancel verification without changing Jira status.
 
 ## [0.9.2] - 2026-12-21
 ### Changed

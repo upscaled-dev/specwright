@@ -9,6 +9,7 @@ import { Logger } from "../../utils/logger";
 import { normalizePathKey, PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import { LIVE_REPORT_FILE_ENV } from "../../core/live-reporter-protocol";
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
+import { fileVersion } from "../../traceability/file-version";
 
 interface ShellCall {
   command: string;
@@ -608,6 +609,56 @@ describe("TestExecutor runScenarioWithOutput bddgen-first", () => {
     expect(calls[0]!.command).toContain(".features-gen");
     expect(calls[0]!.command).toContain("(?=[./]");
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("requires generation for verification even when a stale spec has a matching line", async () => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "verify-exact-target-"));
+    const featurePath = nodePath.join(root, "checkout.feature");
+    const specPath = nodePath.join(root, ".features-gen", "checkout.feature.spec.js");
+    try {
+      fs.writeFileSync(featurePath, [
+        "Feature: Checkout", "@SW_CASE_pay-card", "Scenario Outline: Pay with <card>", "  Given I enter <card>",
+        "  Examples:", "    | card | sw_example_id |", "    | Visa | visa |", "    | Amex | amex |",
+      ].join("\n"));
+      const sourceVersion = fileVersion(fs.lstatSync(featurePath, { bigint: true }));
+      fs.mkdirSync(nodePath.dirname(specPath), { recursive: true });
+      fs.writeFileSync(specPath, [
+        "// Generated from: checkout.feature", 'test("Pay with Amex", () => {});', 'test("Pay with Visa", () => {});',
+        "const bddFileData = [ // bdd-data-start",
+        '  {"pwTestLine":2,"pickleLine":7,"steps":[]},',
+        '  {"pwTestLine":3,"pickleLine":8,"steps":[]},',
+        "]; // bdd-data-end",
+      ].join("\n"));
+      const shell = vi.fn<ShellRunner>();
+      const { executor } = makeExecutor(makeConfig({
+        bddgenCommand: "", preRunCommand: "prepare fixtures", workingDirectory: root,
+      }), shell);
+      const result = await executor.runScenarioWithOutput({
+        filePath: featurePath, outlineName: "Pay with <card>", sourceLineTargets: [7], sourceVersion,
+      });
+      expect(result.infrastructureFailure).toContain("Verify fix requires test generation for this run");
+      expect(shell).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a changed verification source before either fixture preparation or generation", async () => {
+    const fixture = makeFixture();
+    try {
+      const sourceVersion = fileVersion(fs.lstatSync(fixture.featurePath, { bigint: true }));
+      fs.appendFileSync(fixture.featurePath, "\n# Source changed during verification setup\n");
+      const shell = vi.fn<ShellRunner>();
+      const { executor } = makeExecutor(makeConfig({
+        bddgenCommand: "npx bddgen", preRunCommand: "prepare fixtures", workingDirectory: fixture.root,
+      }), shell);
+      await expect(executor.runScenarioWithOutput({
+        filePath: fixture.featurePath, scenarioName: "Pay with Visa", sourceLineTargets: [4], sourceVersion,
+      })).resolves.toMatchObject({ infrastructureFailure: expect.stringContaining("feature changed") });
+      expect(shell).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(fixture.root, { recursive: true, force: true });
+    }
   });
 
   it("refuses a whole-outline run whose feature cannot map to a generated spec", async () => {

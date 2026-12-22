@@ -104,6 +104,14 @@ Open **Tracked defects** to search by key, summary or case and filter by Jira pr
 
 A passing rerun leaves the Jira status alone. Resolving a ticket leaves the recorded failure intact.
 
+### Verify a fix
+
+Open the Jira issue in **Tracked defects** and choose **Verify fix**. Specwright resolves the saved case tag and, for a scenario outline, the saved `sw_example_id` against the current checkout. If the issue has several saved cases, choose the one to run. Save your feature changes before starting and configure `playwrightBddRunner.bddgenCommand` so Specwright can generate the exact test for this run. If a saved ID is missing or duplicated, restore a unique mapping or report a failure from the intended case before trying again.
+
+The issue detail compares the completed result with the local failure linked to this issue. It shows the original error, failed step and captured evidence files, and flags changes in the recorded Playwright project or environment. A teammate without the linked run can still verify the case and will see that the original local failure and evidence are unavailable. Files removed or replaced since capture are marked unavailable.
+
+Use **Cancel verification** to stop the run. A cancelled, partial or unmatched run cannot establish a pass. If you decide to update Jira after reviewing the result, use **Update status** and confirm the transition.
+
 ## Keep or clean up runs
 
 **Pin run** protects up to eight runs from automatic cleanup. Defects keeps up to 30 runs within its storage limit, removing older unedited runs first and protecting unresolved Jira actions. Use **Clean up run** for one run or **Manage runs** to select several. Check pending Jira actions before confirming removal.

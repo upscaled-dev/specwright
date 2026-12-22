@@ -17,7 +17,7 @@ import { Logger } from "../../utils/logger";
 import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
-import type { DefectsHostMessage } from "../../webview/defects-protocol";
+import type { DefectVerification, DefectsHostMessage } from "../../webview/defects-protocol";
 import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
@@ -1192,6 +1192,10 @@ describe("Shared Defects editor", () => {
       const mounted = mount(history, state, root, logger, config, () => true, (signal) => readDefectCases(parser, signal));
       try {
         await mounted.creds.setJiraCredentials("acme.atlassian.net", "alex@example.com", "test-alex");
+        let trackingEpoch = 0;
+        mounted.dom.window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => {
+          if (event.data.type === "tracking") {trackingEpoch = event.data.tracking?.epoch ?? 0;}
+        });
         mounted.dom.window.eval(await browserClientCode("defects"));
         const document = mounted.dom.window.document;
         const button = (id: string) => document.querySelector<HTMLButtonElement>(`#${id}`)!;
@@ -1213,6 +1217,46 @@ describe("Shared Defects editor", () => {
         await vi.waitFor(() => expect(content("tracked-cases")).toContain("Pay with <card> / visa"));
         await vi.waitFor(() => expect(content("tracked-local")).toBe("Failed in checkout.feature"));
         await vi.waitFor(() => expect(content("tracked-activity")).toContain("assignee: None → Sam Lee"));
+        const mixed = {
+          state: "complete", caseName: "Pay with Visa", runId: "verification-run",
+          original: { name: "Pay with Visa", outcome: "failed", error: "Gateway timeout", evidence: [],
+            project: "Chromium", environment: "Staging" },
+          result: { outcome: "passed", multipleProjects: true, mixedEnvironments: true, flaky: false },
+        } satisfies DefectVerification;
+        const comparison = (id: string, verification: DefectVerification, epoch = trackingEpoch): void => {
+          const message: DefectsHostMessage = { type: "verification", id, epoch, verification };
+          mounted.dom.window.dispatchEvent(new mounted.dom.window.MessageEvent("message", { data: message }));
+        };
+        comparison("30600", mixed);
+        comparison("30500", mixed, trackingEpoch + 1);
+        expect(content("verification-status")).toBe("");
+        expect(button("tracked-verify").disabled).toBe(false);
+        button("tracked-verify").click();
+        comparison("30500", { state: "running", notice: "Verifying fix…" });
+        expect(button("tracked-verify").disabled).toBe(true);
+        expect(button("tracked-verify-cancel").hidden).toBe(false);
+        button("tracked-verify-cancel").click();
+        comparison("30500", { state: "cancelled", notice: "Verification was cancelled." });
+        expect(button("tracked-verify").disabled).toBe(false);
+        expect(content("verification-status")).toBe("Verification was cancelled.");
+        comparison("30500", mixed);
+        expect(content("verification-current")).toContain("Project: Multiple projects (changed) · Environment: Mixed or unreported (changed)");
+        comparison("30500", { ...mixed, original: undefined, result: { outcome: "passed", flaky: true } });
+        expect(content("verification-original")).toBe("Original local failure and evidence are unavailable.");
+        expect(content("verification-status")).toBe("Verification passed after retry · Pay with Visa");
+        comparison("30500", {
+          ...mixed,
+          original: { ...mixed.original, environment: undefined, project: undefined, failedStep: "Then a receipt appears",
+            evidence: [{ name: "gateway.log", unavailable: false }, { name: "trace.txt", unavailable: true }] },
+          result: { outcome: "timed-out", project: "Chromium", environment: "QA", flaky: false,
+            failedStep: "Then checkout ends", error: "Still waiting" },
+        });
+        expect(content("verification-original")).toContain("Project: Unknown · Environment: Unknown");
+        expect(content("verification-original")).toContain("Failed step: Then a receipt appears");
+        expect(content("verification-original")).toContain("gateway.log");
+        expect(content("verification-original")).toContain("trace.txt (unavailable)");
+        expect(content("verification-current")).toContain("Failed step: Then checkout ends");
+        expect(content("verification-current")).toContain("Still waiting");
         button("tracked-open").click();
         await vi.waitFor(() => expect(external.mock.calls[0]?.[0]?.toString()).toBe("https://acme.atlassian.net/browse/SHOP-305"));
         button("tracked-transition").click();

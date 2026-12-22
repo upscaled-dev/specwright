@@ -14,6 +14,7 @@ import { DefectReports, failureFiles, selectedFiles } from "./defect-reports";
 import { renderDefectsDocument } from "./defects-document";
 import { jiraCloudSite, type DefectJiraConnection } from "./jira-defects";
 import { DefectsTeamPanel } from "./defects-team-panel";
+import type { ExecutionGateway } from "../core/run-contracts";
 import type { DefectCases } from "./defect-cases";
 import { locateDefectFailure, openDefectSource, type FailureTarget } from "./defect-navigation";
 
@@ -58,10 +59,12 @@ export class DefectsPanel implements vscode.Disposable {
     private readonly config: ExtensionConfig,
     private readonly logger: Logger,
     readCases: (signal: AbortSignal) => Promise<DefectCases | undefined> = () => Promise.resolve(undefined),
+    verification?: { readonly gateway: ExecutionGateway; readonly environment: (file: string) => string | undefined },
   ) {
     this.assets = vscode.Uri.joinPath(context.extensionUri, "dist");
     this.reports = new DefectReports(history);
-    this.team = new DefectsTeamPanel(context.workspaceState, config, history, (message) => this.post(message), readCases);
+    this.team = new DefectsTeamPanel(context.workspaceState, config, history, (message) => this.post(message), readCases,
+      verification && { ...verification, trust });
     this.disposables.push(
       history.onDidChange((change) => {
         this.postState();

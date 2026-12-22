@@ -265,17 +265,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   });
   const namespaceMigration = new ExecutionNamespaceMigration(context.workspaceState, legacyIdentity);
   await namespaceMigration.stateKeys(["specwright.runArtifacts"]);
-  const defectHistory = new DefectHistory(context.workspaceState, featureParser, (root) =>
+  const defectsEnvironment = (root: string | undefined): string =>
     (root ? ExtensionConfig.create(vscode.workspace.getConfiguration("playwrightBddRunner", vscode.Uri.file(root)), false)
-      .defectsEnvironment : config.defectsEnvironment), {
+      .defectsEnvironment : config.defectsEnvironment);
+  const defectHistory = new DefectHistory(context.workspaceState, featureParser, defectsEnvironment, {
       suite: () => trackingScope(config.defectsSuiteId, config.defectsProjects)?.suite,
       cases: (abort) => workspaceTrust?.run((signal) => readDefectCases(featureParser, signal), abort) ?? Promise.resolve(undefined),
     },
   );
-  const defects = new DefectsPanel(context, defectHistory, credentialStore, workspaceTrust, config, logger,
-    (signal) => readDefectCases(featureParser, signal));
-  activeDefectsPanel = defects;
-  context.subscriptions.push(defectHistory, defects);
   // The publishable sibling of the badge store, fed at the same seams and persisted within the
   // selected engine and schema profile so preview engines cannot consume legacy artifacts.
   const runArtifactStore = new RunArtifactStore(
@@ -333,6 +330,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   context.subscriptions.push(artifactCatalog);
   activeExecutionGateway = executionGateway;
   context.subscriptions.push(executionGateway);
+  const defects = new DefectsPanel(context, defectHistory, credentialStore, workspaceTrust, config, logger,
+    (signal) => readDefectCases(featureParser, signal), {
+      gateway: executionGateway,
+      environment: (file) => defectsEnvironment(vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))?.uri.fsPath).trim().slice(0, 160) || undefined,
+    });
+  activeDefectsPanel = defects;
+  context.subscriptions.push(defectHistory, defects);
   // The publish idempotency ledger (last few publishes, current-site scoped) — persisted alongside
   // the artifacts so the "already published" banner survives a reload.
   const publishLedger = new PublishLedger(context.workspaceState, logger);
