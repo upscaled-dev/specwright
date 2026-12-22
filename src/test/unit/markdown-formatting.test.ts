@@ -74,6 +74,58 @@ describe("Markdown formatting", () => {
     expect(applyMarkdownFormat(textarea, "inline-code")).toBe(false);
   });
 
+  it("inserts block placeholders between ordinary surrounding content", () => {
+    const betweenWords = editor("beforeafter", 6);
+    expect(applyMarkdownFormat(betweenWords, "heading")).toBe(true);
+    expect(betweenWords.value).toBe("before\n\n## Heading\n\nafter");
+    expect(betweenWords.value.slice(betweenWords.selectionStart, betweenWords.selectionEnd)).toBe("Heading");
+
+    const afterLineBreak = editor("before\nafter", 7);
+    expect(applyMarkdownFormat(afterLineBreak, "bullet-list")).toBe(true);
+    expect(afterLineBreak.value).toBe("before\n\n- List item\n\nafter");
+
+    const atEnd = editor("before", 6);
+    expect(applyMarkdownFormat(atEnd, "code-block")).toBe(true);
+    expect(atEnd.value).toBe("before\n\n```\ncode\n```");
+
+    const beforeExistingBreak = editor("before\n", 6);
+    expect(applyMarkdownFormat(beforeExistingBreak, "numbered-list")).toBe(true);
+    expect(beforeExistingBreak.value).toBe("before\n\n1. List item\n\n");
+  });
+
+  it("formats complete selected lines without changing blank lines or list indentation", () => {
+    const bullet = editor("  1. first\n\n  * second", 1, 21);
+    expect(applyMarkdownFormat(bullet, "bullet-list")).toBe(true);
+    expect(bullet.value).toBe("  - first\n\n  - second");
+
+    const numbered = editor("  - first\n\n  9) second", 1, 21);
+    expect(applyMarkdownFormat(numbered, "numbered-list")).toBe(true);
+    expect(numbered.value).toBe("  1. first\n\n  2. second");
+
+    const heading = editor("already\n\nnext", 0, 13);
+    expect(applyMarkdownFormat(heading, "heading")).toBe(true);
+    expect(heading.value).toBe("## already\n\n## next");
+
+    const firstLine = editor("first\nsecond", 0, 6);
+    expect(applyMarkdownFormat(firstLine, "heading")).toBe(true);
+    expect(firstLine.value).toBe("## first\nsecond");
+  });
+
+  it("uses the native insertion path when it emits the editor input event", () => {
+    const textarea = editor("text", 0, 4);
+    const document = textarea.ownerDocument as Document & { execCommand?: (command: string, userInterface: boolean, value: string) => boolean };
+    const input = vi.fn();
+    textarea.addEventListener("input", input);
+    document.execCommand = (_command, _userInterface, value = ""): boolean => {
+      textarea.setRangeText(value, textarea.selectionStart, textarea.selectionEnd);
+      textarea.dispatchEvent(new textarea.ownerDocument.defaultView!.Event("input", { bubbles: true }));
+      return true;
+    };
+    expect(applyMarkdownFormat(textarea, "bold")).toBe(true);
+    expect(textarea.value).toBe("**text**");
+    expect(input).toHaveBeenCalledOnce();
+  });
+
   it("renders paragraph-separated marks and literal edge backticks", () => {
     for (const [format, selector] of [["bold", "strong"], ["italic", "em"], ["inline-code", "code"]] as const) {
       const source = "one\n\ntwo";
