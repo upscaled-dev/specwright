@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.11.0] - 2026-12-23
 ### Added
 
 - Open Test Insights from the Testing view to compare failure rates and run times, find recurring failures, and review individual results in a paginated table. Reports show which days have recorded runs and flag incomplete results.
