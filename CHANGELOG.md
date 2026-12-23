@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open Test Insights from the Testing view to compare failure rates and run times, find recurring failures, and review individual results in a paginated table. Reports show which days have recorded runs and flag incomplete results.
+- Import Playwright JSON reports from CI and custom runners. Import requirements include a copyable command and a sample report. Duplicate reports are skipped.
+- Export a date range as interactive HTML or CSV, or print a summary to PDF. Set how long to keep workspace history or clean it up manually.
 
 ## [0.10.0] - 2026-12-23
 ### Added
