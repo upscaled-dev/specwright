@@ -123,11 +123,36 @@ interface RunPlanOptions {
   readonly roots: readonly vscode.TestItem[];
   readonly mode: RunIntent["mode"];
   readonly scenarioFor: (id: string) => Scenario | undefined;
+  readonly sourceVersionFor?: ((item: vscode.TestItem) => string | undefined) | undefined;
   // Retained as part of the planner port for callers that already provide discovery's file view.
   // Exact refs no longer need a title-based batching proof.
   readonly scenariosInFile: (filePath: string) => readonly Scenario[];
   readonly isFeatureFile: (id: string) => boolean;
   readonly maxWorkers?: number | undefined;
+}
+
+function sourceSnapshotsUnder(
+  roots: readonly vscode.TestItem[],
+  scenarioFor: (id: string) => Scenario | undefined,
+  isFeatureFile: (id: string) => boolean,
+  sourceVersionFor: ((item: vscode.TestItem) => string | undefined) | undefined
+) {
+  if (sourceVersionFor === undefined) {return [];}
+  const snapshots = new Map<string, { filePath: string; version: string }>();
+  const visit = (item: vscode.TestItem): void => {
+    // A selected feature owns a broad path target. Its descendants are not exact selections.
+    if (item.uri && isFeatureFile(item.id)) {return;}
+    const version = sourceVersionFor(item);
+    if ((scenarioFor(item.id) !== undefined || item.children.size === 0) &&
+      version !== undefined && item.uri) {
+      // A stale and a refreshed TestItem can coexist briefly while the Testing tree updates.
+      // Keep each version, so one naturally rejects instead of silently making the old item current.
+      snapshots.set(`${normalizePath(item.uri.fsPath)}\0${version}`, { filePath: item.uri.fsPath, version });
+    }
+    item.children.forEach(visit);
+  };
+  roots.forEach(visit);
+  return [...snapshots.values()];
 }
 
 function selectionFor(options: RunPlanOptions, wholeSuite: boolean, only?: vscode.TestItem) {
@@ -180,6 +205,9 @@ export function testExplorerRunIntent(options: RunPlanOptions): ClientRunIntent 
       : runTargets(options);
   const seen = new Set<string>();
   const selection = selectionFor(options, wholeSuite, only);
+  const sourceSnapshots = options.mode === "run" && !wholeSuite
+    ? sourceSnapshotsUnder(options.roots, options.scenarioFor, options.isFeatureFile, options.sourceVersionFor)
+    : [];
   return withExecutionClientContext({
     mode: options.mode,
     targets: targets.filter((target) => {
@@ -189,5 +217,7 @@ export function testExplorerRunIntent(options: RunPlanOptions): ClientRunIntent 
       return true;
     }),
     ...(options.maxWorkers !== undefined ? { maxWorkers: options.maxWorkers } : {}),
+    ...(options.mode === "run" && !wholeSuite ? { batchSelectedTests: true } : {}),
+    ...(sourceSnapshots.length > 0 ? { sourceSnapshots } : {}),
   }, { selection, initiatedBy: "test-explorer" });
 }

@@ -26,6 +26,8 @@ describe("workspace trust manifest", () => {
     expect(manifest.capabilities.untrustedWorkspaces.restrictedConfigurations).toEqual([
       "playwrightBddRunner.playwrightCommand",
       "playwrightBddRunner.bddgenCommand",
+      "playwrightBddRunner.reuseGeneratedSpecs",
+      "playwrightBddRunner.batchSelectedTests",
       "playwrightBddRunner.preRunCommand",
       "playwrightBddRunner.featuresGenDir",
       "playwrightBddRunner.workingDirectory",

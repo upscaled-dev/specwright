@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 import * as vscode from "vscode";
 import { TestExecutor, ShellRunner } from "../../core/test-executor";
+import { canReuseGeneratedSpecs } from "../../core/generated-spec-reuse";
 import { normalizePathKey } from "../../utils/playwright-json-parser";
+import { fileVersion } from "../../traceability/file-version";
 
 interface ShellCall {
   command: string;
@@ -136,6 +138,7 @@ describe("TestExecutor exact-target generation", () => {
   }
 
   function writeSpec(): void {
+    write("playwright.config.ts", "export default {};");
     write(
       ".features-gen/features/a.feature.spec.js",
       `// Generated from: features/a.feature
@@ -144,6 +147,103 @@ const bddFileData = [ // bdd-data-start
 ]; // bdd-data-end`
     );
   }
+
+  function sourceSnapshot(filePath: string) {
+    return { filePath, version: fileVersion(fs.statSync(filePath, { bigint: true })) };
+  }
+
+  it("stops a stale selected source before generation", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F\nScenario: before");
+    const snapshot = sourceSnapshot(feature);
+    write("features/a.feature", "Feature: F\nScenario: after");
+    const calls: string[] = [];
+    const { executor } = makeExecutor(makeConfig(), async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    }, { workspace: makeWorkspace() });
+
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      lineNumber: 3,
+      scenarioName: "before",
+      sourceSnapshots: [snapshot],
+    });
+
+    expect(calls).toEqual([]);
+    expect(result.infrastructureFailure).toContain("selected source changed after discovery");
+  });
+
+  it("stops before Playwright when generation changes a selected source", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F\nScenario: before");
+    const snapshot = sourceSnapshot(feature);
+    const calls: string[] = [];
+    const { executor } = makeExecutor(makeConfig(), async (command) => {
+      calls.push(command);
+      if (command === "npx bddgen") {write("features/a.feature", "Feature: F\nScenario: after");}
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    }, { workspace: makeWorkspace() });
+
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      lineNumber: 3,
+      scenarioName: "before",
+      sourceSnapshots: [snapshot],
+    });
+
+    expect(calls).toEqual(["npx bddgen"]);
+    expect(result.infrastructureFailure).toContain("selected source changed after discovery");
+  });
+
+  it("does not publish an older Playwright result after the selected source changes", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F\nScenario: before");
+    const snapshot = sourceSnapshot(feature);
+    const calls: string[] = [];
+    const { executor } = makeExecutor(makeConfig(), async (command) => {
+      calls.push(command);
+      if (command !== "npx bddgen") {write("features/a.feature", "Feature: F\nScenario: after");}
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    }, { workspace: makeWorkspace() });
+
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      lineNumber: 3,
+      scenarioName: "before",
+      sourceSnapshots: [snapshot],
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(result.infrastructureFailure).toContain("selected source changed after discovery");
+    expect(result.scenarioDetails).toBeUndefined();
+  });
+
+  it("does not retain live details when cancellation follows a selected-source change", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F\nScenario: before");
+    const snapshot = sourceSnapshot(feature);
+    const abort = new AbortController();
+    const { executor } = makeExecutor(makeConfig(), async (command) => {
+      if (command === "npx bddgen") {
+        return { success: true, output: "", error: "", returnCode: 0 };
+      }
+      write("features/a.feature", "Feature: F\nScenario: after");
+      abort.abort();
+      return { success: false, output: "partial", error: "Cancelled", returnCode: 130 };
+    }, { workspace: makeWorkspace() });
+
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      lineNumber: 3,
+      scenarioName: "before",
+      sourceSnapshots: [snapshot],
+      signal: abort.signal,
+    });
+
+    expect(result.error).toBe("Cancelled");
+    expect(result.scenarioDetails).toBeUndefined();
+  });
 
   it("fails closed when no generator is configured and an exact target has no generated spec", async () => {
     const feature = write("features/a.feature", "Feature: F");
@@ -165,6 +265,432 @@ const bddFileData = [ // bdd-data-start
     expect(calls).toEqual([]);
     expect(result.infrastructureFailure).toContain("bddgenCommand");
     expect(result.infrastructureFailure).toContain("preRunCommand");
+  });
+
+  it("reuses one verified default generation for unchanged exact scenario runs", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("reuses a verified generation for another exact row in the same project", async () => {
+    write("playwright.config.ts", "export default {};");
+    write(".features-gen/features/a.feature.spec.js", `// Generated from: features/a.feature
+const bddFileData = [ // bdd-data-start
+  {"pwTestLine":7,"pickleLine":3,"steps":[]},
+  {"pwTestLine":11,"pickleLine":4,"steps":[]},
+]; // bdd-data-end`);
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+
+    await executor.runScenarioWithOutput({ filePath: feature, lineNumber: 3, scenarioName: "First" });
+    await executor.runScenarioWithOutput({ filePath: feature, lineNumber: 4, scenarioName: "Second" });
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(1);
+    expect(calls.at(-1)).toContain(":11");
+  });
+
+  it("runs selected feature rows in one exact command and reuses their verified generation together", async () => {
+    write("playwright.config.ts", "export default {};");
+    const first = write("features/a.feature", "Feature: A");
+    const second = write("features/b.feature", "Feature: B");
+    write(".features-gen/features/a.feature.spec.js", `// Generated from: features/a.feature
+const bddFileData = [ // bdd-data-start
+  {"pwTestLine":7,"pickleLine":3,"steps":[]},
+]; // bdd-data-end`);
+    write(".features-gen/features/b.feature.spec.js", `// Generated from: features/b.feature
+const bddFileData = [ // bdd-data-start
+  {"pwTestLine":11,"pickleLine":5,"steps":[]},
+]; // bdd-data-end`);
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = {
+      filePath: first,
+      sourceTargets: [
+        { filePath: first, lines: [3] },
+        { filePath: second, lines: [5] },
+      ],
+    };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toContain(":7");
+    expect(calls[1]).toContain(":11");
+    expect(calls[1]).not.toContain("--grep");
+  });
+
+  it("batches only the default no-hook command shape and refuses an irreducibly oversized exact command", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    expect(makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() }).executor.canBatchSelectedTests()).toBe(true);
+    expect(makeExecutor(makeConfig({ preRunCommand: "prepare" }), shell, { workspace: makeWorkspace() }).executor.canBatchSelectedTests()).toBe(false);
+    expect(makeExecutor(makeConfig({ tags: "@smoke" }), shell, { workspace: makeWorkspace() }).executor.canBatchSelectedTests()).toBe(false);
+    expect(makeExecutor(makeConfig({ bddgenCommand: "pnpm bddgen" }), shell, { workspace: makeWorkspace() }).executor.canBatchSelectedTests()).toBe(false);
+
+    const { executor } = makeExecutor(makeConfig({
+      playwrightCommand: `npx playwright test ${"x".repeat(24 * 1024)}`,
+    }), shell, { workspace: makeWorkspace() });
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      sourceTargets: [{ filePath: feature, lines: [3] }],
+    });
+
+    expect(result.infrastructureFailure).toContain("safe cross-platform argument limit");
+    expect(calls).toEqual(["npx bddgen"]);
+  });
+
+  it("fails closed for empty or unmapped selected source groups", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+
+    const empty = await executor.runScenarioWithOutput({ filePath: feature, sourceTargets: [] });
+    const unmapped = await executor.runScenarioWithOutput({
+      filePath: feature,
+      sourceTargets: [{ filePath: feature, lines: [99] }],
+    });
+
+    expect(empty.infrastructureFailure).toContain("No exact selected-test targets");
+    expect(unmapped.infrastructureFailure).toContain("line 99 has no bddFileData mapping");
+    expect(calls.every((command) => command === "npx bddgen")).toBe(true);
+  });
+
+  it("records one artifact shard for an exact selected batch without inventing one invocation owner", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const shell: ShellRunner = async () => ({ success: true, output: "{}", error: "", returnCode: 0 });
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const contributeShard = vi.fn();
+    const sink = executor.registerArtifactSink(41, { contributeShard });
+    const target = { scenario: { filePath: feature, line: 3, name: "S", kind: "scenario" as const }, resultLines: [3] };
+    try {
+      await executor.runScenarioWithOutput({
+        filePath: feature,
+        sourceTargets: [{ filePath: feature, lines: [3] }],
+        artifactBatch: 41,
+      }, [target]);
+      expect(contributeShard).toHaveBeenCalledWith(41, expect.objectContaining({ details: [] }));
+      expect(contributeShard.mock.calls[0]![1]?.invocation).toBeUndefined();
+    } finally {
+      sink.dispose();
+    }
+  });
+
+  it("does not split an oversized selector discovered only while refreshing a stale batch", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    let generations = 0;
+    const writeLongProjects = (): void => {
+      for (let index = 0; index < 130; index++) {
+        write(`.features-gen/${"project-" + String(index).padStart(3, "0") + "-" + "x".repeat(180)}/features/a.feature.spec.js`, `// Generated from: features/a.feature
+const bddFileData = [ // bdd-data-start
+  {"pwTestLine":7,"pickleLine":3,"steps":[]},
+]; // bdd-data-end`);
+      }
+    };
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      if (command === "npx bddgen" && ++generations === 2) {writeLongProjects();}
+      if (command.startsWith("npx playwright test")) {
+        return { success: false, output: "No tests found", error: "", returnCode: 1 };
+      }
+      return { success: true, output: "", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature,
+      sourceTargets: [{ filePath: feature, lines: [3] }],
+    });
+
+    expect(result.infrastructureFailure).toContain("safe cross-platform argument limit");
+    expect(result.selectedBatchTooLarge).toBeUndefined();
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+    expect(calls.filter((command) => command.startsWith("npx playwright test"))).toHaveLength(1);
+  });
+
+  it("regenerates an exact scenario when its feature changes", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    fs.appendFileSync(feature, "\n# changed");
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+  });
+
+  it("regenerates when a generated spec is edited after a successful generation", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const spec = nodePath.join(tmpDir, ".features-gen/features/a.feature.spec.js");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    fs.appendFileSync(spec, "\n// manual edit");
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+  });
+
+  it("honors the reuseGeneratedSpecs off switch", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig({ reuseGeneratedSpecs: false }), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+  });
+
+  it("does not scan or reuse a workspace without a local Playwright project", async () => {
+    write(
+      ".features-gen/features/a.feature.spec.js",
+      `// Generated from: features/a.feature
+const bddFileData = [ // bdd-data-start
+  {"pwTestLine":7,"pickleLine":3,"steps":[]},
+]; // bdd-data-end`
+    );
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+  });
+
+  it("rejects a missing feature and a feature under generated output", () => {
+    write("playwright.config.ts", "export default {};");
+    const generatedFeature = write(".features-gen/features/a.feature", "Feature: Generated");
+    const options = { lineNumber: 3, scenarioName: "S" };
+
+    expect(canReuseGeneratedSpecs(makeConfig(), {
+      ...options,
+      filePath: nodePath.join(tmpDir, "features/missing.feature"),
+    }, tmpDir, "npx bddgen")).toBe(false);
+    expect(canReuseGeneratedSpecs(makeConfig(), {
+      ...options,
+      filePath: generatedFeature,
+    }, tmpDir, "npx bddgen")).toBe(false);
+  });
+
+  it("invalidates a reusable generation after an intervening broad run", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput({ filePath: feature });
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(3);
+  });
+
+  it("does not seed reuse when a source changes during bddgen", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    let generations = 0;
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      if (command === "npx bddgen" && ++generations === 2) {
+        fs.appendFileSync(feature, "\n# changed while generating");
+      }
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    fs.appendFileSync(feature, "\n# changed before generating");
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(3);
+  });
+
+  it("clears a cached generation when cancellation arrives before lookup", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const controller = new AbortController();
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return command === "npx bddgen" && controller.signal.aborted
+        ? { success: false, output: "interrupted", error: "", returnCode: 1 }
+        : { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    controller.abort();
+    await executor.runScenarioWithOutput({ ...target, signal: controller.signal });
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(3);
+  });
+
+  it("clears a cache hit when Playwright is cancelled", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const controller = new AbortController();
+    let playwrightRuns = 0;
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      if (command.includes("playwright")) {
+        playwrightRuns += 1;
+        const cancelled = playwrightRuns === 2;
+        if (cancelled) {controller.abort();}
+        return { success: !cancelled, output: "{}", error: "", returnCode: cancelled ? 1 : 0 };
+      }
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput({ ...target, signal: controller.signal });
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+    expect(calls[1]).toContain("playwright");
+    expect(calls[2]).toContain("playwright");
+    expect(calls[3]).toBe("npx bddgen");
+  });
+
+  it("clears a cached generation after bddgen fails", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    let generations = 0;
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      if (command === "npx bddgen" && ++generations === 2) {
+        return { success: false, output: "generator failed", error: "", returnCode: 2 };
+      }
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    fs.appendFileSync(feature, "\n# change requires generation");
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(3);
+  });
+
+  it("runs exact targets without reuse when source scanning is too deep from the first run", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    let nested = "d";
+    for (let index = 0; index <= 32; index += 1) {nested = nodePath.join(nested, "d");}
+    write(nodePath.join(nested, "input.ts"), "export {}; ");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(2);
+    expect(calls.filter((command) => command.includes("playwright"))).toHaveLength(2);
+  });
+
+  it("invalidates a warm cache when source scanning becomes too deep", async () => {
+    writeSpec();
+    const feature = write("features/a.feature", "Feature: F");
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const target = { filePath: feature, lineNumber: 3, scenarioName: "S" };
+
+    await executor.runScenarioWithOutput(target);
+    let nested = "d";
+    for (let index = 0; index <= 32; index += 1) {nested = nodePath.join(nested, "d");}
+    write(nodePath.join(nested, "input.ts"), "export {}; ");
+    await executor.runScenarioWithOutput(target);
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(3);
   });
 
   it("does not cross-target a same-basename spec owned by another feature", async () => {
@@ -216,7 +742,7 @@ const bddFileData = [ // bdd-data-start
 
     expect(calls).toHaveLength(2);
     expect(calls[0]).toBe("prepare specs");
-    expect(calls[1]).toContain(".features-gen/features/a.feature.spec.js:7");
+    expect(calls[1]).toContain(":7");
     expect(calls[1]).not.toContain("--grep");
   });
 
@@ -246,8 +772,8 @@ const bddFileData = [ // bdd-data-start
     });
 
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toContain(".features-gen/features/a.feature.spec.js:9");
-    expect(calls[0]).toContain(".features-gen/browser/a.feature.spec.js:13");
+    expect(calls[0]).toContain(":9");
+    expect(calls[0]).toContain(":13");
   });
 
   it("runs all selected outline rows in one command across projects", async () => {
@@ -277,9 +803,8 @@ const bddFileData = [ // bdd-data-start
     });
 
     expect(calls).toHaveLength(1);
-    for (const target of ["browser/a.feature.spec.js:9", "browser/a.feature.spec.js:13",
-      "mobile/a.feature.spec.js:19", "mobile/a.feature.spec.js:23"]) {
-      expect(calls[0]).toContain(target);
+    for (const line of [9, 13, 19, 23]) {
+      expect(calls[0]).toContain(`:${line}`);
     }
     expect(calls[0]).not.toContain("--grep");
   });
@@ -332,7 +857,7 @@ const bddFileData = [ // bdd-data-start
         if (generations === 2) {writeRows(11, 15);}
         return { success: true, output: "", error: "", returnCode: 0 };
       }
-      return command.includes(`${spec}:9`)
+      return command.includes(":9")
         ? { success: false, output: "Error: no tests found", error: "", returnCode: 1 }
         : { success: true, output: "{}", error: "", returnCode: 0 };
     };
@@ -341,10 +866,10 @@ const bddFileData = [ // bdd-data-start
     await executor.runScenarioWithOutput({ filePath: feature, outlineName: "Outline", sourceLineTargets: [7, 8] });
 
     expect(calls).toHaveLength(4);
-    expect(calls[1]).toContain(`${spec}:9`);
-    expect(calls[1]).toContain(`${spec}:13`);
-    expect(calls[3]).toContain(`${spec}:11`);
-    expect(calls[3]).toContain(`${spec}:15`);
+    expect(calls[1]).toContain(":9");
+    expect(calls[1]).toContain(":13");
+    expect(calls[3]).toContain(":11");
+    expect(calls[3]).toContain(":15");
     expect(calls.filter((command) => command.includes("--grep"))).toEqual([]);
   });
 
@@ -371,7 +896,7 @@ const bddFileData = [ // bdd-data-start
 
     expect(calls).toHaveLength(3);
     expect(calls[0]).toBe("npx bddgen");
-    expect(calls[1]).toContain("a.feature.spec.js:7");
+    expect(calls[1]).toContain(":7");
     expect(calls[2]).toBe("npx bddgen");
     expect(result.infrastructureFailure).toContain("bddgen failed while refreshing the exact target");
     expect(result.infrastructureFailure).toContain("generator diagnostic");
@@ -443,8 +968,8 @@ const bddFileData = [ // bdd-data-start
     });
 
     expect(calls).toHaveLength(3);
-    expect(calls[1]).toContain(`${spec}:9`);
-    expect(calls[1]).toContain(`${spec}:13`);
+    expect(calls[1]).toContain(":9");
+    expect(calls[1]).toContain(":13");
     expect(result.infrastructureFailure).toContain("line 8 has no bddFileData mapping");
     expect(calls.filter((command) => command.includes("--grep"))).toEqual([]);
   });
@@ -486,7 +1011,7 @@ const bddFileData = [ // bdd-data-start
         }
         return { success: true, output: "", error: "", returnCode: 0 };
       }
-      if (command.includes("a.feature.spec.js:7")) {
+      if (command.includes(":7")) {
         return { success: false, output: "Error: no tests found", error: "", returnCode: 1 };
       }
       return { success: true, output: retryReport, error: "", returnCode: 0 };
@@ -512,9 +1037,9 @@ const bddFileData = [ // bdd-data-start
     // Windows separators (`\b`, `\f`, ...) silently match nothing. Meaningful on win32 CI, where
     // path.relative would otherwise produce backslashes.
     expect(calls[0]).toBe("npx bddgen");
-    expect(calls[1]).toContain(".features-gen/features/a.feature.spec.js:7");
+    expect(calls[1]).toContain(":7");
     expect(calls[2]).toBe("npx bddgen");
-    expect(calls[3]).toContain(".features-gen/features/a.feature.spec.js:11");
+    expect(calls[3]).toContain(":11");
     expect(calls.filter((command) => command.includes("--grep"))).toEqual([]);
     expect(result.success).toBe(true);
     expect(contributeShard).toHaveBeenCalledOnce();
@@ -527,7 +1052,7 @@ const bddFileData = [ // bdd-data-start
       command: string;
       details: Array<{ featurePath: string; lineNumber?: number }>;
     };
-    expect(capture.command).toContain("a.feature.spec.js:11");
+    expect(capture.command).toContain(":11");
     expect(capture.details).toMatchObject([{
       featurePath: normalizePathKey(feature),
       lineNumber: 3,

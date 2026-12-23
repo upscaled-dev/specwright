@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
 
+- Rerun individual scenarios and Examples rows faster by reusing verified generated specs within the current session. Set `playwrightBddRunner.reuseGeneratedSpecs` to `false` if generation depends on external or dynamic inputs.
+- Run compatible selections together in Testing, including with **Run in Parallel**. Set `playwrightBddRunner.batchSelectedTests` to `false` if each selection needs its own setup and teardown.
+- See generation, reuse checks and Playwright timings in the test output at Debug log level.
+
+### Fixed
+
+- Stop an exact run if its feature changes before launch. If the file changes during execution, keep the earlier result off the edited scenario.
 
 ## [0.11.0] - 2026-12-23
 ### Added

@@ -19,23 +19,47 @@ import {
   type RunTarget,
 } from "./run-contracts";
 import type { RunProgressObserver } from "./run-progress";
-import type { RunOutputResult, TestExecutor } from "./test-executor";
+import { requireSourceSnapshots, type RunOutputResult, type TestExecutor } from "./test-executor";
 import { isOutlineExampleRow, type FeatureParser } from "../parsers/feature-parser";
 import { artifactCaptureTarget } from "../traceability/batch-selection";
+import type { ArtifactCaptureTarget } from "../traceability/run-artifact-store";
 import type { RunArtifactState } from "../traceability/contracts";
 import type { OutlineExampleRow } from "../types";
-import { refIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
+import { normalizePath, refIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
 import type { ScenarioResult, StepResult } from "../utils/playwright-json-parser";
 import { BoundedCommandOutput } from "./bounded-command-runner";
 import { ExecutionAdmission } from "./execution-admission";
 import type { WorkspaceTrust } from "./workspace-trust";
 import type { LegacyDiscoveryPort } from "./legacy-discovery";
+import {
+  exceedsSelectedBatchSourceLimit,
+  groupSelectedSources,
+  reportsSelectedScenario,
+  type SelectedSourceTarget,
+} from "./selected-test-batch";
 
 type EventListener = (event: ExecutionEvent) => void;
 
 interface ExecuteOptions {
   readonly signal?: AbortSignal | undefined;
   readonly onEvent?: EventListener | undefined;
+}
+
+interface SelectedScenarioTarget {
+  readonly scenario: ScenarioRef;
+  readonly capture: ArtifactCaptureTarget;
+  readonly source: SelectedSourceTarget;
+  readonly workingDir: string;
+}
+
+function sourceSnapshotsFor(
+  snapshots: RunIntent["sourceSnapshots"],
+  filePaths: readonly string[]
+): RunIntent["sourceSnapshots"] {
+  if (snapshots === undefined) {return undefined;}
+  const files = new Set(filePaths.map(normalizePath));
+  const relevant = snapshots.filter(({ filePath }) => files.has(normalizePath(filePath)));
+  return relevant.length === 0 ? undefined : relevant;
 }
 
 export const EXECUTION_ALREADY_RUNNING = "A test run is already in progress.";
@@ -462,19 +486,42 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
 
     emit({ kind: "started", targetCount: intent.targets.length });
     emit({ kind: "progress", progress: { phase: "preparing" } });
-    const scenarioScopes = artifactOwnership ?? intent.targets.flatMap((target): readonly ScenarioRef[] => {
-      if (target.kind === "scenario") {return [target.scenario];}
-      if (target.kind === "scenarios") {return target.scenarios;}
-      return [];
-    });
     try {
+      requireSourceSnapshots(intent.sourceSnapshots);
+      const scenarioScopes = artifactOwnership ?? intent.targets.flatMap((target): readonly ScenarioRef[] => {
+        if (target.kind === "scenario") {return [target.scenario];}
+        if (target.kind === "scenarios") {return target.scenarios;}
+        return [];
+      });
+      const multiSelectedBatch = intent.batchSelectedTests && intent.mode === "run" &&
+        intent.targets.filter((target) => target.kind === "scenario" &&
+          target.tagExpression === undefined && target.sourceVersion === undefined).length > 1;
       if (intent.maxWorkers !== undefined) {
         this.executor.setForceParallel(true, intent.maxWorkers);
       }
-      for (const [index, target] of intent.targets.entries()) {
+      for (let index = 0; index < intent.targets.length; index++) {
+        const target = intent.targets[index];
+        if (target === undefined) {break;}
         if (signal?.aborted) {
           state = "cancelled";
           break;
+        }
+        const selected = multiSelectedBatch &&
+          target.kind === "scenario" && this.executor.canBatchSelectedTests()
+          ? this.selectedScenarioTargets(intent.targets, index, scenarioScopes)
+          : [];
+        if (selected.length > 0) {
+          const shouldContinue = await this.runSelectedScenarioBatch(
+            selected,
+            signal,
+            artifactBatch,
+            progressForChild(progress, index + selected.length === intent.targets.length),
+            consumeOutput,
+            intent.sourceSnapshots
+          );
+          index += selected.length - 1;
+          if (!shouldContinue || state !== "complete") {break;}
+          continue;
         }
         await this.dispatch(
           intent.mode,
@@ -483,7 +530,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
           artifactBatch,
           progressForChild(progress, index === intent.targets.length - 1),
           scenarioScopes,
-          consumeOutput
+          consumeOutput,
+          intent.sourceSnapshots
         );
         if (state !== "complete") {break;}
       }
@@ -550,7 +598,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     artifactBatch: number | undefined,
     progress: RunProgressObserver,
     scenarioScopes: readonly ScenarioRef[],
-    consume: (output: RunOutputResult) => Promise<boolean>
+    consume: (output: RunOutputResult) => Promise<boolean>,
+    sourceSnapshots?: RunIntent["sourceSnapshots"]
   ): Promise<void> {
     if (target.kind === "scenario") {
       await this.runScenarioTarget(
@@ -562,7 +611,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         target.tagExpression,
         scenarioScopes,
         consume,
-        target.sourceVersion
+        target.sourceVersion,
+        sourceSnapshots
       );
       return;
     }
@@ -577,7 +627,9 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
           progressForChild(progress, index === target.scenarios.length - 1),
           undefined,
           scenarioScopes,
-          consume
+          consume,
+          undefined,
+          sourceSnapshots
         );
         if (!shouldContinue) {break;}
       }
@@ -627,8 +679,10 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     tagExpression: string | undefined,
     scenarioScopes: readonly ScenarioRef[],
     consume: (output: RunOutputResult) => Promise<boolean>,
-    sourceVersion?: string
+    sourceVersion?: string,
+    sourceSnapshots?: RunIntent["sourceSnapshots"]
   ): Promise<boolean> {
+    const relevantSnapshots = sourceSnapshotsFor(sourceSnapshots, [scenario.filePath]);
     if (sourceVersion !== undefined) {
       if (scenario.line <= 0 || scenario.kind === "examplesBlock") {
         throw new Error("Verification requires an exact scenario or example row.");
@@ -652,6 +706,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         ...(scenario.kind === "outline" && scenario.line > 0 && targetLine(scenario, rows) === 0
           ? { sourceLineTargets: capture.resultLines ?? [] }
           : {}),
+        ...(relevantSnapshots ? { sourceSnapshots: relevantSnapshots } : {}),
       };
       return consume(mode === "debug"
         ? await this.executor.debugScenarioWithOutput(options, capture)
@@ -673,14 +728,17 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         kind: "outline",
         outlineName: row.outlineName,
       };
-      const options = scenarioOptions(
-        rowRef,
-        rows,
-        signal,
-        artifactBatch,
-        progressForChild(progress, index === exactLines.length - 1),
-        tagExpression
-      );
+      const options = {
+        ...scenarioOptions(
+          rowRef,
+          rows,
+          signal,
+          artifactBatch,
+          progressForChild(progress, index === exactLines.length - 1),
+          tagExpression
+        ),
+        ...(relevantSnapshots ? { sourceSnapshots: relevantSnapshots } : {}),
+      };
       const target = { scenario, resultLines: [line] };
       const shouldContinue = await consume(mode === "debug"
         ? await this.executor.debugScenarioWithOutput(options, target)
@@ -688,6 +746,116 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       if (!shouldContinue) {return false;}
     }
     return true;
+  }
+
+  /** Adjacent exact Test Explorer leaves share a process only when their owning config is identical. */
+  private selectedScenarioTargets(
+    targets: readonly RunTarget[],
+    start: number,
+    scenarioScopes: readonly ScenarioRef[]
+  ): SelectedScenarioTarget[] {
+    const selected: SelectedScenarioTarget[] = [];
+    const rowsByFile = new Map<string, readonly OutlineExampleRow[]>();
+    let sourceCount = 0;
+    let sourceBytes = 0;
+    for (let index = start; index < targets.length; index++) {
+      const target = targets[index];
+      if (target?.kind !== "scenario" || target.tagExpression !== undefined || target.sourceVersion !== undefined) {
+        break;
+      }
+      const candidate = this.selectedScenarioTarget(target.scenario, scenarioScopes, rowsByFile);
+      if (candidate === undefined) {break;}
+      const first = selected[0];
+      if (first !== undefined && candidate.workingDir !== first.workingDir) {break;}
+      if (exceedsSelectedBatchSourceLimit(sourceCount, sourceBytes, candidate.source)) {
+        break;
+      }
+      selected.push(candidate);
+      sourceCount += candidate.source.lines.length;
+      sourceBytes += Buffer.byteLength(candidate.source.filePath);
+    }
+    return selected;
+  }
+
+  private selectedScenarioTarget(
+    scenario: ScenarioRef,
+    scenarioScopes: readonly ScenarioRef[],
+    rowsByFile: Map<string, readonly OutlineExampleRow[]>
+  ): SelectedScenarioTarget | undefined {
+    // A row is an outline ref whose own source line appears in parsed rows. Whole outlines and
+    // Examples blocks deliberately remain their existing dispatches because they own many rows.
+    if (scenario.line <= 0 || scenario.kind === "examplesBlock") {return undefined;}
+    const rows = scenario.kind === "scenario"
+      ? []
+      : rowsByFile.get(scenario.filePath) ?? this.cacheOutlineRows(scenario.filePath, rowsByFile);
+    if (scenario.kind === "outline" && !rows.some((row) => row.lineNumber === scenario.line)) {
+      return undefined;
+    }
+    const capture = artifactCaptureTarget(scenario, rows, scenarioScopes);
+    const lines = capture.resultLines;
+    if (lines?.length !== 1) {return undefined;}
+    return {
+      scenario,
+      capture,
+      source: { filePath: scenario.filePath, lines },
+      workingDir: this.executor.workingDirectoryFor(scenario.filePath),
+    };
+  }
+
+  private async runSelectedScenarioBatch(
+    selected: readonly SelectedScenarioTarget[],
+    signal: AbortSignal | undefined,
+    artifactBatch: number | undefined,
+    progress: RunProgressObserver,
+    consume: (output: RunOutputResult) => Promise<boolean>,
+    sourceSnapshots?: RunIntent["sourceSnapshots"]
+  ): Promise<boolean> {
+    const first = selected[0];
+    if (first === undefined) {return true;}
+    const relevantSnapshots = sourceSnapshotsFor(
+      sourceSnapshots,
+      selected.map(({ source }) => source.filePath)
+    );
+    const output = await this.executor.runScenarioWithOutput({
+      filePath: first.scenario.filePath,
+      sourceTargets: groupSelectedSources(selected.map(({ source }) => source)),
+      ...(signal ? { signal } : {}),
+      ...(artifactBatch !== undefined ? { artifactBatch } : {}),
+      progress,
+      ...(relevantSnapshots ? { sourceSnapshots: relevantSnapshots } : {}),
+    }, selected.map(({ capture }) => capture));
+    if (output.selectedBatchTooLarge && selected.length > 1) {
+      const split = Math.ceil(selected.length / 2);
+      const left = selected.slice(0, split);
+      const right = selected.slice(split);
+      if (!await this.runSelectedScenarioBatch(
+        left, signal, artifactBatch, progressForChild(progress, false), consume, sourceSnapshots
+      ) || signal?.aborted) {
+        return false;
+      }
+      return this.runSelectedScenarioBatch(right, signal, artifactBatch, progress, consume, sourceSnapshots);
+    }
+    const missing = selected.filter(({ scenario }) => !(output.scenarioDetails ?? []).some((detail) =>
+      reportsSelectedScenario(detail, scenario)
+    ));
+    return consume(missing.length === 0 ? output : {
+      ...output,
+      success: false,
+      infrastructureFailure: [
+        output.infrastructureFailure,
+        `Playwright did not report ${missing.map(({ scenario }) =>
+          `${scenario.filePath}:${scenario.line}`).join(", ")}. No missing target was marked passed.`,
+      ].filter((message): message is string => message !== undefined).join("\n"),
+    });
+  }
+
+  private cacheOutlineRows(
+    filePath: string,
+    rowsByFile: Map<string, readonly OutlineExampleRow[]>
+  ): readonly OutlineExampleRow[] {
+    const rows = this.outlineRows(filePath);
+    rowsByFile.set(filePath, rows);
+    return rows;
   }
 
   private outlineRows(filePath: string): OutlineExampleRow[] {

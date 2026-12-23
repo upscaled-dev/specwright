@@ -660,8 +660,8 @@ const bddFileData = [ // bdd-data-start
 
     expect(fakeDebug.startCalls).toHaveLength(1);
     const command = (fakeDebug.startCalls[0]!.config["runtimeArgs"] as string[]).join(" ");
-    expect(command).toContain("features/a.feature.spec.js:7");
-    expect(command).toContain("browser/a.feature.spec.js:7");
+    expect(command).toContain("features/a\\.feature\\.spec\\.js$/:7");
+    expect(command).toContain("browser/a\\.feature\\.spec\\.js$/:7");
     fs.rmSync(root, { recursive: true, force: true });
   });
 });

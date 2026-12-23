@@ -35,6 +35,8 @@ function declaredDefaults(): Record<string, unknown> {
 const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   playwrightCommand: (c) => c.playwrightCommand,
   bddgenCommand: (c) => c.bddgenCommand,
+  reuseGeneratedSpecs: (c) => c.reuseGeneratedSpecs,
+  batchSelectedTests: (c) => c.batchSelectedTests,
   preRunCommand: (c) => c.preRunCommand,
   workingDirectory: (c) => c.workingDirectory,
   featuresGenDir: (c) => c.featuresGenDir,

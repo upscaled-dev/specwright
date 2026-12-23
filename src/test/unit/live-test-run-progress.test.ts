@@ -523,7 +523,26 @@ describe("editor-triggered Test Results run", () => {
     expect(run.outcome.passed).toEqual(["second"]);
     expect(run.outcome.output).toContain("running\r\n");
     expect(run.outcome.ended).toBe(true);
-    expect(applyFinal).toHaveBeenCalledWith(run, final, expect.any(LiveTestRunProgress));
+    expect(applyFinal).toHaveBeenCalledWith(run, final, expect.any(LiveTestRunProgress), [second]);
+  });
+
+  it("retains the outline parent as the original root for a declaration-line run", () => {
+    const controller = new FakeTestController();
+    const feature = item("feature", "Sample feature", "/repo/features/sample.feature", 1);
+    const outline = item("outline", "Scenario Outline: Sample", "/repo/features/sample.feature", 3);
+    outline.children.add(item("row", "Example #1", "/repo/features/sample.feature", 8));
+    feature.children.add(outline);
+    controller.items.add(feature);
+    const applyFinal = vi.fn();
+
+    runFor(controller, 3, applyFinal).complete({ success: true, output: "", duration: 1 });
+
+    expect(applyFinal).toHaveBeenCalledWith(
+      controller.runs[0],
+      expect.objectContaining({ success: true }),
+      expect.any(LiveTestRunProgress),
+      [outline]
+    );
   });
 
   it("preserves a completed scenario and skips only unfinished siblings when the file run is cancelled", () => {

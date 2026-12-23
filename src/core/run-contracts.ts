@@ -1,4 +1,5 @@
 import type { RunProgress } from "./run-progress";
+import type { SourceSnapshot } from "../types";
 
 export type ExecutionEngine = "legacy-direct" | "core-client";
 
@@ -39,6 +40,7 @@ export interface ExecutionDefinition {
     readonly source?: { readonly path: string; readonly line: number } | undefined;
   }[];
   readonly tags: readonly string[];
+  readonly sourceVersion?: string | undefined;
   readonly parameterized?: {
     readonly groupName: string;
     readonly groupLine: number;
@@ -82,6 +84,10 @@ export interface RunIntent {
   readonly mode: RunMode;
   readonly targets: readonly RunTarget[];
   readonly maxWorkers?: number | undefined;
+  /** Opt-in carried only by the Test Explorer Run and Run in Parallel session. */
+  readonly batchSelectedTests?: boolean | undefined;
+  /** File snapshots captured from the actual Test Explorer items selected for this run. */
+  readonly sourceSnapshots?: readonly SourceSnapshot[] | undefined;
 }
 
 function snapshotCaseRef(ref: ExecutionCaseRef): ExecutionCaseRef {
@@ -116,6 +122,9 @@ export function snapshotRunIntent(intent: RunIntent): RunIntent {
     mode: intent.mode,
     targets: Object.freeze(intent.targets.map(snapshotTarget)),
     ...(intent.maxWorkers !== undefined ? { maxWorkers: intent.maxWorkers } : {}),
+    ...(intent.batchSelectedTests ? { batchSelectedTests: true } : {}),
+    ...(intent.sourceSnapshots ? { sourceSnapshots: Object.freeze(intent.sourceSnapshots.map((snapshot) =>
+      Object.freeze({ ...snapshot }))) } : {}),
   });
 }
 

@@ -4,7 +4,7 @@ Specwright discovers `.feature` files and presents their scenarios in VS Code's 
 
 ## Before you run
 
-Your workspace needs a working [`playwright-bdd`](https://vitalets.github.io/playwright-bdd/) and Playwright configuration. Specwright runs the configured `bddgen` command before Playwright unless you have disabled it because your Playwright configuration already performs code generation.
+Your workspace needs a working [`playwright-bdd`](https://vitalets.github.io/playwright-bdd/) and Playwright configuration. Specwright generates specs before Playwright unless an eligible exact run reuses verified output, or your Playwright configuration already performs generation.
 
 If the Testing view is empty, start with [Troubleshooting: features do not appear in Testing](troubleshooting.md#features-do-not-appear-in-testing).
 
@@ -27,7 +27,9 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 2. Expand a feature until you reach the scope you want to run.
 3. Select the **Run** icon, or use the action in the feature editor.
 
-Specwright creates the required specs, starts Playwright, and maps each scenario result to the item you selected as soon as it finishes. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
+Specwright prepares current specs, starts Playwright, and maps each scenario result to the item you selected as soon as it finishes. An unchanged exact scenario or Examples-row run may reuse verified default `npx bddgen` output, while still running Playwright and checking the exact generated target. Hooks, tags, debug, broad scopes, custom generation, uncertainty, and changed inputs regenerate. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
+
+An exact **Run** from Testing or a saved CodeLens selection is tied to the feature text that created it. If that source changes before Playwright starts, refresh Testing or the editor and run the current item again. If you edit the feature during execution, Specwright discards stale results. A cancelled run stays cancelled.
 
 Finishing the steps does not finish the run: After hooks, browser context and video cleanup, and worker shutdown may remain. The live count can also reach its total before configured retries finish. **Finishing run** follows an observed runner completion boundary; reaching the total does not trigger it. The Testing run closes only after Playwright exits and the final JSON report is reconciled. Select the status bar item to open the Specwright output channel.
 
@@ -48,6 +50,8 @@ Use **Run by tag…** above a tagged feature and enter an expression, or configu
 Choose **Run All Tests in Parallel** from the Testing view or the Command Palette. The first run asks for a worker count and remembers it. You can also enable workers through `playwrightBddRunner.parallelExecution` and set `playwrightBddRunner.maxParallelProcesses`.
 
 The worker count controls concurrency that Playwright permits across files and projects. A feature normally generates one spec file, so hundreds of scenarios in that one feature do not become parallel solely because Specwright passes `--workers`. Use Playwright's `fullyParallel` configuration when you deliberately want tests within one generated file to run in parallel.
+
+When you select individual scenarios or Examples rows in the Testing view, **Run** and **Run in Parallel** combine adjacent compatible selections into one `bddgen` pass when generation is needed, then one Playwright invocation. The exact generated spec lines still constrain that invocation, so similarly named scenarios and unselected siblings do not run. Debug, broad selections, tags, Specwright's `preRunCommand`, and custom or delegated commands continue to run separately. Playwright hooks and fixtures keep their usual per-process lifetime. Set `playwrightBddRunner.batchSelectedTests` to `false` when your suite relies on one process lifecycle per selected test.
 
 ### Run a pre-flight command
 

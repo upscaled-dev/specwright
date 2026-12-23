@@ -28,6 +28,10 @@ import { Logger } from "../../utils/logger";
 import { shellQuote } from "../../utils/shell";
 import { ExecutionAdmissionBlockedError } from "../../core/execution-admission";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { sourceFileVersion } from "../../traceability/file-version";
 
 const A = { filePath: "/ws/a.feature", line: 3, name: "A", kind: "scenario" as const };
 const B = { filePath: "/ws/b.feature", line: 7, name: "B", kind: "scenario" as const };
@@ -106,6 +110,8 @@ function rig(
     runAllTestsWithTagsOutput: vi.fn(),
     runSuiteWithOutput: vi.fn(() => Promise.resolve(output([]))),
     debugScenarioWithOutput: vi.fn(),
+    canBatchSelectedTests: vi.fn(() => true),
+    workingDirectoryFor: vi.fn(() => "/ws"),
     setForceParallel: vi.fn(),
     registerArtifactSink: vi.fn(() => ({ dispose: () => undefined })),
   } as unknown as TestExecutor;
@@ -134,6 +140,84 @@ function rig(
 }
 
 describe("LegacyDirectExecutionGateway", () => {
+  it("fails a stale snapshot before planning an empty Test Explorer request", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-stale-"));
+    const filePath = path.join(root, "gone.feature");
+    fs.writeFileSync(filePath, "Feature: before");
+    const snapshot = { filePath, version: sourceFileVersion(filePath)! };
+    fs.writeFileSync(filePath, "Feature: after");
+    const { gateway, executor, parser } = rig();
+    try {
+      await expect(gateway.execute(withExecutionClientContext({
+        mode: "run",
+        targets: [],
+        sourceSnapshots: [snapshot],
+      }, { selection: { kind: "multi-select", scenarios: [] }, initiatedBy: "test-explorer" }))).rejects.toMatchObject({
+        completion: { state: "partial", failure: expect.stringContaining("selected source changed") },
+      });
+      expect(executor.runScenarioWithOutput).not.toHaveBeenCalled();
+      expect(parser.parseFeatureFile).not.toHaveBeenCalled();
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
+  });
+
+  it("carries Test Explorer source snapshots to each exact target", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-snapshot-"));
+    const first = path.join(root, "a.feature");
+    const second = path.join(root, "b.feature");
+    fs.writeFileSync(first, "Feature: A");
+    fs.writeFileSync(second, "Feature: B");
+    const scenarios = [
+      { ...A, filePath: first },
+      { ...B, filePath: second },
+    ];
+    const snapshots = scenarios.map(({ filePath }) => ({ filePath, version: sourceFileVersion(filePath)! }));
+    const { gateway, executor } = rig(vi.fn((options) => Promise.resolve(output([{
+      featurePath: options.filePath,
+      lineNumber: options.lineNumber,
+      scenarioName: options.scenarioName ?? "A",
+      status: "passed",
+    }]))));
+    try {
+      await gateway.execute(withExecutionClientContext({
+        mode: "run",
+        targets: scenarios.map((scenario) => ({ kind: "scenario" as const, scenario })),
+        sourceSnapshots: snapshots,
+      }, { selection: { kind: "multi-select", scenarios }, initiatedBy: "test-explorer" }));
+
+      expect(vi.mocked(executor.runScenarioWithOutput).mock.calls.map(([options]) =>
+        (options as { sourceSnapshots?: unknown }).sourceSnapshots
+      )).toEqual([[snapshots[0]], [snapshots[1]]]);
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
+  });
+
+  it("forwards actual snapshots once to a compatible selected batch", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-batch-snapshot-"));
+    const first = path.join(root, "a.feature");
+    const second = path.join(root, "b.feature");
+    fs.writeFileSync(first, "Feature: A");
+    fs.writeFileSync(second, "Feature: B");
+    const scenarios = [{ ...A, filePath: first }, { ...B, filePath: second }];
+    const sourceSnapshots = scenarios.map(({ filePath }) => ({ filePath, version: sourceFileVersion(filePath)! }));
+    const run = vi.fn(() => Promise.resolve(output([
+      { featurePath: first, lineNumber: 3, scenarioName: "A", status: "passed" },
+      { featurePath: second, lineNumber: 7, scenarioName: "B", status: "passed" },
+    ])));
+    const { gateway, executor } = rig(run);
+    try {
+      await gateway.execute(withExecutionClientContext({
+        mode: "run",
+        batchSelectedTests: true,
+        sourceSnapshots,
+        targets: scenarios.map((scenario) => ({ kind: "scenario" as const, scenario })),
+      }, { selection: { kind: "multi-select", scenarios }, initiatedBy: "test-explorer" }));
+
+      expect(executor.runScenarioWithOutput).toHaveBeenCalledWith(expect.objectContaining({
+        sourceSnapshots,
+        sourceTargets: expect.any(Array),
+      }), expect.any(Array));
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
+  });
+
   it("applies the requested worker count only for the current run", async () => {
     const { gateway, executor } = rig();
     const completion = await gateway.execute(intent({ maxWorkers: 3 }));
@@ -229,6 +313,195 @@ describe("LegacyDirectExecutionGateway", () => {
     }));
 
     expect(completion).toMatchObject({ state: "complete", passed: 2 });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("batches adjacent Test Explorer leaves into one exact generated-target invocation", async () => {
+    const run = vi.fn(() => Promise.resolve(output([detail("A"), detail("B")])));
+    const { gateway, executor } = rig(run);
+
+    const completion = await gateway.execute(intent({ batchSelectedTests: true }));
+
+    expect(completion).toMatchObject({ state: "complete", passed: 2 });
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTargets: [
+        { filePath: A.filePath, lines: [A.line] },
+        { filePath: B.filePath, lines: [B.line] },
+      ],
+    }), expect.arrayContaining([
+      expect.objectContaining({ scenario: A, resultLines: [A.line] }),
+      expect.objectContaining({ scenario: B, resultLines: [B.line] }),
+    ]));
+    expect(executor.workingDirectoryFor).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not batch leaves resolved to different working directories", async () => {
+    const run = vi.fn((options: { filePath: string }) => Promise.resolve(output([
+      detail(options.filePath.includes("a.feature") ? "A" : "B"),
+    ])));
+    const { gateway, executor } = rig(run);
+    vi.mocked(executor.workingDirectoryFor).mockImplementation((file) => file.includes("a.feature") ? "/one" : "/two");
+
+    await gateway.execute(intent({ batchSelectedTests: true }));
+
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("chunks a large adjacent selection before the conservative source limit", async () => {
+    const refs = Array.from({ length: 65 }, (_value, index) => ({
+      filePath: "/ws/many.feature", line: index + 1, name: `Case ${index + 1}`, kind: "scenario" as const,
+    }));
+    const byLine = new Map(refs.map((scenario) => [scenario.line, scenario]));
+    const run = vi.fn((options: { sourceTargets: Array<{ lines: number[] }> }) => Promise.resolve(output(
+      options.sourceTargets.flatMap(({ lines }) => lines.map((line) => {
+        const scenario = byLine.get(line)!;
+        return { featurePath: scenario.filePath, lineNumber: line, scenarioName: scenario.name, status: "passed", durationMs: 1 };
+      }))
+    )));
+    const { gateway } = rig(run);
+
+    await expect(gateway.execute(intent({
+      batchSelectedTests: true,
+      targets: refs.map((scenario) => ({ kind: "scenario" as const, scenario })),
+    }))).resolves.toMatchObject({ state: "complete", passed: 65 });
+
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls.map(([options]) => options.sourceTargets[0]!.lines.length)).toEqual([64, 1]);
+  });
+
+  it("keeps custom or delegated executor commands as separate invocations", async () => {
+    const run = vi.fn((options: { filePath: string }) => Promise.resolve(output([
+      detail(options.filePath.includes("a.feature") ? "A" : "B"),
+    ])));
+    const { gateway, executor } = rig(run);
+    vi.mocked(executor.canBatchSelectedTests).mockReturnValue(false);
+
+    await gateway.execute(intent({ batchSelectedTests: true }));
+
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps whole Examples blocks and broad targets outside adjacent selected batches", async () => {
+    const examples = { filePath: "/ws/a.feature", line: 5, name: "Outline", kind: "examplesBlock" as const, outlineName: "Outline" };
+    const after = { filePath: "/ws/b.feature", line: 9, name: "After", kind: "scenario" as const };
+    const run = vi.fn((options: { sourceTargets?: Array<{ filePath: string; lines: number[] }> }) => Promise.resolve(output(
+      options.sourceTargets === undefined ? [] : options.sourceTargets.flatMap(({ filePath, lines }) => lines.map((line) => {
+        const scenario = filePath === A.filePath ? A : after;
+        return { featurePath: filePath, lineNumber: line, scenarioName: scenario.name, status: "passed", durationMs: 1 };
+      }))
+    )));
+    const { gateway, parser, executor } = rig(run);
+    vi.mocked(parser.parseFeatureFile).mockReturnValue({ scenarios: [
+      { isScenarioOutline: true, lineNumber: 7, outlineName: "Outline", examplesBlockLineNumber: 5 },
+    ] } as never);
+
+    await expect(gateway.execute(intent({
+      batchSelectedTests: true,
+      targets: [
+        { kind: "scenario", scenario: A },
+        { kind: "scenario", scenario: examples },
+        { kind: "scenario", scenario: after },
+        { kind: "path", path: "/ws/whole.feature" },
+      ],
+    }))).resolves.toMatchObject({ state: "complete", passed: 2 });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(executor.runPathFilterWithOutput).toHaveBeenCalledOnce();
+  });
+
+  it("reports an incomplete selected batch as partial instead of passing the missing leaf", async () => {
+    const { gateway } = rig(vi.fn(() => Promise.resolve(output([detail("A")]))));
+
+    await expect(gateway.execute(intent({ batchSelectedTests: true }))).rejects.toMatchObject({
+      completion: { state: "partial", passed: 1, failure: expect.stringContaining("/ws/b.feature:7") },
+    });
+  });
+
+  it("keeps a reported assertion failure but marks an incomplete selected batch partial", async () => {
+    const { gateway } = rig(vi.fn(() => Promise.resolve(output([detail("A", "failed")], false))));
+
+    await expect(gateway.execute(intent({ batchSelectedTests: true }))).rejects.toMatchObject({
+      completion: { state: "partial", failed: 1, failure: expect.stringContaining("/ws/b.feature:7") },
+    });
+  });
+
+  it("keeps producer diagnostics when a selected batch is incomplete", async () => {
+    const { gateway } = rig(vi.fn(() => Promise.resolve(output(
+      [detail("A")], false, "report error", "producer report was incomplete"
+    ))));
+
+    await expect(gateway.execute(intent({ batchSelectedTests: true }))).rejects.toMatchObject({
+      completion: {
+        state: "partial",
+        failure: expect.stringContaining("producer report was incomplete"),
+      },
+    });
+  });
+
+  it("carries missing-batch diagnostics without an artifact sink", async () => {
+    const { executor, parser } = rig(vi.fn(() => Promise.resolve(output([], false, "report error", "producer diagnostic"))));
+    const direct = new LegacyDirectExecutionGateway(executor, parser, trustedWorkspace());
+
+    await expect(direct.execute({
+      mode: "run",
+      batchSelectedTests: true,
+      targets: [{ kind: "scenario", scenario: A }, { kind: "scenario", scenario: B }],
+    })).rejects.toMatchObject({ completion: { failure: expect.stringContaining("producer diagnostic") } });
+    expect(executor.runScenarioWithOutput).toHaveBeenCalledWith(expect.not.objectContaining({ artifactBatch: expect.anything() }), expect.any(Array));
+  });
+
+  it("accepts reported Examples rows whose Playwright titles substitute the outline placeholder", async () => {
+    const debit = { filePath: "/ws/cards.feature", line: 7, name: "Card <type>", kind: "outline" as const, outlineName: "Card <type>" };
+    const cash = { ...debit, line: 8 };
+    const run = vi.fn(() => Promise.resolve(output([
+      { featurePath: debit.filePath, lineNumber: 7, scenarioName: "Card debit", outlineName: debit.name, status: "passed", durationMs: 1 },
+      { featurePath: cash.filePath, lineNumber: 8, scenarioName: "Card cash", outlineName: cash.name, status: "passed", durationMs: 1 },
+    ])));
+    const { gateway, parser } = rig(run);
+    vi.mocked(parser.parseFeatureFile).mockReturnValue({ scenarios: [
+      { isScenarioOutline: true, lineNumber: 7, outlineName: debit.name, examplesBlockLineNumber: 5 },
+      { isScenarioOutline: true, lineNumber: 8, outlineName: cash.name, examplesBlockLineNumber: 5 },
+    ] } as never);
+
+    await expect(gateway.execute(intent({
+      batchSelectedTests: true,
+      targets: [{ kind: "scenario", scenario: debit }, { kind: "scenario", scenario: cash }],
+    }))).resolves.toMatchObject({ state: "complete", passed: 2 });
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({
+      sourceTargets: [{ filePath: debit.filePath, lines: [7, 8] }],
+    }), expect.any(Array));
+  });
+
+  it("splits an overlong selected command before running either half", async () => {
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ...output([], false), selectedBatchTooLarge: true })
+      .mockResolvedValueOnce(output([detail("A")]))
+      .mockResolvedValueOnce(output([detail("B")]));
+    const { gateway } = rig(run);
+
+    await expect(gateway.execute(intent({ batchSelectedTests: true }))).resolves.toMatchObject({
+      state: "complete", passed: 2,
+    });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(run.mock.calls.slice(1).map(([options]) => options.sourceTargets)).toEqual([
+      [{ filePath: A.filePath, lines: [A.line] }],
+      [{ filePath: B.filePath, lines: [B.line] }],
+    ]);
+  });
+
+  it("does not launch the right split after cancellation during the left split", async () => {
+    const abort = new AbortController();
+    const run = vi.fn()
+      .mockResolvedValueOnce({ ...output([], false), selectedBatchTooLarge: true })
+      .mockImplementationOnce(async () => {
+        abort.abort();
+        return output([detail("A")]);
+      });
+    const { gateway } = rig(run);
+
+    await expect(gateway.execute(intent({ batchSelectedTests: true }), { signal: abort.signal }))
+      .resolves.toMatchObject({ state: "cancelled" });
     expect(run).toHaveBeenCalledTimes(2);
   });
 

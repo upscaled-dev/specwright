@@ -9,8 +9,10 @@ import type {
   CommandArguments,
   ParsedFeature,
   PlaywrightBddExtensionContext,
+  SourceSnapshot,
 } from "../types";
 import { outlineNameForScenario } from "../parsers/feature-parser";
+import { fileVersion } from "../traceability/file-version";
 import { promptPaletteTags, resolvePaletteFeature, resolvePaletteScenario } from "./palette-target-resolver";
 import { logCapturedRunOutput, runGatewayWithProgress } from "./captured-run-progress";
 import { pathRunIntent, scenarioRunIntent, suiteRunIntent } from "./run-intent";
@@ -29,6 +31,7 @@ export function commandArgFsPath(arg: unknown): string | undefined {
 }
 
 interface ExternalRunProvider {
+  refreshExternalRunSource?: (filePath: string) => Promise<void>;
   applyExternalRunResult?: (
     filePath: string,
     result: RunOutputResult,
@@ -36,12 +39,13 @@ interface ExternalRunProvider {
   ) => void;
   beginExternalRun?: (
     filePath: string,
-    target?: { lineNumber?: number }
+    target?: { lineNumber?: number },
+    sourceSnapshots?: readonly SourceSnapshot[]
   ) => RunProgressSession;
 }
 
 export class RunCommands {
-  private readonly parsedFeatureCache = new Map<string, { mtimeMs: number; parsed: ParsedFeature }>();
+  private readonly parsedFeatureCache = new Map<string, { version: string; parsed: ParsedFeature }>();
 
   public constructor(
     private readonly context: PlaywrightBddExtensionContext,
@@ -238,8 +242,11 @@ export class RunCommands {
       return;
     }
     const provider = this.provider() as ExternalRunProvider | undefined;
+    if (intent.mode === "run" && intent.sourceSnapshots?.length) {
+      await provider?.refreshExternalRunSource?.(filePath);
+    }
     const target = lineNumber === undefined ? undefined : { lineNumber };
-    const session = provider?.beginExternalRun?.(filePath, target);
+    const session = provider?.beginExternalRun?.(filePath, target, intent.sourceSnapshots);
     const title = `Running ${label.toLowerCase()}: ${path.basename(filePath)}`;
     const result = await runGatewayWithProgress(
       title,
@@ -293,7 +300,18 @@ export class RunCommands {
     if (lineNumber === undefined && outlineName === undefined) {
       return pathRunIntent(filePath, "feature", mode, initiatedBy, tagExpression);
     }
-    const parsed = this.getParsedFeature(filePath);
+    const parsedState = this.parsedFeature(filePath);
+    const parsed = parsedState?.parsed;
+    const sourceSnapshots = parsedState === undefined
+      ? undefined
+      : [{ filePath, version: parsedState.version }];
+    const editorExact = mode === "run" && (initiatedBy === "editor" || initiatedBy === "code-lens");
+    if (editorExact) {
+      this.requireCurrentEditorScenario(filePath, lineNumber, scenarioName, outlineName, parsed);
+      if (parsedState === undefined) {
+        throw new Error("Could not read the saved feature. Save it, refresh the editor, and run the scenario again.");
+      }
+    }
     return scenarioRunIntent(
       parsed,
       filePath,
@@ -302,27 +320,61 @@ export class RunCommands {
       outlineName ?? outlineNameForScenario(parsed, lineNumber, scenarioName),
       mode,
       initiatedBy,
-      tagExpression
+      tagExpression,
+      editorExact ? sourceSnapshots : undefined
     );
   }
 
-  private getParsedFeature(filePath: string): ParsedFeature | undefined {
-    let stat: fs.Stats;
+  private parsedFeature(filePath: string): { version: string; parsed: ParsedFeature } | undefined {
+    let before: fs.BigIntStats;
     try {
-      stat = fs.statSync(filePath);
+      before = fs.statSync(filePath, { bigint: true });
     } catch {
       return undefined;
     }
+    if (!before.isFile()) {return undefined;}
+    const version = fileVersion(before);
     const cached = this.parsedFeatureCache.get(filePath);
-    if (cached?.mtimeMs === stat.mtimeMs) {return cached.parsed;}
+    if (cached?.version === version) {return cached;}
     try {
       const content = fs.readFileSync(filePath, "utf-8");
       const parsed = this.context.featureParser.parseFeatureContent(content);
       if (!parsed) {return undefined;}
-      this.parsedFeatureCache.set(filePath, { mtimeMs: stat.mtimeMs, parsed });
-      return parsed;
+      const after = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      if (!after?.isFile() || fileVersion(after) !== version) {return undefined;}
+      const state = { version, parsed };
+      this.parsedFeatureCache.set(filePath, state);
+      return state;
     } catch {
       return undefined;
+    }
+  }
+
+  private requireCurrentEditorScenario(
+    filePath: string,
+    lineNumber: number | undefined,
+    scenarioName: string | undefined,
+    outlineName: string | undefined,
+    parsed: ParsedFeature | undefined
+  ): void {
+    const document = vscode.workspace.textDocuments.find((candidate) => candidate.uri.fsPath === filePath)
+      ?? (vscode.window.activeTextEditor?.document.uri.fsPath === filePath
+        ? vscode.window.activeTextEditor.document
+        : undefined);
+    if (document?.isDirty) {
+      throw new Error("Save the feature, refresh the editor, and run the scenario again.");
+    }
+    if (lineNumber === undefined) {return;}
+    const onLine = parsed?.scenarios.find((scenario) => scenario.lineNumber === lineNumber);
+    const expected = outlineName ?? scenarioName;
+    const matchesLine = onLine !== undefined &&
+      (expected === undefined || onLine.name === expected ||
+        (onLine.isScenarioOutline && onLine.outlineName === expected));
+    const matchingOutline = parsed?.scenarios.find((scenario) => scenario.isScenarioOutline &&
+      scenario.outlineLineNumber === lineNumber &&
+      (expected === undefined || scenario.outlineName === expected));
+    if (!matchesLine && !matchingOutline) {
+      throw new Error("The selected scenario changed. Refresh the editor and run the current scenario again.");
     }
   }
 }

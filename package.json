@@ -24,6 +24,8 @@
       "restrictedConfigurations": [
         "playwrightBddRunner.playwrightCommand",
         "playwrightBddRunner.bddgenCommand",
+        "playwrightBddRunner.reuseGeneratedSpecs",
+        "playwrightBddRunner.batchSelectedTests",
         "playwrightBddRunner.preRunCommand",
         "playwrightBddRunner.featuresGenDir",
         "playwrightBddRunner.workingDirectory",
@@ -147,6 +149,18 @@
             "type": "string",
             "default": "npx bddgen",
             "description": "Executable and arguments used to generate Playwright spec files from .feature files. Runs directly without a shell; shell operators are not supported. Leave empty only when current generated specs already exist before a targeted run, for example because preRunCommand produces them."
+          },
+          "playwrightBddRunner.reuseGeneratedSpecs": {
+            "order": 25,
+            "type": "boolean",
+            "default": true,
+            "description": "Reuse a verified in-memory bddgen result for an unchanged exact scenario or Examples-row run. Disable for projects whose generation depends on external or dynamic configuration."
+          },
+          "playwrightBddRunner.batchSelectedTests": {
+            "order": 27,
+            "type": "boolean",
+            "default": true,
+            "description": "Run compatible Test Explorer scenario and Examples-row selections in one exact Playwright invocation. Disable when project lifecycle hooks require one invocation per selected test."
           },
           "playwrightBddRunner.preRunCommand": {
             "order": 30,

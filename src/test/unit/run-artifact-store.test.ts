@@ -68,6 +68,15 @@ describe("buildArtifactResults", () => {
     )).toEqual([]);
   });
 
+  it("retains unscoped details and scopes a selected batch to its exact source rows", () => {
+    const details = [scenario(), scenario({ featurePath: "/ws/b.feature", lineNumber: 7, scenarioName: "B" })];
+    expect(scopeArtifactDetails(details, { scenario: result().scenario }, "/ws")).toHaveLength(2);
+    expect(scopeArtifactDetails(details, [
+      { scenario: result().scenario, resultLines: [3] },
+      { scenario: { filePath: "/ws/b.feature", line: 7, name: "B", kind: "scenario" }, resultLines: [7] },
+    ], "/ws").map((detail) => detail.featurePath)).toEqual(["/ws/a.feature", "/ws/b.feature"]);
+  });
+
   it("emits one result per plain scenario, defaulting attempts and flaky", () => {
     const results = buildArtifactResults([scenario({ durationMs: 40 })], "/ws");
     expect(results).toHaveLength(1);

@@ -1,0 +1,114 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  captureGeneratedSpecFreshness,
+  captureGenerationInputs,
+  sameFingerprints,
+  sameGeneratedSpecFreshness,
+} from "../../core/generated-spec-freshness";
+
+describe("generated spec freshness", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "generated-freshness-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function write(relative: string, content = ""): string {
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    return file;
+  }
+
+  function writeProject(): string {
+    write("features/a.feature", "Feature: Freshness");
+    write("steps/a.ts", "export const step = true;");
+    write("playwright.config.ts", "export default {};");
+    write("package.json", "{}");
+    write("package-lock.json", "{}");
+    write("npm-shrinkwrap.json", "{}");
+    write("yarn.lock", "");
+    write("pnpm-lock.yaml", "");
+    write("bun.lockb", "");
+    write(".env.test", "TOKEN=local");
+    write("data/example.yaml", "answer: 42");
+    write("reports/large.json", "not an input");
+    write(".features-gen/README.txt", "not a spec");
+    return write(".features-gen/features/a.feature.spec.js", "generated");
+  }
+
+  it("captures relevant inputs and generated specs while excluding reports and its own output", async () => {
+    const spec = writeProject();
+
+    const snapshot = await captureGeneratedSpecFreshness(root, ".features-gen");
+
+    expect(snapshot?.inputs.join("\n")).toContain("features/a.feature:");
+    expect(snapshot?.inputs.join("\n")).toContain("steps/a.ts:");
+    expect(snapshot?.inputs.join("\n")).toContain(".env.test:");
+    expect(snapshot?.inputs.join("\n")).not.toContain("reports/large.json:");
+    expect(snapshot?.inputs.join("\n")).not.toContain(".features-gen/");
+    expect(snapshot?.generatedSpecs.join("\n")).toContain(path.basename(spec));
+  });
+
+  it("detects source and generated-spec changes, additions, and deletions", async () => {
+    const spec = writeProject();
+    const before = await captureGeneratedSpecFreshness(root, ".features-gen");
+    fs.appendFileSync(path.join(root, "steps/a.ts"), "\nchanged");
+    const sourceChanged = await captureGeneratedSpecFreshness(root, ".features-gen");
+    fs.appendFileSync(spec, "\nmanual edit");
+    const outputChanged = await captureGeneratedSpecFreshness(root, ".features-gen");
+    fs.unlinkSync(spec);
+    const deleted = await captureGeneratedSpecFreshness(root, ".features-gen");
+
+    expect(before).toBeDefined();
+    expect(sourceChanged).toBeDefined();
+    expect(outputChanged).toBeDefined();
+    expect(deleted).toBeDefined();
+    if (!before || !sourceChanged || !outputChanged || !deleted) {throw new Error("Expected freshness snapshots");}
+    expect(sameGeneratedSpecFreshness(before, sourceChanged)).toBe(false);
+    expect(sameFingerprints(sourceChanged.generatedSpecs, outputChanged.generatedSpecs)).toBe(false);
+    expect(deleted.generatedSpecs).toEqual([]);
+  });
+
+  it("fails closed for cancellation, output outside the project, and linked source trees", async () => {
+    writeProject();
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const outside = path.join(os.tmpdir(), "outside-generated-specs");
+    const linkedSource = path.join(root, "steps", "linked.ts");
+    fs.symlinkSync(path.join(root, "steps", "a.ts"), linkedSource);
+
+    await expect(captureGenerationInputs(root, ".features-gen", cancelled.signal)).resolves.toBeUndefined();
+    await expect(captureGeneratedSpecFreshness(root, outside)).resolves.toBeUndefined();
+    await expect(captureGenerationInputs(root, ".features-gen")).resolves.toBeUndefined();
+  });
+
+  it("fails closed when the generated output root is a file", async () => {
+    write("features/a.feature", "Feature: Freshness");
+    write(".features-gen", "not a directory");
+
+    await expect(captureGeneratedSpecFreshness(root, ".features-gen")).resolves.toBeUndefined();
+  });
+
+  it("fails closed when the generated directory vanishes", async () => {
+    write("features/a.feature", "Feature: Freshness");
+
+    await expect(captureGeneratedSpecFreshness(root, ".features-gen")).resolves.toBeUndefined();
+  });
+
+  it("fails closed on a deeply nested source layout", async () => {
+    let nested = "nested";
+    for (let index = 0; index <= 32; index += 1) {nested = path.join(nested, "next");}
+    write(path.join(nested, "a.feature"), "Feature: Too deep");
+
+    await expect(captureGenerationInputs(root, ".features-gen")).resolves.toBeUndefined();
+  });
+
+});

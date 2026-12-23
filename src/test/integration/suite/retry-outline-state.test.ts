@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import * as vscode from "vscode";
 import { OUTLINE_ID_SEPARATOR } from "../../../test-providers/constants";
 import { isOutlineExampleRow } from "../../../parsers/feature-parser";
-import { activatedTestProvider, waitUntil } from "./fixture-host";
+import { activateExtension, activatedTestProvider, waitUntil } from "./fixture-host";
 import { openTestRunOutput, savedTestRuns, type SavedRun } from "./native-test-results";
 
 const OUTLINE_NAME = "Native retry state <row>";
@@ -87,6 +87,64 @@ suite("retrying outline state in VS Code Test Results", () => {
     }
   });
 
+  test("Run in Parallel batches selected retry rows into one complete artifact", async () => {
+    const api = await activateExtension();
+    assert.ok(api.runArtifacts, "runArtifacts not exposed by ExtensionApi");
+    assert.ok(api.seedParallelProfilePrompted, "parallel profile seeding not exposed by ExtensionApi");
+    const { provider, rows } = await retryOutline();
+    const profile = provider.registeredRunProfiles.find((candidate) => candidate.label === "Run in Parallel");
+    assert.ok(profile);
+    const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+    const previousCommand = settings.inspect<string>("playwrightCommand")?.workspaceValue;
+    const previousEnv = process.env[RETRY_ENV];
+    const known = new Set(api.runArtifacts.list().map((artifact) => artifact.id));
+    const previousRuns = new Set(savedTestRuns().map((run) => run.id));
+    const token = new vscode.CancellationTokenSource();
+    const startedAt = Date.now();
+    try {
+      process.env[RETRY_ENV] = "1";
+      await api.seedParallelProfilePrompted(true);
+      await settings.update("playwrightCommand", "npx playwright test", vscode.ConfigurationTarget.Workspace);
+      await Promise.resolve(profile.runHandler(new vscode.TestRunRequest([rows[0]!, rows[1]!], undefined, profile), token.token));
+      let artifact = api.runArtifacts.list().find((candidate) => !known.has(candidate.id));
+      await waitUntil(() => {
+        artifact = api.runArtifacts!.list().find((candidate) => !known.has(candidate.id));
+        return artifact !== undefined;
+      }, 15_000, "the selected retry-row artifact");
+      assert.ok(artifact);
+      assert.equal(artifact.state, "complete");
+      assert.equal(artifact.shards.length, 1, "selected rows must share one Playwright invocation");
+      const iterations = artifact.results.flatMap((result) => result.iterations ?? []);
+      assert.deepEqual(iterations.map((iteration) => iteration.name).sort(), [
+        "Native retry state first",
+        "Native retry state second",
+      ]);
+      assert.equal(iterations.find((iteration) => iteration.name === "Native retry state first")?.attempts, 1);
+      assert.equal(iterations.find((iteration) => iteration.name === "Native retry state second")?.attempts, 2);
+      assert.ok(!iterations.some((iteration) => iteration.name === "Native retry state third"));
+      let saved: SavedRun | undefined;
+      await waitUntil(() => {
+        saved = savedTestRuns().find((run) => !previousRuns.has(run.id) &&
+          run.completedAt !== undefined && run.completedAt >= startedAt &&
+          run.items?.some((item) => item.item.extId.endsWith(`\0${rows[0]!.id}`)));
+        return saved !== undefined;
+      }, 15_000, "the selected retry-row native Test Results record");
+      assert.ok(saved?.items);
+      const stateFor = (row: vscode.TestItem) => saved?.items?.find(
+        (item) => item.item.extId.endsWith(`\0${row.id}`)
+      );
+      assert.equal(stateFor(rows[0]!)?.tasks[0]?.state, PASSED);
+      assert.equal(stateFor(rows[1]!)?.tasks[0]?.state, PASSED);
+      const third = stateFor(rows[2]!);
+      assert.ok(third === undefined || third.tasks.every((task) => task.state === 0));
+    } finally {
+      token.dispose();
+      await settings.update("playwrightCommand", previousCommand, vscode.ConfigurationTarget.Workspace);
+      if (previousEnv === undefined) {delete process.env[RETRY_ENV];}
+      else {process.env[RETRY_ENV] = previousEnv;}
+    }
+  });
+
   test("Debug completes the selected first row through the native debugger without running siblings", async () => {
     const { provider, rows } = await retryOutline();
     const name = "Native retry state first";
@@ -101,6 +159,7 @@ suite("retrying outline state in VS Code Test Results", () => {
     const previousCommand = settings.inspect<string>("playwrightCommand")?.workspaceValue;
     const previousEnv = process.env[RETRY_ENV];
     const previousRuns = new Set(savedTestRuns().map((run) => run.id));
+    const startedAt = Date.now();
     const token = new vscode.CancellationTokenSource();
     let session: vscode.DebugSession | undefined;
     const terminated = new Set<string>();
@@ -116,7 +175,7 @@ suite("retrying outline state in VS Code Test Results", () => {
         15_000, "the actual native Debug session completing");
       let saved: SavedRun | undefined;
       await waitUntil(() => {
-        saved = savedTestRuns().find((run) => !previousRuns.has(run.id) && run.completedAt !== undefined
+        saved = savedTestRuns().find((run) => !previousRuns.has(run.id) && run.completedAt !== undefined && run.completedAt >= startedAt
           && run.items?.some((item) => item.item.extId.endsWith(`\0${selected.id}`)));
         return saved !== undefined;
       }, 15_000, "the completed native Debug Test Results record");

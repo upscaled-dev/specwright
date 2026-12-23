@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import type { RunOutputResult } from "../core/test-executor";
+import { SELECTED_SOURCE_CHANGED_MESSAGE, type RunOutputResult } from "../core/test-executor";
 import { formatRunProgress, type RunProgress, type RunProgressSession } from "../core/run-progress";
 import {
   normalizePathKey,
@@ -39,8 +39,11 @@ interface ExternalTestRunOptions {
   readonly applyFinal: (
     run: vscode.TestRun,
     result: RunOutputResult,
-    live: LiveTestRunProgress
+    live: LiveTestRunProgress,
+    roots: readonly vscode.TestItem[]
   ) => void;
+  /** Captured before the run opened, so a tree refresh cannot make an old result look current. */
+  readonly isSourceCurrent?: (() => boolean) | undefined;
 }
 
 interface TrackedItem {
@@ -356,8 +359,15 @@ export function beginExternalTestRun(options: ExternalTestRunOptions): RunProgre
       if (ended) {return;}
       try {
         live.finishOutput();
-        if (result.error === "Cancelled") {live.cancel();}
-        else {options.applyFinal(run, result, live);}
+        if (options.isSourceCurrent?.() === false) {
+          options.applyFinal(run, {
+            ...result,
+            success: false,
+            error: SELECTED_SOURCE_CHANGED_MESSAGE,
+            infrastructureFailure: SELECTED_SOURCE_CHANGED_MESSAGE,
+          }, live, roots);
+        } else if (result.error === "Cancelled") {live.cancel();}
+        else {options.applyFinal(run, result, live, roots);}
       } finally {
         close();
       }
@@ -375,6 +385,11 @@ function externalRunRoots(options: ExternalTestRunOptions): vscode.TestItem[] {
   const fileKey = normalizePathKey(options.filePath);
   const visit = (item: vscode.TestItem): void => {
     const inFile = item.uri && normalizePathKey(item.uri.fsPath) === fileKey;
+    if (inFile && options.lineNumber !== undefined && item.children.size > 0 &&
+      item.range?.start.line === options.lineNumber - 1) {
+      roots.push(item);
+      return;
+    }
     if (inFile && options.lineNumber === undefined && item.children.size > 0) {
       roots.push(item);
       return;

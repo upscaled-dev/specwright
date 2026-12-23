@@ -80,6 +80,12 @@ export interface TestRunResult {
   duration: number;
 }
 
+/** A concrete Test Explorer item's source file as it existed when discovery parsed it. */
+export interface SourceSnapshot {
+  readonly filePath: string;
+  readonly version: string;
+}
+
 /**
  * Test execution options
  */
@@ -96,6 +102,10 @@ export interface TestExecutionOptions {
   specLineTargets?: readonly string[];
   /** Source example-row lines selected as one outline invocation after bddgen refreshes its maps. */
   sourceLineTargets?: readonly number[];
+  /** Exact source rows from compatible selected feature files, resolved after one fresh bddgen run. */
+  sourceTargets?: readonly { readonly filePath: string; readonly lines: readonly number[] }[];
+  /** Test Explorer discovery snapshots, separate from Verify Fix's single-case sourceVersion. */
+  sourceSnapshots?: readonly SourceSnapshot[];
   sourceVersion?: string;
   /**
    * Regex positional filters scoping a name-based `--grep` to the feature's generated specs.

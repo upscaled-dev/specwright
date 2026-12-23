@@ -85,6 +85,21 @@ describe("generated test targets", () => {
     });
   });
 
+  it("uses a case-sensitive anchored selector for batched paths with regex characters", () => {
+    const special = path.join(root, ".features-gen/features/Foo (v1).feature.spec.js");
+    fs.mkdirSync(path.dirname(special), { recursive: true });
+    fs.writeFileSync(special, [
+      "// Generated from: features/a.feature",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":11,"pickleLine":7,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n"));
+
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [special], true)).toEqual({
+      targets: ["/\\.features-gen/features/Foo \\(v1\\)\\.feature\\.spec\\.js$/:11"],
+    });
+  });
+
   it("resolves every outline row in every project and rejects one missing mapping", () => {
     const browser = path.join(root, ".features-gen", "browser/features/a.feature.spec.js");
     const mobile = path.join(root, ".features-gen", "mobile/features/a.feature.spec.js");

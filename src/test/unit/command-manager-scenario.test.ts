@@ -131,7 +131,7 @@ describe("CommandManager scenario intents: one parse per invocation", () => {
     expect(parseSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps an example row's own line and gives an outline header no line", () => {
+  it("keeps row and declaration lines distinct from a title-only outline", () => {
     const filePath = writeTempFeature(OUTLINE);
     tmpFiles.push(filePath);
     const runCommands = seam(FeatureParser.create(Logger.create()));
@@ -143,7 +143,44 @@ describe("CommandManager scenario intents: one parse per invocation", () => {
 
     expect(row.targets).toEqual([{ kind: "scenario", scenario: { ...outline, line: 8 } }]);
     expect(header.targets).toEqual([{ kind: "scenario", scenario: { ...outline, line: 0 } }]);
-    expect(declaration.targets).toEqual(header.targets);
+    expect(declaration.targets).toEqual([{ kind: "scenario", scenario: { ...outline, line: 3 } }]);
+  });
+
+  it("checks a saved editor outline and its row against the same source version", () => {
+    const filePath = writeTempFeature(OUTLINE);
+    tmpFiles.push(filePath);
+    const commands = seam(FeatureParser.create(Logger.create()));
+    const header = commands.scenarioIntent(filePath, undefined, "Adding", "Adding", "run", "editor");
+    const row = commands.scenarioIntent(filePath, 8, undefined, "Adding", "run", "editor");
+    expect(header.sourceSnapshots).toEqual([{ filePath, version: expect.any(String) }]);
+    expect(row.sourceSnapshots).toEqual(header.sourceSnapshots);
+    expect(row.targets).toMatchObject([{ scenario: { line: 8, outlineName: "Adding" } }]);
+    expect(() => commands.scenarioIntent(filePath, 8, undefined, "Removed", "run", "editor"))
+      .toThrow("selected scenario changed");
+  });
+
+  it("refuses an editor outline whose saved path is now a directory", () => {
+    const filePath = writeTempFeature(OUTLINE);
+    tmpFiles.push(filePath);
+    const commands = seam(FeatureParser.create(Logger.create()));
+    expect(() => commands.scenarioIntent(path.dirname(filePath), undefined, "Adding", "Adding", "run", "editor"))
+      .toThrow("Could not read the saved feature");
+  });
+
+  it("discards a parse interrupted by a save and re-reads the new declaration", () => {
+    const filePath = writeTempFeature(OUTLINE);
+    tmpFiles.push(filePath);
+    const parser = FeatureParser.create(Logger.create());
+    const parse = parser.parseFeatureContent.bind(parser);
+    vi.spyOn(parser, "parseFeatureContent").mockImplementationOnce((content) => {
+      fs.writeFileSync(filePath, OUTLINE.replace("Adding", "Subtracting"));
+      return parse(content);
+    });
+    const commands = seam(parser);
+    expect(() => commands.scenarioIntent(filePath, 3, "Adding", undefined, "run", "code-lens"))
+      .toThrow("selected scenario changed");
+    const fresh = commands.scenarioIntent(filePath, 3, "Subtracting", undefined, "run", "code-lens");
+    expect(fresh.targets).toMatchObject([{ scenario: { line: 3, outlineName: "Subtracting" } }]);
   });
 
   it("drops an unverified line when the file no longer parses but the name is known", () => {
@@ -194,9 +231,12 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
   it("runScenario executes only the captured (WithOutput) path once, never the terminal path", async () => {
     const exec = makeExecutorSpy();
     const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
-    await handlers(mgr).runScenario("/abs/x.feature", 3, "S");
-    expect(exec.runScenarioWithOutput).toHaveBeenCalledTimes(1);
-    expect(exec.runScenario).not.toHaveBeenCalled();
+    const filePath = writeTempFeature("Feature: F\n\nScenario: S");
+    try {
+      await handlers(mgr).runScenario(filePath, 3, "S");
+      expect(exec.runScenarioWithOutput).toHaveBeenCalledTimes(1);
+      expect(exec.runScenario).not.toHaveBeenCalled();
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
   });
 
   it("runFeature executes only the captured (WithOutput) path once, never the terminal path", async () => {
@@ -352,12 +392,11 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       fs.rmSync(path.dirname(filePath), { recursive: true, force: true });
     }
 
-    // A declaration line has no generated test behind it, so the run greps the outline title and
-    // captures every row rather than trying to target line 3.
+    // A declaration line expands its parsed rows into exact targets rather than title-grepping.
     expect(runScenarioWithOutput).toHaveBeenCalledWith(
-      expect.not.objectContaining({ lineNumber: expect.anything() }),
+      expect.objectContaining({ sourceLineTargets: [8, 9] }),
       expect.objectContaining({
-        scenario: expect.objectContaining({ kind: "outline", name: "Divide", line: 0 }),
+        scenario: expect.objectContaining({ kind: "outline", name: "Divide", line: 3 }),
         resultLines: [8, 9],
       })
     );
@@ -365,7 +404,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       kind: "scenario",
       scenario: {
         filePath,
-        line: 0,
+        line: 3,
         name: "Divide",
         kind: "outline",
         outlineName: "Divide",
@@ -513,7 +552,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       progressSpy.mockRestore();
     }
 
-    expect(beginExternalRun).toHaveBeenCalledWith("/abs/x.feature", undefined);
+    expect(beginExternalRun).toHaveBeenCalledWith("/abs/x.feature", undefined, undefined);
     expect(runPathFilterWithOutput).not.toHaveBeenCalled();
     expect(complete).toHaveBeenCalledWith(expect.objectContaining({
       ...cancelled, duration: expect.any(Number),
@@ -969,20 +1008,56 @@ describe("context-menu run boundaries", () => {
       failed: 0,
       durationMs: 1,
     });
+    const filePath = writeTempFeature("Feature: F\n\nScenario: Scenario A");
     (vscode.window as unknown as { activeTextEditor: unknown }).activeTextEditor = {
-      document: { uri: vscode.Uri.file("/ws/a.feature") },
+      document: { uri: vscode.Uri.file(filePath), isDirty: false },
     };
     const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
 
-    await handlers.get("playwrightBddRunner.runScenarioWithContext")!(
-      vscode.Uri.file("/ws/a.feature"), 3, "Scenario A"
-    );
+    try {
+      await handlers.get("playwrightBddRunner.runScenarioWithContext")!(
+        vscode.Uri.file(filePath), 3, "Scenario A"
+      );
 
-    expect(execute).toHaveBeenCalledOnce();
-    expect(execute.mock.calls[0]![0]).toMatchObject({
-      targets: [{ kind: "scenario", scenario: { filePath: "/ws/a.feature", name: "Scenario A" } }],
-      metadata: { initiatedBy: "editor" },
-    });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0]![0]).toMatchObject({
+        targets: [{ kind: "scenario", scenario: { filePath, name: "Scenario A" } }],
+        sourceSnapshots: [expect.objectContaining({ filePath })],
+        metadata: { initiatedBy: "editor" },
+      });
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+  });
+
+  it("refuses a dirty editor scenario before creating an execution", async () => {
+    const execute = vi.fn();
+    const filePath = writeTempFeature("Feature: F\n\nScenario: Scenario A");
+    (vscode.window as unknown as { activeTextEditor: unknown }).activeTextEditor = {
+      document: { uri: vscode.Uri.file(filePath), isDirty: true },
+    };
+    const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+
+    try {
+      await handlers.get("playwrightBddRunner.runScenarioWithContext")!(
+        vscode.Uri.file(filePath), 3, "Scenario A"
+      );
+      expect(execute).not.toHaveBeenCalled();
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+  });
+
+  it("refuses an old editor scenario name at the same line", async () => {
+    const execute = vi.fn();
+    const filePath = writeTempFeature("Feature: F\n\nScenario: Current");
+    (vscode.window as unknown as { activeTextEditor: unknown }).activeTextEditor = {
+      document: { uri: vscode.Uri.file(filePath), isDirty: false },
+    };
+    const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+
+    try {
+      await handlers.get("playwrightBddRunner.runScenarioWithContext")!(
+        vscode.Uri.file(filePath), 3, "Previous"
+      );
+      expect(execute).not.toHaveBeenCalled();
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
   });
 
   it("treats non-scenario context arguments as a feature run from the explorer", async () => {

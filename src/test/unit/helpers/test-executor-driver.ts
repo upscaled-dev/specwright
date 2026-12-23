@@ -23,15 +23,35 @@ export interface ExecutorDeps {
 }
 
 export function makeConfig(
-  values: { preRunCommand?: string; workingDirectory?: string; bddgenCommand?: string } = {}
+  values: {
+    preRunCommand?: string;
+    workingDirectory?: string;
+    bddgenCommand?: string;
+    playwrightCommand?: string;
+    reuseGeneratedSpecs?: boolean;
+    batchSelectedTests?: boolean;
+    tags?: string;
+    dryRun?: boolean;
+  } = {}
 ): ExtensionConfig {
   const stub = {
     get: <T>(key: string, defaultValue?: T): T | undefined => {
       if (key === "preRunCommand") {return (values.preRunCommand ?? "") as unknown as T;}
       if (key === "workingDirectory") {return (values.workingDirectory ?? "") as unknown as T;}
+      if (key === "reuseGeneratedSpecs" && values.reuseGeneratedSpecs !== undefined) {
+        return values.reuseGeneratedSpecs as unknown as T;
+      }
       if (key === "bddgenCommand" && values.bddgenCommand !== undefined) {
         return values.bddgenCommand as unknown as T;
       }
+      if (key === "playwrightCommand" && values.playwrightCommand !== undefined) {
+        return values.playwrightCommand as unknown as T;
+      }
+      if (key === "batchSelectedTests" && values.batchSelectedTests !== undefined) {
+        return values.batchSelectedTests as unknown as T;
+      }
+      if (key === "tags" && values.tags !== undefined) {return values.tags as unknown as T;}
+      if (key === "dryRun" && values.dryRun !== undefined) {return values.dryRun as unknown as T;}
       return defaultValue;
     },
     update: (): Promise<void> => Promise.resolve(),

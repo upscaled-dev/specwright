@@ -30,7 +30,7 @@ import {
   type ArtifactCaptureTarget,
 } from "../traceability/run-artifact-store";
 import { openLiveRunSession, type LiveRunHandle } from "./live-run-session";
-import { fileVersion } from "../traceability/file-version";
+import { fileVersion, sourceFileVersion } from "../traceability/file-version";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { TemporaryReport } from "./temporary-report";
 import {
@@ -45,6 +45,12 @@ import {
   needsGeneratedSpecs,
   verifiedGeneratedSpecPaths,
 } from "./generated-test-target";
+import {
+  GeneratedSpecReuse,
+  canReuseGeneratedSpecs,
+  type GenerationReuseAttempt,
+} from "./generated-spec-reuse";
+import { selectedBatchCommandTooLarge } from "./selected-test-batch";
 
 /**
  * A test run result enriched with the per-scenario outcomes parsed from Playwright's JSON
@@ -62,6 +68,8 @@ export type RunOutputResult = TestRunResult & {
   admissionUnsafe?: boolean;
   /** Durable recovery evidence for an unsafe termination. */
   terminationLease?: TerminationLease;
+  /** The batch can be divided before any Playwright process starts. */
+  selectedBatchTooLarge?: true;
 };
 
 function infrastructureResult(
@@ -96,6 +104,21 @@ function requireSourceVersion(options: TestExecutionOptions): void {
   if (!source?.isFile() || fileVersion(source) !== options.sourceVersion) {
     throw new Error("The feature changed after selecting the verification case. Select Verify fix again.");
   }
+}
+
+export const SELECTED_SOURCE_CHANGED_MESSAGE =
+  "The selected source changed after discovery. Refresh Testing and run the current item again.";
+
+export function selectedSourceChangedFailure(value: string | undefined): boolean {
+  return value === SELECTED_SOURCE_CHANGED_MESSAGE;
+}
+
+export function sourceSnapshotsCurrent(snapshots: TestExecutionOptions["sourceSnapshots"]): boolean {
+  return (snapshots ?? []).every(({ filePath, version }) => sourceFileVersion(filePath) === version);
+}
+
+export function requireSourceSnapshots(snapshots: TestExecutionOptions["sourceSnapshots"]): void {
+  if (!sourceSnapshotsCurrent(snapshots)) {throw new Error(SELECTED_SOURCE_CHANGED_MESSAGE);}
 }
 
 function missingGeneratedSpecsFailure(filePath: string, action: "executed" | "launched"): string {
@@ -166,6 +189,8 @@ export class TestExecutor {
   private readonly artifactSinks = new Map<number, {
     contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void | Promise<void>;
   }>();
+  /** One extension-session generation only. Never trusts specs produced before this executor ran bddgen. */
+  private readonly generatedSpecReuse = new GeneratedSpecReuse();
 
   public static create(
     workspace?: typeof vscode.workspace,
@@ -266,6 +291,7 @@ export class TestExecutor {
   }
 
   private async launchDebugScenario(options: TestExecutionOptions): Promise<TerminationLease | undefined> {
+    this.generatedSpecReuse.clear();
     let mirrorId: string | undefined;
     try {
       // Run the targeted playwright command under VS Code's JS debugger with a structured runtime
@@ -386,12 +412,18 @@ export class TestExecutor {
 
   public async runScenarioWithOutput(
     options: TestExecutionOptions,
-    artifactTarget?: ArtifactCaptureTarget
+    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
   ): Promise<RunOutputResult> {
     const start = Date.now();
     const workingDir = this.getWorkingDirectory(options.filePath);
     const signal = options.signal;
     const { bddgenCommand } = this.commandBuilder().buildScenarioCommandParts(options);
+    const mayReuseGeneration = canReuseGeneratedSpecs(
+      this.config, options, workingDir, bddgenCommand
+    );
+    if (!mayReuseGeneration) {this.generatedSpecReuse.clear();}
+    let generationReuse: GenerationReuseAttempt | undefined;
+    let cachedEnriched: TestExecutionOptions | undefined;
     if (options.sourceVersion !== undefined) {
       if (bddgenCommand === undefined) {
         return infrastructureResult(start,
@@ -400,6 +432,8 @@ export class TestExecutor {
       try {requireSourceVersion(options);}
       catch (error) {return infrastructureResult(start, errMsg(error));}
     }
+    try {requireSourceSnapshots(options.sourceSnapshots);}
+    catch (error) {return infrastructureResult(start, errMsg(error));}
     const preRunFailure = await this.runPreRunHook(workingDir, signal, options.progress);
     if (preRunFailure) {
       if (signal?.aborted) {
@@ -436,31 +470,58 @@ export class TestExecutor {
     // exact spec target. A delegated, untagged run resolves from the existing generated spec.
     if (bddgenCommand !== undefined) {
       try {
-        reportRunProgress(options.progress, { phase: "generating" });
-        const gen = this.withBinaryHint(
-          await this.shellRunner(
-            bddgenCommand,
-            workingDir,
-            undefined,
-            signal,
-            options.progress?.onOutput
-          ),
-          bddgenCommand
+        const cacheCheckStart = Date.now();
+        let reuse = await this.generatedSpecReuse.beforeGeneration(
+          mayReuseGeneration, workingDir, this.config.featuresGenDir, signal
         );
+        // A hit is useful only when the current generated files still prove this exact source row.
+        // Resolve before deciding to skip bddgen, not after starting Playwright.
+        if (reuse.reused) {
+          try {cachedEnriched = this.withSpecLineTargets(options);}
+          catch {
+            this.generatedSpecReuse.clear();
+            reuse = await this.generatedSpecReuse.beforeGeneration(
+              mayReuseGeneration, workingDir, this.config.featuresGenDir, signal
+            );
+          }
+        }
+        if (mayReuseGeneration) {
+          this.logger.debug(`Generated-spec cache ${reuse.reused ? "hit" : "miss"} checked in ${Date.now() - cacheCheckStart}ms.`);
+        }
+        generationReuse = reuse;
+        let gen: CommandResult | undefined;
+        if (reuse.reused) {
+          this.logger.debug("Reusing verified generated specs for an unchanged exact target.");
+        } else {
+          requireSourceSnapshots(options.sourceSnapshots);
+          reportRunProgress(options.progress, { phase: "generating" });
+          gen = this.withBinaryHint(
+            await this.shellRunner(
+              bddgenCommand,
+              workingDir,
+              undefined,
+              signal,
+              options.progress?.onOutput
+            ),
+            bddgenCommand
+          );
+        }
         reportRunProgress(options.progress, { phase: "preparing" });
         if (signal?.aborted) {
+          this.generatedSpecReuse.clear();
           return this.cancelledResult(
             start,
             undefined,
             [],
-            gen.output,
-            gen.outputStreamed,
-            gen.terminationFailure,
-            gen.terminationLease
+            gen?.output ?? "",
+            gen?.outputStreamed ?? false,
+            gen?.terminationFailure,
+            gen?.terminationLease
           );
         }
-        this.publishBddgenDiagnostics(gen, workingDir);
-        if (!gen.success) {
+        if (gen !== undefined) {this.publishBddgenDiagnostics(gen, workingDir);}
+        if (gen !== undefined && !gen.success) {
+          this.generatedSpecReuse.clear();
           await this.contributeArtifactShard(
             options.artifactBatch,
             workingDir,
@@ -481,6 +542,7 @@ export class TestExecutor {
           );
         }
       } catch (error) {
+        this.generatedSpecReuse.clear();
         if (signal?.aborted) { return this.cancelledResult(start); }
         await this.contributeArtifactShard(
           options.artifactBatch,
@@ -494,7 +556,8 @@ export class TestExecutor {
         return infrastructureResult(start, errMsg(error));
       }
     }
-    if (bddgenCommand === undefined && this.needsFreshGeneratedSpecs(options, workingDir)) {
+    if (bddgenCommand === undefined && (options.sourceTargets?.length || this.needsFreshGeneratedSpecs(options, workingDir))) {
+      this.generatedSpecReuse.clear();
       await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
@@ -509,7 +572,12 @@ export class TestExecutor {
 
     let enriched: TestExecutionOptions;
     try {
-      enriched = this.withSpecLineTargets(options);
+      enriched = cachedEnriched ?? this.withSpecLineTargets(options);
+      if (generationReuse !== undefined && !generationReuse.reused && enriched.specLineTargets !== undefined) {
+        await this.generatedSpecReuse.afterSuccessfulGeneration(
+          mayReuseGeneration, generationReuse, workingDir, this.config.featuresGenDir, signal
+        );
+      }
       // A run may proceed without an exact spec line only as a whole outline (title, no line),
       // whose grep intentionally covers every row. A plain scenario names one exact test even when
       // its line is stale or missing (the parse-miss line-0 shape), and its name grep would search
@@ -540,6 +608,7 @@ export class TestExecutor {
         };
       }
     } catch (error) {
+      this.generatedSpecReuse.clear();
       const failure = errMsg(error);
       await this.contributeArtifactShard(
         options.artifactBatch,
@@ -553,6 +622,7 @@ export class TestExecutor {
       return infrastructureResult(start, failure);
     }
     let attempt = await this.runScenarioPlaywright(enriched, workingDir, start, signal, options.progress);
+    if (attempt.result.selectedBatchTooLarge) {return attempt.result;}
 
     // A generated line can drift between resolution and Playwright collecting the spec. Refresh
     // generation, resolve the same source row again, and retry only that exact line. A title grep
@@ -561,6 +631,7 @@ export class TestExecutor {
     const specLineTargetWasAdded =
       enriched.specLineTargets !== undefined && options.specLineTargets === undefined;
     if (specLineTargetWasAdded && !signal?.aborted && !attempt.result.admissionUnsafe && foundNoTests(attempt.result)) {
+      this.generatedSpecReuse.clear();
       if (bddgenCommand === undefined) {
         await this.contributeArtifactShard(
           options.artifactBatch,
@@ -583,6 +654,15 @@ export class TestExecutor {
           "regenerating and re-resolving the same source row."
       );
       const refreshCommand = bddgenCommand;
+      try {requireSourceSnapshots(options.sourceSnapshots);}
+      catch (error) {
+        return infrastructureResult(
+          start,
+          errMsg(error),
+          attempt.result.output,
+          attempt.result.outputStreamed
+        );
+      }
       reportRunProgress(options.progress, { phase: "generating" });
       const refreshed = this.withBinaryHint(
         await this.shellRunner(
@@ -655,7 +735,8 @@ export class TestExecutor {
         workingDir,
         start,
         signal,
-        options.progress
+        options.progress,
+        false
       );
     }
     await this.contributeArtifactShard(
@@ -667,7 +748,20 @@ export class TestExecutor {
       attempt.result.scenarioDetails ?? [],
       artifactTarget
     );
+    if (signal?.aborted || attempt.result.infrastructureFailure !== undefined || attempt.result.admissionUnsafe) {
+      this.generatedSpecReuse.clear();
+    }
     return attempt.result;
+  }
+
+  /** The conservative command shape whose selected rows can share one fresh generator pass. */
+  public canBatchSelectedTests(): boolean {
+    return this.config.batchSelectedTests &&
+      this.config.bddgenCommand.trim() === "npx bddgen" &&
+      this.config.playwrightCommand.trim() === "npx playwright test" &&
+      this.config.preRunCommand.trim() === "" &&
+      this.config.tags.trim() === "" &&
+      !this.config.dryRun;
   }
 
   /** The playwright half of a scenario run: execute with a JSON report and map the outcome. */
@@ -676,18 +770,39 @@ export class TestExecutor {
     workingDir: string,
     start: number,
     signal: AbortSignal | undefined,
-    progress: RunProgressObserver | undefined
+    progress: RunProgressObserver | undefined,
+    allowSelectedBatchSplit = true
   ): Promise<ScenarioPlaywrightAttempt> {
     const { playwrightCommand } = this.commandBuilder().buildScenarioCommandParts(options);
 
     const command = this.config.useConfigReporters
       ? playwrightCommand
       : withJsonReporter(playwrightCommand);
+    if (options.sourceTargets !== undefined && selectedBatchCommandTooLarge(command)) {
+      const result = infrastructureResult(
+        start,
+        "The exact selected-test command exceeds the safe cross-platform argument limit. " +
+          "Select fewer tests; no broader target was executed."
+      );
+      return {
+        command,
+        exitCode: 1,
+        result: allowSelectedBatchSplit ? { ...result, selectedBatchTooLarge: true } : result,
+      };
+    }
     // Created inside the try so a tmpdir failure becomes a failed result, not a rejection.
     let report: TemporaryReport | undefined;
     let live: LiveRunHandle | undefined;
 
     try {
+      try {requireSourceSnapshots(options.sourceSnapshots);}
+      catch (error) {
+        return {
+          result: infrastructureResult(start, errMsg(error)),
+          command,
+          exitCode: 1,
+        };
+      }
       report = this.createTemporaryReport();
       reportRunProgress(progress, { phase: "running" });
       live = this.openLiveRun(report.livePath, progress, signal);
@@ -704,16 +819,45 @@ export class TestExecutor {
         live?.stream.finish();
       }
       const result = this.withBinaryHint(commandResult, command);
+      const sourcesCurrent = sourceSnapshotsCurrent(options.sourceSnapshots);
       if (signal?.aborted) {
         return {
           result: this.cancelledResult(
             start,
             workingDir,
-            live?.recoverResults([]),
+            sourcesCurrent ? live?.recoverResults([]) : [],
             result.output,
             result.outputStreamed,
             result.terminationFailure,
             result.terminationLease
+          ),
+          command,
+          exitCode: result.returnCode,
+        };
+      }
+      if (!sourcesCurrent) {
+        return {
+          result: infrastructureResult(
+            start,
+            SELECTED_SOURCE_CHANGED_MESSAGE,
+            result.output,
+            result.outputStreamed,
+            result.terminationLease !== undefined || result.terminationFailure !== undefined,
+            result.terminationLease
+          ),
+          command,
+          exitCode: result.returnCode,
+        };
+      }
+      if (result.terminationLease !== undefined || result.terminationFailure !== undefined) {
+        return {
+          result: await this.buildOutputResult(
+            result,
+            report.jsonPath,
+            workingDir,
+            start,
+            command,
+            undefined, live, signal
           ),
           command,
           exitCode: result.returnCode,
@@ -925,6 +1069,23 @@ export class TestExecutor {
     if (options.specLineTargets !== undefined) {
       return options;
     }
+    if (options.sourceTargets !== undefined) {
+      if (options.sourceTargets.length === 0) {
+        throw new Error("No exact selected-test targets were provided. No broader target was executed.");
+      }
+      const targets: string[] = [];
+      for (const source of options.sourceTargets) {
+        const resolution = this.resolveSpecLineTargets(source.filePath, source.lines, undefined, true);
+        if ("reason" in resolution) {
+          throw new Error(
+            `Could not resolve the exact test at ${source.filePath}:${source.lines.join(",")}: ${resolution.reason}. ` +
+              "No broader target was executed."
+          );
+        }
+        targets.push(...resolution.targets);
+      }
+      return { ...options, specLineTargets: targets };
+    }
     const resolution = this.resolveSpecLineTargets(
       options.filePath,
       options.sourceLineTargets ?? options.lineNumber,
@@ -981,7 +1142,8 @@ export class TestExecutor {
   private resolveSpecLineTargets(
     filePath: string,
     lineNumber?: number | readonly number[],
-    specPathArgs?: readonly string[]
+    specPathArgs?: readonly string[],
+    strictSelectors = true
   ): { targets: string[] } | { reason: string } {
     const workingDir = this.getWorkingDirectory(filePath);
     return exactGeneratedTargets(
@@ -989,7 +1151,8 @@ export class TestExecutor {
       this.config.featuresGenDir,
       filePath,
       lineNumber,
-      specPathArgs === undefined ? undefined : [...specPathArgs]
+      specPathArgs === undefined ? undefined : [...specPathArgs],
+      strictSelectors
     );
   }
 
@@ -1000,6 +1163,7 @@ export class TestExecutor {
     artifactBatch?: number,
     progress?: RunProgressObserver
   ): Promise<RunOutputResult> {
+    this.generatedSpecReuse.clear();
     const start = Date.now();
     const workingDir = this.getWorkingDirectory(forFile);
 
@@ -1250,11 +1414,14 @@ export class TestExecutor {
     success: boolean,
     exitCode: number,
     details: ScenarioResult[],
-    artifactTarget?: ArtifactCaptureTarget
+    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
   ): Promise<void> {
     if (artifactBatch === undefined) { return; }
     const workspaceRoot = this.workspaceRootFor(workingDir);
     const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
+    const invocation = artifactTarget !== undefined && !Array.isArray(artifactTarget)
+      ? artifactTarget as ArtifactCaptureTarget
+      : undefined;
     await this.artifactSinks.get(artifactBatch)?.contributeShard(artifactBatch, {
       workingDir,
       command: this.commandSummary(command, workspaceRoot),
@@ -1263,7 +1430,9 @@ export class TestExecutor {
       details: scoped,
       fileVersions: await captureFileVersions(scoped, workspaceRoot),
       workspaceRoot,
-      invocation: artifactTarget?.scenario,
+      ...(invocation
+        ? { invocation: invocation.scenario }
+        : {}),
     });
   }
 
@@ -1294,7 +1463,7 @@ export class TestExecutor {
     artifactBatch: number | undefined,
     live: LiveRunHandle | undefined,
     signal: AbortSignal | undefined,
-    artifactTarget?: ArtifactCaptureTarget
+    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
   ): Promise<RunOutputResult> {
     const report = await this.readScenarioReport(reportPath, result.output, signal);
     const scenarioDetails = live?.recoverResults(report.details) ?? report.details;
@@ -1523,15 +1692,21 @@ export class TestExecutor {
     onOutput?: CommandOutputHandler,
     shell = false
   ): Promise<CommandResult> {
-    return runBoundedCommand({
-      command,
-      workingDir,
-      logger: this.logger,
-      ...(extraEnv ? { extraEnv } : {}),
-      ...(signal ? { signal } : {}),
-      ...(onOutput ? { onOutput } : {}),
-      ...(shell ? { shell: true } : {}),
-    });
+    const started = Date.now();
+    const stage = shell ? "Pre-run hook" : extraEnv?.["PLAYWRIGHT_JSON_OUTPUT_NAME"] ? "Playwright" : "bddgen";
+    try {
+      return await runBoundedCommand({
+        command,
+        workingDir,
+        logger: this.logger,
+        ...(extraEnv ? { extraEnv } : {}),
+        ...(signal ? { signal } : {}),
+        ...(onOutput ? { onOutput } : {}),
+        ...(shell ? { shell: true } : {}),
+      });
+    } finally {
+      this.logger.debug(`${stage} completed in ${Date.now() - started}ms.`);
+    }
   }
 
   /**

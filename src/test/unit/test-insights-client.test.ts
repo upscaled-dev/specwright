@@ -61,6 +61,9 @@ it("renders real recorded checkout runs in the bundled report and exports only t
   const saveDialog = vi.spyOn(vscode.window, "showSaveDialog");
   const confirm = vi.spyOn(vscode.window, "showWarningMessage");
   const cleanup = vi.spyOn(vscode.window, "showQuickPick");
+  const chooseCleanup = (choice: "selected" | "older" | "all") => {
+    cleanup.mockImplementationOnce(async (items: any) => items.find(({ scope }: { scope: string }) => scope === choice));
+  };
   const external = vi.spyOn(vscode.env, "openExternal").mockResolvedValue(true);
   const dateDialog = vi.spyOn(vscode.window, "showInputBox");
   const info = vi.spyOn(vscode.window, "showInformationMessage");
@@ -235,7 +238,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     const outstanding = await fs.readFile(path.join(files, `${ids[0]!}.json`), "utf8");
     const archived = { ...JSON.parse(outstanding), startedAt: Date.now() - 40 * DAY_MS };
     await fs.writeFile(path.join(files, `${ids[0]!}.json`), JSON.stringify(archived));
-    cleanup.mockImplementationOnce(async (items: any) => items[1]);
+    chooseCleanup("older");
     dateDialog.mockImplementationOnce(async (options) => {
       expect(options?.validateInput?.("not a date")).toMatch(/YYYY-MM-DD/);
       expect(options?.validateInput?.(utcDay(Date.now()))).toBeUndefined();
@@ -243,19 +246,21 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     });
     find("#cleanup").click();
     await vi.waitFor(() => expect(dateDialog).toHaveBeenCalledTimes(1));
-    cleanup.mockImplementation(async (items: any) => items[0]);
+    chooseCleanup("selected");
     confirm.mockResolvedValueOnce(undefined);
     find("#cleanup").click();
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
     expect(await fs.readdir(files)).toHaveLength(3);
+    chooseCleanup("selected");
     confirm.mockResolvedValueOnce("Delete history" as unknown as vscode.MessageItem);
     find("#cleanup").click();
-    await vi.waitFor(async () => expect(await fs.readdir(files)).toHaveLength(2));
+    await vi.waitFor(() => expect(find("#scope").textContent).toContain("1 run · 27 results"));
+    expect(await fs.readdir(files)).toHaveLength(2);
     expect(defects.list()).toHaveLength(3);
     expect(store.list()).toHaveLength(3);
     expect(saved.get(path.join(directory, "export-html"))).toBe(html);
     expect(JSON.parse(await fs.readFile(path.join(files, `${ids[0]!}.json`), "utf8")).startedAt).toBe(archived.startedAt);
-    cleanup.mockImplementationOnce(async (items: any) => items[1]);
+    chooseCleanup("older");
     dateDialog.mockResolvedValueOnce(utcDay(Date.now()));
     confirm.mockResolvedValueOnce("Delete history" as unknown as vscode.MessageItem);
     find("#cleanup").click();
@@ -298,14 +303,14 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     receive?.({ type: "html", period });
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith("Test Insights could not save the report."));
 
-    cleanup.mockImplementationOnce(async (items: any) => items.find(({ scope }: { scope: string }) => scope === "older"));
+    chooseCleanup("older");
     dateDialog.mockResolvedValueOnce("1900-01-01");
     receive?.({ type: "cleanup" });
     await vi.waitFor(() => expect(info).toHaveBeenCalledWith("No recorded runs match the cleanup selection."));
     cleanup.mockResolvedValueOnce(undefined);
     receive?.({ type: "cleanup" });
     await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(6));
-    cleanup.mockImplementationOnce(async (items: any) => items.at(-1));
+    chooseCleanup("all");
     confirm.mockResolvedValueOnce("Delete history" as unknown as vscode.MessageItem);
     receive?.({ type: "cleanup" });
     await vi.waitFor(async () => expect(await fs.readdir(files)).toHaveLength(0));

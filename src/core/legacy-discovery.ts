@@ -1,6 +1,7 @@
 import type { FeatureParser } from "../parsers/feature-parser";
 import type { TestDiscoveryManager } from "./test-discovery-manager";
 import type { ExecutionDefinition, ExecutionDiscovery } from "./run-contracts";
+import { sourceFileVersion } from "../traceability/file-version";
 
 export interface LegacyDiscoveryPort {
   discover(options?: { readonly refresh?: boolean | undefined }): Promise<ExecutionDiscovery>;
@@ -19,12 +20,23 @@ export class LegacyExecutionDiscovery implements LegacyDiscoveryPort {
     const cases: ExecutionDefinition[] = [];
     const diagnostics: ExecutionDiscovery["diagnostics"][number][] = [];
     for (const filePath of paths) {
+      const before = sourceFileVersion(filePath);
       const parsed = this.parser.parseFeatureFile(filePath);
       if (!parsed) {
         diagnostics.push({
           code: "execution.discovery.unreadable-source",
           severity: "warning",
           message: `Could not parse ${filePath}.`,
+          identity: { engine: "legacy-direct", schemaProfile: "legacy-v1" },
+        });
+        continue;
+      }
+      const after = sourceFileVersion(filePath);
+      if (before === undefined || before !== after) {
+        diagnostics.push({
+          code: "execution.discovery.changed-source",
+          severity: "warning",
+          message: `Skipped ${filePath} because it changed while discovery read it. Refresh and try again.`,
           identity: { engine: "legacy-direct", schemaProfile: "legacy-v1" },
         });
         continue;
@@ -43,6 +55,7 @@ export class LegacyExecutionDiscovery implements LegacyDiscoveryPort {
           source: { path: filePath, line: scenario.lineNumber },
           suites: Object.freeze(suites),
           tags: Object.freeze([...(scenario.tags ?? [])]),
+          sourceVersion: after,
           ...(scenario.isScenarioOutline ? {
             parameterized: Object.freeze({
               groupName: scenario.outlineName,

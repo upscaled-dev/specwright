@@ -19,6 +19,7 @@ import type { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
 import type { LiveTestRunProgress } from "./live-test-run-progress";
+import { SELECTED_SOURCE_CHANGED_MESSAGE, sourceSnapshotsCurrent } from "../core/test-executor";
 
 // The transcript needs no replay: every byte the run retained was emitted as an output event first,
 // truncation notices included. Only the failure line can be missing from it, and only when the
@@ -126,6 +127,18 @@ export async function runGatewayTestRequest(options: {
       if (unrecoverable !== undefined) {
         const message = new vscode.TestMessage(unrecoverable);
         options.roots.forEach((root) => run.failed(root, message));
+      } else if (!sourceSnapshotsCurrent(options.intent.sourceSnapshots)) {
+        const base = completion === undefined
+          ? { success: false, output: "", duration: 0 }
+          : runOutputFromCompletion(completion, options.parser, options.workingDir);
+        const result = {
+          ...base,
+          success: false,
+          error: SELECTED_SOURCE_CHANGED_MESSAGE,
+          infrastructureFailure: SELECTED_SOURCE_CHANGED_MESSAGE,
+        };
+        options.summarize(run, result, options.roots);
+        options.roots.forEach((root) => options.apply(root, run, live, result));
       } else if (completion?.state === "cancelled") {
         options.roots.forEach((root) => options.cancel(root, run, live));
       } else if (completion !== undefined) {

@@ -22,6 +22,10 @@ import { Logger } from "../../utils/logger";
 import { FeatureParser } from "../../parsers/feature-parser";
 import type { TestExecutor } from "../../core/test-executor";
 import { FakeTestController, FakeTestItem, type FakeTestRun } from "./helpers/fake-test-controller";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { sourceFileVersion } from "../../traceability/file-version";
 
 const FILE_A = "/ws/a.feature";
 const FILE_B = "/ws/b.feature";
@@ -90,6 +94,7 @@ function gateway(
 function rig(options: {
   readonly roots: readonly FakeTestItem[];
   readonly gateway: ExecutionGateway;
+  readonly intent?: RunIntent;
   readonly apply?: () => void;
 }) {
   const controller = new FakeTestController();
@@ -103,7 +108,7 @@ function rig(options: {
       request,
       token: new vscode.CancellationTokenSource().token,
       gateway: options.gateway,
-      intent: intent(),
+      intent: options.intent ?? intent(),
       roots: options.roots as unknown as vscode.TestItem[],
       parser: PlaywrightJsonParser.create(Logger.create()),
       workingDir: "/ws",
@@ -129,6 +134,25 @@ function rig(options: {
 }
 
 describe("runGatewayTestRequest", () => {
+  it("projects a stale selected source as a failure even after cancellation", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-ui-stale-"));
+    const filePath = path.join(rootPath, "a.feature");
+    fs.writeFileSync(filePath, "Feature: before");
+    const sourceSnapshots = [{ filePath, version: sourceFileVersion(filePath)! }];
+    fs.writeFileSync(filePath, "Feature: after");
+    const root = leaf(filePath, 3, "A");
+    const { run, applied, cancelled } = rig({
+      roots: [root],
+      intent: { mode: "run", targets: [], sourceSnapshots },
+      gateway: gateway(() => Promise.resolve(completion({ state: "cancelled" }))),
+    });
+    try {
+      await run();
+      expect(applied).toEqual([root.id]);
+      expect(cancelled).toEqual([]);
+    } finally {fs.rmSync(rootPath, { recursive: true, force: true });}
+  });
+
   it("ends the Testing run when final outline status projection fails", async () => {
     const root = leaf(FILE_A, 3, "Scenario Outline: Add (<a>/<b>) widgets");
     const { controller, run } = rig({

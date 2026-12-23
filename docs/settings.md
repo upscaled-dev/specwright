@@ -14,6 +14,8 @@ Run, debug, generation, credential access, sync, publishing, attachments, and re
 | --- | --- | --- |
 | `playwrightCommand` | `npx playwright test` | Your project runs Playwright through another executable and argument list, such as `pnpm exec playwright test`. Shell operators are rejected. Debug appends `--retries=0`; Run keeps configured retries. |
 | `bddgenCommand` | `npx bddgen` | You need a different code-generation executable and argument list. Shell operators are rejected. Leave it empty only when current generated specs already exist before a targeted run. |
+| `reuseGeneratedSpecs` | `true` | Repeatedly run exact scenarios or Examples rows in a standard self-contained project and want to skip unchanged `npx bddgen` work. Disable it when generation depends on external or dynamic configuration. It is memory-only and never trusts specs from before this extension session. |
+| `batchSelectedTests` | `true` | You select several individual scenarios or Examples rows in the Testing view and want compatible selections to share one `bddgen` pass when generation is needed, then one Playwright invocation. Disable it when per-invocation setup or teardown is significant. Batching never applies to Debug, broad selections, tag filters, Specwright's `preRunCommand`, or custom or delegated commands. Playwright hooks and fixtures keep their usual per-process lifetime. Exact runs from Testing or a saved CodeLens selection stop if their source changes before launch. Edits during execution prevent stale results from being assigned to the changed source. |
 | `preRunCommand` | empty | A trusted compatibility shell command must finish before every test run, for example to build fixtures or generate current BDD specs. A non-zero exit stops the run. |
 | `featuresGenDir` | `.features-gen` | Your `playwright-bdd` output directory differs from the default. This is needed for feature-file breakpoint mapping. |
 | `workingDirectory` | inferred | Commands must run from a specific folder. By default, Specwright uses the nearest parent `playwright.config.*`, then the workspace folder. |
@@ -122,6 +124,8 @@ This setting is especially important when debugging a breakpoint set in a `.feat
 The expression is passed to `bddgen`; only matching specs are generated for the run.
 
 Specwright passes ordinary Playwright and bddgen settings directly as executable arguments on Windows, macOS, and Linux. It does not expand environment variables, redirections, pipes, or command chains, and `npx` runs with `--no-install` so a missing package is never downloaded implicitly. Put a necessary legacy shell chain in `preRunCommand`; that escape hatch runs only after Workspace Trust admission.
+
+For phase timings, set VS Code's log level to Debug with **Developer: Set Log Level**, then open **Specwright: Show Test Output**. The debug entries report pre-run, generation, cache-check, and Playwright durations without command arguments or file paths.
 
 ## Related guides
 

@@ -44,11 +44,9 @@ export interface ArtifactCaptureTarget {
 
 export function scopeArtifactDetails(
   details: readonly ScenarioResult[],
-  target: ArtifactCaptureTarget | undefined,
+  target: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[] | undefined,
   workingDir?: string
 ): ScenarioResult[] {
-  const lines = target?.resultLines;
-  const filePath = target?.scenario.filePath;
   const cwd = workingDir ? normalizePathKey(workingDir) : undefined;
   const normalized = details.map((detail) => {
     const featurePath = normalizePathKey(detail.featurePath);
@@ -57,15 +55,22 @@ export function scopeArtifactDetails(
       : featurePath;
     return relocateScenarioResult(detail, absolute);
   });
-  if (lines === undefined || filePath === undefined) {return normalized;}
-  const normalizedTarget = normalizePathKey(filePath);
-  const file = cwd !== undefined && !isAbsolutePathKey(normalizedTarget)
-    ? path.posix.join(cwd, normalizedTarget)
-    : normalizedTarget;
-  return normalized.filter((detail) => {
-    if (detail.lineNumber === undefined || !lines.includes(detail.lineNumber)) {return false;}
+  if (target === undefined) {return normalized;}
+  const targets: readonly ArtifactCaptureTarget[] = Array.isArray(target)
+    ? target
+    : [target];
+  if (targets.length === 1 && targets[0]?.resultLines === undefined) {return normalized;}
+  return normalized.filter((detail) => targets.some((candidate) => {
+    const lines = candidate.resultLines;
+    if (lines === undefined || detail.lineNumber === undefined || !lines.includes(detail.lineNumber)) {
+      return false;
+    }
+    const normalizedTarget = normalizePathKey(candidate.scenario.filePath);
+    const file = cwd !== undefined && !isAbsolutePathKey(normalizedTarget)
+      ? path.posix.join(cwd, normalizedTarget)
+      : normalizedTarget;
     return detail.featurePath === file;
-  });
+  }));
 }
 
 // What one TestExecutor invocation hands the open builder at a capture seam. `details` are the same

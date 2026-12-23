@@ -6,6 +6,9 @@ import type { RunIntent } from "../../core/run-contracts";
 import { LegacyExecutionDiscovery, type LegacyDiscoveryPort } from "../../core/legacy-discovery";
 import type { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 const intent: RunIntent = {
   mode: "run",
@@ -33,34 +36,63 @@ describe("LegacyDirectExecutionGateway lifecycle", () => {
   });
 
   it("projects a parsed Rule and named Examples block into discovery metadata", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-discovery-"));
+    const filePath = path.join(root, "pay.feature");
+    fs.writeFileSync(filePath, "Feature: Checkout");
     const parser = FeatureParser.create();
     const parsed = parser.parseFeatureContent([
       "Feature: Checkout", "Rule: Payments", "@smoke", "Scenario Outline: Pay with <method>",
       "  Given <method>", "  Examples: cash methods", "    | method |", "    | coins |",
     ].join("\n"));
     vi.spyOn(parser, "parseFeatureFile").mockReturnValue(parsed);
-    const discoverTestFiles = vi.fn().mockResolvedValue(["/ws/pay.feature"]);
+    const discoverTestFiles = vi.fn().mockResolvedValue([filePath]);
     const discovery = new LegacyExecutionDiscovery({ discoverTestFiles } as unknown as TestDiscoveryManager, parser);
     const gateway = createGateway({}, discovery.discover.bind(discovery));
-    const result = await gateway.discover({ refresh: true });
-    expect(discoverTestFiles).toHaveBeenCalledWith({ forceRefresh: true });
-    expect(result.cases).toEqual([expect.objectContaining({
-      source: { path: "/ws/pay.feature", line: 8 }, tags: ["@smoke"],
-      suites: [{ name: "Checkout", source: { path: "/ws/pay.feature", line: 1 } }, { name: "Payments" }],
-      parameterized: { groupName: "Pay with <method>", groupLine: 4, blockLine: 6, blockName: "cash methods", substitutedName: "Pay with coins" },
-    })]);
+    try {
+      const result = await gateway.discover({ refresh: true });
+      expect(discoverTestFiles).toHaveBeenCalledWith({ forceRefresh: true });
+      expect(result.cases).toEqual([expect.objectContaining({
+        source: { path: filePath, line: 8 }, tags: ["@smoke"],
+        suites: [{ name: "Checkout", source: { path: filePath, line: 1 } }, { name: "Payments" }],
+        parameterized: { groupName: "Pay with <method>", groupLine: 4, blockLine: 6, blockName: "cash methods", substitutedName: "Pay with coins" },
+      })]);
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
   });
 
   it("keeps an outline without example rows discoverable without inventing a block", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-discovery-"));
+    const filePath = path.join(root, "pay.feature");
+    fs.writeFileSync(filePath, "Feature: Checkout");
     const parser = FeatureParser.create();
     const parsed = parser.parseFeatureContent("Feature: Checkout\n  Scenario Outline: Pay with <method>\n    Given a <method> payment");
     vi.spyOn(parser, "parseFeatureFile").mockReturnValue(parsed);
-    const files = { discoverTestFiles: vi.fn().mockResolvedValue(["/ws/pay.feature"]) };
+    const files = { discoverTestFiles: vi.fn().mockResolvedValue([filePath]) };
     const discovery = new LegacyExecutionDiscovery(files as unknown as TestDiscoveryManager, parser);
-    const result = await createGateway({}, discovery.discover.bind(discovery)).discover();
-    expect(result.cases).toHaveLength(1);
-    expect(result.cases[0]).toMatchObject({ name: "Pay with <method>", parameterized: { groupName: "Pay with <method>", groupLine: 2 } });
-    expect(result.cases[0]!.parameterized).not.toHaveProperty("blockLine");
+    try {
+      const result = await createGateway({}, discovery.discover.bind(discovery)).discover();
+      expect(result.cases).toHaveLength(1);
+      expect(result.cases[0]).toMatchObject({ name: "Pay with <method>", parameterized: { groupName: "Pay with <method>", groupLine: 2 } });
+      expect(result.cases[0]!.parameterized).not.toHaveProperty("blockLine");
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
+  });
+
+  it("rejects a parsed feature that changes while discovery reads it", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-discovery-"));
+    const filePath = path.join(root, "pay.feature");
+    fs.writeFileSync(filePath, "Feature: Checkout\nScenario: Pay");
+    const parser = FeatureParser.create();
+    const parsed = parser.parseFeatureContent("Feature: Checkout\nScenario: Pay");
+    vi.spyOn(parser, "parseFeatureFile").mockImplementation(() => {
+      fs.appendFileSync(filePath, "\n# changed during parse");
+      return parsed;
+    });
+    const files = { discoverTestFiles: vi.fn().mockResolvedValue([filePath]) };
+    const discovery = new LegacyExecutionDiscovery(files as unknown as TestDiscoveryManager, parser);
+    try {
+      const result = await discovery.discover();
+      expect(result.cases).toEqual([]);
+      expect(result.diagnostics).toEqual([expect.objectContaining({ code: "execution.discovery.changed-source" })]);
+    } finally {fs.rmSync(root, { recursive: true, force: true });}
   });
 
   it("projects discovery and preparation without runner-specific fields", async () => {

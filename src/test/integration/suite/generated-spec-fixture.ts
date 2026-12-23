@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { shellQuote } from "../../../utils/shell";
 
-export const SAMPLE_EXACT_TARGET = ".features-gen/features/sample.feature.spec.js:6";
+export const SAMPLE_EXACT_TARGET = shellQuote("/\\.features-gen/features/sample\\.feature\\.spec\\.js$/:6");
 
 function specPath(workspaceRoot: string): string {
   return path.join(workspaceRoot, ".features-gen", "features", "sample.feature.spec.js");

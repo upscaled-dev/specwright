@@ -107,6 +107,104 @@ describe("testExplorerRunIntent", () => {
     expect(intent.targets).toHaveLength(1);
     expect(intent.targets[0]).toMatchObject({ kind: "scenario" });
     expect(intent.selection).toMatchObject({ kind: "scenario" });
+    expect(intent.batchSelectedTests).toBe(true);
+  });
+
+  it("keeps conflicting versions from replaced Test Explorer items", () => {
+    const parsed = scenario("/ws/a.feature", "A", 3);
+    const stale = new FakeTestItem("old", "A", { fsPath: parsed.filePath });
+    const current = new FakeTestItem("new", "A", { fsPath: parsed.filePath });
+    const intent = planIntent({
+      request: new vscode.TestRunRequest([
+        stale as unknown as vscode.TestItem,
+        current as unknown as vscode.TestItem,
+      ]),
+      roots: [stale, current] as unknown as vscode.TestItem[],
+      mode: "run",
+      scenarioFor: () => parsed,
+      sourceVersionFor: (item) => item.id === stale.id ? "before" : "after",
+      isFeatureFile: () => false,
+    });
+
+    expect(intent.sourceSnapshots).toEqual([
+      { filePath: "/ws/a.feature", version: "before" },
+      { filePath: "/ws/a.feature", version: "after" },
+    ]);
+  });
+
+  it("keeps a stale leaf snapshot even after that item no longer resolves", () => {
+    const stale = new FakeTestItem("old", "Old", { fsPath: "/ws/a.feature" });
+    const intent = planIntent({
+      request: new vscode.TestRunRequest([stale as unknown as vscode.TestItem]),
+      roots: [stale] as unknown as vscode.TestItem[],
+      mode: "run",
+      scenarioFor: () => undefined,
+      sourceVersionFor: () => "before",
+      isFeatureFile: () => false,
+    });
+
+    expect(intent.targets).toEqual([]);
+    expect(intent.sourceSnapshots).toEqual([{ filePath: "/ws/a.feature", version: "before" }]);
+  });
+
+  it("keeps an exact leaf snapshot beside a selected broad feature", () => {
+    const feature = new FakeTestItem("feature", "Feature", { fsPath: "/ws/a.feature" });
+    const stale = new FakeTestItem("old", "Old", { fsPath: "/ws/b.feature" });
+    const intent = planIntent({
+      request: new vscode.TestRunRequest([
+        feature as unknown as vscode.TestItem,
+        stale as unknown as vscode.TestItem,
+      ]),
+      roots: [feature, stale] as unknown as vscode.TestItem[],
+      mode: "run",
+      scenarioFor: () => undefined,
+      sourceVersionFor: (item) => item.id === stale.id ? "before" : "feature",
+      isFeatureFile: (id) => id === feature.id,
+    });
+
+    expect(intent.targets).toEqual([{ kind: "path", path: "/ws/a.feature" }]);
+    expect(intent.sourceSnapshots).toEqual([{ filePath: "/ws/b.feature", version: "before" }]);
+  });
+
+  it("does not mark Debug sessions as selected-test batches", () => {
+    const parsed = scenario("/ws/a.feature", "A", 3);
+    const item = new FakeTestItem("a", "A", { fsPath: parsed.filePath });
+    const intent = planIntent({
+      request: new vscode.TestRunRequest([item as unknown as vscode.TestItem]),
+      roots: [item] as unknown as vscode.TestItem[],
+      mode: "debug",
+      scenarioFor: () => parsed,
+      isFeatureFile: () => false,
+    });
+
+    expect(intent.batchSelectedTests).toBeUndefined();
+  });
+
+  it("keeps discovery snapshots off Debug and feature-wide requests", () => {
+    const parsed = scenario("/ws/a.feature", "A", 3);
+    const leaf = new FakeTestItem("a", "A", { fsPath: parsed.filePath });
+    const feature = new FakeTestItem("file", "Feature", { fsPath: parsed.filePath });
+    const sourceVersionFor = () => "version";
+
+    const debug = planIntent({
+      request: new vscode.TestRunRequest([leaf as unknown as vscode.TestItem]),
+      roots: [leaf] as unknown as vscode.TestItem[],
+      mode: "debug",
+      scenarioFor: () => parsed,
+      sourceVersionFor,
+      isFeatureFile: () => false,
+    });
+    const broad = planIntent({
+      request: new vscode.TestRunRequest([feature as unknown as vscode.TestItem]),
+      roots: [feature] as unknown as vscode.TestItem[],
+      mode: "run",
+      scenarioFor: () => undefined,
+      sourceVersionFor,
+      isFeatureFile: (id) => id === feature.id,
+    });
+
+    expect(debug.sourceSnapshots).toBeUndefined();
+    expect(broad.sourceSnapshots).toBeUndefined();
   });
 
   it("keeps a single feature root identical to command feature intent", () => {
@@ -391,7 +489,7 @@ describe("testExplorerRunIntent", () => {
       });
     }
 
-    it("keeps the Test Explorer outline declaration while CodeLens retains its title target", () => {
+    it("keeps the parsed declaration line for Test Explorer and CodeLens outlines", () => {
       const { parser, parsed } = parseOutline();
       const declarationLens = parser.provideScenarioCodeLenses(content, filePath)
         .find((lens) => lens.command?.command === "playwrightBddRunner.runScenario" &&
@@ -406,10 +504,10 @@ describe("testExplorerRunIntent", () => {
 
       const explorer = explorerIntent(node, parsed.scenarios[0]!);
 
-      // CodeLens still uses the title target; the Test Explorer node knows its declaration line.
+      // Both routes carry the declaration line so the gateway resolves only this outline's rows.
       expect(codeLens.selection).toEqual({
         kind: "scenario",
-        scenario: { filePath, line: 0, name: "Divide", kind: "outline", outlineName: "Divide" },
+        scenario: { filePath, line: 3, name: "Divide", kind: "outline", outlineName: "Divide" },
       });
       expect(explorer.selection).toEqual({
         kind: "scenario",

@@ -31,6 +31,14 @@ interface VerifiedGeneratedSpec {
   readonly content: string;
 }
 
+// Playwright applies a case-insensitive search regex to a bare positional path. Its explicit
+// `/.../` form lets this target carry a case-sensitive, end-anchored generated spec identity;
+// otherwise `foo.feature` can select `Foo.feature` or a same-basename sibling.
+function exactSpecSelector(specArg: string): string {
+  const escaped = specArg.replaceAll("\\", "/").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `/${escaped}$/`;
+}
+
 function readVerifiedGeneratedSpecs(
   workingDir: string,
   featuresGenDir: string,
@@ -110,7 +118,8 @@ export function exactGeneratedTargets(
   featuresGenDir: string,
   featurePath: string,
   sourceLineNumbers: number | readonly number[] | undefined,
-  specPaths = generatedSpecPaths(workingDir, featuresGenDir, featurePath)
+  specPaths = generatedSpecPaths(workingDir, featuresGenDir, featurePath),
+  strictSelectors = false
 ): ExactGeneratedTargets {
   const sourceLines = typeof sourceLineNumbers === "number" ? [sourceLineNumbers] : sourceLineNumbers;
   if (!sourceLines?.length || sourceLines.some((line) => !Number.isInteger(line) || line <= 0)) {
@@ -140,7 +149,8 @@ export function exactGeneratedTargets(
           reason: `line ${sourceLine} has no bddFileData mapping in ${specPath} (stale spec or feature/spec drift)`,
         };
       }
-      targets.push(`${specArg.split(path.sep).join("/")}:${pwTestLine}`);
+      const pathSelector = specArg.split(path.sep).join("/");
+      targets.push(`${strictSelectors ? exactSpecSelector(pathSelector) : pathSelector}:${pwTestLine}`);
     }
   }
   return { targets };

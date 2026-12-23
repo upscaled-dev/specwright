@@ -12,7 +12,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "../__mocks__/vscode";
 import { PlaywrightBddTestProvider } from "../../test-providers/playwright-bdd-test-provider";
-import { TestExecutor, ShellRunner } from "../../core/test-executor";
+import { SELECTED_SOURCE_CHANGED_MESSAGE, TestExecutor, ShellRunner } from "../../core/test-executor";
+import { sourceFileVersion } from "../../traceability/file-version";
 import { CommandBuilder } from "../../core/command-builder";
 import { normalizePathKey, PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import { FeatureParser } from "../../parsers/feature-parser";
@@ -182,8 +183,9 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
 
   it("defers discovery until the Test Explorer resolves or refreshes", async () => {
     const shell: ShellRunner = async () => ({ success: true, output: "", error: "", returnCode: 0 });
-    const { controller, discoveryManager } = buildProvider(shell);
+    const { provider, controller, discoveryManager } = buildProvider(shell);
 
+    await provider.refreshExternalRunSource(fixture.featurePath);
     expect(discoveryManager.discoverTestFiles).not.toHaveBeenCalled();
     await controller.resolveHandler?.(undefined);
     expect(discoveryManager.discoverTestFiles).toHaveBeenCalledTimes(1);
@@ -212,6 +214,27 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(controller.find(fixture.featurePath)).toBeUndefined();
     expect(provider.getDiscoveredTests().has(fixture.featurePath)).toBe(false);
     expect(discoveryManager.discoverTestFiles).toHaveBeenCalledOnce();
+  });
+
+  it("discards a watcher read interrupted by another save and installs the latest rows", async () => {
+    const { provider, controller } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 })
+    );
+    await provider.discoverTests();
+    const uri = vscode.Uri.file(fixture.featurePath);
+    const previous = controller.find(fixture.featurePath);
+    fs.writeFileSync(fixture.featurePath, "Feature: First edit\n  Scenario: Intermediate\n");
+    const read = vi.spyOn(vscode.workspace.fs, "readFile").mockImplementationOnce(async () => {
+      const content = fs.readFileSync(fixture.featurePath);
+      fs.writeFileSync(fixture.featurePath, "Feature: Final edit\n  Scenario: Current selection\n");
+      return new Uint8Array(content);
+    });
+    try {
+      await vscode.__fireFileWatcher("change", uri);
+      expect(controller.find(fixture.featurePath)).toBe(previous);
+    } finally {read.mockRestore();}
+    await vscode.__fireFileWatcher("change", uri);
+    expect(controller.find(`${fixture.featurePath}:2`)?.label).toBe("Current selection");
   });
 
   it("updates a watched feature from a scenario to grouped outline examples", async () => {
@@ -355,6 +378,110 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       scenarioResults: { [`${normalizePathKey(fixture.featurePath)}:4`]: "passed" },
     }, { lineNumber: 4 });
     expect(controller.runs.at(-1)!.outcome.passed).toContain(`${fixture.featurePath}:4`);
+  });
+
+  it("replaces an external stale live pass with a failure for only its exact item", async () => {
+    const { provider, controller } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 })
+    );
+    await provider.discoverTests();
+
+    provider.applyExternalRunResult(fixture.featurePath, {
+      success: false,
+      output: "",
+      error: SELECTED_SOURCE_CHANGED_MESSAGE,
+      duration: 1,
+      scenarioResults: { [`${normalizePathKey(fixture.featurePath)}:4`]: "passed" },
+    }, { lineNumber: 4 });
+
+    const run = controller.runs.at(-1)!;
+    expect(run.outcome.failed).toEqual([expect.objectContaining({
+      id: `${fixture.featurePath}:4`, message: SELECTED_SOURCE_CHANGED_MESSAGE,
+    })]);
+    expect(run.outcome.failed).not.toContainEqual(expect.objectContaining({ id: `${fixture.featurePath}:12` }));
+  });
+
+  it("refreshes an editor source only after its discovered version changes", async () => {
+    const { provider, controller } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 })
+    );
+    await provider.discoverTests();
+    const original = controller.find(fixture.featurePath)!;
+
+    await provider.refreshExternalRunSource(fixture.featurePath);
+    expect(controller.find(fixture.featurePath)).toBe(original);
+
+    fs.appendFileSync(fixture.featurePath, "\n# edited");
+    await provider.refreshExternalRunSource(fixture.featurePath);
+    expect(controller.find(fixture.featurePath)).not.toBe(original);
+  });
+
+  it("uses canonical discovery when a grouped presentation source changes", async () => {
+    const { provider, discoveryManager } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 }),
+      undefined,
+      false,
+      [],
+      { localCapability: () => false }
+    );
+    await provider.discoverTests();
+    fs.appendFileSync(fixture.featurePath, "\n# grouped edit");
+
+    await provider.refreshExternalRunSource(fixture.featurePath);
+
+    expect(discoveryManager.discoverTestFiles).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails the original external leaf when its source changes after a live pass", async () => {
+    const { provider, controller } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 })
+    );
+    await provider.discoverTests();
+    const sourceSnapshots = [{ filePath: fixture.featurePath, version: sourceFileVersion(fixture.featurePath)! }];
+    const session = provider.beginExternalRun(fixture.featurePath, { lineNumber: 4 }, sourceSnapshots);
+    session.progress.onTestEnd?.({
+      featurePath: fixture.featurePath, lineNumber: 4, scenarioName: "Passing scenario", status: "passed",
+    }, 1, 1);
+    fs.appendFileSync(fixture.featurePath, "\n# changed while running");
+
+    session.complete({
+      success: true,
+      output: "",
+      duration: 1,
+      scenarioResults: { [`${normalizePathKey(fixture.featurePath)}:4`]: "passed" },
+    });
+
+    const run = controller.runs.at(-1)!;
+    expect(run.outcome.failed).toEqual([expect.objectContaining({
+      id: `${fixture.featurePath}:4`, message: SELECTED_SOURCE_CHANGED_MESSAGE,
+    })]);
+  });
+
+  it("replaces stale Test Explorer live status on a leaf and selected feature root", async () => {
+    const { provider, controller } = buildProvider(
+      async () => ({ success: true, output: "", error: "", returnCode: 0 })
+    );
+    await provider.discoverTests();
+    const leaf = controller.find(`${fixture.featurePath}:4`)!;
+    const feature = controller.find(fixture.featurePath)!;
+    fs.appendFileSync(fixture.featurePath, "\n# changed after discovery");
+    const stale = { success: false, output: "", error: SELECTED_SOURCE_CHANGED_MESSAGE, duration: 1 };
+    const methods = provider as unknown as {
+      applyStatusToItem: (item: unknown, run: unknown, result: unknown, single: boolean, path: string) => void;
+      applyResultsToChildren: (item: unknown, run: unknown, result: unknown, single: boolean, path: string) => void;
+    };
+
+    const leafRun = controller.createTestRun(new vscode.TestRunRequest([leaf]));
+    methods.applyStatusToItem(leaf, leafRun, stale, true, fixture.featurePath);
+    leafRun.end();
+    expect(controller.runs.at(-1)!.outcome.failed)
+      .toEqual([expect.objectContaining({ id: leaf.id, message: SELECTED_SOURCE_CHANGED_MESSAGE })]);
+
+    const featureRun = controller.createTestRun(new vscode.TestRunRequest([feature]));
+    methods.applyResultsToChildren(feature, featureRun, stale, true, fixture.featurePath);
+    featureRun.end();
+    expect(controller.runs.at(-1)!.outcome.failed)
+      .toContainEqual(expect.objectContaining({ id: feature.id, message: SELECTED_SOURCE_CHANGED_MESSAGE }));
   });
 
   it("carries the selected parallel worker count into a scenario run", async () => {

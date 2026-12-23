@@ -780,7 +780,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       await runItem(controller, controller.find(`${fixture.featurePath}:12`)!);
 
       // pickleLine 12 maps to pwTestLine 18 in the fixture's bddFileData.
-      expect(commands.at(-1)).toContain("test.feature.spec.js:18");
+      expect(commands.at(-1)).toContain(":18");
       expect(commands.at(-1)).not.toContain("--grep");
       expect(warn.mock.calls.map(String).join("\n")).not.toContain("Could not target example row");
     });
@@ -795,8 +795,8 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
 
       await runItem(controller, node!);
 
-      expect(commands.at(-1)).toContain("test.feature.spec.js:18");
-      expect(commands.at(-1)).toContain("test.feature.spec.js:24");
+      expect(commands.at(-1)).toContain(":18");
+      expect(commands.at(-1)).toContain(":24");
       expect(commands.at(-1)).not.toContain("--grep");
       expect(commands.filter((command) => command.includes("playwright test"))).toHaveLength(1);
       expect(warn.mock.calls.map(String).join("\n")).not.toContain("Could not target example row");

@@ -82,6 +82,14 @@ export class ExtensionConfig {
     return this.config.get<string>("bddgenCommand", "npx bddgen");
   }
 
+  public get reuseGeneratedSpecs(): boolean {
+    return this.config.get<boolean>("reuseGeneratedSpecs", true);
+  }
+
+  public get batchSelectedTests(): boolean {
+    return this.config.get<boolean>("batchSelectedTests", true);
+  }
+
   public get preRunCommand(): string {
     return this.config.get<string>("preRunCommand", "");
   }
