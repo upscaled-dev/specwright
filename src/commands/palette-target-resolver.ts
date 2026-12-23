@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { isOutlineExampleRow } from "../parsers/feature-parser";
+import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/feature-parser";
 import { scenarioScope } from "../parsers/gherkin-slice";
 import type { OutlineExampleRow, ParsedFeature, PlaywrightBddExtensionContext } from "../types";
 import { toWorkspaceRelative } from "../utils/workspace-path";
@@ -180,7 +180,7 @@ export async function resolvePaletteScenario(
 
   const picked = await vscode.window.showQuickPick(
     target.parsed.scenarios.map((scenario) => ({
-      label: scenario.name,
+      label: scenarioDisplayName(scenario),
       description: `${toWorkspaceRelative(target.filePath)}:${scenario.lineNumber}`,
       lineNumber: scenario.lineNumber,
       scenarioName: scenario.name,

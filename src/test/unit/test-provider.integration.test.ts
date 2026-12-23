@@ -258,8 +258,8 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     const examples: FakeTestItem[] = [];
     children[0]?.children.forEach((child) => examples.push(child));
     expect(examples.map((example) => example.label)).toEqual([
-      "1: Add <count> widgets - count: 2",
-      "2: Add <count> widgets - count: 3",
+      "Add 2 widgets",
+      "Add 3 widgets",
     ]);
     expect(controller.find(`${fixture.featurePath}:4`)).toBeUndefined();
   });

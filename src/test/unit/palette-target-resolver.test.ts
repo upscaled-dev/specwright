@@ -34,11 +34,42 @@ describe("palette target resolver", () => {
 
   it("picks an exact outline example when the cursor is outside any scenario", async () => {
     activeFeature(outline, 0);
-    vi.spyOn(vscode.window, "showQuickPick").mockImplementation((items) =>
+    const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockImplementation((items) =>
       Promise.resolve((items as Array<unknown>)[1] as never));
     await expect(resolvePaletteScenario(makeContext())).resolves.toEqual({
       filePath: "/ws/a.feature", lineNumber: 9, scenarioName: "2: Divide - n: 2", outlineName: "Divide",
     });
+    expect((quickPick.mock.calls[0]?.[0] as Array<{ label: string }>).map(({ label }) => label)).toEqual([
+      "1: Divide - n: 1",
+      "2: Divide - n: 2",
+    ]);
+  });
+
+  it("shows resolved outline titles in the picker while retaining a duplicate row target", async () => {
+    activeFeature([
+      "Feature: Palette",
+      "",
+      "Scenario Outline: Add <count> widgets",
+      "  Given <count> widgets",
+      "",
+      "Examples:",
+      "  | count |",
+      "  | 2 |",
+      "  | 2 |",
+      "  | 3 |",
+    ].join("\n"), 0);
+    const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockImplementation((items) =>
+      Promise.resolve((items as Array<unknown>)[1] as never));
+
+    await expect(resolvePaletteScenario(makeContext())).resolves.toEqual({
+      filePath: "/ws/a.feature", lineNumber: 9, scenarioName: "2: Add <count> widgets - count: 2",
+      outlineName: "Add <count> widgets",
+    });
+    expect(quickPick.mock.calls[0]?.[0]).toEqual([
+      expect.objectContaining({ label: "Add 2 widgets", description: "/ws/a.feature:8" }),
+      expect.objectContaining({ label: "Add 2 widgets", description: "/ws/a.feature:9" }),
+      expect.objectContaining({ label: "Add 3 widgets", description: "/ws/a.feature:10" }),
+    ]);
   });
 
   it("refuses a feature buffer the parser cannot read", async () => {

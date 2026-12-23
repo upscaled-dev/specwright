@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
 import { missingStepSkipLines } from "../core/generated-test-target";
-import { isOutlineExampleRow } from "../parsers/feature-parser";
+import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/feature-parser";
 import { groupScenariosByOutline } from "./group-scenarios";
 import { OUTLINE_ID_SEPARATOR } from "./constants";
 import {
@@ -579,7 +579,7 @@ export class PlaywrightBddTestProvider {
     scenariosByTestId: Map<string, Scenario> = this.scenarioByTestId
   ): vscode.TestItem {
     const id = `${scenario.filePath}:${scenario.lineNumber}`;
-    const item = this.testController.createTestItem(id, scenario.name, file);
+    const item = this.testController.createTestItem(id, scenarioDisplayName(scenario), file);
     if (scenario.lineNumber > 0) {
       item.range = new vscode.Range(scenario.lineNumber - 1, 0, scenario.lineNumber - 1, 0);
     }
@@ -842,13 +842,13 @@ export class PlaywrightBddTestProvider {
     );
   }
 
-  /** Every title a report entry for this subtree could carry: item labels plus the substituted
-   *  outline titles playwright-bdd generates when an outline title has `<placeholders>`. */
+  /** Every title a report entry for this subtree could carry. */
   private subtreeTitles(item: vscode.TestItem): Set<string> {
     const titles = new Set<string>();
     const visit = (i: vscode.TestItem): void => {
-      titles.add(i.label);
       const scenario = this.scenarioByTestId.get(i.id);
+      titles.add(i.label);
+      if (scenario) {titles.add(scenario.name);}
       if (scenario && isOutlineExampleRow(scenario) && scenario.substitutedName) {
         titles.add(scenario.substitutedName);
       }
@@ -1116,9 +1116,10 @@ export class PlaywrightBddTestProvider {
     const withStatus = status ? candidates.filter((detail) => detail.status === status) : [];
     const preferred = withStatus.length > 0 ? withStatus : candidates;
     const line = this.lineFromId(item.id);
+    const originalName = this.scenarioByTestId.get(item.id)?.name;
     return (
       preferred.find((detail) => line !== undefined && detail.lineNumber === line) ??
-      preferred.find((detail) => detail.scenarioName === item.label)
+      preferred.find((detail) => detail.scenarioName === item.label || detail.scenarioName === originalName)
     );
   }
 
@@ -1357,8 +1358,8 @@ export class PlaywrightBddTestProvider {
   ): ScenarioStatus | undefined {
     const featurePath = item.uri?.fsPath ?? fallbackFeaturePath;
     const line = this.lineFromId(item.id);
-    const name = item.label;
     const scenario = this.scenarioByTestId.get(item.id);
+    const name = scenario?.name ?? item.label;
     const substitutedName =
       scenario && isOutlineExampleRow(scenario) ? scenario.substitutedName : undefined;
 

@@ -37,7 +37,13 @@ Finishing the steps does not finish the run: After hooks, browser context and vi
 
 ### Run one Scenario Outline row
 
-Each Examples row is a first-class item in the Testing view and receives its own CodeLens actions. Choose **Run Example** or **Debug Example** above that row to target it. Code generation still runs when the project requires it, but Specwright targets the matching row and reports the outcome there.
+Each Examples row is a first-class item in the Testing view and receives its own CodeLens actions.
+
+When an outline title contains Examples placeholders, its row and the Run or Debug scenario picker show the resolved title. For example, `Scenario Outline: Add (<left>/<right>) widgets` gives `Add (2/2) widgets`. The outline group keeps the template title.
+
+Include enough placeholders in an outline title to make each generated title unique within that outline. Playwright rejects duplicate test titles even when you run one row.
+
+Choose **Run Example** or **Debug Example** above that row to target it. Code generation still runs when the project requires it, but Specwright targets the matching row and reports the outcome there.
 
 ![Run one Scenario Outline Examples row](../images/running_example.gif)
 

@@ -25,6 +25,11 @@ async function retryOutline() {
   const rows: vscode.TestItem[] = [];
   outline.children.forEach((row) => rows.push(row));
   assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((row) => row.label), [
+    "Native retry state first",
+    "Native retry state second",
+    "Native retry state third",
+  ], "native Test Explorer rows must show substituted outline titles");
   return { provider, outline, rows };
 }
 

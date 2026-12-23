@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { describe, it, expect, vi } from "vitest";
-import { FeatureParser, isOutlineExampleRow } from "../../parsers/feature-parser";
+import { FeatureParser, isOutlineExampleRow, scenarioDisplayName } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
 import { OutlineExampleRow, OutlineStub, RegularScenario, Scenario } from "../../types";
 
@@ -883,6 +883,48 @@ describe("FeatureParser.parseFeatureContent: substitutedName on expanded rows", 
     const rows = parsed!.scenarios.filter(isOutlineExampleRow);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.substitutedName).toBe("Add 2 then <missing>");
+    expect(scenarioDisplayName(rows[0]!)).toBe("Add 2 then <missing>");
+  });
+
+  it("keeps the synthetic row name when title placeholders have no matching Examples header", () => {
+    const parser = FeatureParser.create();
+    const content = lines(
+      "Feature: NoTitleMatch",
+      "",
+      "  Scenario Outline: Add <missing> widgets",
+      "    Given I add <count> widgets",
+      "",
+      "    Examples:",
+      "      | count |",
+      "      | 2     |"
+    );
+    const parsed = parser.parseFeatureContent(content);
+    expect(parsed).not.toBeNull();
+    const rows = parsed!.scenarios.filter(isOutlineExampleRow);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.substitutedName).toBe("Add <missing> widgets");
+    expect(scenarioDisplayName(rows[0]!)).toBe("1: Add <missing> widgets - count: 2");
+  });
+
+  it("keeps the synthetic row name when a resolved title is empty", () => {
+    const parser = FeatureParser.create();
+    const content = lines(
+      "Feature: EmptyTitle",
+      "",
+      "  Scenario Outline: <name>",
+      "    Given a name",
+      "",
+      "    Examples:",
+      "      | name |",
+      "      |      |"
+    );
+    const parsed = parser.parseFeatureContent(content);
+    expect(parsed).not.toBeNull();
+    const row = parsed!.scenarios.find(isOutlineExampleRow);
+    expect(row).toBeDefined();
+    expect(row!.substitutedName).toBe("");
+    expect(scenarioDisplayName(row!)).toBe("1: <name> - name: ");
+    expect(scenarioDisplayName({ ...row!, substitutedName: "   " })).toBe(row!.name);
   });
 
   it("stays unset when the outline title has no placeholders (report shape is \"Example #N\")", () => {
