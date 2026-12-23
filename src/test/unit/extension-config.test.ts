@@ -63,6 +63,7 @@ const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   "defects.environment": (c) => c.defectsEnvironment,
   "defects.suiteId": (c) => c.defectsSuiteId,
   "defects.projects": (c) => c.defectsProjects,
+  "testInsights.retentionDays": (c) => c.testInsightsRetentionDays,
   "traceability.enablePanel": (c) => c.enableTraceabilityPanel,
   "traceability.provider": (c) => c.traceabilityProvider,
   "traceability.testTagPrefix": (c) => c.traceabilityTestTagPrefix,
@@ -91,6 +92,17 @@ describe("Defects tracking settings", () => {
     expect(defects.defectsSuiteId).toBe("checkout");
     expect(defects.defectsProjects).toEqual(["SHOP", "PAY"]);
   });
+});
+
+describe("Test Insights retention", () => {
+  it.each([[undefined, 30], [0, 0], [60, 60], [3650, 3650], [-1, 0], [3.5, 0], [3651, 0], ["30", 0]])(
+    "reads the user policy %s while ignoring workspace overrides",
+    (globalValue, expected) => {
+      const config = defaultsOnlyConfig();
+      vi.spyOn(config, "inspect").mockReturnValue({ globalValue, workspaceValue: 1, workspaceFolderValue: 2 } as never);
+      expect(ExtensionConfig.create(config, false).testInsightsRetentionDays).toBe(expected);
+    }
+  );
 });
 
 describe("ExtensionConfig defaults vs package.json", () => {
@@ -138,12 +150,13 @@ describe("package.json setting organization", () => {
     }> };
   }).contributes.configuration;
 
-  it("uses the stable Execution, Authoring, Compatibility, Defects, and Xray order", () => {
+  it("uses the stable Execution, Authoring, Compatibility, Defects, Test Insights, and Xray order", () => {
     expect(groups.map(({ title, order }) => [title, order])).toEqual([
       ["Specwright: Execution", 10],
       ["Specwright: Authoring", 20],
       ["Specwright: Compatibility", 30],
       ["Specwright: Defects", 35],
+      ["Specwright: Test Insights", 36],
       ["Specwright: Xray", 40],
     ]);
   });

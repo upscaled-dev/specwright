@@ -100,6 +100,30 @@ export interface ScenarioResult {
   multipleProjects?: boolean | undefined;
 }
 
+interface ScenarioReportContext {
+  readonly configFile: string | undefined;
+  readonly projectId: string | undefined;
+  readonly generatedFile: string | undefined;
+  readonly generatedLine: number | undefined;
+  readonly attemptsStarted: number;
+  readonly hasResults: boolean;
+  readonly durationWithRetriesMs: number | undefined;
+}
+
+const reportContexts = new WeakMap<ScenarioResult, ScenarioReportContext>();
+
+export function scenarioReportContext(result: ScenarioResult): ScenarioReportContext | undefined {
+  return reportContexts.get(result);
+}
+
+export function relocateScenarioResult(detail: ScenarioResult, featurePath: string): ScenarioResult {
+  if (featurePath === detail.featurePath) {return detail;}
+  const relocated = { ...detail, featurePath };
+  const context = reportContexts.get(detail);
+  if (context) {reportContexts.set(relocated, context);}
+  return relocated;
+}
+
 /** A single Gherkin step within a scenario run. */
 export interface StepResult {
   /** Step text with keyword, e.g. `Given I have a "hello" value`. */
@@ -128,6 +152,7 @@ export interface PlaywrightReportEvidence {
 
 /** Where the generated specs live (`config.rootDir`) and the project root (`configFile` dir). */
 interface ReportContext {
+  configFile?: string | undefined;
   rootDir?: string | undefined;
   baseDir?: string | undefined;
   environments: ReadonlyMap<string, string>;
@@ -271,6 +296,7 @@ export class PlaywrightJsonParser {
       }
     }
     const ctx: ReportContext = {
+      configFile: raw.config?.configFile,
       rootDir: raw.config?.rootDir,
       baseDir: raw.config?.configFile ? path.dirname(raw.config.configFile) : raw.config?.rootDir,
       environments,
@@ -413,6 +439,18 @@ export class PlaywrightJsonParser {
       const result = this.buildResult(spec, test, scenarioName, resolved, outlineName);
       const environment = test.projectId ? ctx.environments.get(test.projectId) : undefined;
       if (environment) {result.environment = environment;}
+      const attempts = test.results ?? [];
+      const started = attempts.filter(({ status }) => status !== "skipped");
+      reportContexts.set(result, {
+        configFile: ctx.configFile,
+        projectId: test.projectId,
+        generatedFile: spec.file,
+        generatedLine: spec.line,
+        attemptsStarted: started.length,
+        hasResults: attempts.length > 0,
+        durationWithRetriesMs: started.length && started.every(({ duration }) => typeof duration === "number" && duration >= 0)
+          ? started.reduce((sum, { duration }) => sum + (duration ?? 0), 0) : undefined,
+      });
       acc.push(result);
     }
   }

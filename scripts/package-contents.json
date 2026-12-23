@@ -8,6 +8,7 @@
   "dist/codicon.ttf",
   "dist/coverage-board.js",
   "dist/defects.js",
+  "dist/test-insights.js",
   "dist/traceability-view.js",
   "dist/xray-setup.js",
   "dist/specwright-live-reporter.js",

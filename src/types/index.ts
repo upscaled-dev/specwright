@@ -180,6 +180,7 @@ export interface PlaywrightBddExtensionContext {
   attachmentSpoolRoot?: string | undefined;
   extensionUri?: import("vscode").Uri | undefined;
   defects?: Pick<import("../defects/defects-panel").DefectsPanel, "open"> | undefined;
+  testInsights?: Pick<import("../test-insights/panel").TestInsights, "open"> | undefined;
   bddgenDiagnostics?: import("../providers/bddgen-diagnostics-provider").BddgenDiagnosticsProvider | undefined;
   traceabilityAdapter: import("../traceability/contracts").TraceabilityAdapter;
   // Badge-feeding subset of the run-artifact seam (§3.5): the ephemeral JSON report parsed after an

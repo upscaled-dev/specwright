@@ -4,7 +4,7 @@ import { EventEmitter, type Memento } from "vscode";
 import type { FeatureParser } from "../parsers/feature-parser";
 import { substituteOutlineValues } from "../parsers/outline-values";
 import type { RunArtifact } from "../traceability/contracts";
-import type { ShardCapture } from "../traceability/run-artifact-store";
+import { runCaptureTitle, type ShardCapture } from "../traceability/run-artifact-store";
 import type { ParsedFeature } from "../types";
 import { normalizePathKey, type ScenarioResult } from "../utils/playwright-json-parser";
 import { replaceBounded } from "../utils/text";
@@ -104,22 +104,6 @@ type CapturedRun = {
   cases?: Promise<DefectCases | undefined> | undefined;
   sourceScan?: AbortController | undefined;
 };
-
-function titleFor(artifact: RunArtifact): string {
-  const selection = artifact.selection;
-  switch (selection.kind) {
-    case "scenario": return selection.scenario.name;
-    case "feature": return path.basename(selection.filePath);
-    case "folder": return path.basename(selection.folderPath);
-    case "tag-expression": return selection.expression;
-    case "multi-select": return "Selected tests";
-    case "all-mapped": return "Mapped tests";
-    case "suite": return "Test suite";
-    case "repository-folder": return selection.folderPath;
-    case "test-set": return selection.testSetKey;
-    case "test-plan-derived": return selection.planKey;
-  }
-}
 
 function expectation(steps: readonly string[]): string {
   let then = false;
@@ -271,7 +255,7 @@ export class DefectHistory {
       : artifact.state === "partial" || capture.unfinished ? "partial" : "passed";
     await this.update((history) => {
       const run = {
-        id: artifact.id, name: titleFor(artifact).slice(0, 255), createdAt: artifact.createdAt, count: capture.count,
+        id: artifact.id, name: runCaptureTitle(artifact).slice(0, 255), createdAt: artifact.createdAt, count: capture.count,
         omitted: cancelled ? 0 : capture.omitted, failures, pinned: false, status,
       } satisfies DefectRun;
       try {

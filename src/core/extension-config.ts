@@ -17,6 +17,8 @@ const XRAY_CONFIGURATION_SETTINGS = [
   "xray.attachTo",
 ] as const;
 
+export const TEST_INSIGHTS_RETENTION_SETTING = "testInsights.retentionDays";
+
 export const MAX_PARALLEL_PROCESSES_MIN = 1;
 export const MAX_PARALLEL_PROCESSES_MAX = 16;
 
@@ -233,6 +235,11 @@ export class ExtensionConfig {
 
   public get defectsProjects(): readonly string[] {
     return this.config.inspect?.<string[]>("defects.projects")?.workspaceValue ?? [];
+  }
+
+  public get testInsightsRetentionDays(): number {
+    const value = this.config.inspect?.<number>(TEST_INSIGHTS_RETENTION_SETTING)?.globalValue ?? 30;
+    return Number.isSafeInteger(value) && value >= 0 && value <= 3650 ? value : 0;
   }
 
   public get xrayApiRegion(): string {

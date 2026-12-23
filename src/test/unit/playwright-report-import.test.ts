@@ -1,0 +1,331 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { expect, it, vi } from "vitest";
+import * as vscode from "vscode";
+import { ExtensionConfig } from "../../core/extension-config";
+import { DefectHistory } from "../../defects/defect-history";
+import { TestInsightsHistory } from "../../test-insights/history";
+import { TestInsights } from "../../test-insights/panel";
+import { parseImportedPlaywrightReport, readImportedPlaywrightReport } from "../../test-insights/playwright-report-import";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { Logger } from "../../utils/logger";
+import { insightsCsv } from "../../webview/test-insights-csv";
+import { PLAYWRIGHT_IMPORT_COMMAND } from "../../webview/test-insights-protocol";
+
+function report(root = "/agent-one/work") {
+  return {
+    config: { rootDir: root, projects: [{ id: "webkit", metadata: { environment: "CI" } }] },
+    errors: [],
+    stats: { startTime: "2026-12-23T01:57:38.450Z", duration: 1244.383, expected: 1, unexpected: 1, flaky: 1, skipped: 1 },
+    suites: [{ title: "checkout.spec.ts", specs: [{ title: "Approve", file: `${root}/checkout.spec.ts`, line: 4, tests: [{
+      projectId: "webkit", projectName: "WebKit", expectedStatus: "passed", results: [{ status: "failed", duration: 5 }, { status: "passed", duration: 3 }],
+    }] }, { title: "Decline", file: `${root}/checkout.spec.ts`, line: 7, tests: [{
+      projectId: "webkit", projectName: "WebKit", expectedStatus: "passed", results: [{ status: "failed", duration: 3 }],
+    }] }, { title: "Disabled", file: `${root}/checkout.spec.ts`, line: 9, tests: [{
+      projectId: "webkit", projectName: "WebKit", expectedStatus: "skipped", results: [{ status: "skipped", duration: 0 }],
+    }] }, { title: "Account", file: `${root}/checkout.spec.ts`, line: 10, tests: [{
+      projectId: "webkit", projectName: "WebKit", expectedStatus: "passed", results: [{ status: "passed", duration: 1 }],
+    }] }] }],
+  };
+}
+
+it("imports standard Playwright JSON without resolving report paths and keeps CI-root-stable case identities", () => {
+  const one = parseImportedPlaywrightReport(report());
+  const two = parseImportedPlaywrightReport(report("/agent-two/work"));
+  expect(one).toMatchObject({ origin: "imported", startedAt: Date.parse("2026-12-23T01:57:38.450Z"), elapsedMs: 1244.383, count: 4 });
+  expect(one.results.map(({ status, attempts, durationMs }) => [status, attempts, durationMs]))
+    .toEqual([["R", 2, 8], ["F", 1, 3], ["S", 0, null], ["P", 1, 1]]);
+  expect(one.results.map(({ id, source }) => [id, source])).toEqual(two.results.map(({ id, source }) => [id, source]));
+  expect(JSON.stringify(one)).not.toContain("agent-one");
+  const unixRoot = report("/");
+  unixRoot.suites[0]!.specs[0]!.file = "/tests/checkout.spec.ts";
+  expect(parseImportedPlaywrightReport(unixRoot).results[0]?.source).toBe("tests/checkout.spec.ts:4");
+});
+
+it("keeps project and expected-failure identities stable when Playwright reorders projects", () => {
+  const base = report();
+  const spec = base.suites[0]!.specs[0]!;
+  base.suites[0]!.specs = [spec];
+  spec.tests = [
+    { projectId: "webkit", projectName: "WebKit", expectedStatus: "passed", results: [{ status: "failed", duration: 4 }] },
+    { projectId: "chromium", projectName: "Chromium", expectedStatus: "passed", results: [{ status: "passed", duration: 2 }] },
+    { projectId: "firefox", projectName: "Firefox", expectedStatus: "failed", results: [{ status: "failed", duration: 2 }] },
+  ] as unknown as typeof spec.tests;
+  base.stats = { ...base.stats, expected: 2, unexpected: 1, flaky: 0, skipped: 0 };
+  const reordered = structuredClone(base);
+  reordered.suites[0]!.specs[0]!.tests.reverse();
+  const first = parseImportedPlaywrightReport(base), second = parseImportedPlaywrightReport(reordered);
+  expect(new Set(first.results.map(({ id }) => id))).toEqual(new Set(second.results.map(({ id }) => id)));
+  expect(first.results.map(({ status }) => status).sort()).toEqual(["F", "P", "P"]);
+});
+
+it("keeps a case identity when its expected status changes", () => {
+  const base = report();
+  base.suites[0]!.specs = [base.suites[0]!.specs[0]!];
+  base.suites[0]!.specs[0]!.tests = [{ projectId: "webkit", projectName: "WebKit", expectedStatus: "passed",
+    results: [{ status: "failed", duration: 2 }] }];
+  base.stats = { ...base.stats, expected: 0, unexpected: 1, flaky: 0, skipped: 0 };
+  const expectedFailure = structuredClone(base);
+  expectedFailure.suites[0]!.specs[0]!.tests[0]!.expectedStatus = "failed";
+  expectedFailure.stats = { ...expectedFailure.stats, expected: 1, unexpected: 0 };
+  const failed = parseImportedPlaywrightReport(base), passed = parseImportedPlaywrightReport(expectedFailure);
+  expect(failed.results[0]).toMatchObject({ id: passed.results[0]?.id, status: "F" });
+  expect(passed.results[0]?.status).toBe("P");
+});
+
+it("uses a canonical report fingerprint to skip renamed or reformatted imports across history restarts", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-history-"));
+  const raw = report();
+  const reordered = { suites: raw.suites, stats: raw.stats, errors: raw.errors, config: raw.config };
+  const one = parseImportedPlaywrightReport(raw), two = parseImportedPlaywrightReport(reordered);
+  const history = new TestInsightsHistory(directory, () => 0, vi.fn());
+  try {
+    expect(one.id).toBe(two.id);
+    expect(await history.record(one)).toBe("recorded");
+    await history.dispose();
+    const restarted = new TestInsightsHistory(directory, () => 0, vi.fn());
+    expect(await restarted.record(two)).toBe("duplicate");
+    await restarted.dispose();
+  } finally {await fs.rm(directory, { recursive: true, force: true });}
+});
+
+it("writes concurrent imports atomically and does not mistake a damaged matching ID for a duplicate", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-race-"));
+  const imported = parseImportedPlaywrightReport(report());
+  const first = new TestInsightsHistory(directory, () => 0, vi.fn());
+  const second = new TestInsightsHistory(directory, () => 0, vi.fn());
+  try {
+    expect((await Promise.all([first.record(imported), second.record(imported)])).sort()).toEqual(["duplicate", "recorded"]);
+    const conflict = { ...imported, importFingerprint: "f".repeat(64) };
+    expect(await first.record(conflict)).toBe("rejected");
+    await first.dispose();
+    await second.dispose();
+    await fs.writeFile(path.join(directory, `${imported.id}.json`), "corrupt");
+    const failure = vi.fn();
+    const damaged = new TestInsightsHistory(directory, () => 0, failure);
+    expect(await damaged.record(imported)).toBe("rejected");
+    expect(await fs.readFile(path.join(directory, `${imported.id}.json`), "utf8")).toBe("corrupt");
+    expect(failure).toHaveBeenCalledWith("Test Insights could not save this run.", expect.anything());
+    await damaged.dispose();
+  } finally {await fs.rm(directory, { recursive: true, force: true });}
+});
+
+it("rejects misleading input and marks global errors or unavailable results partial", async () => {
+  expect(() => parseImportedPlaywrightReport({ ...report(), stats: { ...report().stats, expected: 4 } })).toThrow("contradictory");
+  expect(() => parseImportedPlaywrightReport({ ...report(), stats: { ...report().stats, startTime: "2026-12-23" } })).toThrow("stats.startTime");
+  const partial = parseImportedPlaywrightReport({ ...report(), errors: [{ message: "worker crashed" }] });
+  expect(partial.state).toBe("partial");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-empty-"));
+  try {
+    const file = path.join(directory, "empty.json");
+    await fs.writeFile(file, "");
+    await expect(readImportedPlaywrightReport(file)).rejects.toThrow();
+    await expect(readImportedPlaywrightReport(directory)).rejects.toThrow("regular file");
+  } finally {await fs.rm(directory, { recursive: true, force: true });}
+});
+
+it("rejects malformed report shapes and does not invent skipped results for missing attempts", () => {
+  const base = report();
+  expect(() => parseImportedPlaywrightReport({})).toThrow("stats.startTime");
+  expect(() => parseImportedPlaywrightReport({ ...base, config: undefined })).toThrow("not a Playwright");
+  expect(() => parseImportedPlaywrightReport({ ...base, errors: {} })).toThrow("global errors");
+  expect(() => parseImportedPlaywrightReport({ ...base, suites: [{ specs: [{}] }] })).toThrow("invalid test specification");
+  const unavailable = {
+    ...base,
+    stats: { ...base.stats, expected: 1, unexpected: 0, flaky: 0, skipped: 0 },
+    suites: [{ title: "one", specs: [{ title: "Missing", file: "/outside/private.spec.ts", line: 1,
+      tests: [{ expectedStatus: "passed", results: [] }] }] }],
+  };
+  const parsed = parseImportedPlaywrightReport(unavailable);
+  expect(parsed).toMatchObject({ state: "partial" });
+  expect(parsed.results[0]).toMatchObject({ status: "U", attempts: 0, source: "private.spec.ts:1" });
+  const unsupported = structuredClone(base);
+  ((unsupported.suites[0] as { specs: { tests: { results: { status: string }[] }[] }[] }).specs[0]!.tests[0]!.results[0]!).status = "unknown";
+  expect(() => parseImportedPlaywrightReport(unsupported)).toThrow("unsupported test result status");
+  const unsafe = structuredClone(base);
+  ((unsafe.suites[0] as { specs: { tests: { results: { duration: number }[] }[] }[] }).specs[0]!.tests[0]!.results[0]!).duration = -1;
+  expect(() => parseImportedPlaywrightReport(unsafe)).toThrow("unsafe test duration");
+});
+
+it("keeps timed out, interrupted, skipped, and expected timeout outcomes distinct", () => {
+  const raw = report();
+  const spec = raw.suites[0]!.specs[0]!;
+  raw.suites[0]!.specs = [spec];
+  spec.tests = [
+    { expectedStatus: "timedout", results: [{ status: "timedout", duration: 1 }] },
+    { expectedStatus: "passed", results: [{ status: "timedout", duration: 1 }] },
+    { expectedStatus: "passed", results: [{ status: "interrupted", duration: 1 }] },
+    { expectedStatus: "skipped", results: [{ status: "skipped", duration: 0 }] },
+  ] as unknown as typeof spec.tests;
+  raw.stats = { ...raw.stats, expected: 1, unexpected: 2, flaky: 0, skipped: 1 };
+  const parsed = parseImportedPlaywrightReport(raw);
+  expect(parsed).toMatchObject({ state: "partial" });
+  expect(parsed.results.map(({ status }) => status)).toEqual(["P", "T", "I", "S"]);
+});
+
+it("rejects invalid timing, nesting, suite, result, and outcome shapes", () => {
+  const base = report();
+  expect(() => parseImportedPlaywrightReport({ ...base, stats: { ...base.stats, startTime: "2026-99-99T00:00:00.000Z" } })).toThrow("stats.startTime");
+  expect(() => parseImportedPlaywrightReport({ ...base, stats: { ...base.stats, duration: Number.POSITIVE_INFINITY } })).toThrow("stats.startTime");
+  expect(() => parseImportedPlaywrightReport({ ...base, suites: [null] })).toThrow("invalid suite");
+  expect(() => parseImportedPlaywrightReport({ ...base, suites: [{ title: "bad", specs: "no" }] })).toThrow("invalid suite specs");
+  expect(() => parseImportedPlaywrightReport({ ...base, suites: [{ title: "bad", suites: "no" }] })).toThrow("invalid child suites");
+  const invalidAttempts = structuredClone(base);
+  ((invalidAttempts.suites[0] as { specs: { tests: { results: unknown[] }[] }[] }).specs[0]!.tests[0]!).results = [null];
+  expect(() => parseImportedPlaywrightReport(invalidAttempts)).toThrow("invalid test results");
+  const outcomeMismatch = structuredClone(base);
+  outcomeMismatch.stats = { ...outcomeMismatch.stats, expected: 4, unexpected: 0, flaky: 0, skipped: 0 };
+  expect(() => parseImportedPlaywrightReport(outcomeMismatch)).toThrow("outcome counts");
+  let nested: Record<string, unknown> = { title: "leaf", specs: [] };
+  for (let i = 0; i < 101; i += 1) {nested = { title: "nested", suites: [nested] };}
+  expect(() => parseImportedPlaywrightReport({ ...base, suites: [nested] })).toThrow("nesting limit");
+});
+
+it("accepts a bare no-config Playwright report with relative source and missing duration", () => {
+  const raw = report();
+  const spec = raw.suites[0]!.specs[0]!;
+  raw.config = {} as unknown as typeof raw.config;
+  raw.suites = [{ specs: [spec] }] as unknown as typeof raw.suites;
+  spec.line = 0;
+  spec.tests = [{ results: [{ status: "passed" }] }] as unknown as typeof spec.tests;
+  raw.stats = { ...raw.stats, expected: 1, unexpected: 0, flaky: 0, skipped: 0 };
+  const parsed = parseImportedPlaywrightReport(raw);
+  expect(parsed).toMatchObject({ state: "complete", count: 1 });
+  expect(parsed.results[0]).toMatchObject({ source: "checkout.spec.ts", context: "", project: "", environment: "", durationMs: null });
+  expect(insightsCsv([parsed])).toContain('"Imported"');
+});
+
+it("rejects empty reports and reports above the result limit", () => {
+  const empty = report();
+  empty.suites = [{ title: "empty", specs: [] }];
+  empty.stats = { ...empty.stats, expected: 0, unexpected: 0, flaky: 0, skipped: 0 };
+  expect(() => parseImportedPlaywrightReport(empty)).toThrow("does not contain any test results");
+  const oversized = report();
+  const spec = oversized.suites[0]!.specs[0]!;
+  oversized.suites[0]!.specs = [spec];
+  spec.tests = Array.from({ length: 50_001 }, () => ({ projectId: "p", projectName: "P", expectedStatus: "passed",
+    results: [{ status: "passed", duration: 0 }] })) as unknown as typeof spec.tests;
+  oversized.stats = { ...oversized.stats, expected: 50_001, unexpected: 0, flaky: 0, skipped: 0 };
+  expect(() => parseImportedPlaywrightReport(oversized)).toThrow("result limit");
+});
+
+it("does not keep the import action busy while its notification is unresolved", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-panel-"));
+  const first = path.join(directory, "first.json");
+  const second = path.join(directory, "second.json");
+  const malformed = path.join(directory, "malformed.json");
+  const expiredOne = path.join(directory, "expired-one.json");
+  const expiredTwo = path.join(directory, "expired-two.json");
+  const oversized = path.join(directory, "oversized.json");
+  const at = (startedAt: string) => ({ ...report(), stats: { ...report().stats, startTime: startedAt } });
+  await fs.writeFile(first, JSON.stringify(at(new Date().toISOString())));
+  await fs.writeFile(second, JSON.stringify(at(new Date(Date.now() + 1).toISOString())));
+  await fs.writeFile(malformed, "PRIVATE_RAW_REPORT_CONTENT");
+  await fs.writeFile(expiredOne, JSON.stringify(at("2000-01-01T00:00:00.000Z")));
+  await fs.writeFile(expiredTwo, JSON.stringify(at("2001-01-01T00:00:00.000Z")));
+  await fs.writeFile(oversized, "");
+  await fs.truncate(oversized, 16 * 1024 * 1024 + 1);
+  let receive: ((value: unknown) => void) | undefined;
+  const panel = vi.spyOn(vscode.window, "createWebviewPanel").mockReturnValue({ webview: {
+    html: "", asWebviewUri: (uri: vscode.Uri) => uri,
+    onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };},
+    postMessage: async () => true,
+  }, dispose() {}, onDidDispose: () => ({ dispose() {} }) } as unknown as vscode.WebviewPanel);
+  const opaque = Array.from({ length: 93 }, () => vscode.Uri.parse("untitled:report.json"));
+  const picker = vi.spyOn(vscode.window, "showOpenDialog")
+    .mockResolvedValueOnce([vscode.Uri.file(first), vscode.Uri.file(second), vscode.Uri.file(first), vscode.Uri.file(second),
+      vscode.Uri.file(expiredOne), vscode.Uri.file(expiredTwo), vscode.Uri.file(oversized), vscode.Uri.file(malformed), ...opaque])
+    .mockResolvedValue([vscode.Uri.file(first)]);
+  const notice = vi.spyOn(vscode.window, "showInformationMessage").mockImplementation(() => new Promise(() => undefined));
+  const warning = vi.spyOn(vscode.window, "showWarningMessage");
+  const values = new Map<string, unknown>();
+  const state = { keys: () => [...values.keys()], get: (key: string) => values.get(key), update: async () => undefined } as unknown as vscode.Memento;
+  const view = new TestInsights({ storageUri: vscode.Uri.file(directory), extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext,
+    ExtensionConfig.create(undefined, false), new DefectHistory(state, FeatureParser.create(Logger.create())), Logger.create(), () => "");
+  try {
+    view.open();
+    receive?.({ type: "ready" });
+    receive?.({ type: "import" });
+    await vi.waitFor(() => expect(warning).toHaveBeenCalledOnce());
+    expect(warning.mock.calls[0]?.[0]).toContain("Imported 2 reports with 8 results. skipped 2 duplicates. skipped 2 expired reports. rejected 95 files");
+    expect(warning.mock.calls[0]?.[0]).toContain("first.json: Already imported");
+    expect(warning.mock.calls[0]?.[0]).toContain("expired-one.json: Outside your retention period");
+    expect(warning.mock.calls[0]?.[0]).toContain("oversized.json: Exceeds the 16 MiB import limit");
+    expect(warning.mock.calls[0]?.[0]).toContain("malformed.json: Could not be read as a Playwright JSON report");
+    expect(warning.mock.calls[0]?.[0]).not.toContain("PRIVATE_RAW_REPORT_CONTENT");
+    expect(warning.mock.calls[0]?.[0]).toContain("1 additional files: import is limited to 100 files");
+    expect(await fs.readdir(path.join(directory, "test-insights", "v1"))).toHaveLength(2);
+    receive?.({ type: "import" });
+    await vi.waitFor(() => expect(notice).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(picker).toHaveBeenCalledTimes(2));
+  } finally {
+    await view.dispose();
+    panel.mockRestore();
+    picker.mockRestore();
+    notice.mockRestore();
+    warning.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("copies the fixed import command without accepting webview text", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-copy-"));
+  let receive: ((value: unknown) => void) | undefined;
+  const posted: unknown[] = [];
+  const panel = vi.spyOn(vscode.window, "createWebviewPanel").mockReturnValue({ webview: {
+    html: "", asWebviewUri: (uri: vscode.Uri) => uri,
+    onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };},
+    postMessage: async (message: unknown) => {posted.push(message); return true;},
+  }, dispose() {}, onDidDispose: () => ({ dispose() {} }) } as unknown as vscode.WebviewPanel);
+  const clipboard = vi.spyOn(vscode.env.clipboard, "writeText");
+  const values = new Map<string, unknown>();
+  const state = { keys: () => [...values.keys()], get: (key: string) => values.get(key), update: async () => undefined } as unknown as vscode.Memento;
+  const view = new TestInsights({ storageUri: vscode.Uri.file(directory), extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext,
+    ExtensionConfig.create(undefined, false), new DefectHistory(state, FeatureParser.create(Logger.create())), Logger.create(), () => "");
+  try {
+    view.open();
+    receive?.({ type: "ready" });
+    receive?.({ type: "copyImportCommand", text: "untrusted clipboard value" });
+    await vi.waitFor(() => expect(clipboard).toHaveBeenCalledWith(PLAYWRIGHT_IMPORT_COMMAND));
+    await vi.waitFor(() => expect(posted).toContainEqual({ type: "copyImportCommand", copied: true }));
+    clipboard.mockRejectedValueOnce(new Error("clipboard unavailable"));
+    receive?.({ type: "copyImportCommand", text: "another untrusted value" });
+    await vi.waitFor(() => expect(posted).toContainEqual({ type: "copyImportCommand", copied: false }));
+  } finally {
+    await view.dispose();
+    clipboard.mockRestore();
+    panel.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("reports a parsed import that workspace storage cannot save", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-no-storage-"));
+  const input = path.join(directory, "report.json");
+  await fs.writeFile(input, JSON.stringify({ ...report(), stats: { ...report().stats, startTime: new Date().toISOString() } }));
+  let receive: ((value: unknown) => void) | undefined;
+  const panel = vi.spyOn(vscode.window, "createWebviewPanel").mockReturnValue({ webview: { html: "", asWebviewUri: (uri: vscode.Uri) => uri,
+    onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };}, postMessage: async () => true,
+  }, dispose() {}, onDidDispose: () => ({ dispose() {} }) } as unknown as vscode.WebviewPanel);
+  const picker = vi.spyOn(vscode.window, "showOpenDialog").mockResolvedValueOnce([vscode.Uri.file(input)]).mockResolvedValue(undefined);
+  const warning = vi.spyOn(vscode.window, "showWarningMessage");
+  const values = new Map<string, unknown>();
+  const state = { keys: () => [...values.keys()], get: (key: string) => values.get(key), update: async () => undefined } as unknown as vscode.Memento;
+  const view = new TestInsights({ extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext,
+    ExtensionConfig.create(undefined, false), new DefectHistory(state, FeatureParser.create(Logger.create())), Logger.create(), () => "");
+  try {
+    view.open();
+    receive?.({ type: "ready" });
+    receive?.({ type: "import" });
+    await vi.waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining("report.json: Could not be saved")));
+    receive?.({ type: "import" });
+    await vi.waitFor(() => expect(picker).toHaveBeenCalledTimes(2));
+  } finally {
+    await view.dispose();
+    panel.mockRestore();
+    picker.mockRestore();
+    warning.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});

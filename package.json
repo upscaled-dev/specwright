@@ -455,6 +455,22 @@
       },
       {
         "type": "object",
+        "title": "Specwright: Test Insights",
+        "order": 36,
+        "properties": {
+          "playwrightBddRunner.testInsights.retentionDays": {
+            "order": 10,
+            "type": "integer",
+            "scope": "application",
+            "minimum": 0,
+            "maximum": 3650,
+            "default": 30,
+            "description": "Days to keep local Test Insights history. Set to 0 to keep it until you delete it yourself. Workspace settings cannot change this value."
+          }
+        }
+      },
+      {
+        "type": "object",
         "title": "Specwright: Xray",
         "order": 40,
         "properties": {
@@ -571,6 +587,12 @@
       }
     ],
     "commands": [
+      {
+        "command": "playwrightBddRunner.openTestInsights",
+        "title": "Open Test Insights",
+        "category": "Specwright",
+        "icon": "$(graph)"
+      },
       {
         "command": "playwrightBddRunner.showDefects",
         "title": "Open Defects",
@@ -1115,6 +1137,11 @@
       ],
       "view/title": [
         {
+          "command": "playwrightBddRunner.openTestInsights",
+          "when": "view == workbench.view.testing",
+          "group": "navigation@4"
+        },
+        {
           "command": "playwrightBddRunner.showDefects",
           "when": "view == workbench.view.testing",
           "group": "navigation@3"
@@ -1229,6 +1256,11 @@
         }
       ],
       "testing/item/context": [
+        {
+          "command": "playwrightBddRunner.openTestInsights",
+          "when": "controllerId == playwrightBddRunner",
+          "group": "playwrightBddRunner@3"
+        },
         {
           "command": "playwrightBddRunner.showDefects",
           "when": "controllerId == playwrightBddRunner",

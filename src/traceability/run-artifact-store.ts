@@ -5,6 +5,7 @@ import {
   ScenarioResult,
   isAbsolutePathKey,
   normalizePathKey,
+  relocateScenarioResult,
 } from "../utils/playwright-json-parser";
 import { readFileVersion } from "./file-version";
 import { Logger } from "../utils/logger";
@@ -54,7 +55,7 @@ export function scopeArtifactDetails(
     const absolute = cwd !== undefined && !isAbsolutePathKey(featurePath)
       ? path.posix.join(cwd, featurePath)
       : featurePath;
-    return absolute === detail.featurePath ? detail : { ...detail, featurePath: absolute };
+    return relocateScenarioResult(detail, absolute);
   });
   if (lines === undefined || filePath === undefined) {return normalized;}
   const normalizedTarget = normalizePathKey(filePath);
@@ -80,10 +81,47 @@ export interface ShardCapture {
   readonly invocation?: ScenarioRef | undefined;
 }
 
-interface RunCaptureObserver {
+export interface RunCaptureObserver {
   begin(handle: number): void;
   addShard(handle: number, capture: ShardCapture): Promise<void>;
   seal(handle: number, artifact: RunArtifact): Promise<void>;
+}
+
+export function observeRunCaptures(logger: Logger, observers: Readonly<Record<string, RunCaptureObserver>>): RunCaptureObserver {
+  const each = <T>(phase: string, notify: (observer: RunCaptureObserver, name: string) => T): T[] => {
+    const results: T[] = [];
+    for (const [name, observer] of Object.entries(observers)) {
+      try {results.push(notify(observer, name));}
+      catch (error) {logger.warn(`Could not ${phase} run capture for ${name}: ${String(error)}`);}
+    }
+    return results;
+  };
+  const notifyAsync = async (phase: string, notify: (observer: RunCaptureObserver) => Promise<void>): Promise<void> => {
+    await Promise.all(each(phase, (observer, name) => notify(observer).catch((error: unknown) => {
+      logger.warn(`Could not ${phase} run capture for ${name}: ${String(error)}`);
+    })));
+  };
+  return {
+    begin: (handle) => {each("begin", (observer) => observer.begin(handle));},
+    addShard: (handle, capture) => notifyAsync("record", (observer) => observer.addShard(handle, capture)),
+    seal: (handle, artifact) => notifyAsync("seal", (observer) => observer.seal(handle, artifact)),
+  };
+}
+
+export function runCaptureTitle(artifact: RunArtifact): string {
+  const selection = artifact.selection;
+  switch (selection.kind) {
+    case "scenario": return selection.scenario.name;
+    case "feature": return path.basename(selection.filePath);
+    case "folder": return path.basename(selection.folderPath);
+    case "tag-expression": return selection.expression;
+    case "multi-select": return "Selected tests";
+    case "all-mapped": return "Mapped tests";
+    case "suite": return "Test suite";
+    case "repository-folder": return selection.folderPath;
+    case "test-set": return selection.testSetKey;
+    case "test-plan-derived": return selection.planKey;
+  }
 }
 
 const OUTCOME_SEVERITY: Record<RunArtifactOutcome, number> = {
@@ -454,7 +492,7 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     if (handle !== this.openHandle) {return;}
     this.openBuilder?.addShard(capture);
     return this.captureObserver?.addShard(handle, capture).catch(() => {
-      this.logger.warn("Could not capture details for Defects.");
+      this.logger.warn("Could not capture run details.");
     });
   }
 
@@ -465,7 +503,7 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     this.openHandle = undefined;
     const sealed = builder.seal(state);
     this.captureObserver?.seal(handle, sealed).catch(() => {
-      this.logger.warn("Could not save this run in Defects.");
+      this.logger.warn("Could not seal run details.");
     });
     this.append(sealed);
     return this.artifacts.find((artifact) => artifact.id === sealed.id);

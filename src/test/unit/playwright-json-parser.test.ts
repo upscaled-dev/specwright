@@ -294,6 +294,33 @@ describe("PlaywrightJsonParser", () => {
     expect(createWorker).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { change: "unchanged", delta: 0 },
+    { change: "growing", delta: -1 },
+    { change: "shrinking", delta: 1 },
+  ])("bounds short reads of a $change report to the opened file size plus one byte", async ({ delta }) => {
+    const payload = Buffer.from(JSON.stringify({ suites: [] }));
+    const size = payload.length + delta;
+    const close = vi.fn();
+    const read = vi.fn(async (target: Buffer, offset: number, length: number, position: number) => {
+      expect(offset + length).toBeLessThanOrEqual(size + 1);
+      const count = Math.min(2, length, payload.length - position);
+      if (count > 0) {payload.copy(target, offset, position, position + count);}
+      return { bytesRead: Math.max(0, count), buffer: target };
+    });
+    const open = vi.spyOn(fs.promises, "open").mockResolvedValue({
+      stat: async () => ({ size, isFile: () => true }), read, close,
+    } as unknown as fs.promises.FileHandle);
+    try {
+      const reading = readPlaywrightReport("/not-read.json");
+      if (delta) {await expect(reading).rejects.toThrow("changed while it was read");}
+      else {await expect(reading).resolves.toEqual({ suites: [] });}
+      expect(open).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+      expect(read.mock.calls.length).toBeGreaterThan(1);
+    } finally {open.mockRestore();}
+  });
+
   it("terminates a worker when cancellation wins its creation", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-start-cancel-"));
     const reportPath = path.join(root, "results.json");

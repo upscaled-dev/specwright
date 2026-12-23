@@ -69,12 +69,27 @@ export async function readPlaywrightReport(
   createWorker: ReportWorkerFactory = spawnReportWorker
 ): Promise<unknown> {
   throwIfAborted(signal);
-  const stat = await fs.promises.stat(jsonPath);
-  assertReportSize(stat.size);
-  const report = await fs.promises.readFile(jsonPath, signal ? { signal } : undefined);
-  assertReportSize(report.byteLength);
+  const file = await fs.promises.open(jsonPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  let report: Buffer;
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile()) {throw new Error("Playwright JSON report must be a regular file.");}
+    assertReportSize(stat.size);
+    report = Buffer.alloc(stat.size + 1);
+    let bytesRead = 0;
+    while (bytesRead < report.length) {
+      throwIfAborted(signal);
+      const read = await file.read(report, bytesRead, report.length - bytesRead, bytesRead);
+      if (!read.bytesRead) {break;}
+      bytesRead += read.bytesRead;
+    }
+    if (bytesRead !== stat.size) {throw new Error("Playwright JSON report changed while it was read.");}
+    report = report.subarray(0, bytesRead);
+  } finally {
+    await file.close();
+  }
   throwIfAborted(signal);
-  const bytes = report.buffer.slice(report.byteOffset, report.byteOffset + report.byteLength);
+  const bytes = report.buffer.slice(report.byteOffset, report.byteOffset + report.byteLength) as ArrayBuffer;
   return parsePlaywrightReportInWorker(bytes, signal, createWorker);
 }
 

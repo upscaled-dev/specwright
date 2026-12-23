@@ -1,0 +1,327 @@
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { EventEmitter } from "vscode";
+import { DAY_MS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
+  type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
+} from "../webview/test-insights-protocol";
+
+const MAX_BYTES = 64 * 1024 * 1024;
+const MAX_RUNS = 2_000;
+const STALE_WRITE_MS = 60 * 60 * 1000;
+const RUN_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
+const STATES = new Set<InsightState>(["complete", "partial", "cancelled", "missing"]);
+const CAPACITY = "Test Insights reached its storage limit before recording a run. Use Clean up history to make room.";
+const FINGERPRINT = /^[\da-f]{64}$/;
+
+interface OwnedFile {
+  readonly name: string;
+  readonly fingerprint: string;
+}
+
+interface StoredRun {
+  readonly summary: InsightRun;
+  readonly file: OwnedFile;
+}
+
+function fileId(name: string): string | undefined {
+  if (name.endsWith(".json")) {
+    const id = name.slice(0, -5);
+    if (RUN_ID.test(id)) {return id;}
+  }
+  return undefined;
+}
+
+function isTemporary(name: string): boolean {
+  return name.startsWith(".") && name.endsWith(".tmp") && RUN_ID.test(name.slice(1, -4));
+}
+
+function fileFingerprint(info: Stats): string {
+  return `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+}
+
+function summaryOf({ results: _results, ...summary }: InsightReportRun): InsightRun {
+  return summary;
+}
+
+function storedRun(value: unknown): value is InsightReportRun {
+  if (!value || typeof value !== "object") {return false;}
+  const run = value as InsightReportRun;
+  return typeof run.id === "string" && RUN_ID.test(run.id) && typeof run.title === "string"
+    && Number.isFinite(run.startedAt) && run.startedAt >= 0 && run.startedAt <= 253_402_300_799_999
+    && Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0 && STATES.has(run.state)
+    && (run.origin === undefined || run.origin === "specwright" || run.origin === "imported")
+    && (run.importFingerprint === undefined || FINGERPRINT.test(run.importFingerprint))
+    && Array.isArray(run.results) && run.results.length <= INSIGHTS_RESULT_LIMIT && run.count === run.results.length
+    && run.results.every((row) => row && typeof row.id === "string" && typeof row.name === "string"
+      && typeof row.source === "string" && typeof row.context === "string" && typeof row.project === "string"
+      && typeof row.environment === "string" && Object.hasOwn(RESULT_LABELS, row.status)
+      && (row.durationMs === null || (Number.isFinite(row.durationMs) && row.durationMs >= 0))
+      && (row.attempts === null || (Number.isSafeInteger(row.attempts) && row.attempts >= 0)));
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function isExisting(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "EEXIST";
+}
+
+export class TestInsightsHistory {
+  private readonly changed = new EventEmitter<void>();
+  public readonly onDidChange = this.changed.event;
+  private pending: Promise<unknown> = Promise.resolve();
+  private readonly index = new Map<string, StoredRun>();
+  private captureFailure = "";
+  private scanFailure = "";
+  private disposed = false;
+
+  constructor(
+    private readonly directory: string | undefined,
+    private readonly retentionDays: () => number,
+    private readonly reportFailure: (message: string, error?: unknown) => void,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  public get notice(): string {return [this.captureFailure, this.scanFailure].filter(Boolean).join(" ");}
+
+  public noteFailure(message: string, error?: unknown): void {
+    this.captureFailure = message;
+    this.reportFailure(message, error);
+    this.changed.fire();
+  }
+
+  public async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.pending;
+    this.changed.dispose();
+  }
+
+  public async prune(): Promise<void> {
+    try {
+      await this.serial(async () => {await this.scan();});
+    } catch (error) {
+      this.noteFailure("Test Insights could not clean up expired history.", error);
+    }
+    this.changed.fire();
+  }
+
+  public expired(run: Pick<InsightReportRun, "startedAt" | "elapsedMs">): boolean {
+    const days = this.retentionDays();
+    return days > 0 && run.startedAt + run.elapsedMs < this.now() - days * DAY_MS;
+  }
+
+  public async record(run: InsightReportRun): Promise<"recorded" | "duplicate" | "rejected"> {
+    let outcome: "recorded" | "duplicate" | "rejected" = "rejected";
+    try {
+      outcome = await this.serial(async () => {
+        if (!this.directory) {throw new Error("Workspace storage is unavailable.");}
+        const payload = JSON.stringify(run);
+        const { bytes, files, entries } = await this.scan();
+        if (run.importFingerprint && entries.some(({ summary }) => summary.importFingerprint === run.importFingerprint)) {
+          return "duplicate";
+        }
+        const matchingId = run.importFingerprint && entries.find(({ summary }) => summary.id === run.id);
+        if (matchingId) {
+          if (matchingId.summary.importFingerprint === run.importFingerprint) {return "duplicate";}
+          throw new Error("An imported report ID conflicts with existing history.");
+        }
+        if (files >= MAX_RUNS || bytes + Buffer.byteLength(payload) > MAX_BYTES) {
+          this.noteFailure(CAPACITY);
+          return "rejected";
+        }
+        await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+        const temporary = path.join(this.directory, `.${randomUUID()}.tmp`);
+        let committed = false;
+        try {
+          await fs.writeFile(temporary, payload, { flag: "wx", mode: 0o600 });
+          if (run.importFingerprint) {
+            try {
+              await fs.link(temporary, path.join(this.directory, `${run.id}.json`));
+            } catch (error) {
+              if (isExisting(error)) {
+                const existing = await this.read(this.directory, run.id);
+                if (existing.importFingerprint === run.importFingerprint) {return "duplicate";}
+                throw new Error("An imported report ID conflicts with existing history.");
+              }
+              throw error;
+            }
+          } else {
+            await fs.rename(temporary, path.join(this.directory, `${run.id}.json`));
+          }
+          committed = true;
+        } finally {
+          try {
+            await fs.rm(temporary, { force: true });
+          } catch (error) {
+            if (!committed) {throw error;}
+            this.noteFailure("Test Insights saved a run but could not remove a temporary file.", error);
+          }
+        }
+        return "recorded";
+      });
+    } catch (error) {
+      this.noteFailure("Test Insights could not save this run.", error);
+    }
+    this.changed.fire();
+    return outcome;
+  }
+
+  public async catalog(): Promise<readonly InsightRun[]> {
+    const { entries } = await this.serial(() => this.scan());
+    return entries.map(({ summary }) => summary);
+  }
+
+  public async report(period: InsightPeriod): Promise<readonly InsightReportRun[]> {
+    const invalid = periodError(period);
+    if (invalid) {throw new Error(invalid);}
+    return this.serial(async () => {
+      const { entries } = await this.scan();
+      const directory = this.directory;
+      if (!directory) {return [];}
+      const matching = entries.filter(({ summary }) => {
+        const day = utcDay(summary.startedAt);
+        return day >= period.from && day <= period.through;
+      });
+      const count = matching.reduce((total, { summary }) => total + summary.count, 0);
+      if (count > INSIGHTS_RESULT_LIMIT) {
+        throw new Error(`${count.toLocaleString()} results exceed the ${INSIGHTS_RESULT_LIMIT.toLocaleString()} limit. Choose a shorter period.`);
+      }
+      const runs: InsightReportRun[] = [];
+      for (const { summary } of matching) {
+        try {
+          const run = await this.read(directory, summary.id);
+          if (run.count !== summary.count) {throw new Error("Run count changed.");}
+          runs.push(run);
+        } catch {
+          this.scanFailure = "Some Test Insights history could not be read.";
+        }
+      }
+      return runs;
+    });
+  }
+
+  private async read(directory: string, id: string): Promise<InsightReportRun> {
+    const file = await fs.open(path.join(directory, `${id}.json`), "r");
+    try {
+      const size = (await file.stat()).size;
+      if (size > MAX_BYTES) {throw new Error("Run summary is too large.");}
+      const buffer = Buffer.alloc(size);
+      const { bytesRead } = await file.read(buffer, 0, size, 0);
+      if (bytesRead !== size) {throw new Error("Run summary changed while it was read.");}
+      const run: unknown = JSON.parse(buffer.toString("utf8"));
+      if (!storedRun(run) || run.id !== id) {throw new Error("Invalid run summary.");}
+      return run;
+    } finally {
+      await file.close();
+    }
+  }
+
+  public async cleanupSnapshot(): Promise<{ entries: readonly StoredRun[]; unavailable: readonly OwnedFile[] }> {
+    return this.serial(() => this.scan());
+  }
+
+  public async remove(targets: readonly OwnedFile[]): Promise<void> {
+    let changed = false;
+    try {
+      await this.serial(async () => {
+        const directory = this.directory;
+        if (!directory) {throw new Error("Workspace storage is unavailable.");}
+        for (const { name, fingerprint } of targets) {
+          const id = fileId(name);
+          const temporary = isTemporary(name);
+          if (!id && !temporary) {continue;}
+          const target = path.join(directory, name);
+          try {
+            const info = await fs.lstat(target);
+            if (!info.isFile() || fileFingerprint(info) !== fingerprint
+              || (temporary && this.now() - info.mtimeMs < STALE_WRITE_MS)) {continue;}
+            await fs.rm(target, { force: true });
+            if (id) {this.index.delete(id);}
+            changed = true;
+          } catch (error) {
+            if (!isMissing(error)) {throw error;}
+          }
+        }
+      });
+    } finally {
+      if (changed) {this.changed.fire();}
+    }
+  }
+
+  private serial<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.disposed) {return Promise.reject(new Error("Test Insights history is closed."));}
+    const next = this.pending.then(operation);
+    this.pending = next.catch(() => undefined);
+    return next;
+  }
+
+  private async scan(): Promise<{ entries: StoredRun[]; unavailable: OwnedFile[]; bytes: number; files: number }> {
+    const entries: StoredRun[] = [];
+    const unavailable: OwnedFile[] = [];
+    let bytes = 0;
+    let files = 0;
+    this.scanFailure = "";
+    const directory = this.directory;
+    if (!directory) {
+      this.scanFailure = "Test Insights history requires an open workspace.";
+      return { entries, unavailable, bytes, files };
+    }
+    let children;
+    try {
+      children = await fs.readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      if (!isMissing(error)) {throw error;}
+      return { entries, unavailable, bytes, files };
+    }
+
+    const seen = new Set<string>();
+    for (const child of children) {
+      const id = fileId(child.name);
+      if (!child.isFile() || (!id && !isTemporary(child.name))) {continue;}
+      const target = path.join(directory, child.name);
+      let info: Stats;
+      try {
+        info = await fs.lstat(target);
+      } catch (error) {
+        if (!isMissing(error)) {throw error;}
+        continue;
+      }
+      if (!info.isFile()) {continue;}
+      const file = { name: child.name, fingerprint: fileFingerprint(info) };
+      if (id) {
+        try {
+          if (bytes + info.size > MAX_BYTES || files >= MAX_RUNS) {
+            throw new Error("Test Insights history exceeds the storage limit.");
+          }
+          const cached = this.index.get(id);
+          const record = cached?.file.fingerprint === file.fingerprint
+            ? cached : { file, summary: summaryOf(await this.read(directory, id)) };
+          if (this.expired(record.summary)) {
+            await fs.rm(target, { force: true });
+            continue;
+          }
+          this.index.set(id, record);
+          seen.add(id);
+          entries.push(record);
+        } catch (error) {
+          if (isMissing(error)) {continue;}
+          this.scanFailure = "Some Test Insights history could not be read or cleaned up.";
+          unavailable.push(file);
+        }
+      } else if (this.now() - info.mtimeMs >= STALE_WRITE_MS) {
+        this.scanFailure = "Some Test Insights history could not be saved. Use Clean up history to remove incomplete files.";
+        unavailable.push(file);
+      }
+      bytes += info.size;
+      files += 1;
+    }
+    for (const id of this.index.keys()) {
+      if (!seen.has(id)) {this.index.delete(id);}
+    }
+    entries.sort((a, b) => a.summary.startedAt - b.summary.startedAt || a.summary.id.localeCompare(b.summary.id));
+    return { entries, unavailable, bytes, files };
+  }
+}

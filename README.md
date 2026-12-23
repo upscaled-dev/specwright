@@ -72,6 +72,7 @@ Specwright uses your existing `playwright-bdd` and Playwright configuration. If 
 | --- | --- |
 | Run, debug, filter, stop, or interpret a test | [Run and debug tests](docs/runs.md) |
 | Report a failure or find a bug a teammate already filed | [Defects and Jira Cloud](docs/defects.md) |
+| Review recorded runs, failure trends, and test timing | [Test Insights](docs/test-insights.md) |
 | Fix a missing or ambiguous step | [Author feature files](docs/features.md) |
 | Find, insert, generate, or export steps | [Use the Steps panel](docs/features.md#steps-panel) |
 | Configure a monorepo, package-manager command, or custom output directory | [Settings](docs/settings.md) |

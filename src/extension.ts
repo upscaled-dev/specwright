@@ -14,11 +14,12 @@ import { CommandBuilder } from "./core/command-builder";
 import { ProviderRegistry } from "./core/provider-registry";
 import { TraceabilitySubsystem } from "./traceability/traceability-subsystem";
 import { RunResultStore } from "./traceability/run-result-store";
-import { RunArtifactStore } from "./traceability/run-artifact-store";
+import { RunArtifactStore, observeRunCaptures } from "./traceability/run-artifact-store";
 import { DefectHistory } from "./defects/defect-history";
 import { readDefectCases } from "./defects/defect-cases";
 import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
+import { TestInsights } from "./test-insights/panel";
 import { TraceabilityAdapterRegistry } from "./traceability/adapter-registry";
 import { createInMemoryAdapterFactory } from "./traceability/in-memory-adapter";
 import { createXrayAdapterFactory, XrayPublishSupport } from "./xray/xray-adapter-factory";
@@ -71,6 +72,7 @@ let workspaceTrust: WorkspaceTrust | undefined;
 let activeExecutionGateway: ExecutionGateway | undefined;
 let runArtifactCatalog: SelectedArtifactCatalog | undefined;
 let activeDefectsPanel: DefectsPanel | undefined;
+let activeTestInsights: TestInsights | undefined;
 
 /**
  * Test-only API surface. Not a public contract for other extensions.
@@ -273,12 +275,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
       cases: (abort) => workspaceTrust?.run((signal) => readDefectCases(featureParser, signal), abort) ?? Promise.resolve(undefined),
     },
   );
+  activeTestInsights = new TestInsights(context, config, defectHistory, logger, defectsEnvironment);
+  context.subscriptions.push(activeTestInsights);
   // The publishable sibling of the badge store, fed at the same seams and persisted within the
   // selected engine and schema profile so preview engines cannot consume legacy artifacts.
   const runArtifactStore = new RunArtifactStore(
     new NamespacedStateStore(context.workspaceState, legacyIdentity),
     logger,
-    defectHistory
+    observeRunCaptures(logger, { Defects: defectHistory, "Test Insights": activeTestInsights.capture })
   );
   const namespacedAdmission = FileAdmissionStore.create(
     executionStorageRoot(context.globalStorageUri.fsPath, legacyIdentity)
@@ -412,6 +416,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     attachmentSpoolRoot: context.globalStorageUri.fsPath,
     extensionUri: context.extensionUri,
     defects,
+    testInsights: activeTestInsights,
     bddgenDiagnostics: providerRegistry.bddgenDiagnostics,
     traceabilityAdapter,
     runResultStore,
@@ -523,6 +528,7 @@ export async function deactivate(): Promise<void> {
     await settleCleanup("test provider", () => testProvider?.dispose());
     await settleCleanup("test controller", () => testController?.dispose());
     await settleCleanup("provider registry", () => providerRegistry?.dispose());
+    await settleCleanup("Test Insights history", () => activeTestInsights?.dispose());
     await settleCleanup("Defects drafts", () => activeDefectsPanel?.dispose());
     await settleCleanup("traceability subsystem", () => traceabilitySubsystem?.shutdown());
     await settleCleanup("workspace trust", () => workspaceTrust?.dispose());
@@ -551,5 +557,6 @@ export async function deactivate(): Promise<void> {
     activeExecutionGateway = undefined;
     runArtifactCatalog = undefined;
     activeDefectsPanel = undefined;
+    activeTestInsights = undefined;
   }
 }

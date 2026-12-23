@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { moduleRunnerTransform, type Plugin, type ViteDevServer } from "vite";
 
-const ENTRIES = ["coverage-board", "traceability-view", "xray-setup", "defects"] as const;
+const ENTRIES = ["coverage-board", "traceability-view", "xray-setup", "defects", "test-insights"] as const;
 const QUERY = "?specwright-browser-bundle";
 interface BrowserBundle {
   code: string;

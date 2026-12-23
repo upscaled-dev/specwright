@@ -1,0 +1,49 @@
+# Test Insights
+
+Run your Playwright BDD tests with Specwright, then choose **Specwright: Open Test Insights** from the Command Palette or the **Testing** view. Specwright records summaries of the results it receives from its run and debug commands in the current VS Code workspace.
+
+## Build a report
+
+Test Insights opens to the latest seven calendar days ending on the most recent recorded run. Use **Latest day**, **Last 3 days**, or **Custom dates** to change the window. Dates are UTC and both endpoints are included. Reports cover up to 30 days and 50,000 recorded results. If the period exceeds the result limit, choose a shorter period to include complete runs.
+
+- Use either chart or **Selected run** to see a run’s results. Elapsed time measures the whole run, including setup, while test durations come from the reporter. The failure rate includes final failures and timeouts among final executed results.
+- Open one of the five cases in **Most frequent failures** to see its latest failure. Search by case, context, source or known Jira issue key, or filter the selected run by result. A dash in the case history means that run has no result for the case. For longer reports, the table shows up to 20 runs around the selected run. The first column and headings stay visible while you scroll either table. Long case names wrap in the first column, and changing a filter, page, or selected run returns the table to its top.
+- Coverage shows the days with recorded runs and identifies periods with partial, cancelled, or unavailable results. Cases reported as skipped, interrupted, and unavailable appear separately. Configuration, project, and environment help distinguish otherwise identical cases. Jira issue keys appear when an existing Defects record confirms the association for the same captured failure.
+
+## Export a report
+
+**Save HTML** creates a standalone interactive report for the current period, including any history warning shown in the panel. Open it in a browser to browse it offline. **Print / PDF** saves the HTML and opens it for printing. Use **Print / PDF** in the browser and choose its PDF destination. The print layout summarizes the selected run and includes up to eight of its slowest cases.
+
+**CSV** exports every recorded result in the selected period, regardless of the selected run, case filters, or page. The report contains names, result status, project and environment labels, timing, attempts, and known Jira issue keys. Run summaries exclude logs, screenshots, attachments, and command lines.
+
+## Custom reporters and runners
+
+Test Insights records the Playwright results received through Specwright's Run and Debug commands. By default, Specwright overrides configured Playwright reporters with its JSON reporter for result mapping. To keep configured reporters, enable `playwrightBddRunner.useConfigReporters` and include a bare `['json']` entry without `outputFile` so Specwright can read its JSON result file alongside custom reporters. A custom `playwrightBddRunner.playwrightCommand` wrapper must forward command-line arguments and environment variables to Playwright. When neither the JSON output file nor parseable Playwright JSON on stdout is available, live reporting may still recover partial results but marks the run incomplete and reports a mapping failure. Results run outside Specwright's Run or Debug commands are not recorded automatically.
+
+## Import a Playwright report
+
+For custom runners or CI, choose **Import Playwright Report…** in Test Insights and select one or more `.json` files. The adjacent **Import requirements** control summarizes the supported format, limits, and a sample. Specwright accepts the standard Playwright JSON reporter output, including reports from plain Playwright tests and reports produced without a `configFile`.
+
+```sh
+npx playwright test --reporter=json > report.json
+```
+
+Use a shell that redirects output as UTF-8, then select the generated `report.json` in the picker. The command replaces an existing file of that name. If your shell uses another encoding, configure Playwright’s JSON reporter to write `report.json` directly:
+
+```ts
+reporter: [['json', { outputFile: 'report.json' }]],
+```
+
+Each import file is limited to 16 MiB and 50,000 results. HTML, JUnit XML, and ZIP files are unsupported.
+
+Imported runs retain the reporter's `stats.startTime` and `stats.duration`. They are labelled **Imported** in the panel, HTML report, and CSV. Runs captured through Specwright are labelled **Specwright**. Imported test identity uses report-relative source, suite and test title, project, and environment, so a run from another CI checkout contributes to the same trend. Imports do not read files named by the report, attachments, screenshots, logs, or command lines, and they do not create Defects or Xray records.
+
+The picker processes at most 100 local JSON files one at a time. Each file must be a non-empty, well-formed standard report with valid ISO run statistics, coherent counts, supported final statuses, at least one test result, no more than 50,000 results, and suite nesting of 100 levels or fewer. The raw report limit is 16 MiB. Serialized result rows are limited to 32 MiB before history metadata. Invalid, unsupported, duplicate, expired, or capacity-limited files are skipped with per-file feedback and a batch count. A content fingerprint prevents importing the same report again after a restart or under a different file name.
+
+## Manage local history
+
+Set **Specwright: Test Insights › Retention Days** in **User Settings** using `playwrightBddRunner.testInsights.retentionDays`. The default is 30 days. Set it to zero to keep history until you delete it yourself. Automatic cleanup uses the age of the completed run and only reads your user-level setting.
+
+Each workspace can keep up to 2,000 runs and 64 MiB of Test Insights history. A single run can contribute up to 50,000 results and 32 MiB of result data. When it fills up, Specwright reports that it could not save new summaries until there is room. Existing runs are retained according to your retention setting. Imports older than that user-only retention period are visibly skipped without changing existing history.
+
+Use **Clean up history** to delete the selected run, runs before a UTC date, or **All recorded runs**. That option can also remove unreadable run files. Incomplete writes become eligible after one hour to allow other VS Code instances time to finish writing. Verify the run and file counts before confirming. Cleanup only applies to Test Insights history. Saved HTML, CSV and PDF files, Defects history, and Xray artifacts are stored separately.

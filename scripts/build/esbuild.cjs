@@ -60,6 +60,7 @@ async function main() {
       "traceability-view": "src/webview/traceability-view.ts",
       "xray-setup": "src/webview/xray-setup.ts",
       "defects": "src/webview/defects.ts",
+      "test-insights": "src/webview/test-insights.ts",
     },
     bundle: true,
     format: "iife",

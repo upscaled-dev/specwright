@@ -194,6 +194,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.diagnoseWorkspace", title: "Diagnose Workspace", category: CATEGORY, handler: () => this.onboardingCommands.diagnoseWorkspace() },
         { command: "playwrightBddRunner.openTesting", title: "Open Testing", category: CATEGORY, handler: () => this.onboardingCommands.openTesting() },
         { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: (item) => this.context.defects?.open(item) },
+        { command: "playwrightBddRunner.openTestInsights", title: "Open Test Insights", category: CATEGORY, handler: () => this.context.testInsights?.open() },
         { command: "playwrightBddRunner.openSteps", title: "Open Steps", category: CATEGORY, handler: () => this.onboardingCommands.openSteps() },
         { command: "playwrightBddRunner.configureStepPaths", title: "Configure Step Paths", category: CATEGORY, handler: () => this.onboardingCommands.configureStepPaths() },
         { command: "playwrightBddRunner.runScenario", title: "Run Scenario", category: CATEGORY, handler: this.runCommands.runScenario.bind(this.runCommands) },
