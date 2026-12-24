@@ -538,6 +538,8 @@ function focusFailure(target: { readonly runId: string; readonly failureId: stri
   runId = target.runId;
   updateSelection(target.failureId);
   showRows();
+  element("review").scrollIntoView?.({ block: "start" });
+  element<HTMLElement>("review-heading").focus({ preventScroll: true });
 }
 
 window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => {

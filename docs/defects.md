@@ -2,6 +2,8 @@
 
 After a test fails, open **Defects** to review a prepared bug report. You can keep it local, send it to Jira Cloud, or use an existing Jira issue to collect evidence from several testers. Xray is optional.
 
+Under **Quality**, open **Defects** to review a failed case, its saved draft and evidence, or a tracked defect. On a narrow editor, filters and panels wrap without hiding those controls.
+
 ## Review a failed run
 
 1. Right-click a failed scenario or Examples row in **Testing** and choose **Open Defects** to find its latest recorded failure. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
@@ -95,7 +97,7 @@ The check is advisory. Jira search can lag, and an unavailable check can still a
 
 ## Follow a tracked issue
 
-Open **Tracked defects** to search by key, summary or case and filter by Jira project, status or assignee. Select an issue to see its resolution, priority, associated cases and recent Jira activity. **Review failure** opens a matching local run when one is available. A teammate with a clean checkout can still see the Jira issue.
+Open **Tracked defects** to search by key, summary or case and filter by Jira project, status or assignee. Long lists scroll independently. Selecting an issue brings its detail and actions into view. See its resolution, priority, associated cases and recent Jira activity. **Review failure** opens a matching local run when one is available. A teammate with a clean checkout can still see the Jira issue.
 
 ![The Visa issue is marked Fixed. Review failure opens the original run, and Jira activity shows the attachments and status change.](../images/defects-tracked.png)
 

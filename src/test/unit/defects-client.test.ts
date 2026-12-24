@@ -1193,7 +1193,10 @@ describe("Shared Defects editor", () => {
       try {
         await mounted.creds.setJiraCredentials("acme.atlassian.net", "alex@example.com", "test-alex");
         let trackingEpoch = 0;
+        const layoutMessages: DefectsHostMessage[] | undefined =
+          process.env["SPECWRIGHT_BROWSER_DEFECTS_ACCEPTANCE"] === "1" ? [] : undefined;
         mounted.dom.window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => {
+          layoutMessages?.push(event.data);
           if (event.data.type === "tracking") {trackingEpoch = event.data.tracking?.epoch ?? 0;}
         });
         mounted.dom.window.eval(await browserClientCode("defects"));
@@ -1210,6 +1213,12 @@ describe("Shared Defects editor", () => {
         expect(content("associated-list")).not.toContain("Amex");
         expect(content("associated-list")).toContain("Priya Shah");
         expect(summary.value).toBe("Pay with Visa");
+        if (layoutMessages) {
+          const { checkDefectsLayout } = await import("./helpers/defects-layout.mjs");
+          await checkDefectsLayout(layoutMessages);
+        }
+        summary.value = "Visa draft retained while tracking";
+        summary.dispatchEvent(new mounted.dom.window.Event("input", { bubbles: true }));
         button("tracked-tab").click();
         await vi.waitFor(() => expect(content("tracked-title")).toContain("Visa checkout declines valid cards"));
         expect(content("tracked-issue-status")).toBe("Open");
@@ -1217,6 +1226,20 @@ describe("Shared Defects editor", () => {
         await vi.waitFor(() => expect(content("tracked-cases")).toContain("Pay with <card> / visa"));
         await vi.waitFor(() => expect(content("tracked-local")).toBe("Failed in checkout.feature"));
         await vi.waitFor(() => expect(content("tracked-activity")).toContain("assignee: None → Sam Lee"));
+        const trackedRow = (key: string) => [...document.querySelectorAll<HTMLButtonElement>("#tracked-list button")]
+          .find((entry) => entry.textContent?.includes(key))!;
+        trackedRow("SHOP-306").click();
+        await vi.waitFor(() => expect(content("tracked-title")).toContain("Amex checkout sends a second receipt"));
+        expect(document.activeElement).toBe(button("tracked-open"));
+        const trackedSearch = document.querySelector<HTMLInputElement>("#tracked-search")!;
+        trackedSearch.focus();
+        filter("tracked-search", "second receipt", "input");
+        expect(document.activeElement).toBe(trackedSearch);
+        expect(content("tracked-title")).toContain("Amex checkout sends a second receipt");
+        filter("tracked-search", "", "input");
+        trackedRow("SHOP-305").click();
+        await vi.waitFor(() => expect(content("tracked-title")).toContain("Visa checkout declines valid cards"));
+        await vi.waitFor(() => expect(content("tracked-local")).toBe("Failed in checkout.feature"));
         const mixed = {
           state: "complete", caseName: "Pay with Visa", runId: "verification-run",
           original: { name: "Pay with Visa", outcome: "failed", error: "Gateway timeout", evidence: [],
@@ -1267,8 +1290,10 @@ describe("Shared Defects editor", () => {
         const previousLookups = lookups();
         button("tracked-review").click();
         expect(document.getElementById("failed-view")?.hidden).toBe(false);
+        expect(document.activeElement).toBe(document.getElementById("review-heading"));
         await vi.waitFor(() => expect(lookups()).toBeGreaterThan(previousLookups));
         await vi.waitFor(() => expect(content("associated-notice")).toBe(""));
+        expect(summary.value).toBe("Visa draft retained while tracking");
 
         summary.value = "Alex's reviewed gateway draft";
         summary.dispatchEvent(new mounted.dom.window.Event("input", { bubbles: true }));

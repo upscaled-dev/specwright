@@ -2,6 +2,8 @@
 
 Run your Playwright BDD tests with Specwright, then select **Test Insights** in the **Quality** view in the Specwright Activity Bar. You can also choose **Specwright: Open Test Insights** from the Command Palette or the **Testing** view. Specwright records summaries of the results it receives from its run and debug commands in the current VS Code workspace.
 
+Under **Quality**, open **Test Insights** for run history, filters, and report actions. Open **Defects** to review a failed case, its draft and evidence, or a tracked Jira issue.
+
 ## Build a report
 
 Test Insights opens to the latest seven calendar days ending on the most recent recorded run. Use **Latest day**, **Last 3 days**, or **Custom dates** to change the window. Dates are UTC and both endpoints are included. Reports cover up to 30 days and 50,000 recorded results. If the period exceeds the result limit, choose a shorter period to include complete runs.

@@ -54,7 +54,7 @@ body{
   opacity:.78;
 }
 
-button,input,select{
+button,input,select,textarea{
   padding:6px 9px;
   color:var(--vscode-input-foreground,var(--ink));
   background:var(--control);
@@ -67,7 +67,7 @@ input[type=date]{color-scheme:light}
 .vscode-dark:not(.vscode-high-contrast-light) input[type=date],
 .vscode-high-contrast:not(.vscode-high-contrast-light) input[type=date]{color-scheme:dark}
 button,select{cursor:pointer}
-button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 button:disabled{opacity:.45;cursor:default}
 button:enabled:hover{background:var(--vscode-toolbar-hoverBackground,#edf3f8)}
 
@@ -128,7 +128,7 @@ button:enabled:hover{background:var(--vscode-toolbar-hoverBackground,#edf3f8)}
 }
 
 @media(forced-colors:active){
-  .workspace-status,.workspace-panel,.workspace-table th,.workspace-table td,button,input,select{
+  .workspace-status,.workspace-panel,.workspace-table th,.workspace-table td,button,input,select,textarea{
     color:CanvasText!important;
     background:Canvas!important;
     border-color:CanvasText!important;

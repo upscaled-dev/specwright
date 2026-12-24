@@ -129,6 +129,8 @@ it("renders real recorded checkout runs in the bundled report and exports only t
       find(selector).dispatchEvent(new dom!.window.Event(event));
     };
     await vi.waitFor(() => expect(find("#scope").textContent).toMatch(/3 runs · 81 results/));
+    expect(find(".workspace-breadcrumb small").textContent).toBe("Quality / Test Insights");
+    expect(find("#csv").classList).toContain("workspace-action--primary");
     expect(find("#summary").textContent).toContain("27 cases");
     expect(find("#ranking").textContent).toContain("2 of 3");
     expect(find("#ranking").textContent).toContain("SHOP-305");

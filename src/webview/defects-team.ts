@@ -163,7 +163,10 @@ export class DefectsTeamView {
     return [name ?? `Unmapped case ${identity.id}`, identity.example].filter(Boolean).join(" / ");
   }
 
-  private drawList(): void {
+  private drawList(revealSelected = false): void {
+    const list = element("tracked-list");
+    const restoreFocus = list.contains(document.activeElement);
+    const scrollTop = list.scrollTop;
     const query = this.search.value.trim().toLowerCase();
     const issues = (this.state?.issues ?? []).filter((issue) =>
       (!this.project.value || issue.project === this.project.value) &&
@@ -175,19 +178,29 @@ export class DefectsTeamView {
     const changed = this.selected !== selected?.id;
     this.selected = selected?.id;
     if (changed) {this.detail = undefined; this.verification = undefined;}
-    element("tracked-list").replaceChildren(...issues.map((issue) => this.row(
-      `${issue.key} · ${issue.title}`,
-      [issue.status, issue.assignee || "Unassigned", issue.updated && timeOf(issue.updated)].filter(Boolean).join(" · "),
-      issue.id === this.selected, () => {
-        if (this.selected !== issue.id) {this.verification = undefined;}
-        this.selected = issue.id;
-        this.detail = undefined;
-        this.drawList();
-        this.issueAction("trackedIssue");
-      },
-    )));
+    let selectedRow: HTMLButtonElement | undefined;
+    list.replaceChildren(...issues.map((issue) => {
+      const row = this.row(
+        `${issue.key} · ${issue.title}`,
+        [issue.status, issue.assignee || "Unassigned", issue.updated && timeOf(issue.updated)].filter(Boolean).join(" · "),
+        issue.id === this.selected, () => {
+          if (this.selected !== issue.id) {this.verification = undefined;}
+          this.selected = issue.id;
+          this.detail = undefined;
+          this.drawList(true);
+          this.issueAction("trackedIssue");
+        },
+      );
+      if (issue.id === this.selected) {selectedRow = row;}
+      return row;
+    }));
+    list.scrollTop = scrollTop;
     text("tracked-count", issues.length ? `${issues.length} of ${this.state?.issues.length} tracked defects` : "No defects match this view.");
     this.drawDetail(this.detail?.issue ?? selected, this.detail);
+    if (revealSelected) {
+      element("tracked-details").scrollIntoView?.({ block: "start" });
+      element<HTMLButtonElement>("tracked-open").focus({ preventScroll: true });
+    } else if (restoreFocus) {selectedRow?.focus({ preventScroll: true });}
     if (changed && selected) {this.issueAction("trackedIssue");}
   }
 
