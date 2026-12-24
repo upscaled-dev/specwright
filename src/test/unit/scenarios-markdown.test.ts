@@ -212,6 +212,44 @@ describe("renderScenariosMarkdown", () => {
     expect(md.indexOf("- [Checkout](#checkout)")).toBeLessThan(md.indexOf("- [Profile](#profile)"));
   });
 
+  it.each([false, true])("links each folder and feature after earlier scenario headings, with tags: %s", (tagged) => {
+    const titles = ["Tags", "Browse by tag", "Scenario: Pay", "A", "A", "A-1", "登录"];
+    const features = titles.map((title, i) => ({
+      pathRel: `${i}.feature`,
+      rawText: `${tagged ? "@shop\n" : ""}Feature: ${title}\n  Scenario: Pay\n    Given card`,
+    }));
+    const md = renderScenariosMarkdown([
+      { folderName: "Summary", features },
+      { folderName: "登录", features: [] },
+    ]);
+    const targets = [...md.matchAll(/^ *- \[([^\]]+)\]\(#([^)]+)\)$/gm)].map((match) => [match[1], match[2]]);
+    const links = [
+      ["Tags", tagged ? "tags-1" : "tags"], ["Browse by tag", tagged ? "browse-by-tag-1" : "browse-by-tag"],
+      ["Scenario: Pay", "scenario-pay-2"], ["A", "a"], ["A", "a-1"], ["A-1", "a-1-1"], ["登录", "登录"],
+    ];
+    expect(targets).toEqual([["Summary", "summary-1"], ...links, ["登录", "登录-1"], ...(tagged ? links : [])]);
+    expect(md).toContain('<a id="a-1-1"></a>\n\n### A-1');
+    expect(md.match(/^### .+$/gm)).toEqual(titles.map((title) => `### ${title}`));
+  });
+
+  it.each([false, true])("keeps mixed definitions and their example tables in source order, filtered: %s", (filtered) => {
+    const groups = Array.from({ length: 200 }, (_, i) => [
+      `  Scenario: Regular ${i}`, "    Given a basket", "  @shop",
+      `  Scenario Outline: Order ${i}`, "    When I buy <item>", "    Examples:", "      | item |",
+      `      | apple-${i} |`, `      | pear-${i} |`,
+    ].join("\n"));
+    const rawText = ["Feature: Shopping", ...groups].join("\n");
+    const md = renderScenariosMarkdown([{ features: [{ pathRel: "shop.feature", rawText }] }],
+      filtered ? { tagFilter: ["@shop"] } : {});
+    expect(md.match(/^### .+$/gm)).toEqual(groups.flatMap((_, i) => [
+      ...(filtered ? [] : [`### Scenario: Regular ${i}`]), `### Scenario Outline: Order ${i}`,
+    ]));
+    expect(md.match(/^\| (?:apple|pear)-\d+ \|$/gm)).toEqual(groups.flatMap((_, i) => [
+      `| apple-${i} |`, `| pear-${i} |`,
+    ]));
+    expect(md).toContain("| @shop | 400 |");
+  });
+
   it("suffixes duplicate feature anchors in document order", () => {
     const other = ["Feature: Checkout", "  Scenario: Alt", "    Given y"].join("\n");
     const md = renderScenariosMarkdown([

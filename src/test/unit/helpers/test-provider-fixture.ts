@@ -66,7 +66,7 @@ export function reportJson(
       configFile: path.join(fixture.root, "playwright.config.ts"),
     },
     suites: [{
-      title: "Sample feature",
+      title: specs.some((spec) => spec.title.startsWith("Example #")) ? "Math" : "Sample feature",
       specs: specs.map((spec) => ({
         title: spec.title,
         file: "features/test.feature.spec.js",

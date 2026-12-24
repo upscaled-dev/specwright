@@ -235,7 +235,7 @@ describe("LiveTestRunProgress", () => {
     const run = new RecordingRun();
     const statuses: ScenarioStatus[] = [];
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     }, { onStatus: (_test, status) => statuses.push(status) });
 
     expect(progress.apply(result({ status: "passed" }))).toBe(true);
@@ -252,6 +252,23 @@ describe("LiveTestRunProgress", () => {
       "[1 / 1] Scenario: failed\r\n",
     ]);
     expect(progress.completed).toBe(1);
+  });
+
+  it("updates duplicate placements of one source and declines ambiguous or conflicting evidence", () => {
+    const file = "/repo/features/sample.feature";
+    const first = item("one", "Log in", file, 4);
+    const copy = item("one", "Log in", file, 4);
+    const sibling = item("two", "Log in", file, 8);
+    const run = new RecordingRun();
+    const progress = progressFor(run, [first, copy, sibling], {}, { fallbackTarget: first });
+    expect(progress.apply(result({ scenarioName: "Log in", lineNumber: undefined }))).toBe(false);
+    expect(progress.apply(result({ scenarioName: "Log in", featurePath: "/repo/other.feature" }))).toBe(false);
+    expect(progress.apply(result({ scenarioName: "Log in", lineNumber: 10 }))).toBe(false);
+    expect(progress.apply(result({ scenarioName: "Log in", durationMs: 12 }))).toBe(true);
+    expect(run.passed).toEqual([{ item: first, duration: 12 }, { item: copy, duration: 12 }]);
+    expect(progress.completed).toBe(2);
+    progress.cancel();
+    expect(run.skipped).toEqual([sibling]);
   });
 
   it("matches by name when a result has no line number", () => {
@@ -271,29 +288,21 @@ describe("LiveTestRunProgress", () => {
     expect(run.passed[0]?.item.id).toBe("named");
   });
 
-  it("uses the explicit fallback only when no source-matched leaf exists", () => {
-    const fallback = item("target", "Target scenario", "/repo/features/target.feature", 3);
-    const runWithoutFallback = new RecordingRun();
-    const unmatched = result({
-      featurePath: "/repo/.features-gen/target.feature.spec.js",
-      lineNumber: 20,
-      scenarioName: "Generated target",
+  it("accepts only a matching generated feature and title for a CodeLens target", () => {
+    const target = item("target", "Log in", "/repo/features/target.feature", 3);
+    const run = new RecordingRun();
+    const live = progressFor(run, [target], {}, { fallbackTarget: target });
+    const generated = result({
+      featurePath: "/repo/.features-gen/features/target.feature.spec.js", lineNumber: 20, scenarioName: "Log in",
     });
-    const scenarios = {
-      target: { source: { filePath: "/repo/features/target.feature", lineNumber: 3 } },
-    };
-
-    const withoutFallback = progressFor(runWithoutFallback, [fallback], scenarios);
-    expect(withoutFallback.apply(unmatched)).toBe(false);
-    expect(runWithoutFallback.passed).toEqual([]);
-
-    const runWithFallback = new RecordingRun();
-    const withFallback = progressFor(runWithFallback, [fallback], scenarios, {
-      fallbackTarget: fallback,
-    });
-    expect(withFallback.apply(unmatched)).toBe(true);
-    expect(runWithFallback.passed[0]?.item.id).toBe("target");
-    expect(runWithFallback.output[0]?.text).toBe("[1 / 1] Target scenario: passed\r\n");
+    expect(live.apply({ ...generated, featurePath: "/repo/setup.spec.js" })).toBe(false);
+    expect(live.apply({ ...generated, featurePath: "setup.spec.js", lineNumber: undefined })).toBe(false);
+    expect(live.apply({ ...generated, featurePath: "/repo/.features-gen/other/target.feature.spec.js" })).toBe(false);
+    expect(live.apply({ ...generated, scenarioName: "Other Test" })).toBe(false);
+    expect(live.apply(result({ featurePath: "/repo/features/target.feature", lineNumber: 3, scenarioName: "Other Test" }))).toBe(false);
+    expect(live.apply({ ...generated, outlineName: "Log in" })).toBe(false);
+    expect(live.apply(generated)).toBe(true);
+    expect(run.passed.map(({ item: test }) => test.id)).toEqual(["target"]);
   });
 
   it("starts and updates a selected leaf outside the discovered roots from its source metadata", () => {
@@ -308,7 +317,7 @@ describe("LiveTestRunProgress", () => {
 
     progress.start();
     const changed = progress.apply(result({
-      featurePath: "/repo/.features-gen/target.feature.spec.js",
+      featurePath: "/repo/.features-gen/features/target.feature.spec.js",
       lineNumber: 20,
       scenarioName: "Generated title",
     }), 1, 1);
@@ -324,7 +333,7 @@ describe("LiveTestRunProgress", () => {
     const progress = progressFor(run, [], {}, { fallbackTarget: selected });
 
     progress.start();
-    expect(progress.apply(result({ status: "failed", errorMessage: "" }))).toBe(true);
+    expect(progress.apply(result({ scenarioName: "Selected scenario", status: "failed", errorMessage: "" }))).toBe(true);
     progress.publishPendingFailures();
 
     expect(run.started).toEqual([asTestItem(selected)]);
@@ -356,7 +365,7 @@ describe("LiveTestRunProgress", () => {
     const scenario = item("scenario", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
     progress.apply(result({ status: "failed", errorMessage: "attempt failed" }));
 
@@ -387,7 +396,7 @@ describe("LiveTestRunProgress", () => {
     const scenario = item("scenario", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
 
     progress.apply(result(), 1, 2);
@@ -404,7 +413,7 @@ describe("LiveTestRunProgress", () => {
     const scenario = item("scenario", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
 
     progress.apply(result({ status: "failed" }), 1, 1);
@@ -424,7 +433,7 @@ describe("LiveTestRunProgress", () => {
     const scenario = item("scenario", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
     const streamed = result({ status: "failed", durationMs: 5, errorMessage: "failed" });
     progress.apply(streamed);
@@ -454,7 +463,7 @@ describe("LiveTestRunProgress", () => {
     const scenario = item("scenario", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [scenario], {
-      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      scenario: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
     progress.apply(result({ durationMs: 5 }));
 
@@ -467,7 +476,7 @@ describe("LiveTestRunProgress", () => {
     const secondCopy = item("shared", "Scenario", "/repo/features/sample.feature", 4);
     const run = new RecordingRun();
     const progress = progressFor(run, [firstCopy, secondCopy], {
-      shared: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 } },
+      shared: { source: { filePath: "/repo/features/sample.feature", lineNumber: 4 }, name: "First scenario" },
     });
 
     progress.apply(result(), 1, 1);

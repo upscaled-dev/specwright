@@ -39,6 +39,7 @@ function deliberatelySkipped(tags: readonly string[] | undefined): boolean {
 export interface BddSourceData {
   featurePath: string;
   lineNumbers: Map<number, number>;
+  isExampleRow(line: number): boolean;
 }
 
 /** Non-placeholder outline rows have generic titles whose identity comes from their suite. */
@@ -46,10 +47,16 @@ export function bddExampleOutlineName(title: string, enclosing: string | undefin
   return enclosing && /^Example #\d+/.test(title) ? enclosing : undefined;
 }
 
-/** Resolve both generic example titles and rows whose outline placeholders were substituted. */
-export function bddOutlineName(title: string, enclosing: string | undefined): string | undefined {
-  return bddExampleOutlineName(title, enclosing) ??
-    (enclosing && /<[^>]+>/.test(enclosing) ? enclosing : undefined);
+/** Custom Examples titles have no fixed format. A mapped pickle on a table row belongs to its suite. */
+export function bddOutlineName(
+  title: string,
+  enclosing: string | undefined,
+  source: BddSourceData | undefined,
+  line: number | undefined
+): string | undefined {
+  if (!enclosing) {return undefined;}
+  if (bddExampleOutlineName(title, enclosing) || /<[^>]+>/.test(enclosing)) {return enclosing;}
+  return line !== undefined && source?.isExampleRow(line) ? enclosing : undefined;
 }
 
 /**
@@ -124,7 +131,27 @@ export function parseBddSourceData(
 
   const lineNumbers = parseBddFileData(specText)?.pickleLines ?? looseSourceLineMap(specText);
   const featurePath = path.resolve(projectDir, generatedFrom);
-  return { featurePath, lineNumbers };
+  let rows: Set<number> | undefined;
+  return {
+    featurePath,
+    lineNumbers,
+    isExampleRow(line) {
+      rows ??= exampleRowLines(featurePath, lineNumbers.values());
+      return rows.has(line);
+    },
+  };
+}
+
+/** A pickle points either to a scenario declaration or to an Examples table row. */
+function exampleRowLines(featurePath: string, pickles: Iterable<number>): Set<number> {
+  const rows = new Set<number>();
+  try {
+    const lines = fs.readFileSync(featurePath, "utf8").split("\n");
+    for (const line of pickles) {
+      if (lines[line - 1]?.trimStart().startsWith("|")) {rows.add(line);}
+    }
+  } catch { /* Reports may outlive their source files. */ }
+  return rows;
 }
 
 /** Older generated specs carry the same entries without the end marker used by the strict parser. */

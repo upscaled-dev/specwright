@@ -22,8 +22,8 @@ function state(values = new Map<string, unknown>()): vscode.Memento {
   } as vscode.Memento;
 }
 
-function latestState(win: MockWindow): { state: Record<string, unknown>; notice: string } | undefined {
-  const messages = win.__webviewPanels[0]?.webview.__posted ?? [];
+function latestState(win: MockWindow, index = 0): { state: Record<string, unknown>; notice: string } | undefined {
+  const messages = win.__webviewPanels[index]?.webview.__posted ?? [];
   return [...messages].reverse().find((message): message is { state: Record<string, unknown>; notice: string } =>
     typeof message === "object" && message !== null && (message as { type?: unknown }).type === "state"
   );
@@ -33,10 +33,11 @@ function mount(
   trusted = true,
   active = true,
   snapshot: () => unknown = () => ({ syncedAt: Date.UTC(2026, 11, 24), tests: new Map(), fetchedScopes: [], catalogueProjects: [], completeProjects: [], verifiedAbsentKeys: [], stale: false, errors: [] }),
+  storage?: vscode.SecretStorage,
 ) {
   const secrets = new Map<string, string>();
   const trust = new WorkspaceTrust(() => trusted);
-  const store = new XrayCredentialStore({
+  const store = new XrayCredentialStore(storage ?? {
     get: (key: string) => Promise.resolve(secrets.get(key)),
     store: (key: string, value: string) => {secrets.set(key, value); return Promise.resolve();},
     delete: (key: string) => {secrets.delete(key); return Promise.resolve();},
@@ -302,6 +303,44 @@ describe("Connections editor", () => {
     store.dispose();
   });
 
+  it.each([false, true])("reconciles both connection indicators after a failed disconnect, rollback fails = %s", async (failRollback) => {
+    const change = new vscode.EventEmitter<{ key: string }>();
+    const values = new Map<string, string>();
+    let reverting = false;
+    const storage: vscode.SecretStorage = {
+      onDidChange: change.event,
+      keys: async () => [...values.keys()],
+      get: async (key: string) => values.get(key),
+      store: async (key: string, value: string) => {
+        if (reverting && failRollback && key.endsWith(":jiraEmail")) {throw new Error("restore failed");}
+        values.set(key, value);
+        change.fire({ key });
+      },
+      delete: async (key: string) => {
+        if (key.endsWith(":jiraToken")) {reverting = true; throw new Error("delete failed");}
+        values.delete(key);
+        change.fire({ key });
+      },
+    };
+    const windows = [mount(true, true, undefined, storage), mount(true, true, undefined, storage)];
+    await windows[0]!.store.setJiraCredentials("acme.atlassian.net", "me@example.test", "token");
+    for (const { panel } of windows) {panel.open();}
+    await vi.waitFor(() => {
+      for (const index of [0, 1]) {expect(latestState(win, index)?.state["jira"]).toBe("Credentials saved");}
+    });
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Disconnect" as unknown as vscode.MessageItem);
+    await win.__webviewPanels[0]!.__receive({ target: "jira", action: "disconnect" });
+    await vi.waitFor(() => expect(latestState(win)?.notice).toBe("Could not finish the connection action."));
+    const expected = failRollback ? "Not configured" : "Credentials saved";
+    for (const [index, { panel, store }] of windows.entries()) {
+      await vi.waitFor(() => expect(latestState(win, index)?.state["jira"]).toBe(expected));
+      expect((await panel.treeStatus()).jira).toBe(expected);
+      panel.dispose();
+      store.dispose();
+    }
+    change.dispose();
+  });
+
   it("does not disconnect after cancellation or a credential generation change", async () => {
     const { panel, store } = mount();
     await store.setCredentials("acme.atlassian.net", "xray-id", "xray-secret");
@@ -347,11 +386,26 @@ describe("Connections editor", () => {
     panel.dispose();
   });
 
+  it("keeps invalid Jira identity responses out of saved connections", async () => {
+    const { panel, store } = mount();
+    const answers = ["acme.atlassian.net", "person@example.test", "jira-token"];
+    vi.spyOn(vscode.window, "showInputBox").mockImplementation(async () => answers.shift());
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>Sign in</html>")));
+    panel.open();
+    await vi.waitFor(() => expect(latestState(win)).toBeDefined());
+    await win.__webviewPanels[0]!.__receive({ target: "jira", action: "connect" });
+    await vi.waitFor(() => expect(latestState(win)?.notice).toBe("Could not finish the connection action."));
+    expect(latestState(win)?.state["jira"]).toBe("Not configured");
+    expect(await store.hasJiraCredentials("acme.atlassian.net")).toBe(false);
+    panel.dispose();
+    store.dispose();
+  });
+
   it("marks a completed native Jira setup verified", async () => {
     const { panel, store } = mount();
     const answers = ["acme.atlassian.net", "person@example.test", "jira-token"];
     vi.spyOn(vscode.window, "showInputBox").mockImplementation(async () => answers.shift());
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ displayName: "Person" })));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ accountId: "test-account" })));
     panel.open();
     await vi.waitFor(() => expect(latestState(win)).toBeDefined());
     await win.__webviewPanels[0]!.__receive({ target: "jira", action: "connect" });

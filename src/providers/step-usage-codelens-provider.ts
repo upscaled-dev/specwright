@@ -1,5 +1,4 @@
 import * as vscode from "vscode";
-import { ParsedStepDefWithFile } from "./step-resolver";
 import { extractStepDefsFromSource } from "./step-definition-provider";
 import { StepUsageIndex } from "./step-usage-index";
 import { plural } from "../utils/text";
@@ -17,17 +16,11 @@ export class StepUsageCodeLensProvider implements vscode.CodeLensProvider, vscod
 
   public async provideCodeLenses(document: vscode.TextDocument): Promise<vscode.CodeLens[]> {
     const defs = extractStepDefsFromSource(document.getText());
-    const filePath = document.uri.fsPath;
+    if (!defs.length) {return [];}
+    const counts = await this.index.usageCountsForFile(document.uri.fsPath);
     const lenses: vscode.CodeLens[] = [];
     for (const def of defs) {
-      const defWithFile: ParsedStepDefWithFile = {
-        line: def.line,
-        regex: def.regex,
-        pattern: def.pattern,
-        isRegex: def.isRegex,
-        filePath,
-      };
-      const count = await this.index.countUsagesForDef(defWithFile);
+      const count = counts.get(def.line) ?? 0;
       const title = titleFor(count);
       const range = new vscode.Range(def.line, 0, def.line, 0);
       lenses.push(new vscode.CodeLens(range, {

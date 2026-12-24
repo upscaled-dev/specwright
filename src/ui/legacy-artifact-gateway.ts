@@ -128,7 +128,12 @@ export class LegacyArtifactGateway implements ExecutionGateway {
       }
     }
     let handle: number;
-    try { handle = this.artifacts.beginBatch(capture.selection, capture.decisions ?? []); }
+    try {
+      if (capture.preflightCurrent && !capture.preflightCurrent()) {
+        throw new Error("Traceability changed during preflight. Review the selection and run again.");
+      }
+      handle = this.artifacts.beginBatch(capture.selection, capture.decisions ?? []);
+    }
     catch (error) { this.logLifecycle(prepared, mode, startedAt, "batch-rejected", "captured", "failed", undefined, capture); throw error; }
     let sink: { dispose(): void } | undefined;
     try { sink = this.executor.registerArtifactSink(handle, this.artifacts); }

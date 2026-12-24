@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
 import { StepUsageIndex } from "../../providers/step-usage-index";
@@ -158,6 +161,234 @@ describe("StepUsageIndex", () => {
     if (stage === "definitions") { expect(findFilesMock).not.toHaveBeenCalled(); }
   });
 
+  it.each(["success", "error"] as const)("ignores late %s from retired definition scans", async (result) => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const resolver = makeResolverWithDefs([def]);
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => {finish = resolve;});
+    vi.spyOn(resolver, "loadAllStepDefs").mockImplementationOnce(async () => {
+      await held;
+      if (result === "error") {throw new Error("old scan");}
+      return [];
+    });
+    const index = new StepUsageIndex(makeConfig({}), resolver, stubLogger);
+    const old = index.getAllUsages();
+    const earlier = index.cachedSummary();
+    await index.refresh();
+    finish();
+    await old;
+    expect(await earlier).toBeUndefined();
+    expect(await index.cachedSummary()).toEqual({ definitions: 1, unmatched: 0 });
+    index.dispose();
+  });
+
+  it("keeps active queries on the replacement scan when a retired scan finishes first", async () => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const resolver = makeResolverWithDefs([def]);
+    let retire!: (defs: ParsedStepDefWithFile[]) => void;
+    vi.spyOn(resolver, "loadAllStepDefs").mockReturnValueOnce(new Promise((resolve) => {retire = resolve;}));
+    const feature = "/ws/a.feature";
+    featureContents.set(feature, "Feature: Cart\nScenario: Order\nGiven a basket\nWhen I pay");
+    let finishRead!: (bytes: Uint8Array) => void;
+    readFileMock.mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {finishRead = resolve;}));
+    const index = new StepUsageIndex(makeConfig({}), resolver, stubLogger);
+    const all = index.getAllUsages();
+    const usages = index.getUsagesForDef(def);
+    const count = index.countUsagesForDef(def);
+    const unmatched = index.getUnmatchedSteps();
+    const stale = index.cachedSummary();
+    const refresh = index.refresh();
+    await vi.waitFor(() => expect(readFileMock).toHaveBeenCalledOnce());
+    retire([]);
+    expect(await stale).toBeUndefined();
+    finishRead(encode(featureContents.get(feature)!));
+    await refresh;
+    const expected = [{ featurePath: feature, keyword: "Given", line: 2, stepText: "a basket" }];
+    expect((await all).get(def)).toEqual(expected);
+    expect(await usages).toEqual(expected);
+    expect(await count).toBe(1);
+    expect((await unmatched).get(feature)?.map((step) => step.text)).toEqual(["I pay"]);
+    expect(readFileMock).toHaveBeenCalledOnce();
+    index.dispose();
+  });
+
+  it("waits for a watcher read that supersedes the initial feature read", async () => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const feature = vscode.Uri.file("/ws/cart.feature");
+    featureContents.set(feature.fsPath, "Given the original");
+    let finishOriginal!: (bytes: Uint8Array) => void;
+    let finishReplacement!: (bytes: Uint8Array) => void;
+    readFileMock
+      .mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {finishOriginal = resolve;}))
+      .mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {finishReplacement = resolve;}));
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([def]), stubLogger);
+    const all = index.getAllUsages();
+    const count = index.countUsagesForDef(def);
+    const usages = index.getUsagesForDef(def);
+    const unmatched = index.getUnmatchedSteps();
+    await vi.waitFor(() => expect(readFileMock).toHaveBeenCalledOnce());
+    watchers[0]!.triggerChange(feature);
+    finishOriginal(encode("Given the original"));
+    expect(await index.cachedSummary()).toBeUndefined();
+    finishReplacement(encode("Given a basket\nWhen I pay"));
+    const expected = [{ featurePath: feature.fsPath, keyword: "Given", line: 0, stepText: "a basket" }];
+    expect((await all).get(def)).toEqual(expected);
+    expect(await count).toBe(1);
+    expect(await usages).toEqual(expected);
+    expect((await unmatched).get(feature.fsPath)?.map((step) => step.text)).toEqual(["I pay"]);
+    expect(await index.cachedSummary()).toEqual({ definitions: 1, unmatched: 1 });
+    index.dispose();
+  });
+
+  it.each(["delete", "dispose", "refresh"] as const)("releases a query when %s retires a pending edit", async (action) => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const feature = vscode.Uri.file("/ws/cart.feature");
+    featureContents.set(feature.fsPath, "Given a basket");
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([def]), stubLogger);
+    await index.refresh();
+    let finish!: (bytes: Uint8Array) => void;
+    readFileMock.mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {finish = resolve;}));
+    watchers[0]!.triggerChange(feature);
+    const count = index.countUsagesForDef(def);
+    expect(await index.cachedSummary()).toBeUndefined();
+    if (action === "delete") {watchers[0]!.triggerDelete(feature);}
+    if (action === "dispose") {index.dispose();}
+    if (action === "refresh") {await index.refresh();}
+    expect(await count).toBe(action === "refresh" ? 1 : 0);
+    finish(encode("Given a basket\nAnd a basket"));
+    expect(await index.countUsagesForDef(def)).toBe(action === "refresh" ? 1 : 0);
+    index.dispose();
+  });
+
+  it("projects warm queries before a refresh can clear the validated scan", async () => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const feature = "/ws/cart.feature";
+    featureContents.set(feature, "Given a basket\nWhen I pay");
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([def]), stubLogger);
+    await index.refresh();
+    const all = index.getAllUsages();
+    const count = index.countUsagesForDef(def);
+    const usages = index.getUsagesForDef(def);
+    const unmatched = index.getUnmatchedSteps();
+    await Promise.resolve();
+    featureContents.set(feature, "When I leave");
+    const refresh = index.refresh();
+    expect((await all).get(def)?.map((usage) => usage.stepText)).toEqual(["a basket"]);
+    expect(await count).toBe(1);
+    expect((await usages).map((usage) => usage.stepText)).toEqual(["a basket"]);
+    expect((await unmatched).get(feature)?.map((step) => step.text)).toEqual(["I pay"]);
+    await refresh;
+    expect(await index.countUsagesForDef(def)).toBe(0);
+    index.dispose();
+  });
+
+  it("prevents a retired search from replacing a newer file list and its watchers", async () => {
+    const resolver = new StepResolver(stubLogger);
+    const globs = ["steps/*.ts"];
+    let finish!: (uris: vscode.Uri[]) => void;
+    findFilesMock.mockReturnValueOnce(new Promise<vscode.Uri[]>((resolve) => {finish = resolve;}));
+    const old = resolver.findStepFiles(globs);
+    resolver.invalidateFileList();
+    findFilesMock.mockResolvedValueOnce([vscode.Uri.file("/ws/new.ts")]);
+    expect(await resolver.findStepFiles(globs)).toEqual(["/ws/new.ts"]);
+    finish([vscode.Uri.file("/ws/old.ts")]);
+    await old;
+    expect(await resolver.findStepFiles(globs)).toEqual(["/ws/new.ts"]);
+    expect(watchers).toHaveLength(1);
+    resolver.dispose();
+  });
+
+  it("discards late listing errors and late reads from replaced feature scans", async () => {
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([]), stubLogger);
+    let reject!: (error: Error) => void;
+    findFilesMock.mockReturnValueOnce(new Promise<vscode.Uri[]>((_resolve, fail) => {reject = fail;}));
+    const older = index.getUnmatchedSteps();
+    await vi.waitFor(() => expect(findFilesMock).toHaveBeenCalledOnce());
+    const uri = vscode.Uri.file("/ws/a.feature");
+    featureContents.set(uri.fsPath, "Feature: Cart\nScenario: Order\nGiven a basket");
+    let failRead!: (error: Error) => void;
+    readFileMock.mockReturnValueOnce(new Promise<Uint8Array>((_resolve, fail) => {failRead = fail;}));
+    const intermediate = index.refresh();
+    await vi.waitFor(() => expect(readFileMock).toHaveBeenCalledOnce());
+    await index.refresh();
+    const changed = vi.fn();
+    index.onDidChangeUsages(changed);
+    reject(new Error("retired search"));
+    failRead(new Error("retired read"));
+    await Promise.all([older, intermediate]);
+    expect(await index.cachedSummary()).toEqual({ definitions: 0, unmatched: 1 });
+    expect(changed).not.toHaveBeenCalled();
+    index.dispose();
+  });
+
+  it("keeps useful definitions during file errors and distinguishes empty searches from failed ones", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "step-index-"));
+    const resolver = new StepResolver(stubLogger);
+    const index = new StepUsageIndex(makeConfig({ stepPaths: ["steps/*.ts"] }), resolver, stubLogger);
+    const step = vscode.Uri.file(path.join(directory, "basket.ts"));
+    const missing = vscode.Uri.file(path.join(directory, "missing.ts"));
+    const unreadable = vscode.Uri.file(path.join(directory, "folder.ts"));
+    try {
+      fs.writeFileSync(step.fsPath, 'Given("a basket", async () => {});');
+      fs.mkdirSync(unreadable.fsPath);
+      featureContents.set("/ws/a.feature", "Feature: Cart\nScenario: Order\nGiven a basket");
+      findFilesMock.mockRejectedValueOnce(new Error("search failed"));
+      await index.refresh();
+      expect(await index.cachedSummary()).toBeUndefined();
+      for (const badFile of [missing, unreadable]) {
+        findFilesMock.mockResolvedValueOnce([step, badFile]);
+        await index.refresh();
+        expect([...(await index.getAllUsages()).values()][0]).toHaveLength(1);
+        expect(await index.cachedSummary()).toBeUndefined();
+      }
+      await index.refresh();
+      expect(await index.cachedSummary()).toEqual({ definitions: 0, unmatched: 1 });
+      findFilesMock.mockResolvedValueOnce([step]);
+      await index.refresh();
+      expect(await index.cachedSummary()).toEqual({ definitions: 1, unmatched: 0 });
+    } finally {
+      index.dispose();
+      resolver.dispose();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("applies creates and deletes that arrive while listing and ignores superseded reads", async () => {
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([]), stubLogger);
+    const removed = vscode.Uri.file("/ws/removed.feature");
+    const added = vscode.Uri.file("/ws/added.feature");
+    const step = "Feature: Cart\nScenario: Order\nGiven a basket";
+    featureContents.set(added.fsPath, step);
+    findFilesMock.mockResolvedValueOnce([removed]);
+    const first = index.getUnmatchedSteps();
+    const watcher = watchers[0]!;
+    watcher.triggerDelete(removed);
+    watcher.triggerCreate(added);
+    expect([...(await first).keys()]).toEqual([added.fsPath]);
+    expect(readFileMock).toHaveBeenCalledOnce();
+
+    const changed = vi.fn();
+    index.onDidChangeUsages(changed);
+    let finish!: (bytes: Uint8Array) => void;
+    readFileMock.mockReturnValueOnce(new Promise<Uint8Array>((resolve) => {finish = resolve;}));
+    watcher.triggerChange(added);
+    expect(await index.cachedSummary()).toBeUndefined();
+    watcher.triggerDelete(added);
+    finish(encode(step));
+    expect((await index.getUnmatchedSteps()).size).toBe(0);
+    expect(changed).toHaveBeenCalledOnce();
+    readFileMock.mockRejectedValueOnce(new Error("read failed"));
+    watcher.triggerCreate(added);
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(2));
+    expect(await index.cachedSummary()).toBeUndefined();
+    watcher.triggerChange(added);
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(3));
+    expect(await index.cachedSummary()).toEqual({ definitions: 0, unmatched: 1 });
+    index.dispose();
+    watcher.triggerChange(added);
+    expect(changed).toHaveBeenCalledTimes(3);
+  });
+
   it("ignores excluded step-file watcher events without invalidating cached usages", async () => {
     const def = defOf("a basket", "/ws/steps/a.ts", 0);
     featureContents.set("/ws/a.feature", "Feature: Checkout\nScenario: Pay\nGiven a basket");
@@ -253,6 +484,22 @@ describe("StepUsageIndex", () => {
     expect(await idx.countUsagesForDef(def)).toBe(1);
     expect(readFileMock).toHaveBeenCalledTimes(reads);
     idx.dispose();
+  });
+
+  it("counts all definitions in one file from one stable snapshot, including ambiguous usages", async () => {
+    const file = "/ws/steps/a.ts";
+    const defs = [defOf("a basket", file, 0), defOf("a basket", file, 2),
+      defOf("paid", file, 5), defOf("a basket", "/ws/steps/b.ts", 5)];
+    const uri = vscode.Uri.file("/ws/shop.feature");
+    featureContents.set(uri.fsPath, "Feature: Shop\nScenario: Order\nGiven a basket\nAnd a basket\nThen paid");
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs(defs), stubLogger);
+    const before = await index.usageCountsForFile(file);
+    expect(before).toEqual(new Map([[0, 2], [2, 2], [5, 1]]));
+    featureContents.set(uri.fsPath, "Feature: Shop\nScenario: Order\nGiven a basket");
+    watchers[0]!.triggerChange(uri);
+    expect(await index.usageCountsForFile(file)).toEqual(new Map([[0, 1], [2, 1]]));
+    expect(before.get(5)).toBe(1);
+    index.dispose();
   });
 
   it("countUsagesForDef returns the total across feature files", async () => {

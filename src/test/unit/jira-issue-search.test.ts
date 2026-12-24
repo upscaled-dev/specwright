@@ -25,11 +25,7 @@ function capturingLogger(): { logger: Logger; lines: string[] } {
 }
 
 function response(status: number, body: unknown): Response {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    text: (): Promise<string> => Promise.resolve(typeof body === "string" ? body : JSON.stringify(body)),
-  } as unknown as Response;
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
 }
 
 function page(issues: Array<{ key: string; summary: string }>, extra: Record<string, unknown> = {}): unknown {

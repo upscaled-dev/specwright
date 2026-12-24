@@ -50,6 +50,7 @@ export interface InsightReportRun extends InsightRun {
 export interface InsightPeriod {
   readonly from: string;
   readonly through: string;
+  readonly runId?: string;
 }
 
 export interface InsightSnapshot {
@@ -102,9 +103,11 @@ export function parseInsightsRequest(input: unknown): InsightsRequest | undefine
       const period = "period" in input ? input.period : undefined;
       if (typeof period !== "object" || period === null || !("from" in period) || !("through" in period)
         || typeof period.from !== "string" || typeof period.through !== "string") {return undefined;}
+      const runId = "runId" in period ? period.runId : undefined;
+      if (runId !== undefined && (typeof runId !== "string" || !runId || runId.length > 36)) {return undefined;}
       const selected = "selected" in input && typeof input.selected === "string" && input.selected.length <= 36
         ? input.selected : undefined;
-      return { type: input.type, period: { from: period.from, through: period.through },
+      return { type: input.type, period: { from: period.from, through: period.through, ...(runId ? { runId } : {}) },
         ...(selected ? { selected } : {}) };
     }
     default: return undefined;

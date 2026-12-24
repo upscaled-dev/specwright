@@ -1,25 +1,9 @@
-import { Logger } from "../utils/logger";
-import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
-import { XrayJiraCredentials } from "./xray-credential-store";
+import { serverText } from "../utils/text";
 import { describeShape } from "./xray-diagnostics";
-import {
-  FetchLike,
-  JIRA_UNREACHABLE,
-  JiraAccessError,
-  jiraAccessError,
-  JiraAccessMessages,
-  jiraSecrets,
-} from "./jira-project-search";
+import { JiraAccessError, jiraAccessError, JiraAccessMessages } from "./jira-project-search";
+import { readJira, type JiraConnection } from "./jira-request";
 import { jqlString } from "./xray-search";
-import {
-  abortableRemoteSleep,
-  operationIdentity,
-  RetryableRemoteError,
-  retryAfterMilliseconds,
-  runRemoteOperation,
-} from "./remote-operation";
 
-const REQUEST_TIMEOUT_MS = 30_000;
 const PAGE_SIZE = 50;
 // Hard ceiling on issues enumerated per search (mirrors the 200-project cap): a very large result set
 // renders truncated and honest rather than paging forever.
@@ -50,43 +34,12 @@ export interface JiraIssueSearchResult {
   readonly truncated: boolean;
 }
 
-export interface JiraIssueSearchDeps {
-  // Normalized bare host (e.g. acme.atlassian.net). Read fresh, never from a snapshot.
-  site: string;
-  credentials: XrayJiraCredentials;
+export interface JiraIssueSearchDeps extends JiraConnection {
   kind: JiraIssueKind;
   // A project key that scopes the search (the brief's `project = <key>` clause). Empty = unscoped.
   query: string;
   // The configured execution work type name. Every kind passes it; only the execution kind reads it.
   executionIssueType: string;
-  logger: Logger;
-  fetchImpl?: FetchLike | undefined;
-  sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  random?: (() => number) | undefined;
-  signal?: AbortSignal | undefined;
-}
-
-interface TimedResponse {
-  status: number;
-  ok: boolean;
-  bodyText: string;
-}
-
-function parseBody(bodyText: string): unknown {
-  try {
-    return JSON.parse(bodyText) as unknown;
-  } catch {
-    return bodyText;
-  }
-}
-
-function stringifyShape(value: unknown): string {
-  return JSON.stringify(describeShape(value), null, 2);
-}
-
-function basicAuthHeader(credentials: XrayJiraCredentials): string {
-  const encoded = Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
-  return `Basic ${encoded}`;
 }
 
 function readString(value: unknown): string | undefined {
@@ -141,26 +94,17 @@ function buildJql(kind: JiraIssueKind, query: string, executionIssueType: string
 }
 
 class JiraIssueSearch {
-  private readonly fetchImpl: FetchLike;
-  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private readonly random: () => number;
-  private readonly authHeader: string;
   private readonly jql: string;
 
   constructor(private readonly deps: JiraIssueSearchDeps) {
-    this.fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
-    this.sleep = deps.sleep ?? abortableRemoteSleep;
-    this.random = deps.random ?? Math.random;
-    this.authHeader = basicAuthHeader(deps.credentials);
     this.jql = buildJql(deps.kind, deps.query, deps.executionIssueType);
   }
 
   public async run(): Promise<JiraIssueSearchResult> {
     const issues: JiraIssue[] = [];
     let nextPageToken: string | undefined;
-    const url = `https://${this.deps.site}/rest/api/3/search/jql`;
     for (let requested = 0; requested < MAX_PAGES; requested++) {
-      const page = await this.requestPage(url, nextPageToken);
+      const page = await this.requestPage(nextPageToken);
       for (const issue of page.issues) {
         if (issues.length >= MAX_ISSUES) {
           return { issues, truncated: true };
@@ -178,77 +122,17 @@ class JiraIssueSearch {
     return { issues, truncated: true };
   }
 
-  private async requestPage(url: string, nextPageToken: string | undefined): Promise<IssuePage> {
-    let response: TimedResponse;
-    try {
-      response = await runRemoteOperation(() => this.timedFetch(url, nextPageToken), {
-        identity: operationIdentity("jira.issues.read"),
-        logger: this.deps.logger,
-        signal: this.deps.signal,
-        sleep: this.sleep,
-        random: this.random,
-        abortError: () => this.deps.signal?.reason ?? new Error("Aborted"),
+  private requestPage(nextPageToken: string | undefined): Promise<IssuePage> {
+    const body = { jql: this.jql, maxResults: PAGE_SIZE, fields: ["summary"], nextPageToken };
+    return readJira(this.deps, "search/jql", { operation: "jira.issues.read", method: "POST", body },
+      ({ ok, status, data, refusal }) => {
+        if (!ok) {
+          this.deps.logger.error(`Jira issue search failed (HTTP ${status}); response body:\n${serverText(refusal)}`);
+          throw jiraAccessError(status, ISSUE_ACCESS_MESSAGES);
+        }
+        this.deps.logger.info(`POST /rest/api/3/search/jql → ${status}; page shape:\n${JSON.stringify(describeShape(data), null, 2)}`);
+        return parsePage(data);
       });
-    } catch (error) {
-      throw error instanceof RetryableRemoteError
-        ? new JiraAccessError(JIRA_UNREACHABLE)
-        : error;
-    }
-    if (!response.ok) {
-      // The user-facing message stays value-free, so the server's own account of the refusal only
-      // exists here: verbatim, with the token masked out in case the body echoes it back.
-      this.deps.logger.error(
-        `Jira issue search failed (HTTP ${response.status}); response body:\n${serverText(maskValues(response.bodyText, jiraSecrets(this.deps.credentials)))}`
-      );
-      throw jiraAccessError(response.status, ISSUE_ACCESS_MESSAGES);
-    }
-    const body = parseBody(response.bodyText);
-    const page = parsePage(body);
-    this.deps.logger.info(
-      `POST /rest/api/3/search/jql → ${response.status}; page shape:\n${stringifyShape(body)}`
-    );
-    return page;
-  }
-
-  private async timedFetch(url: string, nextPageToken: string | undefined): Promise<TimedResponse> {
-    if (this.deps.signal?.aborted) {throw this.deps.signal.reason ?? new Error("Aborted");}
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    const onAbort = (): void => controller.abort();
-    this.deps.signal?.addEventListener("abort", onAbort, { once: true });
-    const body: Record<string, unknown> = {
-      jql: this.jql,
-      maxResults: PAGE_SIZE,
-      fields: ["summary"],
-    };
-    if (nextPageToken !== undefined) {
-      body["nextPageToken"] = nextPageToken;
-    }
-    try {
-      const response = await this.fetchImpl(url, {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: this.authHeader },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      const bodyText = await response.text();
-      if (response.status === 429 || response.status >= 500) {
-        throw new RetryableRemoteError(
-          `HTTP ${response.status}`,
-          retryAfterMilliseconds(response.headers?.get("retry-after") ?? null)
-        );
-      }
-      return { status: response.status, ok: response.ok, bodyText };
-    } catch (error) {
-      if (this.deps.signal?.aborted) {throw this.deps.signal.reason ?? error;}
-      if (error instanceof RetryableRemoteError) {
-        throw error;
-      }
-      throw new RetryableRemoteError(scrubJwtLike(errMsg(error)));
-    } finally {
-      clearTimeout(timer);
-      this.deps.signal?.removeEventListener("abort", onAbort);
-    }
   }
 }
 

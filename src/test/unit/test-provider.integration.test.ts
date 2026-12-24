@@ -197,6 +197,26 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(discoveryManager.discoverTestFiles).toHaveBeenCalledTimes(2);
   });
 
+  it("organizes only non-hierarchical views and preserves the first suite per file", async () => {
+    const { provider, controller } = buildProvider(async () => ({ success: true, output: "", error: "", returnCode: 0 }));
+    const manager = provider.organizationManager;
+    const organize = vi.spyOn(manager, "organizeTests");
+    for (const { strategy } of manager.getAvailableStrategies()) {
+      organize.mockClear();
+      manager.setStrategy(strategy);
+      await provider.discoverTests();
+      const hierarchical = strategy.strategyType === "FeatureBasedOrganization";
+      expect(organize).toHaveBeenCalledTimes(hierarchical ? 0 : 1);
+      if (hierarchical) {
+        const feature = controller.find(fixture.featurePath)!;
+        expect(feature.label).toBe("Sample feature");
+        expect(feature.range?.start.line).toBe(1);
+      }
+      expect(controller.find(`${fixture.featurePath}:4`)?.label).toBe("Passing scenario");
+      expect(controller.find(`${fixture.featurePath}:13`)).toBeDefined();
+    }
+  });
+
   it("updates one feature's Test Explorer rows when its watched file changes or is deleted", async () => {
     const shell: ShellRunner = async () => ({ success: true, output: "", error: "", returnCode: 0 });
     const { provider, controller, discoveryManager } = buildProvider(shell);
@@ -264,17 +284,70 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(controller.find(`${fixture.featurePath}:4`)).toBeUndefined();
   });
 
+  it("counts hierarchical outline examples once across repeated discovery and grouping changes", async () => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Pricing", "", "  Scenario Outline: Add <count> widgets", "    Given I add <count> widgets",
+      "", "    Examples: Quantities", "      | count |", "      | 2 |", "      | 3 |",
+    ].join("\n"));
+    const cases: ExecutionDefinition[] = [
+      { id: `${fixture.featurePath}:8`, name: "Add 2 widgets", source: { path: fixture.featurePath, line: 8 }, tags: [],
+        suites: [{ name: "Pricing", source: { path: fixture.featurePath, line: 1 } }],
+        parameterized: { groupName: "Add <count> widgets", groupLine: 3, blockLine: 6 } },
+      { id: `${fixture.featurePath}:9`, name: "Add 3 widgets", source: { path: fixture.featurePath, line: 9 }, tags: [],
+        suites: [{ name: "Pricing", source: { path: fixture.featurePath, line: 1 } }],
+        parameterized: { groupName: "Add <count> widgets", groupLine: 3, blockLine: 6 } },
+    ];
+    const duplicateProjectCases = cases.map((entry) => ({
+      ...entry, id: `${entry.id}:firefox`, suites: [{ name: "Pricing", source: { path: fixture.featurePath, line: 1 } }],
+    }));
+    const gateway = testGateway(async () => ({
+      identity: EXECUTION_IDENTITY, state: "complete", results: [], passed: 0, failed: 0, durationMs: 1, output: "",
+    }), [...cases, ...duplicateProjectCases]);
+    const { provider } = buildProvider(async () => ({ success: true, output: "", error: "", returnCode: 0 }), gateway);
+
+    await provider.discoverTests();
+    await expect(provider.overviewSnapshot()).resolves.toEqual({ features: 1, scenarios: 1, examples: 2 });
+    await expect(provider.overviewSnapshot()).resolves.toEqual({ features: 1, scenarios: 1, examples: 2 });
+
+    const flat = provider.getAvailableOrganizationStrategies().find(({ name }) => name === "Flat")!;
+    provider.setOrganizationStrategy(flat.strategy);
+    await provider.discoverTests();
+    await expect(provider.overviewSnapshot()).resolves.toEqual({ features: 1, scenarios: 1, examples: 2 });
+  });
+
+  it("withdraws Overview counts when Testing refresh fails and republishes on recovery", async () => {
+    const { provider, gateway } = buildProvider(async () => ({ success: true, output: "", error: "", returnCode: 0 }));
+    const before = await provider.overviewSnapshot();
+    expect(before.features).toBeGreaterThan(0);
+    const changed = vi.fn();
+    provider.onDidChangeDiscovery(changed);
+    const discover = vi.spyOn(gateway, "discover").mockRejectedValueOnce(new Error("search denied"));
+    await provider.discoverTests();
+    expect(changed).toHaveBeenCalledOnce();
+    await expect(provider.overviewSnapshot("presentation")).rejects.toThrow("unavailable");
+    expect(discover).toHaveBeenCalledOnce();
+    await provider.discoverTests();
+    expect(changed).toHaveBeenCalledTimes(2);
+    await expect(provider.overviewSnapshot("presentation")).resolves.toEqual(before);
+  });
+
   it("leaves an unparsable feature out of Test Explorer until its content is corrected", async () => {
     const shell: ShellRunner = async () => ({ success: true, output: "", error: "", returnCode: 0 });
     const { provider, controller } = buildProvider(shell);
     const uri = vscode.Uri.file(fixture.featurePath) as unknown as import("vscode").Uri;
     fs.writeFileSync(fixture.featurePath, "This is not a feature\n");
 
+    const update = vi.fn();
+    provider.onDidChangeDiscovery(update);
     await provider.addFeatureFileToTestController(uri);
+    expect(update).not.toHaveBeenCalled();
+    await expect(provider.overviewSnapshot("presentation")).resolves.toEqual({ features: 0, scenarios: 0, examples: 0 });
     expect(controller.find(fixture.featurePath)).toBeUndefined();
 
     fs.writeFileSync(fixture.featurePath, "Feature: Checkout\n\nScenario: Pay\n  Given a basket\n");
     await provider.addFeatureFileToTestController(uri);
+    expect(update).toHaveBeenCalledOnce();
+    await expect(provider.overviewSnapshot("presentation")).resolves.toEqual({ features: 1, scenarios: 1, examples: 0 });
     expect(controller.find(fixture.featurePath)?.label).toBe("Checkout");
     expect(controller.find(`${fixture.featurePath}:3`)?.label).toBe("Pay");
   });
@@ -648,6 +721,86 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(last.outcome.skipped).not.toContain(`${fixture.featurePath}:4`);
   });
 
+  it.each([
+    { order: "failure first", entries: [["failed"], ["passed"]], failed: true },
+    { order: "failure last", entries: [["passed"], ["failed"]], failed: true },
+    { order: "successful retry", entries: [["failed", "passed"]], failed: false },
+    { order: "second project passes", entries: [["failed"], ["passed"], ["passed"]], failed: true },
+  ])("keeps Testing and the saved artifact consistent for $order", async ({ entries, failed }) => {
+    const shell: ShellRunner = async (_cmd, _dir, env) => {
+      const tests = entries.map((attempts, index) => ({
+        projectName: index === 2 ? "firefox" : "chromium",
+        annotations: [{ type: `${fixture.featurePath}:4` }],
+        results: attempts.map((status, retry) => ({
+          status, retry, duration: 12, ...(status === "failed" ? { error: { message: "Login failed" } } : {}),
+        })),
+      }));
+      const report = { suites: [{ specs: [{ title: "Passing scenario", tests }] }] };
+      fs.writeFileSync(env!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, JSON.stringify(report));
+      return { success: !failed, output: "", error: failed ? "1 failed" : "", returnCode: failed ? 1 : 0 };
+    };
+    const { provider, controller, artifactStore } = buildProvider(shell);
+    await provider.discoverTests();
+    const leaf = controller.find(`${fixture.featurePath}:4`)!;
+    await runItem(controller, leaf);
+    const run = controller.runs.at(-1)!.outcome;
+    expect(run.failed).toEqual(failed ? [{ id: leaf.id, message: "Login failed" }] : []);
+    expect(run.passed).toEqual(failed ? [] : [leaf.id]);
+    expect(run.durations[leaf.id]).toBe(12);
+    expect(artifactStore.latest()?.results).toMatchObject([
+      { outcome: failed ? "failed" : "passed", attempts: failed ? 1 : 2, flaky: !failed },
+    ]);
+  });
+
+  it.each([
+    { scenarioName: "Other Test" },
+    { scenarioName: "Passing scenario", outlineName: "Passing scenario" },
+  ])("rejects a conflicting report identity at the selected line: %j", async (reported) => {
+    const { provider, controller } = buildProvider(async () => ({ success: true, output: "", error: "", returnCode: 0 }));
+    await provider.discoverTests();
+    const session = provider.beginExternalRun(fixture.featurePath, { lineNumber: 4 });
+    const detail = { ...reported, featurePath: fixture.featurePath, lineNumber: 4, status: "passed" as const, durationMs: 12 };
+    session.progress.onTestEnd?.(detail, 1, 1);
+    const parser = PlaywrightJsonParser.create(Logger.create());
+    session.complete({
+      success: true, duration: 12, output: "", scenarioDetails: [detail],
+      scenarioResults: parser.toStatusMap([detail], fixture.root),
+    });
+    const run = controller.runs.at(-1)!.outcome;
+    expect(run.passed).toEqual([]);
+    expect(run.durations).toEqual({});
+    expect(provider.getItemStatus(`${fixture.featurePath}:4`)).toBeUndefined();
+  });
+
+  it("keeps a Rule's failure and duration on its own line even for identical titles", async () => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Login", "  Rule: Staff", "    Scenario: Log in", "      Given a badge",
+      "  Rule: Visitors", "    Scenario: Log in", "      Given a pass",
+    ].join("\n"));
+    const shell: ShellRunner = async (_cmd, _dir, env) => {
+      const report = { suites: [{ specs: [{ title: "Log in", tests: [{
+        annotations: [{ type: `${fixture.featurePath}:3` }],
+        results: [{ status: "failed", duration: 12, error: { message: "Badge expired" } }],
+      }] }] }] };
+      fs.writeFileSync(env!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, JSON.stringify(report));
+      return { success: false, output: "", error: "1 failed", returnCode: 1 };
+    };
+    const { provider, controller } = buildProvider(shell);
+    await provider.discoverTests();
+    await runItem(controller, controller.find(fixture.featurePath)!);
+    const run = controller.runs.at(-1)!.outcome;
+    expect(run.failed).toContainEqual({ id: `${fixture.featurePath}:3`, message: "Badge expired" });
+    expect(run.durations[`${fixture.featurePath}:3`]).toBe(12);
+    expect(run.skipped).toContain(`${fixture.featurePath}:6`);
+    expect(run.durations[`${fixture.featurePath}:6`]).toBeUndefined();
+
+    provider.applyExternalRunResult(fixture.featurePath, {
+      success: true, output: "", duration: 1,
+      scenarioResults: { [`${fixture.featurePath}::Log in`]: "passed", "other.feature::Log in": "passed" },
+    });
+    expect(controller.runs.at(-1)!.outcome.passed).toEqual([]);
+  });
+
   it("shows the three report outcomes on a whole-feature run and fails the feature when an example fails", async () => {
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const report = reportJson(fixture, [
@@ -810,6 +963,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
         featurePath: fixture.featurePath,
         lineNumber: 13,
         scenarioName: "Example #2",
+        outlineName: "Math",
         status: "failed",
         durationMs: 5,
         attempts: 1,

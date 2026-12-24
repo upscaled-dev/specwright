@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import * as path from "node:path";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
-import { StepResolver, ParsedStepDefWithFile } from "./step-resolver";
+import { StepResolver } from "./step-resolver";
 import { extractStepDefsFromSource } from "./step-definition-provider";
 import { StepUsageIndex } from "./step-usage-index";
 
@@ -17,7 +17,7 @@ export class UnusedStepDiagnosticsProvider implements vscode.Disposable {
   private readonly logger: Logger;
   private collection: vscode.DiagnosticCollection | undefined;
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
-  private fsWatcher: vscode.FileSystemWatcher | undefined;
+  private fsWatcher: vscode.Disposable | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   private indexSubscription: vscode.Disposable | undefined;
   private currentGlobs: readonly string[] = [];
@@ -70,15 +70,7 @@ export class UnusedStepDiagnosticsProvider implements vscode.Disposable {
   }
 
   private installFsWatcher(globs: readonly string[]): void {
-    if (globs.length === 0) {return;}
-    const first = globs[0];
-    if (first === undefined) {return;}
-    const pattern = globs.length === 1 ? first : `{${globs.join(",")}}`;
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const onAny = (): void => this.refreshAllOpenStepDefDocs();
-    watcher.onDidCreate(onAny);
-    watcher.onDidDelete(onAny);
-    this.fsWatcher = watcher;
+    this.fsWatcher = this.resolver.watchStepFiles(globs, () => this.refreshAllOpenStepDefDocs(), false);
   }
 
   private refreshAllOpenStepDefDocs(): void {
@@ -139,27 +131,13 @@ export class UnusedStepDiagnosticsProvider implements vscode.Disposable {
     filePath: string
   ): Promise<vscode.Diagnostic[] | undefined> {
     const defs = extractStepDefsFromSource(doc.getText());
-    const diagnostics: vscode.Diagnostic[] = [];
-    for (const def of defs) {
-      const count = await this.safeCountUsages({
-        line: def.line,
-        regex: def.regex,
-        pattern: def.pattern,
-        isRegex: def.isRegex,
-        filePath,
-      });
-      if (count === undefined) {return undefined;}
-      if (count > 0) {continue;}
-      diagnostics.push(buildDiagnostic(doc, def.line, def.pattern));
-    }
-    return diagnostics;
-  }
-
-  private async safeCountUsages(def: ParsedStepDefWithFile): Promise<number | undefined> {
+    if (!defs.length) {return [];}
     try {
-      return await this.index.countUsagesForDef(def);
+      const counts = await this.index.usageCountsForFile(filePath);
+      return defs.filter((def) => !counts.get(def.line))
+        .map((def) => buildDiagnostic(doc, def.line, def.pattern));
     } catch (error) {
-      this.logger.warn("UnusedStepDiagnosticsProvider: countUsagesForDef failed", {
+      this.logger.warn("UnusedStepDiagnosticsProvider: usageCountsForFile failed", {
         error: errMsg(error),
       });
       return undefined;

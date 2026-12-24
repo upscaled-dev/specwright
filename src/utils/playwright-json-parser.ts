@@ -1,8 +1,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import { Logger } from "./logger";
-import { bddOutlineName, parseBddSourceData } from "../parsers/bdd-file-data-parser";
-import { resolveTestStatus } from "../core/test-result-status";
+import { bddOutlineName, parseBddSourceData, type BddSourceData } from "../parsers/bdd-file-data-parser";
+import { resolveTestStatus, scenarioTitleKey } from "../core/test-result-status";
 import {
   collectPlaywrightAttachmentPaths,
   isPlaywrightReportLimitError,
@@ -163,12 +163,6 @@ interface RawProject {
   metadata?: { environment?: unknown };
 }
 
-/** Parsed once per generated spec: the source .feature it came from and pwTestLine→featureLine. */
-interface SpecSourceData {
-  featurePath: string;
-  lineMap: Map<number, number>;
-}
-
 interface RawSuite {
   title?: string;
   file?: string;
@@ -255,7 +249,7 @@ export class PlaywrightJsonParser {
    * Cleared per parse: bddgen rewrites the generated specs between runs, so the
    * pwTestLine→pickleLine maps go stale across reports.
    */
-  private readonly specDataCache = new Map<string, SpecSourceData | null>();
+  private readonly specDataCache = new Map<string, BddSourceData | null>();
 
   constructor(private readonly logger: Logger) {}
 
@@ -367,17 +361,19 @@ export class PlaywrightJsonParser {
   }
 
   /**
-   * Convenience: build a status lookup keyed by `featurePath:lineNumber` AND
-   * `featurePath::scenarioName`, so callers can resolve either way. Each shape is emitted
+   * Build a status lookup keyed by `featurePath:lineNumber`, falling back to
+   * `featurePath::scenarioName` only without a line. Each shape is emitted
    * with both the absolute path (relative report paths are resolved against `cwd`) and the
    * cwd-relative path. All paths in keys are normalized to forward slashes (see
    * {@link normalizePathKey}); lookups must be normalized the same way. When the same
    * scenario ran more than once (e.g. multi-project chromium+firefox), the worst status
-   * wins: failed > skipped > passed.
+   * wins: failed > skipped > passed. Badge keys retain the title and kind because the
+   * session store does not keep the underlying details.
    */
   public toStatusMap(
     results: ScenarioResult[],
-    cwd?: string
+    cwd?: string,
+    keyBy: "line" | "identity" = "line"
   ): Record<string, ScenarioStatus> {
     const out: Record<string, ScenarioStatus> = {};
     const put = (key: string, status: ScenarioStatus): void => {
@@ -394,11 +390,10 @@ export class PlaywrightJsonParser {
           ? featurePath
           : path.posix.join(normCwd, featurePath);
       const rel = normCwd ? path.posix.relative(normCwd, abs) : featurePath;
+      const identity = keyBy === "identity" ? `\0${scenarioTitleKey(r.scenarioName, r.outlineName)}` : "";
       for (const file of new Set([abs, rel])) {
-        if (r.lineNumber) {
-          put(`${file}:${r.lineNumber}`, r.status);
-        }
-        put(`${file}::${r.scenarioName}`, r.status);
+        const source = r.lineNumber ? `${file}:${r.lineNumber}` : `${file}::${r.scenarioName}`;
+        put(source + identity, r.status);
       }
     }
     return out;
@@ -427,16 +422,12 @@ export class PlaywrightJsonParser {
     // it is what lets outline examples (titled "Example #1" etc., with no annotation) map onto
     // the right .feature line so the Test Explorer status sticks. Annotation probing stays as a
     // fallback for older playwright-bdd versions that still emit it.
-    const resolved = this.resolveSourceLocation(ctx, spec.file, spec.line);
-    // Outline examples are titled "Example #N" and nested under a describe named after the
-    // outline; capture that so the summary can show "Scenario Outline: <name> (Example #N)".
-    // When the outline TITLE itself carries `<placeholders>`, playwright-bdd substitutes the row
-    // values into each test title instead; the raw placeholders then only survive on the
-    // enclosing describe, so recognize that shape too (feature titles virtually never have `<...>`).
-    const outlineName = bddOutlineName(scenarioName, enclosingSuiteTitle);
+    const source = this.resolveSource(ctx, spec.file);
+    const lineNumber = spec.line === undefined ? undefined : source?.lineNumbers.get(spec.line);
+    const outlineName = bddOutlineName(scenarioName, enclosingSuiteTitle, source, lineNumber);
 
     for (const test of spec.tests ?? []) {
-      const result = this.buildResult(spec, test, scenarioName, resolved, outlineName);
+      const result = this.buildResult(spec, test, scenarioName, source?.featurePath, lineNumber, outlineName);
       const environment = test.projectId ? ctx.environments.get(test.projectId) : undefined;
       if (environment) {result.environment = environment;}
       const attempts = test.results ?? [];
@@ -459,12 +450,13 @@ export class PlaywrightJsonParser {
     spec: RawSpec,
     test: RawTest,
     scenarioName: string,
-    resolved: { featurePath: string; lineNumber?: number } | undefined,
+    sourcePath: string | undefined,
+    sourceLine: number | undefined,
     outlineName: string | undefined
   ): ScenarioResult {
     const annotation = this.extractSourceLocation(test);
-    const featurePath = annotation?.featurePath ?? resolved?.featurePath ?? spec.file ?? "";
-    const lineNumber = annotation?.lineNumber ?? resolved?.lineNumber;
+    const featurePath = annotation?.featurePath ?? sourcePath ?? spec.file ?? "";
+    const lineNumber = annotation?.lineNumber ?? sourceLine;
     const attempts = test.results ?? [];
     const lastResult = attempts.at(-1);
     const steps = this.extractSteps(lastResult);
@@ -527,17 +519,7 @@ export class PlaywrightJsonParser {
     return out;
   }
 
-  /**
-   * Map a generated-spec line (`spec.line`, i.e. playwright-bdd's `pwTestLine`) back to the
-   * source .feature path + line using the `bddFileData` block embedded in the generated spec.
-   * Returns undefined when the report lacks `config.rootDir`, the spec can't be read, or the
-   * line isn't in the map; callers then fall back to the spec path / annotation.
-   */
-  private resolveSourceLocation(
-    ctx: ReportContext,
-    specFileRel: string | undefined,
-    pwTestLine: number | undefined
-  ): { featurePath: string; lineNumber?: number } | undefined {
+  private resolveSource(ctx: ReportContext, specFileRel: string | undefined): BddSourceData | undefined {
     if (!ctx.rootDir || !specFileRel) {return undefined;}
     const specAbs = path.join(ctx.rootDir, specFileRel);
 
@@ -546,21 +528,17 @@ export class PlaywrightJsonParser {
       data = this.loadSpecData(specAbs, ctx.baseDir ?? ctx.rootDir);
       this.specDataCache.set(specAbs, data);
     }
-    if (!data) {return undefined;}
-
-    const lineNumber = pwTestLine === undefined ? undefined : data.lineMap.get(pwTestLine);
-    return { featurePath: data.featurePath, ...(lineNumber === undefined ? {} : { lineNumber }) };
+    return data ?? undefined;
   }
 
-  private loadSpecData(specAbs: string, baseDir: string): SpecSourceData | null {
+  private loadSpecData(specAbs: string, baseDir: string): BddSourceData | null {
     let content: string;
     try {
       content = fs.readFileSync(specAbs, "utf8");
     } catch {
       return null;
     }
-    const source = parseBddSourceData(content, baseDir);
-    return source ? { featurePath: source.featurePath, lineMap: source.lineNumbers } : null;
+    return parseBddSourceData(content, baseDir) ?? null;
   }
 
   /**

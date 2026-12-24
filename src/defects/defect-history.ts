@@ -8,7 +8,7 @@ import { runCaptureTitle, type ShardCapture } from "../traceability/run-artifact
 import type { ParsedFeature } from "../types";
 import { normalizePathKey, type ScenarioResult } from "../utils/playwright-json-parser";
 import { replaceBounded } from "../utils/text";
-import { DEFECT_ATTACHMENT_LIMIT, DEFECT_SUMMARY_LIMIT, DEFECT_TEXT_LIMIT, type DefectCase, type DefectField, type DefectRunRow } from "../webview/defects-protocol";
+import { DEFECT_ATTACHMENT_LIMIT, DEFECT_SUMMARY_LIMIT, DEFECT_TEXT_LIMIT, isId, type DefectCase, type DefectField, type DefectRunRow } from "../webview/defects-protocol";
 import { captureDefectFile, inFolder, readDefectFile, type DefectFile } from "./defect-evidence";
 import type { DefectCases } from "./defect-cases";
 
@@ -82,6 +82,7 @@ export interface DefectRun {
 
 type History = {
   readonly runs: readonly DefectRun[];
+  readonly unreadable: readonly unknown[];
   readonly template?: string | undefined;
   readonly retentionNotice?: "full" | "draft-cleaned" | undefined;
 };
@@ -158,6 +159,57 @@ export function defectRunRows(runs: readonly DefectRun[]): DefectRunRow[] {
   }));
 }
 
+function optionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function optionalIds(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(isId));
+}
+
+function readableFiles(files: readonly DefectFile[]): boolean {
+  return Array.isArray(files) && files.length <= DEFECT_ATTACHMENT_LIMIT && files.every((entry: DefectFile) =>
+    isId(entry?.id) && typeof entry.file === "string" && optionalString(entry.root) &&
+    typeof entry.version === "string" && Number.isSafeInteger(entry.size) && entry.size >= 0);
+}
+
+function readableDraft(draft: DefectDraft): boolean {
+  return !!draft && typeof draft === "object" && !Array.isArray(draft)
+    && [draft.summary, draft.description, draft.project, draft.priority, draft.issue].every(optionalString)
+    && (draft.mode === undefined || draft.mode === "create" || draft.mode === "link")
+    && optionalIds(draft.skipped) && (draft.added === undefined || readableFiles(draft.added));
+}
+
+function readableReport(report: DefectReport): boolean {
+  return typeof report?.site === "string" && optionalString(report.id) && optionalString(report.key)
+    && (report.kind === "creating" || report.kind === "created" || report.kind === "linked")
+    && (report.tracking === undefined || (typeof report.tracking?.suite === "string" && typeof report.tracking.pending === "boolean"))
+    && (report.attachmentInFlight === undefined || isId(report.attachmentInFlight))
+    && optionalIds(report.attached) && optionalIds(report.uncertainAttachments);
+}
+
+function readableFailure(failure: CapturedFailure): boolean {
+  return isId(failure?.id) && typeof failure.name === "string" && Number.isSafeInteger(failure.attempt)
+    && typeof failure.error === "string" && typeof failure.source === "string"
+    && [failure.sourceRoot, failure.project, failure.environment, failure.failedStep].every(optionalString)
+    && (failure.sourceLine === undefined || (Number.isSafeInteger(failure.sourceLine) && failure.sourceLine > 0))
+    && (failure.outcome === "failed" || failure.outcome === "timed-out")
+    && Array.isArray(failure.steps) && failure.steps.every((step) => typeof step === "string")
+    && readableFiles(failure.evidence) && (failure.draft === undefined || readableDraft(failure.draft))
+    && (failure.report === undefined || readableReport(failure.report))
+    && (failure.teamCase === undefined || (typeof failure.teamCase?.suite === "string"
+      && typeof failure.teamCase.identity?.id === "string" && optionalString(failure.teamCase.identity.example)));
+}
+
+/** Restored rows cross an untyped storage boundary before both the panel and its links use them. */
+function readableRun(run: DefectRun): boolean {
+  return isId(run?.id) && typeof run.name === "string" && Number.isFinite(run.createdAt)
+    && Number.isFinite(new Date(run.createdAt).getTime()) && typeof run.pinned === "boolean"
+    && Number.isSafeInteger(run.count) && Number.isSafeInteger(run.omitted)
+    && ["failed", "passed", "partial", "cancelled"].includes(run.status)
+    && Array.isArray(run.failures) && run.failures.every(readableFailure);
+}
+
 function protectedRun(run: DefectRun): boolean {
   return run.pinned || run.failures.some(({ report }) =>
     report?.kind === "creating" || report?.tracking?.pending === true || report?.attachmentInFlight !== undefined ||
@@ -168,13 +220,13 @@ function hasDraft(run: DefectRun): boolean {
   return run.failures.some(({ draft }) => draft !== undefined);
 }
 
-function historyBytes(runs: readonly DefectRun[]): number {
+function historyBytes(runs: readonly unknown[]): number {
   return Buffer.byteLength(JSON.stringify(runs));
 }
 
-function retain(runs: DefectRun[], keep: ReadonlySet<string>): { runs: DefectRun[]; removedDraft: boolean } {
+function retain(runs: DefectRun[], keep: ReadonlySet<string>, unreadable: readonly unknown[]): { runs: DefectRun[]; removedDraft: boolean } {
   let removedDraft = false;
-  while (runs.length > MAX_RUNS || historyBytes(runs) > MAX_HISTORY_BYTES) {
+  while (runs.length + unreadable.length > MAX_RUNS || historyBytes(unreadable.length ? [...runs, ...unreadable] : runs) > MAX_HISTORY_BYTES) {
     const evictable = [...runs].reverse().filter((run) => !keep.has(run.id) && !protectedRun(run));
     const oldest = evictable.find((run) => !hasDraft(run)) ?? evictable[0];
     if (!oldest) {throw new Error("Defects history is full. Unpin or clean up a saved run.");}
@@ -198,12 +250,21 @@ export class DefectHistory {
     private readonly environment: (root: string | undefined) => string | undefined = () => undefined,
     private readonly team?: { suite(): string | undefined; cases(signal: AbortSignal): Promise<DefectCases | undefined> },
   ) {
-    const restored = state.get<History>(STORAGE_KEY);
-    this.current = Array.isArray(restored?.runs) ? restored : { runs: [] };
+    const restored = state.get<Omit<History, "unreadable">>(STORAGE_KEY);
+    const runs: DefectRun[] = [];
+    const unreadable: unknown[] = [];
+    if (Array.isArray(restored?.runs)) {
+      for (const run of restored.runs) {
+        if (readableRun(run)) {runs.push(run);}
+        else {unreadable.push(run);}
+      }
+    }
+    this.current = { ...restored, runs, unreadable };
   }
 
+  public get hasUnreadableRuns(): boolean {return this.current.unreadable.length > 0;}
   public list(): readonly DefectRun[] {return this.current.runs;}
-  public get template(): string {return this.current.template ?? DEFAULT_DEFECT_TEMPLATE;}
+  public get template(): string {return typeof this.current.template === "string" ? this.current.template : DEFAULT_DEFECT_TEMPLATE;}
   public get retentionNotice(): History["retentionNotice"] {return this.current.retentionNotice;}
   public ready(): Promise<unknown> {return this.pending;}
   public dispose(): void {this.capture?.sourceScan?.abort(); this.emitter.dispose();}
@@ -259,7 +320,7 @@ export class DefectHistory {
         omitted: cancelled ? 0 : capture.omitted, failures, pinned: false, status,
       } satisfies DefectRun;
       try {
-        const { runs, removedDraft } = retain([run, ...history.runs], new Set([run.id, ...this.draftRunIds]));
+        const { runs, removedDraft } = retain([run, ...history.runs], new Set([run.id, ...this.draftRunIds]), history.unreadable);
         return { ...history, runs, retentionNotice: removedDraft ? "draft-cleaned" : undefined };
       } catch {
         return { ...history, retentionNotice: "full" };
@@ -279,6 +340,10 @@ export class DefectHistory {
   public remove(runIds: readonly string[]): Promise<void> {
     const ids = new Set(runIds);
     return this.update((history) => ({ ...history, runs: history.runs.filter((run) => !ids.has(run.id)), retentionNotice: undefined }));
+  }
+
+  public removeUnreadable(): Promise<void> {
+    return this.update((history) => ({ ...history, unreadable: [], retentionNotice: undefined }));
   }
 
   public setTemplate(template: string): Promise<void> {
@@ -301,7 +366,7 @@ export class DefectHistory {
           return draft ? { ...failure, draft: { ...failure.draft, ...draft } } : failure;
         }) };
       });
-      const { runs, removedDraft } = retain(revised, new Set([...drafts.keys(), ...this.draftRunIds]));
+      const { runs, removedDraft } = retain(revised, new Set([...drafts.keys(), ...this.draftRunIds]), history.unreadable);
       return { ...history, runs, ...(removedDraft ? { retentionNotice: "draft-cleaned" } : {}) };
     });
   }
@@ -318,7 +383,7 @@ export class DefectHistory {
       const run = history.runs.find(({ id }) => id === runId);
       if (!run) {throw new Error("This run is no longer in Defects.");}
       const edited = edit(run, history);
-      const { runs, removedDraft } = retain(history.runs.map((entry) => (entry === run ? edited : entry)), new Set([runId, ...this.draftRunIds]));
+      const { runs, removedDraft } = retain(history.runs.map((entry) => (entry === run ? edited : entry)), new Set([runId, ...this.draftRunIds]), history.unreadable);
       return { ...history, runs, ...(removedDraft ? { retentionNotice: "draft-cleaned" } : {}) };
     });
   }
@@ -326,7 +391,9 @@ export class DefectHistory {
   private update(change: (history: History) => History, notification: "recorded" | "changed" = "changed"): Promise<void> {
     const save = this.pending.catch(() => undefined).then(async () => {
       const next = change(this.current);
-      await this.state.update(STORAGE_KEY, next);
+      // Preserve unreadable records within the same retention budget on subsequent edits.
+      const { unreadable, ...stored } = next;
+      await this.state.update(STORAGE_KEY, unreadable.length ? { ...stored, runs: [...stored.runs, ...unreadable] } : stored);
       this.current = next;
       this.emitter.fire(notification);
     });

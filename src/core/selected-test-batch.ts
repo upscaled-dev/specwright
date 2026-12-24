@@ -1,3 +1,4 @@
+import { scenarioTitleKey } from "./test-result-status";
 import { normalizePath, type ScenarioRef } from "../traceability/scenario-ref";
 import type { ScenarioResult } from "../utils/playwright-json-parser";
 
@@ -38,12 +39,12 @@ export function groupSelectedSources(
   return [...grouped.values()];
 }
 
-export function reportsSelectedScenario(detail: ScenarioResult, scenario: ScenarioRef): boolean {
-  if (normalizePath(detail.featurePath) !== normalizePath(scenario.filePath) || detail.lineNumber !== scenario.line) {
-    return false;
-  }
-  if (scenario.kind === "outline") {
-    return detail.outlineName === (scenario.outlineName ?? scenario.name);
-  }
-  return detail.outlineName === undefined && detail.scenarioName === scenario.name;
+/** An outline row's source title is stable even when Playwright substitutes its values. */
+export function reportedScenarios(details: readonly ScenarioResult[]): (scenario: ScenarioRef) => boolean {
+  const reported = new Set(details.map((detail) =>
+    `${normalizePath(detail.featurePath)}:${detail.lineNumber}\0${scenarioTitleKey(detail.scenarioName, detail.outlineName)}`));
+  return (scenario) => {
+    const outline = scenario.kind === "outline" ? scenario.outlineName ?? scenario.name : undefined;
+    return reported.has(`${normalizePath(scenario.filePath)}:${scenario.line}\0${scenarioTitleKey(scenario.name, outline)}`);
+  };
 }

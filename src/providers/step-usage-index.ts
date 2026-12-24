@@ -19,8 +19,17 @@ export interface StepUsage {
   keyword: "Given" | "When" | "Then";
 }
 
+export interface CachedStepUsageSummary {
+  readonly definitions: number;
+  readonly unmatched: number;
+}
+
 interface FeatureUsageEntry extends StepUsage {
   defKey: string;
+}
+
+function usageOf({ featurePath, line, stepText, keyword }: FeatureUsageEntry): StepUsage {
+  return { featurePath, line, stepText, keyword };
 }
 
 function defKeyOf(def: ParsedStepDefWithFile): string {
@@ -30,9 +39,16 @@ function defKeyOf(def: ParsedStepDefWithFile): string {
 export class StepUsageIndex implements vscode.Disposable {
   private readonly usagesByFeature = new Map<string, FeatureUsageEntry[]>();
   private readonly unmatchedByFeature = new Map<string, UnmatchedStep[]>();
-  private defsByKey = new Map<string, ParsedStepDefWithFile>();
+  private readonly defsByKey = new Map<string, ParsedStepDefWithFile>();
   private scanPromise: Promise<void> | undefined;
-  private readonly watchers: vscode.FileSystemWatcher[] = [];
+  private scanFailed = false;
+  private generation = 0;
+  private readonly reads = new Map<string, symbol>();
+  private readonly readWaiters: Array<() => void> = [];
+  private readonly unreadable = new Set<string>();
+  private readonly watchers: vscode.Disposable[] = [];
+  private readonly foldersChanged: vscode.Disposable;
+  private discoveryKey: string;
   private disposed = false;
   private readonly _onDidChangeUsages = new vscode.EventEmitter<void>();
   public readonly onDidChangeUsages = this._onDidChangeUsages.event;
@@ -41,89 +57,98 @@ export class StepUsageIndex implements vscode.Disposable {
     private readonly config: ExtensionConfig,
     private readonly stepResolver: StepResolver,
     private readonly logger: Logger,
-  ) {}
-
-  public async getUsagesForDef(def: ParsedStepDefWithFile): Promise<StepUsage[]> {
-    await this.ensureScanned();
-    if (this.disposed) {return [];}
-    const key = defKeyOf(def);
-    const out: StepUsage[] = [];
-    for (const entries of this.usagesByFeature.values()) {
-      for (const entry of entries) {
-        if (entry.defKey === key) {
-          out.push({
-            featurePath: entry.featurePath,
-            line: entry.line,
-            stepText: entry.stepText,
-            keyword: entry.keyword,
-          });
-        }
-      }
-    }
-    return out;
+    private readonly onReadPending?: () => void,
+  ) {
+    this.discoveryKey = this.currentDiscoveryKey();
+    this.foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders(() => this.reconcileDiscovery());
   }
 
-  public async getAllUsages(): Promise<Map<ParsedStepDefWithFile, StepUsage[]>> {
-    await this.ensureScanned();
-    const result = new Map<ParsedStepDefWithFile, StepUsage[]>();
-    if (this.disposed) {return result;}
-    for (const def of this.defsByKey.values()) {
-      result.set(def, []);
-    }
-    for (const entries of this.usagesByFeature.values()) {
-      for (const entry of entries) {
-        const def = this.defsByKey.get(entry.defKey);
-        if (!def) {continue;}
-        const arr = result.get(def);
-        if (arr) {
-          arr.push({
-            featurePath: entry.featurePath,
-            line: entry.line,
-            stepText: entry.stepText,
-            keyword: entry.keyword,
-          });
-        }
+  private currentDiscoveryKey(): string {
+    return JSON.stringify([this.resolveFeaturePattern(), this.stepResolver.discoveryKey(this.config.stepDefinitionPaths)]);
+  }
+
+  public reconcileDiscovery(): void {
+    const key = this.currentDiscoveryKey();
+    if (key === this.discoveryKey) {return;}
+    this.discoveryKey = key;
+    this.rescan();
+  }
+
+  public getUsagesForDef(def: ParsedStepDefWithFile): Promise<StepUsage[]> {
+    return this.query(() => {
+      const key = defKeyOf(def);
+      const out: StepUsage[] = [];
+      for (const entry of this.entries()) {
+        if (entry.defKey === key) {out.push(usageOf(entry));}
       }
-    }
-    return result;
+      return out;
+    });
+  }
+
+  public getAllUsages(): Promise<Map<ParsedStepDefWithFile, StepUsage[]>> {
+    return this.query(() => {
+      const result = new Map<ParsedStepDefWithFile, StepUsage[]>();
+      for (const def of this.defsByKey.values()) {result.set(def, []);}
+      for (const entry of this.entries()) {
+        const def = this.defsByKey.get(entry.defKey);
+        if (def) {result.get(def)?.push(usageOf(entry));}
+      }
+      return result;
+    });
   }
 
   /** Gherkin steps with no matching definition, keyed by feature path, in file order. */
-  public async getUnmatchedSteps(): Promise<Map<string, UnmatchedStep[]>> {
-    await this.ensureScanned();
-    const result = new Map<string, UnmatchedStep[]>();
-    if (this.disposed) {return result;}
-    for (const [featurePath, steps] of this.unmatchedByFeature) {
-      result.set(featurePath, steps);
-    }
-    return result;
+  public getUnmatchedSteps(): Promise<Map<string, UnmatchedStep[]>> {
+    return this.query(() => new Map(this.unmatchedByFeature));
+  }
+
+  private *entries(): Iterable<FeatureUsageEntry> {
+    for (const entries of this.usagesByFeature.values()) {yield* entries;}
+  }
+
+  /** One stable index snapshot for every definition in the requested editor. */
+  public usageCountsForFile(filePath: string): Promise<ReadonlyMap<number, number>> {
+    return this.query(() => {
+      const counts = new Map<number, number>();
+      for (const entry of this.entries()) {
+        const def = this.defsByKey.get(entry.defKey);
+        if (def?.filePath === filePath) {counts.set(def.line, (counts.get(def.line) ?? 0) + 1);}
+      }
+      return counts;
+    });
   }
 
   public async countUsagesForDef(def: ParsedStepDefWithFile): Promise<number> {
-    await this.ensureScanned();
-    if (this.disposed) {return 0;}
-    const key = defKeyOf(def);
-    let count = 0;
-    for (const entries of this.usagesByFeature.values()) {
-      for (const entry of entries) {
-        if (entry.defKey === key) {count += 1;}
-      }
-    }
-    return count;
+    return (await this.usageCountsForFile(def.filePath)).get(def.line) ?? 0;
+  }
+
+  /** Reuse a running scan without starting one or reporting partial counts. */
+  public async cachedSummary(): Promise<CachedStepUsageSummary | undefined> {
+    const scan = this.scanPromise;
+    if (!scan) {return undefined;}
+    await scan;
+    if (this.scanPromise !== scan || this.scanFailed || this.unreadable.size || this.reads.size) {return undefined;}
+    let unmatched = 0;
+    for (const steps of this.unmatchedByFeature.values()) {unmatched += steps.length;}
+    return { definitions: this.defsByKey.size, unmatched };
   }
 
   public dispose(): void {
     this.disposed = true;
-    this.disposeWatchers();
-    this.usagesByFeature.clear();
-    this.unmatchedByFeature.clear();
-    this.defsByKey.clear();
+    this.foldersChanged.dispose();
+    this.clearScan();
     this._onDidChangeUsages.dispose();
   }
 
   /** Drop all cached state and watchers; the next query re-scans with current config. */
   public rescan(): void {
     this.invalidateAll();
+  }
+
+  /** A command-palette refresh must work even if the tree has never been visible. */
+  public refresh(): Promise<void> {
+    this.rescan();
+    return this.query(() => undefined);
   }
 
   private disposeWatchers(): void {
@@ -133,70 +158,104 @@ export class StepUsageIndex implements vscode.Disposable {
     this.watchers.length = 0;
   }
 
-  private async ensureScanned(): Promise<void> {
-    this.scanPromise ??= this.scanWorkspace();
-    await this.scanPromise;
+  /** Project in the same turn that verifies the scan. Disposal leaves all maps empty. */
+  private async query<T>(project: () => T): Promise<T> {
+    while (!this.disposed) {
+      const scan = this.scanPromise ??= this.scanWorkspace(this.generation);
+      await scan;
+      if (this.scanPromise !== scan) {continue;}
+      if (!this.reads.size) {break;}
+      await new Promise<void>((resolve) => this.readWaiters.push(resolve));
+    }
+    return project();
   }
 
-  private async scanWorkspace(): Promise<void> {
+  private finishRead(path?: string): void {
+    if (path === undefined) {this.reads.clear();}
+    else {this.reads.delete(path);}
+    if (this.reads.size) {return;}
+    for (const resolve of this.readWaiters) {resolve();}
+    this.readWaiters.length = 0;
+  }
+
+  private async scanWorkspace(generation: number): Promise<void> {
     const featurePattern = this.resolveFeaturePattern();
-    this.installFeatureWatcher(featurePattern);
-    this.installStepDefWatchers(this.config.stepDefinitionPaths);
+    // Apply changes during enumeration before reading any feature against the new definitions.
+    const changes = new Map<string, vscode.Uri | undefined>();
+    let listing = true;
+    this.installFeatureWatcher(featurePattern, (path, uri) => {
+      if (generation !== this.generation) {return;}
+      if (listing) {changes.set(path, uri); return;}
+      if (uri) {
+        this.indexFeatureFile(uri, true).catch((error: unknown) => this.logger.warn(errMsg(error)));
+      } else {
+        this.finishRead(path);
+        this.unreadable.delete(path);
+        this.usagesByFeature.delete(path);
+        this.unmatchedByFeature.delete(path);
+        this._onDidChangeUsages.fire();
+      }
+    });
+    this.watchers.push(this.stepResolver.watchStepFiles(this.config.stepDefinitionPaths, () => {
+      if (generation === this.generation) {this.invalidateAll();}
+    }));
 
-    await this.loadDefs();
-    if (this.disposed) {return;}
+    let incomplete = false;
+    try {
+      const defs = await this.stepResolver.loadAllStepDefs(this.config.stepDefinitionPaths, () => {incomplete = true;});
+      if (generation !== this.generation) {return;}
+      this.scanFailed = incomplete;
+      for (const def of defs) {this.defsByKey.set(defKeyOf(def), def);}
+    } catch (error) {
+      if (generation !== this.generation) {return;}
+      this.scanFailed = true;
+      this.logger.warn("StepUsageIndex: failed to load step defs", { error: errMsg(error) });
+    }
 
-    let uris: vscode.Uri[];
+    let uris: vscode.Uri[] = [];
     try {
       uris = await vscode.workspace.findFiles(featurePattern, workspaceExcludeGlob());
     } catch (error) {
-      this.logger.warn("StepUsageIndex: findFiles failed", {
-        error: errMsg(error),
-      });
-      uris = [];
+      if (generation !== this.generation) {return;}
+      this.scanFailed = true;
+      this.logger.warn("StepUsageIndex: findFiles failed", { error: errMsg(error) });
     }
-    if (this.disposed) {return;}
-    await Promise.all(uris.map((uri) => this.indexFeatureFile(uri)));
+    if (generation !== this.generation) {return;}
+    listing = false;
+    const files = new Map(uris.map((uri) => [uri.fsPath, uri]));
+    for (const [path, uri] of changes) {
+      if (uri) {files.set(path, uri);}
+      else {files.delete(path);}
+    }
+    changes.clear();
+    await Promise.all(Array.from(files.values(), (uri) => this.indexFeatureFile(uri, false)));
+    if (generation === this.generation) {this._onDidChangeUsages.fire();}
   }
 
-  private async loadDefs(): Promise<void> {
-    let defs: ParsedStepDefWithFile[];
+  private async indexFeatureFile(uri: vscode.Uri, notify: boolean): Promise<void> {
+    const path = uri.fsPath;
+    const ticket = Symbol();
+    const firstPending = notify && this.reads.size === 0;
+    this.reads.set(path, ticket);
+    if (firstPending) {this.onReadPending?.();}
     try {
-      defs = await this.stepResolver.loadAllStepDefs(this.config.stepDefinitionPaths);
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      if (this.reads.get(path) !== ticket) {return;}
+      const { entries, unmatched } = this.computeUsagesForFeature(path, Buffer.from(bytes).toString("utf-8"));
+      this.usagesByFeature.set(path, entries);
+      if (unmatched.length) {this.unmatchedByFeature.set(path, unmatched);}
+      else {this.unmatchedByFeature.delete(path);}
+      this.unreadable.delete(path);
     } catch (error) {
-      this.logger.warn("StepUsageIndex: failed to load step defs", {
-        error: errMsg(error),
-      });
-      defs = [];
+      if (this.reads.get(path) !== ticket) {return;}
+      this.unreadable.add(path);
+      this.logger.warn(`StepUsageIndex: could not read ${path}`, { error: errMsg(error) });
+    } finally {
+      if (this.reads.get(path) === ticket) {
+        this.finishRead(path);
+        if (notify) {this._onDidChangeUsages.fire();}
+      }
     }
-    if (this.disposed) {return;}
-    const next = new Map<string, ParsedStepDefWithFile>();
-    for (const def of defs) {
-      next.set(defKeyOf(def), def);
-    }
-    this.defsByKey = next;
-  }
-
-  private async indexFeatureFile(uri: vscode.Uri): Promise<void> {
-    let bytes: Uint8Array;
-    try {
-      bytes = await vscode.workspace.fs.readFile(uri);
-    } catch (error) {
-      this.logger.warn(`StepUsageIndex: could not read ${uri.fsPath}`, {
-        error: errMsg(error),
-      });
-      return;
-    }
-    if (this.disposed) {return;}
-    const content = Buffer.from(bytes).toString("utf-8");
-    const { entries, unmatched } = this.computeUsagesForFeature(uri.fsPath, content);
-    this.usagesByFeature.set(uri.fsPath, entries);
-    if (unmatched.length > 0) {
-      this.unmatchedByFeature.set(uri.fsPath, unmatched);
-    } else {
-      this.unmatchedByFeature.delete(uri.fsPath);
-    }
-    this._onDidChangeUsages.fire();
   }
 
   private computeUsagesForFeature(
@@ -233,7 +292,7 @@ export class StepUsageIndex implements vscode.Disposable {
     return { entries, unmatched };
   }
 
-  private installFeatureWatcher(pattern: string): void {
+  private installFeatureWatcher(pattern: string, update: (path: string, uri?: vscode.Uri) => void): void {
     if (this.disposed) {return;}
     const excluded = workspaceExcludeFragments();
     const isIgnored = (uri: vscode.Uri): boolean =>
@@ -241,38 +300,28 @@ export class StepUsageIndex implements vscode.Disposable {
     const watcher = vscode.workspace.createFileSystemWatcher(pattern);
     const refresh = (uri: vscode.Uri): void => {
       if (isIgnored(uri)) {return;}
-      this.indexFeatureFile(uri).catch(() => { /* logged inside */ });
+      update(uri.fsPath, uri);
     };
     watcher.onDidChange(refresh);
     watcher.onDidCreate(refresh);
     watcher.onDidDelete((uri) => {
       if (isIgnored(uri)) {return;}
-      this.usagesByFeature.delete(uri.fsPath);
-      this.unmatchedByFeature.delete(uri.fsPath);
-      this._onDidChangeUsages.fire();
+      update(uri.fsPath);
     });
     this.watchers.push(watcher);
   }
 
-  private installStepDefWatchers(globs: readonly string[]): void {
-    if (this.disposed) {return;}
-    if (globs.length === 0) {return;}
-    const excluded = workspaceExcludeFragments();
-    const onAny = (uri: vscode.Uri): void => {
-      if (isUnderExcludedDir(uri.fsPath, excluded)) {return;}
-      this.invalidateAll();
-    };
-    for (const glob of globs) {
-      const watcher = vscode.workspace.createFileSystemWatcher(glob);
-      watcher.onDidChange(onAny);
-      watcher.onDidCreate(onAny);
-      watcher.onDidDelete(onAny);
-      this.watchers.push(watcher);
-    }
-  }
-
   private invalidateAll(): void {
     if (this.disposed) {return;}
+    this.stepResolver.invalidateFileList();
+    this.clearScan();
+    this._onDidChangeUsages.fire();
+  }
+
+  private clearScan(): void {
+    this.generation++;
+    this.finishRead();
+    this.unreadable.clear();
     // The next scan reinstalls watchers; without disposing first every
     // invalidation would stack another set and multiply refresh events.
     this.disposeWatchers();
@@ -280,7 +329,7 @@ export class StepUsageIndex implements vscode.Disposable {
     this.unmatchedByFeature.clear();
     this.defsByKey.clear();
     this.scanPromise = undefined;
-    this._onDidChangeUsages.fire();
+    this.scanFailed = false;
   }
 
   private resolveFeaturePattern(): string {

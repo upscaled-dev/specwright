@@ -350,6 +350,14 @@ describe("XrayClient pagination", () => {
     expect(pages).toEqual([[0, undefined]]);
   });
 
+  it("stops when an endpoint repeats a short page instead of advancing", async () => {
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => testsPage(["CALC-1"], 2)) });
+    const outcome = await client.fetchProjectCatalogue("CALC");
+    expect(outcome.complete).toBe(false);
+    expect(outcome.tests.map(test => test.key)).toEqual(["CALC-1"]);
+    expect(outcome.errors[0]).toContain("pagination incomplete");
+  });
+
   it("marks the scope incomplete when a page is empty before total is reached", async () => {
     const client = makeClient({
       fetchImpl: jwtThenGraphql((query) => {
@@ -377,7 +385,7 @@ describe("XrayClient pagination", () => {
       fetchImpl: jwtThenGraphql((query) => {
         if (!query.includes('"CALC-101"')) {
           const start = Number(/start: (\d+)/.exec(query)?.[1] ?? "0");
-          return testsPage(Array.from({ length: 100 }, (_v, i) => `CALC-${start + i + 1}`), start + 100_000);
+          return testsPage(Array.from({ length: 100 }, (_v, i) => `CALC-${start + i + 1}`), 100_000);
         }
         return testsPage(keys.slice(100));
       }),
@@ -390,13 +398,37 @@ describe("XrayClient pagination", () => {
     expect(outcome.tests.some((test) => test.key === "CALC-150")).toBe(true);
   });
 
-  it("stops at the item cap and marks incomplete when the server's total keeps growing", async () => {
+  it.each([2, 5])("stops immediately when the reported total changes from 4 to %i", async (total) => {
+    const requests = vi.fn(() => testsPage(["CALC-2"], total))
+      .mockReturnValueOnce(testsPage(["CALC-1"], 4));
+    const client = makeClient({ fetchImpl: jwtThenGraphql(requests) });
+
+    const outcome = await client.fetchProjectCatalogue("CALC");
+
+    expect(requests).toHaveBeenCalledTimes(2);
+    expect(outcome.complete).toBe(false);
+    expect(outcome.tests.map(test => test.key)).toEqual(["CALC-1"]);
+    expect(outcome.errors[0]).toContain("changed the test count");
+  });
+
+  it("stops at the request cap even when each page supplies a single new test", async () => {
+    let requests = 0;
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => testsPage([`CALC-${++requests}`], 10_000)) });
+
+    const outcome = await client.fetchProjectCatalogue("CALC");
+
+    expect(requests).toBe(100);
+    expect(outcome).toMatchObject({ complete: false, truncated: true });
+    expect(outcome.tests).toHaveLength(100);
+    expect(outcome.errors[0]).toContain("100-page pagination cap");
+  });
+
+  it("stops at the item cap when the reported total exceeds the scope limit", async () => {
     const client = makeClient({
       fetchImpl: jwtThenGraphql((query) => {
         const start = Number(/start: (\d+)/.exec(query)?.[1] ?? "0");
         const keys = Array.from({ length: 100 }, (_v, i) => `CALC-${start + i + 1}`);
-        // Total always stays far ahead of what has been collected, so the scope is never "done".
-        return testsPage(keys, start + 100_000);
+        return testsPage(keys, 100_000);
       }),
     });
 

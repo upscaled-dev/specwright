@@ -54,6 +54,14 @@ describe("resolveBatchSelection", () => {
     ]);
   });
 
+  it("resolves moved references once while preserving conflicts between title and line", () => {
+    const moved = { ...A1, line: 300 };
+    const conflict = { ...A1, line: A2.line };
+    const renamed = { ...A2, name: "Previous title" };
+    const result = resolveBatchSelection({ kind: "multi-select", scenarios: [moved, conflict, renamed] }, SNAP);
+    expect(result.scenarios).toEqual([A1, conflict, A2]);
+  });
+
   it("canonicalizes a same-named scenario by exact identity before title fallback", () => {
     const first = ref({ name: "Duplicate", line: 3 });
     const second = ref({ name: "Duplicate", line: 8 });

@@ -155,7 +155,8 @@ export class DefectsPanel implements vscode.Disposable {
             try {
               await this.writeEdits(edits);
             } catch (error) {
-              if (message.type !== "ready" && message.type !== "select" && message.type !== "remove" && message.type !== "removeRuns") {
+              if (message.type !== "ready" && message.type !== "select" && message.type !== "remove" &&
+                message.type !== "removeRuns" && message.type !== "removeUnreadable") {
                 throw error;
               }
               saveFailed = true;
@@ -264,6 +265,7 @@ export class DefectsPanel implements vscode.Disposable {
     if (!this.ready) {return;}
     this.post({
       type: "state", runs: defectRunRows(this.history.list()),
+      hasUnreadableRuns: this.history.hasUnreadableRuns,
       site: this.connectedSite, trusted: this.trust.available, retentionNotice: this.history.retentionNotice,
     });
   }
@@ -370,7 +372,10 @@ export class DefectsPanel implements vscode.Disposable {
       try {
         const results = await Promise.allSettled([this.resetTeamConnection(), this.credentials.clearJiraCredentials(site)]);
         const failed = results.find((result) => result.status === "rejected");
-        if (failed) {throw failed.reason;}
+        if (failed) {
+          if (!signal.aborted) {await this.refreshConnection().catch(() => undefined);}
+          throw failed.reason;
+        }
       } finally {
         this.changingJira = false;
       }
@@ -391,6 +396,19 @@ export class DefectsPanel implements vscode.Disposable {
       return;
     }
     if (message.type === "pin") {await this.history.pin(message.runId); return;}
+    if (message.type === "removeUnreadable") {
+      if (!this.history.hasUnreadableRuns) {return;}
+      const confirmation = await vscode.window.showWarningMessage(
+        "Remove all unreadable runs from Defects?",
+        { modal: true, detail: "These local records may include drafts or pending Jira actions. Check Jira first. Readable runs, files, and Jira issues stay in place." },
+        "Remove"
+      );
+      if (confirmation === "Remove" && !signal.aborted) {
+        await this.history.removeUnreadable();
+        this.post({ type: "status", text: "Removed unreadable runs.", busy: false });
+      }
+      return;
+    }
     if (message.type === "remove" || message.type === "removeRuns") {
       const ids = message.type === "removeRuns" ? message.runIds : [message.runId];
       const runs = this.history.list().filter(({ id }) => ids.includes(id));

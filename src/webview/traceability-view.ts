@@ -220,7 +220,11 @@ function render(restoreFocus = false): void {
   tree.setAttribute("aria-label", "Traceability tree");
   tree.setAttribute("aria-multiselectable", "true");
 
+  const hadFocus = tree.contains(document.activeElement);
   const window = visibleWindow(tree.scrollTop, tree.clientHeight, shown.length);
+  if (!shown.slice(window.start, window.end).some(row => row.id === focusId)) {
+    focusId = shown[Math.floor(tree.scrollTop / TRACEABILITY_ROW_HEIGHT)]?.id ?? shown[window.start]?.id;
+  }
   const fragment = document.createDocumentFragment();
   const spacer = document.createElement("div");
   spacer.className = "spacer";
@@ -236,7 +240,7 @@ function render(restoreFocus = false): void {
   }
   tree.tabIndex = shown.length === 0 ? 0 : -1;
   tree.replaceChildren(fragment);
-  if (restoreFocus && focusId) {
+  if ((hadFocus || restoreFocus) && focusId) {
     focusRow(focusId);
   }
 }
@@ -512,7 +516,7 @@ function targetIndex(id: string): number {
 function focusRow(id: string): void {
   for (const candidate of document.querySelectorAll<HTMLElement>("[data-id]")) {
     if (candidate.dataset["id"] === id) {
-      candidate.focus();
+      candidate.focus({ preventScroll: true });
       return;
     }
   }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   exceedsSelectedBatchSourceLimit,
   groupSelectedSources,
-  reportsSelectedScenario,
+  reportedScenarios,
   selectedBatchCommandTooLarge,
 } from "../../core/selected-test-batch";
 
@@ -28,25 +28,25 @@ describe("selected test batch bounds", () => {
       kind: "outline" as const,
       outlineName: "Card <type>",
     };
-    expect(reportsSelectedScenario({
+    expect(reportedScenarios([{
       featurePath: "/ws/cards.feature",
       lineNumber: 7,
       scenarioName: "Card debit",
       outlineName: "Card <type>",
       status: "passed",
-    }, selected)).toBe(true);
-    expect(reportsSelectedScenario({
+    }])(selected)).toBe(true);
+    expect(reportedScenarios([{
       featurePath: "/ws/cards.feature",
       lineNumber: 7,
       scenarioName: "Card debit",
       status: "passed",
-    }, { filePath: "/ws/cards.feature", line: 7, name: "Card cash", kind: "scenario" })).toBe(false);
-    expect(reportsSelectedScenario({
+    }])({ filePath: "/ws/cards.feature", line: 7, name: "Card cash", kind: "scenario" })).toBe(false);
+    expect(reportedScenarios([{
       featurePath: "/ws/cards.feature",
       lineNumber: 8,
       scenarioName: "Card cash",
       outlineName: "Card <type>",
       status: "passed",
-    }, { filePath: "/ws/cards.feature", line: 8, name: "Card <type>", kind: "outline" })).toBe(true);
+    }])({ filePath: "/ws/cards.feature", line: 8, name: "Card <type>", kind: "outline" })).toBe(true);
   });
 });

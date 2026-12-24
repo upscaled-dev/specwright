@@ -92,17 +92,21 @@ jobs:
           sudo apt-get install -y xvfb libnss3 libatk-bridge2.0-0 libgtk-3-0 libgbm1
           sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2 || true
 
+      - name: Bundle extension after quality checks
+        run: node scripts/build/esbuild.cjs
+
       - name: Integration tests
         if: runner.os != 'Linux'
         env:
           SPECWRIGHT_VSCODE_VERSION: ${{ matrix.vscode }}
-        run: npm run test:integration
+        run: npm run test:integration:built
 
       - name: Integration tests (headless)
         if: runner.os == 'Linux'
         env:
           SPECWRIGHT_VSCODE_VERSION: ${{ matrix.vscode }}
-        run: xvfb-run -a npm run test:integration
+          SPECWRIGHT_PROGRESS_UI: ${{ matrix.vscode == '1.132.0' && '1' || '0' }}
+        run: xvfb-run -a npm run test:integration:built
 
   package:
     name: Tested VSIX
@@ -137,7 +141,7 @@ jobs:
         run: xvfb-run -a npm run test:integration:built
 
       - name: Smoke-test installed VSIX
-        run: xvfb-run -a npm run test:vsix
+        run: xvfb-run -a npm run test:vsix:built
 
       - name: Verify tested VSIX checksum
         run: npm run verify:release

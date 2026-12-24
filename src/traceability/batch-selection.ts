@@ -2,7 +2,7 @@ import { BatchSelection } from "./contracts";
 import type { TraceabilitySnapshot } from "./traceability-model";
 import type { OutlineExampleRow } from "../types";
 import type { ArtifactCaptureTarget } from "./run-artifact-store";
-import { ScenarioRef, normalizePath, refIdentity, sameScenario } from "./scenario-ref";
+import { ScenarioRef, normalizePath, refIdentity } from "./scenario-ref";
 
 // One thing to run for a resolved batch. `scenario` targets one exact scenario; `path-filter`
 // carries the source feature file or folder; the executor resolves its working dir (the owning
@@ -102,17 +102,35 @@ export function artifactCaptureTarget(
   return { scenario, resultLines };
 }
 
-function allScenarioRefs(snapshot: TraceabilitySnapshot): ScenarioRef[] {
-  const seen = new Set<string>();
-  const refs: ScenarioRef[] = [];
+function allScenarioRefs(snapshot: TraceabilitySnapshot): Map<string, ScenarioRef> {
+  const refs = new Map<string, ScenarioRef>();
   for (const ref of [...snapshot.links.map((l) => l.scenario), ...snapshot.untraced.map((u) => u.scenario)]) {
     const id = refIdentity(ref);
-    if (!seen.has(id)) {
-      seen.add(id);
-      refs.push(ref);
-    }
+    if (!refs.has(id)) {refs.set(id, ref);}
   }
   return refs;
+}
+
+// A stale reference may match by line or title. Conflicting candidates must stay unresolved.
+function fuzzyLookup(known: Iterable<ScenarioRef>): (ref: ScenarioRef) => ScenarioRef {
+  const candidates = new Map<string, ScenarioRef | null>();
+  const keys = (ref: ScenarioRef) => {
+    const prefix = `${normalizePath(ref.filePath)}|${ref.kind}|`;
+    const title = `${prefix}name:${ref.name}`;
+    return ref.line > 0 ? [title, prefix + ref.line] : [title];
+  };
+  for (const ref of known) {
+    for (const key of keys(ref)) {candidates.set(key, candidates.has(key) ? null : ref);}
+  }
+  return ref => {
+    let match: ScenarioRef | undefined;
+    for (const key of keys(ref)) {
+      const candidate = candidates.get(key);
+      if (candidate === null || (match && candidate && candidate !== match)) {return ref;}
+      match ??= candidate;
+    }
+    return match ?? ref;
+  };
 }
 
 function mappedScenarioRefs(snapshot: TraceabilitySnapshot): ScenarioRef[] {
@@ -167,11 +185,12 @@ export function resolveBatchSelection(
   options: BatchResolutionOptions = {}
 ): ResolvedBatch {
   const known = allScenarioRefs(snapshot);
-  const canonical = (ref: ScenarioRef): ScenarioRef => {
-    const exact = known.find((candidate) => refIdentity(candidate) === refIdentity(ref));
+  let fuzzy: ReturnType<typeof fuzzyLookup> | undefined;
+  const canonical = (ref: ScenarioRef) => {
+    const exact = known.get(refIdentity(ref));
     if (exact) {return exact;}
-    const fuzzy = known.filter((candidate) => candidate.kind === ref.kind && sameScenario(candidate, ref));
-    return fuzzy.length === 1 ? fuzzy[0] ?? ref : ref;
+    fuzzy ??= fuzzyLookup(known.values());
+    return fuzzy(ref);
   };
 
   switch (selection.kind) {
@@ -191,14 +210,14 @@ export function resolveBatchSelection(
       return { scenarios: refs, invocations: refs.map((ref) => ({ kind: "scenario", ref })) };
     }
     case "feature": {
-      const scenarios = known.filter((ref) => normalizePath(ref.filePath) === normalizePath(selection.filePath));
+      const scenarios = [...known.values()].filter((ref) => normalizePath(ref.filePath) === normalizePath(selection.filePath));
       return {
         scenarios,
         invocations: [pathFilterInvocation(selection.filePath, selection.tagExpression)],
       };
     }
     case "folder": {
-      const scenarios = known.filter((ref) => underFolder(ref.filePath, selection.folderPath));
+      const scenarios = [...known.values()].filter((ref) => underFolder(ref.filePath, selection.folderPath));
       return { scenarios, invocations: [pathFilterInvocation(selection.folderPath)] };
     }
     case "all-mapped": {
@@ -221,9 +240,8 @@ export function resolveBatchSelection(
     }
     case "test-plan-derived": {
       const planKeys = new Set(options.planTestKeys ?? []);
-      const scenarios = mappedScenarioRefs(snapshot).filter((ref) =>
-        snapshot.links.some((link) => refIdentity(link.scenario) === refIdentity(ref) && planKeys.has(link.testKey))
-      );
+      const members = new Set(snapshot.links.filter(link => planKeys.has(link.testKey)).map(link => refIdentity(link.scenario)));
+      const scenarios = mappedScenarioRefs(snapshot).filter(ref => members.has(refIdentity(ref)));
       return { scenarios, invocations: scenarios.map((ref) => ({ kind: "scenario", ref })) };
     }
     case "tag-expression":

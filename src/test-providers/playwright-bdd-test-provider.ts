@@ -1,8 +1,9 @@
 import * as vscode from "vscode";
+import { indexScenarioEvidence, ScenarioSources } from "../core/scenario-evidence";
 import * as path from "node:path";
 import { missingStepSkipLines } from "../core/generated-test-target";
 import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/feature-parser";
-import { groupScenariosByOutline } from "./group-scenarios";
+import { countScenarios, groupScenariosByOutline } from "./group-scenarios";
 import { OUTLINE_ID_SEPARATOR } from "./constants";
 import {
   selectedSourceChangedFailure,
@@ -94,9 +95,7 @@ const ORG_STRATEGY_STATE_KEY = "playwrightBddRunner.organizationStrategyType";
 interface MappedStatusContext {
   readonly run: vscode.TestRun;
   readonly result: RunOutputResult;
-  readonly results: Record<string, ScenarioStatus>;
   readonly filePath: string;
-  readonly workspaceRoot: string;
   readonly skippedLeaves: vscode.TestItem[];
   readonly live?: LiveTestRunProgress | undefined;
 }
@@ -129,7 +128,11 @@ export class PlaywrightBddTestProvider {
   private readonly context: PlaywrightBddExtensionContext;
   private readonly workspaceState: vscode.Memento | undefined;
   private testStatusCache: Map<string, RunStatus> = new Map();
+  private overviewCounts: ReturnType<typeof countScenarios> | undefined;
+  private readonly discoveryChanged = new vscode.EventEmitter<void>();
+  public readonly onDidChangeDiscovery = this.discoveryChanged.event;
   private readonly scenarioByTestId = new Map<string, Scenario>();
+  private evidenceByRun?: WeakMap<RunOutputResult, ReturnType<typeof indexScenarioEvidence>>;
   private readonly itemSourceVersions = new WeakMap<vscode.TestItem, string>();
   private readonly discoveredSourceVersions = new Map<string, string>();
   /** Feature file path → its `Feature:` title, used to grep runs precisely in any org strategy. */
@@ -164,7 +167,7 @@ export class PlaywrightBddTestProvider {
     this.discoveredTests = new Map();
     this.context = context;
     this.workspaceState = workspaceState;
-    this.discoveryLifecycle = new TestDiscoveryLifecycle(() => this.performDiscovery());
+    this.discoveryLifecycle = new TestDiscoveryLifecycle(() => this.performDiscovery(), () => this.presentationChanged());
     // Restore the persisted organization strategy before the first discovery so the tree is
     // built with the user's last choice instead of the default.
     this.restorePersistedStrategy();
@@ -268,6 +271,7 @@ export class PlaywrightBddTestProvider {
         if (!presentation) {return;}
         this.removeFeatureFileFromTestController(uri.fsPath);
         this.installFeaturePresentation(presentation);
+        this.presentationChanged();
       }
     );
   }
@@ -282,7 +286,10 @@ export class PlaywrightBddTestProvider {
       normalizePathKey(uri.fsPath),
       () => this.supportsLocalFeaturePresentation(uri),
       () => Promise.resolve(undefined),
-      () => this.removeFeatureFileFromTestController(uri.fsPath)
+      () => {
+        this.removeFeatureFileFromTestController(uri.fsPath);
+        this.presentationChanged();
+      }
     );
   }
 
@@ -324,6 +331,19 @@ export class PlaywrightBddTestProvider {
     return this.discoveryLifecycle.refresh().then(() => undefined);
   }
 
+  /** A presentation change already has fresh counts, even when execution discovery is dirty. */
+  public async overviewSnapshot(source: "ensure" | "presentation" = "ensure") {
+    const failed = source === "ensure" ? !await this.ensureDiscovered() : this.discoveryLifecycle.discoveryFailed;
+    if (failed) {throw new Error("Local discovery is unavailable.");}
+    this.overviewCounts ??= countScenarios(this.scenarioByTestId.values());
+    return this.overviewCounts;
+  }
+
+  private presentationChanged(): void {
+    this.overviewCounts = undefined;
+    this.discoveryChanged.fire();
+  }
+
   private ensureDiscovered(): Promise<boolean> {
     return this.discoveryLifecycle.ensure();
   }
@@ -338,15 +358,9 @@ export class PlaywrightBddTestProvider {
       await requireExecutionAvailable(this.context.executionGateway);
       const discovery = await this.context.executionGateway.discover({ refresh: true });
       const definitions = discovery.cases;
-      const allScenarios = definitions.map((definition) => ({
-        scenario: this.scenarioFromDefinition(definition),
-        file: vscode.Uri.file(definition.source.path),
-      }));
-
-      const organized = this.context.organizationManager.organizeTests(
-        allScenarios.map((s) => s.scenario)
-      );
       const strategy = this.context.organizationManager.getStrategy().strategyType;
+      const organized = strategy === "FeatureBasedOrganization" ? undefined :
+        this.context.organizationManager.organizeTests(definitions.map((definition) => this.scenarioFromDefinition(definition)));
 
       return await this.discoveryLifecycle.commitCanonical(ticket, () => {
         this.testController.items.replace([]);
@@ -358,12 +372,13 @@ export class PlaywrightBddTestProvider {
             this.discoveredSourceVersions.set(definition.source.path, definition.sourceVersion);
           }
         }
-        if (strategy === "FeatureBasedOrganization") {
-          this.buildHierarchicalFeatureView(allScenarios, definitions);
+        if (!organized) {
+          this.buildHierarchicalFeatureView(definitions);
         } else {
           this.buildGroupItems(organized);
         }
         this.restoreCachedStatuses();
+        this.presentationChanged();
       });
     } catch (error) {
       const msg = errMsg(error);
@@ -478,7 +493,10 @@ export class PlaywrightBddTestProvider {
 
   public async addFeatureFileToTestController(file: vscode.Uri): Promise<void> {
     const presentation = await this.prepareFeaturePresentation(file);
-    if (presentation) {this.installFeaturePresentation(presentation);}
+    if (presentation) {
+      this.installFeaturePresentation(presentation);
+      this.presentationChanged();
+    }
   }
 
   private async prepareFeaturePresentation(file: vscode.Uri): Promise<FeaturePresentation | undefined> {
@@ -624,19 +642,17 @@ export class PlaywrightBddTestProvider {
     }
   }
 
-  private buildHierarchicalFeatureView(
-    scenarios: Array<{ scenario: Scenario; file: vscode.Uri }>,
-    definitions: readonly ExecutionDefinition[]
-  ): void {
-    const byFile = new Map<string, Scenario[]>();
-    for (const { scenario } of scenarios) {
-      const existing = byFile.get(scenario.filePath);
-      if (existing) {existing.push(scenario);} else {byFile.set(scenario.filePath, [scenario]);}
+  private buildHierarchicalFeatureView(definitions: readonly ExecutionDefinition[]): void {
+    const byFile = new Map<string, { definition: ExecutionDefinition; scenarios: Scenario[] }>();
+    for (const definition of definitions) {
+      const filePath = definition.source.path;
+      const group = byFile.get(filePath) ?? { definition, scenarios: [] };
+      group.scenarios.push(this.scenarioFromDefinition(definition));
+      byFile.set(filePath, group);
     }
-    for (const [filePath, fileScenarios] of byFile) {
+    for (const [filePath, { definition, scenarios: fileScenarios }] of byFile) {
       const file = vscode.Uri.file(filePath);
-      const definition = definitions.find(({ source }) => source.path === filePath);
-      const suite = definition?.suites[0];
+      const suite = definition.suites[0];
       const featureItem = this.testController.createTestItem(filePath, suite?.name ?? path.basename(filePath), file);
       featureItem.canResolveChildren = true;
       if (suite?.source?.line) {
@@ -746,9 +762,9 @@ export class PlaywrightBddTestProvider {
         if (!scenario) {return undefined;}
         return {
           source: { filePath: scenario.filePath, lineNumber: scenario.lineNumber },
-          name: isOutlineExampleRow(scenario)
-            ? scenario.substitutedName ?? scenario.name
-            : scenario.name,
+          name: scenario.name,
+          substitutedName: isOutlineExampleRow(scenario) ? scenario.substitutedName : undefined,
+          outlineName: scenario.isScenarioOutline ? scenario.outlineName : undefined,
         };
       },
       ...(fallbackTarget ? { fallbackTarget } : {}),
@@ -812,16 +828,13 @@ export class PlaywrightBddTestProvider {
   ): string {
     if (!targetFeaturePath) {return "";}
     const details = result.scenarioDetails ?? [];
-    // Compare through normalizePathKey: targetFeaturePath comes from VS Code (lowercase Windows
-    // drive) while d.featurePath is resolved from Playwright's JSON report (uppercase drive). A
-    // raw === here misses on Windows and fires this warning even when results were attributed.
-    const target = normalizePathKey(targetFeaturePath);
-    if (details.some((d) => normalizePathKey(d.featurePath) === target)) {return "";}
-    // When the report's source resolution failed, d.featurePath falls back to the generated spec
-    // path and can never equal the target, yet statuses still attribute by title, the same way
-    // resolveStatusForItem's suffix scan does. Don't warn about results we did attribute.
-    const titles = this.subtreeTitles(test);
-    if (details.some((d) => titles.has(d.scenarioName))) {return "";}
+    const attributed = (item: vscode.TestItem): boolean => {
+      if (!item.children.size) {return this.evidenceForItem(item, result, targetFeaturePath) !== undefined;}
+      let found = false;
+      item.children.forEach((child) => {found ||= attributed(child);});
+      return found;
+    };
+    if (attributed(test)) {return "";}
 
     const combined = `${result.output ?? ""}\n${result.error ?? ""}`;
     const noTestsFound = /no tests found/i.test(combined);
@@ -840,22 +853,6 @@ export class PlaywrightBddTestProvider {
       "   To include it, add its path to defineBddConfig({ features: [...] }) in your Playwright " +
       `config, e.g.:\n       "${glob}"\n\n`
     );
-  }
-
-  /** Every title a report entry for this subtree could carry. */
-  private subtreeTitles(item: vscode.TestItem): Set<string> {
-    const titles = new Set<string>();
-    const visit = (i: vscode.TestItem): void => {
-      const scenario = this.scenarioByTestId.get(i.id);
-      titles.add(i.label);
-      if (scenario) {titles.add(scenario.name);}
-      if (scenario && isOutlineExampleRow(scenario) && scenario.substitutedName) {
-        titles.add(scenario.substitutedName);
-      }
-      i.children.forEach(visit);
-    };
-    visit(item);
-    return titles;
   }
 
   private formatRunOutput(result: RunOutputResult, targetFeaturePath?: string): string {
@@ -904,18 +901,15 @@ export class PlaywrightBddTestProvider {
       this.markChangedItems(parent, run, result.error);
       return;
     }
-    const results = result.scenarioResults ?? {};
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
-
     let anyFailed = false;
     let anyPassed = false;
     const skippedLeaves: vscode.TestItem[] = [];
 
     const walk = (item: vscode.TestItem): void => {
       if (item.children.size === 0) {
-        const status = this.resolveStatusForItem(item, results, fallbackFeaturePath, workspaceRoot) ??
-          live?.statusFor(item);
-        const detail = this.findDetailForItem(item, result.scenarioDetails, status);
+        const evidence = this.evidenceForItem(item, result, fallbackFeaturePath);
+        const status = evidence?.status ?? live?.statusFor(item);
+        const detail = evidence?.detail;
         const durationMs = detail?.durationMs;
         if (status === "passed") {
           if (!live || live.shouldApplyFinal(item, status, detail)) {run.passed(item, durationMs);}
@@ -923,7 +917,7 @@ export class PlaywrightBddTestProvider {
           anyPassed = true;
         } else if (status === "failed") {
           if (!live || live.shouldApplyFinal(item, status, detail)) {
-            run.failed(item, this.failureMessage(item, result.scenarioDetails, "Test failed"), durationMs);
+            run.failed(item, this.failureMessage(item, detail, "Test failed"), durationMs);
           }
           this.testStatusCache.set(item.id, "failed");
           anyFailed = true;
@@ -975,15 +969,9 @@ export class PlaywrightBddTestProvider {
       this.markChangedItems(item, run, result.error);
       return;
     }
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
-    const mapped = this.resolveStatusForItem(
-      item,
-      result.scenarioResults ?? {},
-      featurePath,
-      workspaceRoot
-    );
-    const status = mapped ?? live?.statusFor(item) ?? this.statusWithoutEvidence(result, singleTarget);
-    const detail = this.findDetailForItem(item, result.scenarioDetails, status);
+    const evidence = this.evidenceForItem(item, result, featurePath);
+    const status = evidence?.status ?? live?.statusFor(item) ?? this.statusWithoutEvidence(result, singleTarget);
+    const detail = evidence?.detail;
     const durationMs = detail?.durationMs;
 
     if (status === "passed") {
@@ -992,13 +980,13 @@ export class PlaywrightBddTestProvider {
     } else if (status === "failed") {
       const fallback = result.error?.trim() ? result.error : "Test failed: see the Test Results output panel.";
       if (!live || live.shouldApplyFinal(item, status, detail)) {
-        run.failed(item, this.failureMessage(item, result.scenarioDetails, fallback), durationMs);
+        run.failed(item, this.failureMessage(item, detail, fallback), durationMs);
       }
       this.testStatusCache.set(item.id, "failed");
     } else {
       if (!live || live.shouldApplyFinal(item, status, detail)) {run.skipped(item);}
       this.testStatusCache.delete(item.id);
-      this.appendSkipReasons(run, [item]);
+      if (evidence) {this.appendSkipReasons(run, [item]);}
     }
   }
 
@@ -1070,7 +1058,7 @@ export class PlaywrightBddTestProvider {
   }
 
   private statusWithoutEvidence(result: RunOutputResult, singleTarget: boolean): ScenarioStatus {
-    if (result.success) {return "passed";}
+    if (result.success && !result.scenarioDetails?.length && !result.scenarioResults) {return "passed";}
     return this.failedWithoutEvidence(result, singleTarget) ? "failed" : "skipped";
   }
 
@@ -1081,10 +1069,9 @@ export class PlaywrightBddTestProvider {
    */
   private failureMessage(
     item: vscode.TestItem,
-    details: ScenarioResult[] | undefined,
+    detail: ScenarioResult | undefined,
     fallback: string
   ): vscode.TestMessage {
-    const detail = this.findDetailForItem(item, details, "failed");
     const base = detail?.errorMessage?.trim() ? detail.errorMessage : fallback;
     // Append the stack so the failure peek shows clickable frames into the step-definition code.
     const text = detail?.errorStack?.trim() ? `${base}\n\n${detail.errorStack}` : base;
@@ -1101,26 +1088,26 @@ export class PlaywrightBddTestProvider {
     return message;
   }
 
-  /** Match a TestItem to its parsed scenario result by source line first, then by name. */
-  private findDetailForItem(
-    item: vscode.TestItem,
-    details: ScenarioResult[] | undefined,
-    status?: ScenarioStatus
-  ): ScenarioResult | undefined {
-    if (!details || details.length === 0) {return undefined;}
-    const featurePath = item.uri ? normalizePathKey(item.uri.fsPath) : undefined;
-    const inFile = featurePath
-      ? details.filter((detail) => normalizePathKey(detail.featurePath) === featurePath)
-      : [];
-    const candidates = inFile.length > 0 ? inFile : details;
-    const withStatus = status ? candidates.filter((detail) => detail.status === status) : [];
-    const preferred = withStatus.length > 0 ? withStatus : candidates;
+  private evidenceForItem(item: vscode.TestItem, result: RunOutputResult, fallbackFeaturePath?: string) {
+    this.evidenceByRun ??= new WeakMap();
+    let evidence = this.evidenceByRun.get(result);
+    if (!evidence) {
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+      const sources = new ScenarioSources(normalizePathKey(cwd));
+      for (const scenario of this.scenarioByTestId.values()) {
+        sources.add(scenario.filePath, scenario.lineNumber, scenario.name,
+          isOutlineExampleRow(scenario) ? scenario.substitutedName : undefined,
+          scenario.isScenarioOutline ? scenario.outlineName : undefined);
+      }
+      evidence = indexScenarioEvidence(sources, result.scenarioResults ?? {}, result.scenarioDetails);
+      this.evidenceByRun.set(result, evidence);
+    }
+    const file = item.uri?.fsPath ?? fallbackFeaturePath;
     const line = this.lineFromId(item.id);
-    const originalName = this.scenarioByTestId.get(item.id)?.name;
-    return (
-      preferred.find((detail) => line !== undefined && detail.lineNumber === line) ??
-      preferred.find((detail) => detail.scenarioName === item.label || detail.scenarioName === originalName)
-    );
+    const match = file && line ? evidence.get(`${normalizePathKey(file)}:${line}`) : undefined;
+    if (match?.detail && !this.scenarioByTestId.has(item.id) &&
+        (match.detail.outlineName !== undefined || match.detail.scenarioName !== item.label)) {return undefined;}
+    return match;
   }
 
   /**
@@ -1199,9 +1186,7 @@ export class PlaywrightBddTestProvider {
     const context: MappedStatusContext = {
       run,
       result,
-      results,
       filePath,
-      workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd(),
       skippedLeaves: [],
       live,
     };
@@ -1214,19 +1199,19 @@ export class PlaywrightBddTestProvider {
     item: vscode.TestItem,
     context: MappedStatusContext
   ): ScenarioStatus | undefined {
-    const { run, result, results, filePath, workspaceRoot, live } = context;
+    const { run, result, filePath, live } = context;
     if (item.children.size === 0) {
       if (item.uri?.fsPath !== filePath) {return undefined;}
-      const status = this.resolveStatusForItem(item, results, filePath, workspaceRoot) ??
-        live?.statusFor(item);
-      const detail = this.findDetailForItem(item, result.scenarioDetails, status);
+      const evidence = this.evidenceForItem(item, result, filePath);
+      const status = evidence?.status ?? live?.statusFor(item);
+      const detail = evidence?.detail;
       const durationMs = detail?.durationMs;
       if (status === "passed") {
         if (!live || live.shouldApplyFinal(item, status, detail)) {run.passed(item, durationMs);}
         this.testStatusCache.set(item.id, "passed");
       } else if (status === "failed") {
         if (!live || live.shouldApplyFinal(item, status, detail)) {
-          run.failed(item, this.failureMessage(item, result.scenarioDetails, "Test failed"), durationMs);
+          run.failed(item, this.failureMessage(item, detail, "Test failed"), durationMs);
         }
         this.testStatusCache.set(item.id, "failed");
       } else if (status === "skipped") {
@@ -1310,14 +1295,14 @@ export class PlaywrightBddTestProvider {
       const status = item.children.size === 0
         ? live?.statusFor(item) ?? (result.success ? "passed" : "failed")
         : parentStatus(childStatuses);
-      const detail = this.findDetailForItem(item, result.scenarioDetails, status);
+      const detail = this.evidenceForItem(item, result, filePath)?.detail;
       const apply = item.children.size > 0 || !live || live.shouldApplyFinal(item, status, detail);
       if (status === "passed") {
         if (apply) {run.passed(item);}
         this.testStatusCache.set(item.id, "passed");
       } else if (status === "failed") {
         const fallback = result.error?.trim() ? result.error : "Test failed: see the Test Results output panel.";
-        if (apply) {run.failed(item, this.failureMessage(item, result.scenarioDetails, fallback));}
+        if (apply) {run.failed(item, this.failureMessage(item, detail, fallback));}
         this.testStatusCache.set(item.id, "failed");
       } else {
         if (apply) {run.skipped(item);}
@@ -1338,68 +1323,6 @@ export class PlaywrightBddTestProvider {
       return handled;
     };
     this.testController.items.forEach((item) => visit(item));
-  }
-
-  /**
-   * Look up a status for a TestItem by trying every key shape the parser produces:
-   *   - `${featurePath}:${lineNumber}` (when annotations are present)
-   *   - `${relFeaturePath}::${scenarioName}` (always)
-   *   - `${featurePath}::${scenarioName}` (always)
-   * Outline example rows get the same name-key attempts with their substituted title too:
-   * playwright-bdd substitutes the row's values into the generated test title when the outline
-   * title carries `<placeholders>`, so the report never uses the tree's synthetic example label.
-   * Returns undefined if no key matches; the caller decides whether to mark skipped.
-   */
-  private resolveStatusForItem(
-    item: vscode.TestItem,
-    results: Record<string, ScenarioStatus>,
-    fallbackFeaturePath: string | undefined,
-    workspaceRoot: string
-  ): ScenarioStatus | undefined {
-    const featurePath = item.uri?.fsPath ?? fallbackFeaturePath;
-    const line = this.lineFromId(item.id);
-    const scenario = this.scenarioByTestId.get(item.id);
-    const name = scenario?.name ?? item.label;
-    const substitutedName =
-      scenario && isOutlineExampleRow(scenario) ? scenario.substitutedName : undefined;
-
-    // Status-map keys are forward-slash normalized (see toStatusMap); fsPaths on Windows are not.
-    if (featurePath && line) {
-      const absKey = `${normalizePathKey(featurePath)}:${line}`;
-      if (results[absKey]) {return results[absKey];}
-      const relKey = `${normalizePathKey(path.relative(workspaceRoot, featurePath))}:${line}`;
-      if (results[relKey]) {return results[relKey];}
-    }
-
-    if (featurePath && name) {
-      const relKey = `${normalizePathKey(path.relative(workspaceRoot, featurePath))}::${name}`;
-      if (results[relKey]) {return results[relKey];}
-      const absKey = `${normalizePathKey(featurePath)}::${name}`;
-      if (results[absKey]) {return results[absKey];}
-    }
-
-    if (featurePath && substitutedName) {
-      const relKey = `${normalizePathKey(path.relative(workspaceRoot, featurePath))}::${substitutedName}`;
-      if (results[relKey]) {return results[relKey];}
-      const absKey = `${normalizePathKey(featurePath)}::${substitutedName}`;
-      if (results[absKey]) {return results[absKey];}
-    }
-
-    // Last resort: any key whose suffix matches the scenario name. Useful when playwright-bdd
-    // tags scenarios with their feature title rather than their source location.
-    if (name) {
-      for (const [key, status] of Object.entries(results)) {
-        if (key.endsWith(`::${name}`)) {return status;}
-      }
-    }
-    // Same scan with the substituted title; the only match possible when source resolution
-    // failed AND the outline title had placeholders (the user-reported skipped-outline case).
-    if (substitutedName) {
-      for (const [key, status] of Object.entries(results)) {
-        if (key.endsWith(`::${substitutedName}`)) {return status;}
-      }
-    }
-    return undefined;
   }
 
   private async debugTests(request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> {
@@ -1521,6 +1444,7 @@ export class PlaywrightBddTestProvider {
 
   public dispose(): void {
     try {
+      this.discoveryChanged.dispose();
       this.discoveryLifecycle.dispose();
       this.watcherGeneration += 1;
       this.fileWatcher?.dispose();

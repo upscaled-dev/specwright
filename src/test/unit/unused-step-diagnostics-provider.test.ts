@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, vi, expect, beforeEach } from "vitest";
 import * as vscode from "vscode";
 import { UnusedStepDiagnosticsProvider } from "../../providers/unused-step-diagnostics-provider";
-import { StepResolver, ParsedStepDefWithFile } from "../../providers/step-resolver";
+import { StepResolver } from "../../providers/step-resolver";
 import { StepUsageIndex } from "../../providers/step-usage-index";
 import type { Logger } from "../../utils/logger";
 
@@ -36,8 +36,9 @@ function makeFakeIndex(): FakeIndexHandle {
   const counts = new Map<string, number>();
   const subscribers: Array<() => void> = [];
   const asIndex = {
-    countUsagesForDef: async (def: ParsedStepDefWithFile): Promise<number> =>
-      counts.get(`${def.filePath}:${def.line}`) ?? 0,
+    usageCountsForFile: async (filePath: string) => new Map([...counts]
+      .filter(([key]) => key.startsWith(`${filePath}:`))
+      .map(([key, count]) => [Number(key.slice(filePath.length + 1)), count])),
     onDidChangeUsages: (cb: () => void): { dispose: () => void } => {
       subscribers.push(cb);
       return {
@@ -61,6 +62,7 @@ function makeFakeIndex(): FakeIndexHandle {
 
 function makeFakeResolver(stepFiles: string[]): StepResolver {
   return {
+    watchStepFiles: () => ({ dispose: () => {} }),
     findStepFiles: async (_globs: string[]): Promise<string[]> => stepFiles,
   } as unknown as StepResolver;
 }
@@ -157,6 +159,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     ].join("\n");
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
+    const snapshot = vi.spyOn(fake.asIndex, "usageCountsForFile");
     fake.setCount(filePath, 0, 2);
     fake.setCount(filePath, 1, 0);
     fake.setCount(filePath, 2, 5);
@@ -171,6 +174,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     expect(diags[0]!.range.start.line).toBe(1);
     expect(diags[0]!.message).toBe("Step definition is never used: `I do an action`");
 
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(filePath);
     provider.dispose();
   });
 

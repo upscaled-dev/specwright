@@ -35,6 +35,7 @@ export class TestInsights implements vscode.Disposable {
   private panel: vscode.WebviewPanel | undefined;
   private busy = false;
   private ready = false;
+  private importing = false;
   private closing: Promise<void> | undefined;
   private readonly pruneTimer: ReturnType<typeof setInterval>;
 
@@ -51,7 +52,7 @@ export class TestInsights implements vscode.Disposable {
     this.capture = captureTestInsights(this.history, environment);
     this.script = vscode.Uri.joinPath(context.extensionUri, "dist", "test-insights.js");
     this.disposables = [
-      this.history.onDidChange(() => {this.sendCatalog().catch(() => undefined);}),
+      this.history.onDidChange(() => {if (!this.importing) {this.sendCatalog().catch(() => undefined);}}),
       this.defects.onDidChange(() => {this.sendCatalog().catch(() => undefined);}),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(`playwrightBddRunner.${TEST_INSIGHTS_RETENTION_SETTING}`)) {this.history.prune().catch(() => undefined);}
@@ -93,6 +94,12 @@ export class TestInsights implements vscode.Disposable {
     const nonce = createNonce();
     const uri = panel.webview.asWebviewUri(this.script).toString();
     panel.webview.html = renderTestInsightsDocument(nonce, { uri });
+  }
+
+  public get onDidChange(): vscode.Event<void> {return this.history.onDidChange;}
+
+  public overview() {
+    return this.history.overview(3);
   }
 
   private async post(message: InsightsUpdate, panel = this.panel): Promise<void> {
@@ -201,6 +208,17 @@ export class TestInsights implements vscode.Disposable {
     const files = await vscode.window.showOpenDialog({ title: "Import Playwright JSON Report", canSelectFiles: true,
       canSelectFolders: false, canSelectMany: true, filters: { JSON: ["json"] } });
     if (!files?.length) {return;}
+    this.importing = true;
+    let selected: string | undefined;
+    try {
+      selected = await this.importFiles(files);
+    } finally {
+      this.importing = false;
+      await this.sendCatalog(selected);
+    }
+  }
+
+  private async importFiles(files: readonly vscode.Uri[]): Promise<string | undefined> {
     const messages: string[] = [];
     let imported = 0, duplicates = 0, expired = 0, rejected = 0, results = 0;
     let selected: string | undefined;
@@ -235,7 +253,6 @@ export class TestInsights implements vscode.Disposable {
       rejected += files.length - 100;
       messages.unshift(`${files.length - 100} additional files: import is limited to 100 files`);
     }
-    if (selected) {await this.sendCatalog(selected);}
     const summary = [imported && `Imported ${imported} report${imported === 1 ? "" : "s"} with ${results.toLocaleString()} results`,
       duplicates && `skipped ${duplicates} duplicate${duplicates === 1 ? "" : "s"}`,
       expired && `skipped ${expired} expired report${expired === 1 ? "" : "s"}`,
@@ -244,6 +261,7 @@ export class TestInsights implements vscode.Disposable {
     const detail = shown.length ? `. ${[...shown, ...(messages.length > shown.length ? [`${messages.length - shown.length} more file results`] : [])].join(". ")}.` : ".";
     if (rejected || expired) {Promise.resolve(vscode.window.showWarningMessage(summary + detail)).catch(() => undefined);}
     else {Promise.resolve(vscode.window.showInformationMessage(summary + detail)).catch(() => undefined);}
+    return selected;
   }
 
   private async export(type: "html" | "csv" | "pdf", period: InsightPeriod, selected: string | undefined): Promise<void> {

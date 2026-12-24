@@ -127,7 +127,7 @@ export type DefectVerification =
 
 export type DefectsHostMessage =
   | { readonly type: "state"; readonly runs: readonly DefectRunRow[]; readonly site?: string | undefined;
-      readonly trusted: boolean; readonly retentionNotice?: "full" | "draft-cleaned" | undefined }
+      readonly trusted: boolean; readonly hasUnreadableRuns?: boolean; readonly retentionNotice?: "full" | "draft-cleaned" | undefined }
   | ({ readonly type: "focus" } & Target)
   | { readonly type: "detail"; readonly detail: DefectDetail }
   | { readonly type: "tracking"; readonly tracking: TrackingState | undefined; readonly configError?: boolean }
@@ -149,7 +149,7 @@ export type DefectField = "summary" | "description" | "project" | "priority" | "
 type Target = { readonly runId: string; readonly failureId: string };
 type EvidenceSelection = { readonly evidenceIds: readonly string[]; readonly submissionId: number; readonly epoch?: number | undefined };
 export type DefectsClientMessage =
-  | { readonly type: "ready" | "setup" | "disconnect" | "template" }
+  | { readonly type: "ready" | "setup" | "disconnect" | "template" | "removeUnreadable" }
   | { readonly type: "trackingRefresh" }
   | { readonly type: "trackingTab"; readonly tab: "failed" | "tracked" }
   | { readonly type: "trackedIssue" | "openTrackedIssue" | "transitionIssue" | "verifyFix" | "cancelVerification";
@@ -172,7 +172,7 @@ const fieldLimits: Readonly<Record<DefectField, number>> = {
   summary: DEFECT_SUMMARY_LIMIT, description: DEFECT_DESCRIPTION_LIMIT, project: 64, priority: 100, issue: 90, mode: 6,
 };
 
-function isId(value: unknown): value is string {
+export function isId(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9-]{1,60}$/.test(value);
 }
 
@@ -190,7 +190,8 @@ function positiveInt(value: unknown): value is number {
 export function parseDefectsClientMessage(value: unknown): DefectsClientMessage | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {return undefined;}
   const { type, runId, failureId, field, value: input, evidenceId, epoch, id, tab } = value as Record<string, unknown>;
-  if (type === "ready" || type === "setup" || type === "disconnect" || type === "template" || type === "trackingRefresh") {return { type };}
+  if (type === "ready" || type === "setup" || type === "disconnect" || type === "template" || type === "trackingRefresh" ||
+    type === "removeUnreadable") {return { type };}
   if (type === "trackingTab") {return tab === "failed" || tab === "tracked" ? { type, tab } : undefined;}
   if (type === "trackedIssue" || type === "openTrackedIssue" || type === "transitionIssue" ||
     type === "verifyFix" || type === "cancelVerification") {

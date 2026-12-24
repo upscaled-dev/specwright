@@ -249,6 +249,54 @@ describe("XrayCredentialStore", () => {
       .rejects.toThrow("Credentials may be incomplete");
   });
 
+  it.each(["jira", "both"])("restores every original value after failed %s disconnect", async (scope) => {
+    const { storage, map, fireChange } = bridgedSecretStorage();
+    const site = "acme.atlassian.net";
+    const local = new XrayCredentialStore(storage, trustedWorkspace());
+    const other = new XrayCredentialStore(storage, trustedWorkspace());
+    await local.setCredentials(site, "id", "secret");
+    await local.setJiraCredentials(site, "me@example.com", "token");
+    const original = new Map(map);
+    const changed = vi.fn();
+    local.onDidChange(changed);
+    const remote = vi.fn();
+    other.onDidChange(remote);
+    vi.spyOn(storage, "delete").mockImplementation(async key => {
+      map.delete(key);
+      fireChange(key);
+      if (key.endsWith(":jiraToken")) {throw new Error("delete failed");}
+    });
+    vi.spyOn(storage, "store").mockImplementation(async (key, value) => {map.set(key, value); fireChange(key);});
+    await expect(scope === "jira" ? local.clearJiraCredentials(site) : local.clearCredentials(site)).rejects.toThrow("delete failed");
+    expect(map).toEqual(original);
+    expect(changed).toHaveBeenCalled();
+    expect(remote).toHaveBeenCalled();
+    for (const store of [local, other]) {
+      expect(await store.hasJiraCredentials(site)).toBe(true);
+      expect(await store.hasCredentials(site)).toBe(true);
+      store.dispose();
+    }
+  });
+
+  it("signals incomplete recovery and forwards the next change from another window", async () => {
+    const { storage, map, fireChange } = bridgedSecretStorage();
+    const store = new XrayCredentialStore(storage, trustedWorkspace());
+    const site = "acme.atlassian.net";
+    await store.setJiraCredentials(site, "me@example.com", "token");
+    const changed = vi.fn();
+    store.onDidChange(changed);
+    vi.spyOn(storage, "delete").mockImplementationOnce(async key => {
+      map.delete(key);
+    }).mockRejectedValueOnce(new Error("delete failed"));
+    vi.spyOn(storage, "store").mockRejectedValueOnce(new Error("rollback failed"));
+    await expect(store.clearJiraCredentials(site)).rejects.toThrow("Credentials may be incomplete");
+    expect(await store.hasJiraCredentials(site)).toBe(false);
+    expect(changed).toHaveBeenCalledOnce();
+    fireChange(`specwright.xray:${site}:jiraEmail`);
+    expect(changed).toHaveBeenCalledTimes(2);
+    store.dispose();
+  });
+
   it("keys secrets by the normalized site host", async () => {
     const { storage, map } = mapSecretStorage();
     const store = new XrayCredentialStore(storage, trustedWorkspace());

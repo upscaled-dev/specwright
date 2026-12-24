@@ -16,6 +16,7 @@ export interface ExecutionClientContext {
   readonly decisions?: readonly PreflightDecision[] | undefined;
   readonly initiatedBy?: RunInitiator | undefined;
   readonly artifactOwnership?: readonly ScenarioRef[] | undefined;
+  readonly preflightCurrent?: () => boolean;
 }
 
 export interface ClientRunIntent extends RunIntent {

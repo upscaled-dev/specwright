@@ -2,6 +2,13 @@ import { RESULT_LABELS, utcDay, type InsightReportRun, type InsightResult, type 
 
 const counts = (): Record<InsightStatus, number> => ({ P: 0, R: 0, F: 0, T: 0, S: 0, I: 0, U: 0 });
 
+export interface InsightRunTotals {
+  readonly total: Record<InsightStatus, number>;
+  readonly failures: number;
+  readonly executed: number;
+  readonly rate: number | null;
+}
+
 export const RESULT_COLOR: Record<InsightStatus, string> = {
   P: "pass", R: "retry", F: "fail", T: "fail", S: "skip", I: "skip", U: "skip",
 };
@@ -9,6 +16,18 @@ export const RESULT_COLOR: Record<InsightStatus, string> = {
 export const STATE_LABEL = { complete: "Complete", partial: "Partial", cancelled: "Cancelled", missing: "Results unavailable" };
 
 export const failed = (status: InsightStatus): boolean => status === "F" || status === "T";
+
+/** A small fold shared by report rendering and compact consumers such as Workspace Overview. */
+export function summarizeInsightRun(run: Pick<InsightReportRun, "results">, visit?: (row: InsightResult) => void): InsightRunTotals {
+  const total = counts();
+  for (const row of run.results) {
+    total[row.status] += 1;
+    visit?.(row);
+  }
+  const failures = total.F + total.T;
+  const executed = failures + total.P + total.R;
+  return { total, failures, executed, rate: executed ? 100 * failures / executed : null };
+}
 
 export interface CaseHistory {
   readonly name: string;
@@ -28,9 +47,8 @@ export function resultContext(row: InsightResult): string {
 export function buildInsightsReport(input: readonly InsightReportRun[]) {
   const cases = new Map<string, CaseHistory>();
   const runs = input.map((run, index) => {
-    const total = counts();
     let combinedMs = 0;
-    for (const row of run.results) {
+    const { total, failures, rate } = summarizeInsightRun(run, (row) => {
       let test = cases.get(row.id);
       if (!test) {
         test = { name: row.name, id: row.id, context: resultContext(row), results: new Map(), bugs: new Set(),
@@ -40,19 +58,15 @@ export function buildInsightsReport(input: readonly InsightReportRun[]) {
       test.results.set(index, row);
       if (row.bug) {test.bugs.add(row.bug);}
       if (row.durationMs !== null) {combinedMs += row.durationMs;}
-      total[row.status] += 1;
       if (failed(row.status)) {
         test.failed += 1;
         test.lastFailed = index;
       }
       if (failed(row.status) || row.status === "P" || row.status === "R") {test.executed += 1;}
-    }
-    const failures = total.F + total.T;
-    const executed = failures + total.P + total.R;
+    });
     return {
       ...run, total, combinedMs, failures,
-      date: utcDay(run.startedAt),
-      rate: executed ? 100 * failures / executed : null,
+      date: utcDay(run.startedAt), rate,
       rows: [...run.results].sort((a, b) => (b.durationMs ?? -1) - (a.durationMs ?? -1) || a.name.localeCompare(b.name)),
     };
   });

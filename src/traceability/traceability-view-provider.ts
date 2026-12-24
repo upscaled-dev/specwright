@@ -76,7 +76,7 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
   private pendingPreview: { readonly id: string; readonly generation: number; readonly selection: BatchSelection } | undefined;
   private previewOperation: { readonly id: number; readonly controller: AbortController } | undefined;
   private previewRequest = 0;
-  private exactRefreshActive = false;
+  private exactRefreshId: number | undefined;
   private organizationChangedDuringRefresh = false;
   private focusAcknowledgements = 0;
   private readonly clientSignalEmitter = new vscode.EventEmitter<TraceabilityClientSignal>();
@@ -125,7 +125,7 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
     this.grouping = grouping;
     this.modelSubscription = model.onDidChange(() => this.invalidate());
     this.organizationSubscription = organization?.onDidChange(() => {
-      if (this.exactRefreshActive) {this.organizationChangedDuringRefresh = true; return;}
+      if (this.exactRefreshId !== undefined) {this.organizationChangedDuringRefresh = true; return;}
       this.invalidate();
     });
     this.invalidate();
@@ -396,7 +396,7 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
     if (node.kind !== "testSet" || !organization) {return;}
     let result: TestSetRefreshResult;
     try {
-      this.exactRefreshActive = true;
+      this.exactRefreshId = operation.id;
       result = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
@@ -414,7 +414,8 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
         }
       );
     } catch (error) {
-      this.exactRefreshActive = false;
+      if (this.exactRefreshId !== operation.id) {return;}
+      this.exactRefreshId = undefined;
       const current = this.isCurrentPreview(operation);
       this.rebuildForSuppressedChange();
       if (!current) {return;}
@@ -422,7 +423,8 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
       vscode.window.showWarningMessage("Test Set membership could not be refreshed completely. Nothing was run.");
       return;
     }
-    this.exactRefreshActive = false;
+    if (this.exactRefreshId !== operation.id) {return;}
+    this.exactRefreshId = undefined;
     const current = this.isCurrentPreview(operation);
     // The rebuild lands before the preview is queued: it takes a new generation, and a preview
     // belonging to the superseded one is dropped by the client and by the confirm guard.

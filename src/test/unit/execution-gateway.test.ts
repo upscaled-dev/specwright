@@ -1320,6 +1320,27 @@ describe("LegacyDirectExecutionGateway", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])("keeps retry history in mixed repetitions, flaky first: %s", async (flakyFirst) => {
+    const clean = { ...detail("A"), durationMs: 15 };
+    const retried = { ...detail("A"), attempts: 2, flaky: true, durationMs: 9 };
+    const { gateway } = rig(vi.fn(async () => output(flakyFirst ? [retried, clean] : [clean, retried])));
+    const completion = await gateway.execute(intent({ targets: [{ kind: "scenario", scenario: A }] }));
+    expect(completion.results).toMatchObject([{ outcome: "passed", attempts: 2, flaky: true, durationMs: 15 }]);
+  });
+
+  it("preserves a failed repetition and its diagnostics when cancellation races the final report", async () => {
+    const abort = new AbortController();
+    const { gateway } = rig(vi.fn(async ({ progress }: { progress: RunProgressObserver }) => {
+      progress.onTestEnd?.(detail("A"), 1, 1);
+      abort.abort();
+      return output([{ ...detail("A", "failed"), errorMessage: "first repetition" }, detail("A")], false);
+    }));
+    const completion = await gateway.execute(intent(), { signal: abort.signal });
+    expect(completion).toMatchObject({ state: "cancelled", passed: 0, failed: 1,
+      results: [{ outcome: "failed", errorMessage: "first repetition", attempts: 1 }],
+    });
+  });
+
   it("retains the failing project when a later project reports a worse outcome", async () => {
     const { gateway } = rig(vi.fn().mockResolvedValue(output([
       { ...detail("A"), projectName: "chromium" },
@@ -1670,6 +1691,34 @@ describe("LegacyDirectExecutionGateway", () => {
       expect(resultFor(completion, "B")?.errorStack).toBe(stack);
     });
 
+    it("bounds long failure messages while keeping a short stack and charging both", async () => {
+      const huge = { ...detail("A", "failed"), errorMessage: "x".repeat(EXECUTION_LIMITS.liveDetailBytesPerRun + 1),
+        errorStack: "at login.ts:4" };
+      const { gateway } = rig(vi.fn(async () => output([huge], false)));
+      const result = (await gateway.execute(intent())).results[0]!;
+      expect(result.errorMessage).toHaveLength(1024);
+      expect(result.errorStack).toBe(huge.errorStack);
+    });
+
+    it.each([true, false])("reserves the final failure's stack without reordering results, live: %s", async (streamed) => {
+      const passing = stepped("First", 0.99);
+      const failure = { ...detail("B", "failed"), errorMessage: "Login failed",
+        errorStack: "s".repeat(3.5 * 1024 * 1024) };
+      const { gateway } = rig(vi.fn(async ({ progress }: RunOptions) => {
+        if (streamed) {
+          const live = progress.detailBudget!.retain({ ...failure });
+          progress.onTestEnd?.(live.result, 1, 2);
+          progress.detailBudget!.release(live.detailBytes, live.result);
+        }
+        return output([passing, failure], false);
+      }));
+      const completion = await gateway.execute(intent({ targets: [{ kind: "scenario", scenario: A }] }));
+      expect(resultFor(completion, "First")?.steps).toBeUndefined();
+      expect(resultFor(completion, "B")?.errorMessage).toBe("Login failed");
+      expect(resultFor(completion, "B")?.errorStack).toBe(failure.errorStack);
+      expect(completion.results.map((result) => result.scenario.name)).toEqual(streamed ? ["B", "First"] : ["First", "B"]);
+    });
+
     it("drops an error stack that does not fit even on its own", async () => {
       const first = stepped("First", 0.7);
       const failing = {
@@ -1724,6 +1773,19 @@ describe("LegacyArtifactGateway lifecycle diagnostics", () => {
     const executor = { registerArtifactSink: vi.fn(() => ({ dispose: () => undefined })) };
     return { gateway: new LegacyArtifactGateway(engine as never, artifacts as never, logger, executor as never, artifactOwnership), logger, engine };
   }
+
+  it("stops before capture if mappings changed during preparation", async () => {
+    let current = true;
+    const { gateway, engine } = fake(async () => completion("complete"), async () => {
+      current = false;
+      return prepared;
+    });
+    const batch = withExecutionClientContext({ mode: "run", targets: [] }, {
+      selection: { kind: "suite" }, preflightCurrent: () => current,
+    });
+    await expect(gateway.execute(batch)).rejects.toThrow("Traceability changed during preflight");
+    expect(engine.executeWithArtifactBatch).not.toHaveBeenCalled();
+  });
 
   it("logs success, cancellation, failures, and a missing capture without payloads", async () => {
     const success = fake(async () => completion("complete"));

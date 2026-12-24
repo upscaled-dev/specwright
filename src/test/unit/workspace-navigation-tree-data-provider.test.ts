@@ -25,6 +25,7 @@ describe("Specwright native navigation views", () => {
   it("contributes independent panels in the expected order and preserves the existing Steps gate", () => {
     const views = manifest.contributes.views.specwright;
     expect(views.map((view) => view.id)).toEqual([
+      "playwrightBddRunner.workspace",
       "playwrightBddRunner.automation",
       "playwrightBddRunner.stepsExplorer",
       "playwrightBddRunner.quality",
@@ -32,7 +33,7 @@ describe("Specwright native navigation views", () => {
       "playwrightBddRunner.settings",
     ]);
     expect(views.map((view) => view.name)).toEqual([
-      "Automation", "Step Definitions", "Quality", "Traceability", "Settings",
+      "Workspace", "Automation", "Step Definitions", "Quality", "Traceability", "Settings",
     ]);
     expect(views.find((view) => view.id === "playwrightBddRunner.automation")).toMatchObject({
       visibility: "visible", initialSize: 1,
@@ -62,6 +63,7 @@ describe("Specwright native navigation views", () => {
 
     try {
       expect(register.mock.calls.map(([viewId]) => viewId)).toEqual([
+        "playwrightBddRunner.workspace",
         "playwrightBddRunner.automation",
         "playwrightBddRunner.quality",
         "playwrightBddRunner.settings",
@@ -73,6 +75,7 @@ describe("Specwright native navigation views", () => {
   });
 
   it.each([
+    ["workspace", ["Overview"], ["playwrightBddRunner.openWorkspaceOverview"], ["home"]],
     ["automation", ["Test Explorer"], ["playwrightBddRunner.openTesting"], ["beaker"]],
     ["quality", ["Test Insights", "Defects"], ["playwrightBddRunner.openTestInsights", "playwrightBddRunner.showDefects"], ["graph", "bug"]],
     ["settings", ["Specwright Settings", "Connections"], ["workbench.action.openSettings", "playwrightBddRunner.openConnections"], ["settings-gear", "plug"]],

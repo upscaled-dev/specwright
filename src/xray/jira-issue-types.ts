@@ -1,17 +1,8 @@
-import { Logger } from "../utils/logger";
-import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
-import { XrayJiraCredentials } from "./xray-credential-store";
+import { serverText } from "../utils/text";
 import { describeShape } from "./xray-diagnostics";
-import { FetchLike, jiraSecrets } from "./jira-project-search";
-import {
-  abortableRemoteSleep,
-  operationIdentity,
-  RetryableRemoteError,
-  retryAfterMilliseconds,
-  runRemoteOperation,
-} from "./remote-operation";
+import { readJira, type JiraConnection } from "./jira-request";
 
-const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_PAGES = 10;
 const MAX_RESULTS = 200;
 
 // Resolution is a best-effort diagnosis, not a gate. A transient Jira failure must never block a
@@ -31,64 +22,35 @@ export type IssueTypeResolution =
     }
   | { readonly kind: "unknown" };
 
-export interface IssueTypeResolverDeps {
-  // Normalized bare host (e.g. acme.atlassian.net). Read fresh, never from a snapshot.
-  site: string;
-  credentials: XrayJiraCredentials;
+export interface IssueTypeResolverDeps extends JiraConnection {
   projectKey: string;
   // The work type name the project maps to Xray's Test Execution entity (`xray.executionIssueType`),
   // which is not always the Xray default: a team-managed project can map its own name instead.
   executionIssueType: string;
-  logger: Logger;
-  fetchImpl?: FetchLike | undefined;
-  sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  random?: (() => number) | undefined;
-  signal?: AbortSignal | undefined;
-}
-
-interface TimedResponse {
-  status: number;
-  ok: boolean;
-  bodyText: string;
-}
-
-function tryParse(bodyText: string): { ok: true; value: unknown } | { ok: false } {
-  try {
-    return { ok: true, value: JSON.parse(bodyText) as unknown };
-  } catch {
-    return { ok: false };
-  }
-}
-
-function stringifyShape(value: unknown): string {
-  return JSON.stringify(describeShape(value), null, 2);
-}
-
-function basicAuthHeader(credentials: XrayJiraCredentials): string {
-  const encoded = Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
-  return `Basic ${encoded}`;
 }
 
 function readString(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
 interface IssueTypeEntry {
+  identity: string;
   name: string;
   untranslatedName: string | undefined;
   subtask: boolean;
   projectScoped: boolean;
 }
 
-function parseIssueTypes(body: unknown): IssueTypeEntry[] {
-  const record = body !== null && typeof body === "object" ? (body as { issueTypes?: unknown }) : {};
+function parseIssueTypes(rows: readonly unknown[]): IssueTypeEntry[] {
   const entries: IssueTypeEntry[] = [];
-  for (const entry of Array.isArray(record.issueTypes) ? record.issueTypes : []) {
+  for (const entry of rows) {
     const name = readString((entry as { name?: unknown } | null)?.name);
     if (name === undefined) {
       continue;
     }
+    const id = readString((entry as { id?: unknown } | null)?.id);
     entries.push({
+      identity: id === undefined ? `name:${name.toLowerCase()}` : `id:${id}`,
       name,
       untranslatedName: readString((entry as { untranslatedName?: unknown } | null)?.untranslatedName),
       subtask: (entry as { subtask?: unknown } | null)?.subtask === true,
@@ -130,91 +92,6 @@ function resolveFrom(entries: IssueTypeEntry[], executionIssueType: string): Iss
   return { kind: "unavailable", availableNames, subtaskNames, subtaskMatch, teamManaged };
 }
 
-class IssueTypeResolver {
-  private readonly fetchImpl: FetchLike;
-  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private readonly random: () => number;
-  private readonly authHeader: string;
-
-  constructor(private readonly deps: IssueTypeResolverDeps) {
-    this.fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
-    this.sleep = deps.sleep ?? abortableRemoteSleep;
-    this.random = deps.random ?? Math.random;
-    this.authHeader = basicAuthHeader(deps.credentials);
-  }
-
-  public async run(): Promise<IssueTypeResolution> {
-    const url = `https://${this.deps.site}/rest/api/3/issue/createmeta/${encodeURIComponent(
-      this.deps.projectKey
-    )}/issuetypes?maxResults=${MAX_RESULTS}`;
-    let response: TimedResponse;
-    try {
-      response = await runRemoteOperation(() => this.timedFetch(url), {
-        identity: operationIdentity("jira.issue-types.read"),
-        logger: this.deps.logger,
-        signal: this.deps.signal,
-        sleep: this.sleep,
-        random: this.random,
-        abortError: () => this.deps.signal?.reason ?? new Error("Aborted"),
-      });
-    } catch (error) {
-      this.deps.logger.warn(`Issue-type resolution could not reach Jira: ${scrubJwtLike(errMsg(error))}`);
-      return { kind: "unknown" };
-    }
-    const parsed = tryParse(response.bodyText);
-    if (!response.ok) {
-      // The refusal's own wording is the only account of why createmeta failed, so it is logged
-      // verbatim, with the credentials masked out in case the body echoes them back.
-      this.deps.logger.warn(
-        `Issue-type resolution failed (HTTP ${response.status}); response body:\n${serverText(
-          maskValues(response.bodyText, jiraSecrets(this.deps.credentials))
-        )}`
-      );
-      return { kind: "unknown" };
-    }
-    if (!parsed.ok) {
-      this.deps.logger.warn(`Issue-type resolution returned an unparseable body (HTTP ${response.status}).`);
-      return { kind: "unknown" };
-    }
-    this.deps.logger.info(
-      `GET /rest/api/3/issue/createmeta/{projectKey}/issuetypes → ${response.status}; body shape:\n${stringifyShape(parsed.value)}`
-    );
-    return resolveFrom(parseIssueTypes(parsed.value), this.deps.executionIssueType);
-  }
-
-  private async timedFetch(url: string): Promise<TimedResponse> {
-    if (this.deps.signal?.aborted) {throw this.deps.signal.reason ?? new Error("Aborted");}
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    const onAbort = (): void => controller.abort();
-    this.deps.signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      const response = await this.fetchImpl(url, {
-        method: "GET",
-        headers: { Accept: "application/json", Authorization: this.authHeader },
-        signal: controller.signal,
-      });
-      const bodyText = await response.text();
-      if (response.status === 429 || response.status >= 500) {
-        throw new RetryableRemoteError(
-          `HTTP ${response.status}`,
-          retryAfterMilliseconds(response.headers?.get("retry-after") ?? null)
-        );
-      }
-      return { status: response.status, ok: response.ok, bodyText };
-    } catch (error) {
-      if (this.deps.signal?.aborted) {throw this.deps.signal.reason ?? error;}
-      if (error instanceof RetryableRemoteError) {
-        throw error;
-      }
-      throw new RetryableRemoteError(scrubJwtLike(errMsg(error)));
-    } finally {
-      clearTimeout(timer);
-      this.deps.signal?.removeEventListener("abort", onAbort);
-    }
-  }
-}
-
 /**
  * Resolves the Jira issue type name a Test Execution create must carry FOR THE TARGET PROJECT via
  * `GET /rest/api/3/issue/createmeta/{projectKey}/issuetypes` (basic auth). Returns a total
@@ -227,6 +104,41 @@ class IssueTypeResolver {
  * its body verbatim, masked by {@link jiraSecrets}, JWT-scrubbed and clipped at 300; a successful one
  * is logged as status/shape only.
  */
-export function resolveExecutionIssueType(deps: IssueTypeResolverDeps): Promise<IssueTypeResolution> {
-  return new IssueTypeResolver(deps).run();
+export async function resolveExecutionIssueType(deps: IssueTypeResolverDeps): Promise<IssueTypeResolution> {
+  const path = `issue/createmeta/${encodeURIComponent(deps.projectKey)}/issuetypes?maxResults=${MAX_RESULTS}`;
+  const entries: IssueTypeEntry[] = [];
+  const identities = new Set<string>();
+  let total: number | undefined;
+  try {
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const start = entries.length;
+      const endpoint = start ? `${path}&startAt=${start}` : path;
+      const result = await readJira(deps, endpoint, { operation: "jira.issue-types.read" }, ({ ok, status, data, refusal }) => {
+        if (!ok) {
+          deps.logger.warn(`Issue-type resolution failed (HTTP ${status}); response body:\n${serverText(refusal)}`);
+          return undefined;
+        }
+        deps.logger.info(`GET /rest/api/3/issue/createmeta/{projectKey}/issuetypes → ${status}; body shape:\n${JSON.stringify(describeShape(data), null, 2)}`);
+        return data as { startAt?: unknown; total?: unknown; issueTypes?: unknown; isLast?: unknown } | undefined;
+      });
+      if (!Array.isArray(result?.issueTypes)) {break;}
+      const rows = parseIssueTypes(result.issueTypes);
+      for (const row of rows) {
+        if (identities.has(row.identity)) {return { kind: "unknown" };}
+        identities.add(row.identity);
+      }
+      const match = resolveFrom(rows, deps.executionIssueType);
+      if (match.kind === "resolved") {return match;}
+      if (rows.length !== result.issueTypes.length || result.startAt !== start ||
+        typeof result.total !== "number" || !Number.isSafeInteger(result.total) ||
+        (total !== undefined && total !== result.total)) {break;}
+      total = result.total;
+      entries.push(...rows);
+      if (entries.length === total && (result.isLast === undefined || result.isLast === true)) {return resolveFrom(entries, deps.executionIssueType);}
+      if (rows.length === 0 || entries.length >= total || result.isLast === true) {break;}
+    }
+  } catch {
+    deps.logger.warn("Issue-type resolution could not reach Jira.");
+  }
+  return { kind: "unknown" };
 }

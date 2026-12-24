@@ -1,3 +1,4 @@
+import { exact, record } from "./protocol-validation";
 import { WEBVIEW_PROTOCOL_VERSION } from "./protocol";
 export { WEBVIEW_PROTOCOL_VERSION } from "./protocol";
 
@@ -75,15 +76,6 @@ const TEXT_LIMIT = 512;
 const SECRET_LIMIT = 8_192;
 const JIRA_PROJECT_LIMIT = 200;
 const PROBED_PROJECT_LIMIT = 3;
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function exact(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && actual.every((key) => keys.includes(key));
-}
 
 function exactOrOptional(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean {
   return required.every((key) => Object.hasOwn(value, key)) &&

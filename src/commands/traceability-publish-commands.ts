@@ -20,7 +20,8 @@ import {
   RunArtifact,
   TraceabilityAdapter,
 } from "../traceability/contracts";
-import { PreflightChoice, runPreflightFlow } from "../traceability/preflight-flow";
+import type { TraceabilitySnapshot } from "../traceability/traceability-model";
+import { matchesPreflight, PreflightChoice, runPreflightFlow } from "../traceability/preflight-flow";
 import {
   hasExecutionRef,
   isPublishable,
@@ -167,12 +168,8 @@ export class TraceabilityPublishCommands {
 
     let sealed: RunArtifact | undefined;
     const ran = await runPreflightFlow(selection, {
-      resolve: (selected) => resolveBatchSelection(
-        selected,
-        subsystem.getSnapshot() ?? snapshot,
-        { projectOf }
-      ),
-      snapshot: () => subsystem.getSnapshot() ?? snapshot,
+      resolve: (selected, current) => resolveBatchSelection(selected, current, { projectOf }),
+      snapshot: () => this.deps.subsystem()?.getSnapshot(),
       classifyBinding: binding ? (meta) => binding.classify(meta) : undefined,
       ui: {
         choose: (items) => this.choosePreflight(items),
@@ -182,8 +179,8 @@ export class TraceabilityPublishCommands {
         },
       },
       runner: {
-        run: async (selected, invocations, decisions) => {
-          sealed = await this.runResolvedBatch(selected, invocations, decisions, initiatedBy);
+        run: async (selected, invocations, decisions, reviewed) => {
+          sealed = await this.runResolvedBatch(selected, invocations, decisions, reviewed, initiatedBy);
         },
       },
     });
@@ -701,6 +698,7 @@ export class TraceabilityPublishCommands {
     selection: BatchSelection,
     invocations: readonly BatchInvocation[],
     decisions: readonly PreflightDecision[],
+    snapshot: TraceabilitySnapshot,
     initiatedBy: RunInitiator
   ): Promise<RunArtifact | undefined> {
     const artifactId = await runPublishBatch(
@@ -709,7 +707,8 @@ export class TraceabilityPublishCommands {
       invocations,
       decisions,
       initiatedBy,
-      this.deps.subsystem()?.getSnapshot()?.links.map((link) => link.scenario) ?? [],
+      snapshot.links.map((link) => link.scenario),
+      () => matchesPreflight(snapshot, this.deps.subsystem()?.getSnapshot()),
       (output, failure) => logCapturedRunOutput(this.logger, "Traceability batch", output, failure)
     );
     return artifactId === undefined

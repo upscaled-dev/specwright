@@ -14,6 +14,7 @@ export async function runPublishBatch(
   decisions: readonly PreflightDecision[],
   initiatedBy: RunInitiator,
   artifactOwnership: readonly ScenarioRef[],
+  preflightCurrent: () => boolean,
   outputSink?: ((output: string, failure?: string) => void) | undefined
 ): Promise<string | undefined> {
   const controller = new AbortController();
@@ -37,7 +38,7 @@ export async function runPublishBatch(
             withExecutionClientContext({
               mode: "run",
               targets: executionTargets(invocations),
-            }, { selection, decisions, initiatedBy, artifactOwnership }),
+            }, { selection, decisions, initiatedBy, artifactOwnership, preflightCurrent }),
             {
               signal: controller.signal,
               onEvent: (event) => {

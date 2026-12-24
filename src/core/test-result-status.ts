@@ -9,3 +9,8 @@ export function resolveTestStatus(
   if (current === "skipped") {return "skipped";}
   return current === (expected ?? "passed").toLowerCase() ? "passed" : "failed";
 }
+
+/** An outline's declaration, unlike its generated example title, is stable across substitutions. */
+export function scenarioTitleKey(name: string, outlineName?: string): string {
+  return outlineName === undefined ? `scenario:${name}` : `outline:${outlineName}`;
+}

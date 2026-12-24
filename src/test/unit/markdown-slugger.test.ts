@@ -25,6 +25,28 @@ describe("MarkdownSlugger", () => {
     expect(s.slug("Checkout")).toBe("checkout-2");
   });
 
+  it("keeps Unicode and skips every natural or generated suffix", () => {
+    const slugger = new MarkdownSlugger();
+    expect(["A", "A", "A-1", "A", "A-3", "A", "登录", "Été", "はじめに"].map((h) => slugger.slug(h)))
+      .toEqual(["a", "a-1", "a-1-1", "a-2", "a-3", "a-4", "登录", "été", "はじめに"]);
+  });
+
+  it("escapes literal Markdown and gives renderer-sensitive titles distinct explicit destinations", () => {
+    const slugger = new MarkdownSlugger();
+    expect(slugger.slug("Area m²")).toBe("area-m");
+    expect(slugger.slug("specwright-area-m-1")).toBe("specwright-area-m-1");
+    for (const [title, text, target] of [
+      ["Area m²", "Area m²", "specwright-area-m-1-1"],
+      ["__Login__", "\\_\\_Login\\_\\_", "specwright-__login__"],
+      ["Card] details", "Card\\] details", "specwright-card-details"],
+    ] as const) {
+      expect(slugger.linkedHeading("##", title)).toEqual({
+        heading: `<a id="${target}"></a>\n\n## ${text}`,
+        link: `[${text}](#${target})`,
+      });
+    }
+  });
+
   it("tracks distinct headings independently", () => {
     const s = new MarkdownSlugger();
     expect(s.slug("Given")).toBe("given");

@@ -30,11 +30,7 @@ function capturingLogger(): { logger: Logger; lines: string[] } {
 }
 
 function response(status: number, body: unknown): Response {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    text: (): Promise<string> => Promise.resolve(typeof body === "string" ? body : JSON.stringify(body)),
-  } as unknown as Response;
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
 }
 
 function page(values: Array<{ key: string; name: string }>, extra: Record<string, unknown> = {}): unknown {
@@ -58,11 +54,23 @@ function run(
 }
 
 describe("searchJiraProjects", () => {
-  it.each([null, { values: null }, { values: [null, {}, { key: "", name: "invalid" }] }])(
+  it.each([null, { isLast: true }, { values: null, isLast: true }, { values: [null, {}, { key: "", name: "invalid" }], isLast: true }])(
     "ignores malformed project rows without inventing selectable keys: %j", async (body) => {
-      expect((await run(async () => response(200, body), capturingLogger().logger)).projects).toEqual([]);
+      expect(await run(async () => response(200, body), capturingLogger().logger)).toEqual({ projects: [], truncated: true });
     },
   );
+
+  it("keeps valid keys and remembers an unreadable row on an earlier page", async () => {
+    const fetchImpl = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(response(200, {
+        isLast: false, nextPage: `https://${SITE}${SEARCH_PATH}?startAt=2`, values: [{ key: "A" }, { key: "bad key" }],
+      }))
+      .mockResolvedValueOnce(response(200, { isLast: true, values: [{ key: "B" }] }));
+
+    expect(await run(fetchImpl, capturingLogger().logger)).toEqual({
+      projects: [{ key: "A", name: "A" }, { key: "B", name: "B" }], truncated: true,
+    });
+  });
 
   it("caps an oversized server page at 200 selectable projects", async () => {
     const fetchImpl = vi.fn(async () => response(200, page(Array.from({ length: 205 }, (_, index) => ({ key: `P${index}`, name: `Project ${index}` })))));
@@ -151,7 +159,7 @@ describe("searchJiraProjects", () => {
       return Promise.resolve(response(200, page([{ key: "CALC", name: "Calculator" }])));
     };
 
-    await run(fetchImpl, logger, { signal: controller.signal });
+    await expect(run(fetchImpl, logger, { signal: controller.signal })).rejects.toThrow();
 
     expect(aborted).toBe(true);
   });
@@ -177,12 +185,70 @@ describe("searchJiraProjects", () => {
     expect(urls[1]).toContain("startAt=50");
   });
 
+  it.each([
+    `https://other.atlassian.net${SEARCH_PATH}?startAt=50`,
+    `http://${SITE}${SEARCH_PATH}?startAt=50`,
+    `https://${SITE}/rest/api/3/myself?startAt=50`,
+    `https://user@${SITE}${SEARCH_PATH}?startAt=50`,
+    `https://${SITE}${SEARCH_PATH}?startAt=1&startAt=2`,
+    `https://${SITE}${SEARCH_PATH}?startAt=0`,
+    `https://${SITE}${SEARCH_PATH}?startAt=51`,
+    `https://${SITE}${SEARCH_PATH}?startAt=1.5`,
+    "broken",
+  ])("stops at an invalid project continuation %s", async (nextPage) => {
+    const fetchImpl = vi.fn<FetchLike>(async () => response(200, page([{ key: "A", name: "Alpha" }], { isLast: false, nextPage })));
+    expect(await run(fetchImpl, capturingLogger().logger)).toEqual({ projects: [{ key: "A", name: "Alpha" }], truncated: true });
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(`https://${SITE}${SEARCH_PATH}?startAt=0&maxResults=50`,
+      expect.objectContaining({ redirect: "error" }));
+  });
+
+  it("rebuilds the next page with the configured query and limit", async () => {
+    const fetchImpl = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(response(200, page([{ key: "A", name: "Alpha" }], {
+        isLast: false, nextPage: `https://${SITE}${SEARCH_PATH}?startAt=1&query=other&maxResults=999`,
+      })))
+      .mockResolvedValueOnce(response(200, page([{ key: "B", name: "Beta" }])));
+    const result = await run(fetchImpl, capturingLogger().logger, { query: "A B" });
+    expect(result.projects.map(({ key }) => key)).toEqual(["A", "B"]);
+    expect(fetchImpl).toHaveBeenNthCalledWith(2, `https://${SITE}${SEARCH_PATH}?startAt=1&maxResults=50&query=A%20B`,
+      expect.objectContaining({ redirect: "error" }));
+  });
+
+  it("cancels a streaming reply at the first byte over the limit", async () => {
+    const cancel = vi.fn();
+    const fetchImpl = vi.fn<FetchLike>(async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(256 * 1024));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel,
+    })));
+    await expect(run(fetchImpl, capturingLogger().logger)).rejects.toThrow("size limit");
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("discards a stalled retry body before the cancelable backoff", async () => {
+    const cancel = vi.fn();
+    const controller = new AbortController();
+    const fetchImpl = vi.fn<FetchLike>(async () => new Response(new ReadableStream({ cancel }), { status: 503 }));
+    const reason = new Error("closed picker");
+    const sleep = vi.fn(async () => {
+      expect(cancel).toHaveBeenCalledOnce();
+      controller.abort(reason);
+    });
+    await expect(searchJiraProjects({ site: SITE, credentials: { email: EMAIL, token: TOKEN },
+      logger: capturingLogger().logger, signal: controller.signal, sleep, fetchImpl })).rejects.toBe(reason);
+    expect(sleep).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
   it("stops at the 200-project hard cap even if the site keeps paging", async () => {
     const { logger } = capturingLogger();
-    const fetchImpl: FetchLike = () =>
+    const fetchImpl: FetchLike = (url) =>
       Promise.resolve(response(200, page(
         Array.from({ length: 50 }, (_v, i) => ({ key: `P${i}`, name: `Project ${i}` })),
-        { isLast: false, nextPage: `https://${SITE}${SEARCH_PATH}?startAt=99999&maxResults=50` }
+        { isLast: false, nextPage: `https://${SITE}${SEARCH_PATH}?startAt=${Number(new URL(url).searchParams.get("startAt")) + 50}&maxResults=50` }
       )));
 
     const { projects, truncated } = await run(fetchImpl, logger);
@@ -312,10 +378,10 @@ describe("fetchJiraIdentity", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it.each([null, {}])("labels a valid response with missing identity fields safely: %j", async (body) => {
+  it.each([null, {}, "<html>login</html>", { accountId: "  " }, { displayName: "Anonymous" }])("rejects missing account evidence: %j", async (body) => {
     await expect(fetchJiraIdentity({ site: SITE, credentials: { email: EMAIL, token: TOKEN },
       logger: capturingLogger().logger, fetchImpl: async () => response(200, body),
-    })).resolves.toBe("an unnamed account");
+    })).rejects.toThrow("verified account");
   });
 
   it("cancels identity lookup before any request is sent", async () => {
@@ -349,7 +415,7 @@ describe("fetchJiraIdentity", () => {
 
   it("falls back to the account email when the site names no display name", async () => {
     const { logger } = capturingLogger();
-    const fetchImpl: FetchLike = () => Promise.resolve(response(200, { emailAddress: EMAIL }));
+    const fetchImpl: FetchLike = () => Promise.resolve(response(200, { accountId: "test", emailAddress: EMAIL }));
 
     await expect(identity(fetchImpl, logger)).resolves.toBe(EMAIL);
   });
@@ -383,12 +449,7 @@ describe("fetchJiraIdentity", () => {
     vi.useFakeTimers();
     try {
       const { logger } = capturingLogger();
-      const fetchImpl: FetchLike = (_url, init) => Promise.resolve({
-        status: 200, ok: true,
-        text: () => new Promise<string>((_resolve, reject) => {
-          (init.signal as AbortSignal).addEventListener("abort", () => reject(new Error("body stalled")), { once: true });
-        }),
-      } as unknown as Response);
+      const fetchImpl: FetchLike = async () => new Response(new ReadableStream());
       const pending = fetchJiraIdentity({ site: SITE, credentials: { email: EMAIL, token: TOKEN }, logger, fetchImpl, sleep: async () => undefined });
       const rejected = expect(pending).rejects.toThrow("Could not reach Jira");
       await vi.advanceTimersByTimeAsync(30_000);
@@ -419,12 +480,9 @@ describe("fetchJiraIdentity", () => {
     try {
       const { logger } = capturingLogger();
       let calls = 0;
-      const fetchImpl: FetchLike = (_url, init) => {
+      const fetchImpl: FetchLike = async () => {
         calls += 1;
-        if (calls === 1) { return Promise.resolve(response(500, "retry")); }
-        return Promise.resolve({ status: 200, ok: true, text: () => new Promise<string>((_resolve, reject) => {
-          (init.signal as AbortSignal).addEventListener("abort", () => reject(new Error("deadline body")), { once: true });
-        }) } as unknown as Response);
+        return calls === 1 ? response(500, "retry") : new Response(new ReadableStream());
       };
       const pending = fetchJiraIdentity({
         site: SITE, credentials: { email: EMAIL, token: TOKEN }, logger, fetchImpl, random: () => 0,

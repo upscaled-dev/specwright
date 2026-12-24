@@ -4,33 +4,16 @@ import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
 import { XrayJiraCredentials } from "./xray-credential-store";
 import { contentTypeForFile, EVIDENCE_MAX_FILE_BYTES } from "../traceability/evidence-resolution";
 import { describeShape } from "./xray-diagnostics";
-import { FetchLike, JiraAccessError, jiraSecrets } from "./jira-project-search";
+import { FetchLike, JiraAccessError, jiraBasicAuthHeader, jiraSecrets, readJira, type JiraConnection } from "./jira-request";
 import { abortableSleep, RetryableError, XrayAbortError } from "./xray-client";
 import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { JIRA_ATTACHMENT_MAX_BYTES, jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import { AttachmentSnapshotError, AttachmentSpool } from "../traceability/attachment-spool";
 import type { PendingAttachment } from "../traceability/publish-ledger";
 import type { AttachmentUploadResult, ReserveAttachmentRetry } from "../traceability/publish-flow";
-import { operationIdentity, RetryableRemoteError, retryAfterMilliseconds, runRemoteOperation } from "./remote-operation";
+import { operationIdentity, runRemoteOperation } from "./remote-operation";
 
 const REQUEST_TIMEOUT_MS = 60_000;
-
-function basicAuthHeader(credentials: XrayJiraCredentials): string {
-  const encoded = Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
-  return `Basic ${encoded}`;
-}
-
-function parseBody(bodyText: string): unknown {
-  try {
-    return JSON.parse(bodyText) as unknown;
-  } catch {
-    return bodyText;
-  }
-}
-
-function stringifyShape(value: unknown): string {
-  return JSON.stringify(describeShape(value), null, 2);
-}
 
 async function isConfirmedAttachment(response: Response, file: PendingAttachment): Promise<boolean> {
   if (!response.body) {return false;}
@@ -77,15 +60,7 @@ export interface JiraAttachmentMeta {
   readonly uploadLimit?: number | undefined;
 }
 
-export interface JiraAttachmentMetaDeps {
-  site: string;
-  credentials: XrayJiraCredentials;
-  logger: Logger;
-  fetchImpl?: FetchLike | undefined;
-  signal?: AbortSignal | undefined;
-  sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
-  random?: (() => number) | undefined;
-}
+export type JiraAttachmentMetaDeps = JiraConnection;
 
 function parseMeta(body: unknown): JiraAttachmentMeta {
   const record = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
@@ -106,54 +81,15 @@ function parseMeta(body: unknown): JiraAttachmentMeta {
  */
 export async function fetchJiraAttachmentMeta(deps: JiraAttachmentMetaDeps): Promise<JiraAttachmentMeta> {
   if (deps.signal?.aborted) {throw deps.signal.reason ?? new XrayAbortError();}
-  const fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
-  const url = `https://${deps.site}/rest/api/3/attachment/meta`;
   try {
-    const response = await runRemoteOperation(async () => {
-      if (deps.signal?.aborted) {throw deps.signal.reason ?? new XrayAbortError();}
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      const onAbort = (): void => controller.abort();
-      deps.signal?.addEventListener("abort", onAbort, { once: true });
-      try {
-        const fetched = await fetchImpl(url, {
-          method: "GET",
-          headers: { Accept: "application/json", Authorization: basicAuthHeader(deps.credentials) },
-          signal: controller.signal,
-        });
-        const bodyText = await fetched.text();
-        if (fetched.status === 429 || fetched.status >= 500) {
-          throw new RetryableRemoteError(
-            `HTTP ${fetched.status}`,
-            retryAfterMilliseconds(fetched.headers?.get("retry-after") ?? null)
-          );
-        }
-        return { fetched, bodyText };
-      } catch (error) {
-        if (deps.signal?.aborted) {throw deps.signal.reason ?? new XrayAbortError();}
-        throw error instanceof RetryableRemoteError ? error : new RetryableRemoteError(scrubJwtLike(errMsg(error)));
-      } finally {
-        clearTimeout(timer);
-        deps.signal?.removeEventListener("abort", onAbort);
+    return await readJira(deps, "attachment/meta", { operation: "jira.attachment-meta.read" }, ({ ok, status, data, refusal }) => {
+      if (!ok) {
+        deps.logger.warn(`GET /rest/api/3/attachment/meta → ${status}; using evidence-limit fallback; response body:\n${serverText(refusal)}`);
+        return { enabled: true };
       }
-    }, {
-      identity: operationIdentity("jira.attachment-meta.read"),
-      logger: deps.logger,
-      signal: deps.signal,
-      sleep: deps.sleep ?? abortableSleep,
-      random: deps.random ?? Math.random,
-      abortError: () => deps.signal?.reason ?? new XrayAbortError(),
+      deps.logger.info(`GET /rest/api/3/attachment/meta → ${status}; shape:\n${JSON.stringify(describeShape(data), null, 2)}`);
+      return parseMeta(data);
     });
-    const { fetched, bodyText } = response;
-    if (!fetched.ok) {
-      deps.logger.warn(
-        `GET /rest/api/3/attachment/meta → ${fetched.status}; using evidence-limit fallback; response body:\n${serverText(maskValues(bodyText, jiraSecrets(deps.credentials)))}`
-      );
-      return { enabled: true };
-    }
-    const body = parseBody(bodyText);
-    deps.logger.info(`GET /rest/api/3/attachment/meta → ${fetched.status}; shape:\n${stringifyShape(body)}`);
-    return parseMeta(body);
   } catch (error) {
     if (deps.signal?.aborted) {throw deps.signal.reason ?? new XrayAbortError();}
     deps.logger.warn(`Attachment meta probe failed: ${scrubJwtLike(maskValues(errMsg(error), jiraSecrets(deps.credentials)))}; using evidence-limit fallback`);
@@ -233,7 +169,7 @@ class JiraAttachmentUpload {
     this.fetchImpl = deps.fetchImpl ?? ((url, init) => fetch(url, init));
     this.sleep = deps.sleep ?? abortableSleep;
     this.random = deps.random ?? Math.random;
-    this.authHeader = basicAuthHeader(deps.credentials);
+    this.authHeader = jiraBasicAuthHeader(deps.credentials);
     this.url = `https://${deps.site}/rest/api/3/issue/${encodeURIComponent(deps.issueKey)}/attachments`;
   }
 

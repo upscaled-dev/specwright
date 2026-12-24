@@ -24,11 +24,7 @@ function capturingLogger(): { logger: Logger; lines: string[] } {
 }
 
 function response(status: number, body: unknown): Response {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    text: (): Promise<string> => Promise.resolve(typeof body === "string" ? body : JSON.stringify(body)),
-  } as unknown as Response;
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
 }
 
 function meta(issueTypes: unknown[]): unknown {
@@ -160,6 +156,42 @@ describe("resolveExecutionIssueType", () => {
       subtaskMatch: "Test Execution",
       teamManaged: false,
     });
+  });
+
+  it("continues a short page before declaring the type unavailable", async () => {
+    const fetchImpl = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(response(200, { startAt: 0, total: 2, issueTypes: [{ name: "Bug" }] }))
+      .mockResolvedValueOnce(response(200, { startAt: 1, total: 2, issueTypes: [{ name: "Test Execution" }] }));
+    expect(await resolve(fetchImpl, capturingLogger().logger)).toEqual({ kind: "resolved", name: "Test Execution" });
+    expect(fetchImpl.mock.calls[1]?.[0]).toContain("&startAt=1");
+  });
+
+  it.each([
+    { issueTypes: [{ name: "Bug" }] },
+    { startAt: 0, total: 2, issueTypes: [] },
+    { startAt: 0, total: 2, issueTypes: [{ name: "Bug" }] },
+    { startAt: 0, total: 1, issueTypes: [null] },
+    { startAt: 0, total: 1, isLast: false, issueTypes: [{ name: "Bug" }] },
+  ])("keeps an incomplete listing inconclusive %j", async (listing) => {
+    expect(await resolve(async () => response(200, listing), capturingLogger().logger)).toEqual({ kind: "unknown" });
+  });
+
+  it.each([
+    [{ id: "12", name: "Bug" }, { id: "12", name: "Defect" }],
+    [{ name: "Bug" }, { name: "BUG" }],
+  ])("keeps the issue type unknown when two pages repeat an identity %j", async (first, second) => {
+    const fetchImpl = vi.fn<FetchLike>()
+      .mockResolvedValueOnce(response(200, { startAt: 0, total: 2, issueTypes: [first] }))
+      .mockResolvedValueOnce(response(200, { startAt: 1, total: 2, issueTypes: [second] }));
+    expect(await resolve(fetchImpl, capturingLogger().logger)).toEqual({ kind: "unknown" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not log credentials echoed by the transport", async () => {
+    const { logger, lines } = capturingLogger();
+    const basic = Buffer.from(`${EMAIL}:${TOKEN}`).toString("base64");
+    expect(await resolve(async () => {throw new Error(`${EMAIL} ${TOKEN} Basic ${basic}`);}, logger)).toEqual({ kind: "unknown" });
+    for (const value of [EMAIL, TOKEN, basic]) {expect(lines.join("\n")).not.toContain(value);}
   });
 
   it("returns unavailable with the non-subtask names when nothing matches", async () => {
@@ -408,7 +440,7 @@ describe("resolveExecutionIssueType", () => {
       const result = await pending;
 
       expect(result).toEqual({ kind: "unknown" });
-      expect(calls).toBe(4);
+      expect(calls).toBe(1);
     } finally {
       vi.useRealTimers();
     }
@@ -419,7 +451,7 @@ describe("issue type resolution response boundaries", () => {
   it.each([null, {}, { issueTypes: "invalid" }])("does not invent a match from malformed metadata %j", async body => {
     const { logger } = capturingLogger();
     const result = await resolve(() => Promise.resolve(response(200, body)), logger);
-    expect(result).toMatchObject({ kind: "unavailable", availableNames: [], subtaskNames: [] });
+    expect(result).toEqual({ kind: "unknown" });
   });
 
   it("uses the configured global transport when no test transport is supplied", async () => {

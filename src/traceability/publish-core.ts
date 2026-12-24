@@ -26,6 +26,9 @@ export interface PublishableResults {
 }
 
 function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision): boolean {
+  const { scenario } = result;
+  if (scenario.line > 0 && scenario.line === decision.scenario.line && scenario.kind === decision.scenario.kind
+    && sameScenario(scenario, decision.scenario)) {return true;}
   if (result.testKey !== undefined && decision.testKey !== undefined && result.testKey !== decision.testKey) {
     return false;
   }
@@ -54,7 +57,7 @@ function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision
 // then drop keyless results; nothing maps those to a remote test. Exclusion is checked first so a user's
 // explicit exclusion is counted as such, never as merely unmapped.
 //
-// A different frozen test key rules out a different mapping first. Plain scenario results retain their
+// Only a fuzzy match needs the frozen key to distinguish sibling mappings. Plain scenario results retain their
 // declaration line, so exclusions cannot take out a same-titled sibling. Canonical Examples blocks
 // also use their declaration line. Older artifacts can still carry an example-row line for outlines.
 const reconciled = new WeakMap<RunArtifact, PublishableResults>();

@@ -73,6 +73,7 @@ function mount(
   return {
     dom,
     creds,
+    secrets,
     open: (item: unknown) => view.open(item),
     send: (message: unknown) => receive?.(message),
     close: () => dispose?.(),
@@ -86,7 +87,142 @@ function mount(
   };
 }
 
+async function recordCheckout(history: DefectHistory, index: number): Promise<void> {
+  const root = os.tmpdir();
+  history.begin(index);
+  await history.addShard(index, {
+    workingDir: root, command: "playwright test", success: false, exitCode: 1,
+    details: [{ featurePath: path.join(root, "checkout.feature"), scenarioName: `Checkout ${index}`, status: "failed" }],
+  });
+  await history.seal(index, { id: `checkout-${index}`, createdAt: Date.now(), results: [], shards: [], preflight: [],
+    selection: { kind: "suite" }, state: "complete" });
+}
+
 describe("Defects editor", () => {
+  it("selects a readable restored failure and cleans up only unreadable runs after confirmation", async () => {
+    const logger = Logger.create();
+    const parser = FeatureParser.create(logger);
+    const state = memoryState();
+    const root = os.tmpdir();
+    const capture = new DefectHistory(state, parser);
+    await recordCheckout(capture, 1);
+    const run = capture.list()[0]!;
+    const failure = run.failures[0]!;
+    await recordCheckout(capture, 2);
+    await capture.editFailure("checkout-2", capture.list()[0]!.failures[0]!.id, (current) => ({
+      ...current, report: { kind: "creating", site: "acme.atlassian.net" },
+    }));
+    const recent = capture.list()[0]!;
+    capture.dispose();
+    const receipt = { id: "receipt", file: path.join(root, "receipt.log"), version: "old", size: 123 };
+    const saved = { ...run, pinned: true, failures: [{ ...failure, draft: { summary: "Card declined", added: [receipt] } }] };
+    const unreadable = [
+      { ...run, id: "bad/id" },
+      ...[
+        { id: "bad/id" }, { evidence: [{ id: "receipt" }] }, { evidence: [{ ...receipt, version: 1 }] },
+        { draft: { added: {} } }, { draft: { added: [{ ...receipt, size: null }] } }, { draft: { description: {} } },
+        { draft: { skipped: {} } }, { report: { kind: "creating", site: "acme.atlassian.net", attached: {} } },
+      ].map((change, index) => ({ ...run, id: `invalid-${index}`, failures: [{ ...failure, ...change }] })),
+    ];
+    const key = "specwright.defects.v1";
+    const stored = { runs: [...unreadable, recent, saved] };
+    await state.update(key, stored);
+    const history = new DefectHistory(state, parser);
+    const { dom, dispose, open } = mount(history, state, root, logger);
+    const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValueOnce(undefined).mockResolvedValue("Remove" as never);
+    const write = vi.spyOn(state, "update");
+    try {
+      dom.window.eval(await browserClientCode("defects"));
+      const document = dom.window.document;
+      const button = (id: string) => document.querySelector<HTMLButtonElement>(`#${id}`)!;
+      const summary = document.querySelector<HTMLInputElement>("#summary")!;
+      await vi.waitFor(() => expect(summary.value).toBe("Checkout 2"));
+      expect(document.querySelector<HTMLElement>("#check-jira")?.hidden).toBe(false);
+      expect(document.querySelectorAll("#runs .row")).toHaveLength(2);
+      open({ runId: run.id, failureId: failure.id });
+      await vi.waitFor(() => expect(summary.value).toBe("Card declined"));
+      expect(document.querySelector("#evidence-list")?.textContent).toContain("receipt.log");
+      button("manage-runs").click();
+      const cleanup = button("remove-unreadable");
+      expect(cleanup.hidden).toBe(false);
+      cleanup.click();
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+      expect(confirm.mock.calls[0]?.[1]).toMatchObject({ modal: true });
+      expect(write).not.toHaveBeenCalled();
+      write.mockRejectedValueOnce(new Error("Storage full"));
+      cleanup.click();
+      await vi.waitFor(() => expect(document.querySelector("#status")?.textContent).toContain("Storage full"));
+      expect(state.get(key)).toEqual(stored);
+      expect(history.hasUnreadableRuns).toBe(true);
+      expect(cleanup.hidden).toBe(false);
+      cleanup.click();
+      await vi.waitFor(() => expect(cleanup.hidden).toBe(true));
+      expect(state.get(key)).toEqual({ runs: [recent, saved] });
+      expect(summary.value).toBe("Card declined");
+    } finally {
+      confirm.mockRestore();
+      write.mockRestore();
+      await dispose();
+      history.dispose();
+    }
+  });
+
+  it("shows the restored Jira account after the second credential deletion fails", async () => {
+    const state = memoryState();
+    const site = "acme.atlassian.net";
+    await state.update("specwright.defects.jiraSite", site);
+    const logger = Logger.create();
+    const history = new DefectHistory(state, FeatureParser.create(logger));
+    const { dom, creds, secrets, dispose } = mount(history, state, os.tmpdir(), logger);
+    try {
+      await creds.setJiraCredentials(site, "tester@example.com", "demo");
+      dom.window.eval(await browserClientCode("defects"));
+      const connection = dom.window.document.getElementById("connection")!;
+      await vi.waitFor(() => expect(connection.textContent).toContain(site));
+      const remove = secrets.delete.bind(secrets);
+      vi.spyOn(secrets, "delete").mockImplementation(key => {
+        if (key.endsWith(":jiraToken")) {throw new Error("Cannot delete token");}
+        return remove(key);
+      });
+      dom.window.document.getElementById("disconnect")!.click();
+      await vi.waitFor(() => expect(dom.window.document.getElementById("status")?.textContent).toContain("Cannot delete token"));
+      expect(connection.textContent).toContain(site);
+      expect(await creds.getJiraCredentials(site)).toMatchObject({ email: "tester@example.com" });
+    } finally {
+      await dispose();
+      history.dispose();
+    }
+  });
+
+  it("can record a new failure after cleaning up a history full of unreadable runs", async () => {
+    const logger = Logger.create();
+    const state = memoryState();
+    const key = "specwright.defects.v1";
+    const runs = Array.from({ length: 30 }, (_, id) => ({ id, failures: [null] }));
+    await state.update(key, { runs });
+    const history = new DefectHistory(state, FeatureParser.create(logger));
+    await recordCheckout(history, 1);
+    expect(state.get(key)).toEqual({ runs, retentionNotice: "full" });
+    const { dom, dispose } = mount(history, state, os.tmpdir(), logger);
+    const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Remove" as never);
+    try {
+      dom.window.eval(await browserClientCode("defects"));
+      const document = dom.window.document;
+      const notice = document.querySelector<HTMLElement>("#unreadable-runs")!;
+      await vi.waitFor(() => expect(notice.hidden).toBe(false));
+      document.querySelector<HTMLButtonElement>("#manage-runs")!.click();
+      document.querySelector<HTMLButtonElement>("#remove-unreadable")!.click();
+      await vi.waitFor(() => expect(notice.hidden).toBe(true));
+      await recordCheckout(history, 2);
+      await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#summary")?.value).toBe("Checkout 2"));
+      expect(state.get(key)).toEqual({ runs: history.list() });
+    } finally {
+      confirm.mockRestore();
+      await dispose();
+      history.dispose();
+    }
+  });
+
   it("starts new bugs with editable examples and sends the real Markdown report to Jira", async () => {
     const logger = Logger.create();
     const state = memoryState();
@@ -404,16 +540,7 @@ describe("Defects editor", () => {
     const state = memoryState();
     const history = new DefectHistory(state, FeatureParser.create(logger));
     const root = os.tmpdir();
-    const record = async (index: number): Promise<void> => {
-      history.begin(index);
-      await history.addShard(index, {
-        workingDir: root, command: "playwright test", success: false, exitCode: 1,
-        details: [{ featurePath: path.join(root, "checkout.feature"), scenarioName: `Checkout ${index}`, status: "failed" }],
-      });
-      await history.seal(index, { id: `checkout-${index}`, createdAt: Date.now(), results: [], shards: [], preflight: [],
-        selection: { kind: "suite" }, state: "complete" });
-    };
-    for (let index = 1; index <= 30; index += 1) {await record(index);}
+    for (let index = 1; index <= 30; index += 1) {await recordCheckout(history, index);}
     const { dom, dispose, close } = mount(history, state, root, logger);
     const clipboard = vi.spyOn(vscode.env.clipboard, "writeText");
     const original = state.update.bind(state);
@@ -433,7 +560,7 @@ describe("Defects editor", () => {
       await vi.waitFor(() => expect(summary.value).toBe("Checkout 1"));
       summary.value = "Unsaved oldest draft";
       summary.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      await record(31);
+      await recordCheckout(history, 31);
       expect(history.list().some(({ id }) => id === "checkout-1")).toBe(true);
       expect(history.list().some(({ id }) => id === "checkout-2")).toBe(false);
       expect(history.list().at(-1)?.failures[0]?.draft).toBeUndefined();

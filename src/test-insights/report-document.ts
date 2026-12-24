@@ -162,6 +162,7 @@ ${renderWorkspaceHeader("Specwright", "Quality / Test Insights", actions)}
 </select></label>
 <label>From <input type="date" id="from" required></label>
 <label>Through <input type="date" id="through" required></label>
+<label id="single-run-picker" hidden>View one run <select id="single-run"></select></label>
 <small id="limits"></small>
 </div>
 <div id="notice" class="workspace-panel workspace-empty"><p id="message" role="status">Loading workspace history…</p><button class="workspace-action" id="resetPeriod" hidden>Show latest 7 days</button></div>

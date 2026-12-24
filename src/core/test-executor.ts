@@ -991,7 +991,7 @@ export class TestExecutor {
           : reportEvidence.failure;
       const anyFailed = details.some((detail) => detail.status === "failed");
       this.context?.runResultStore?.ingest(
-        this.playwrightJsonParser.toStatusMap(details, workingDir)
+        this.playwrightJsonParser.toStatusMap(details, workingDir, "identity")
       );
       await this.contributeArtifactShard(
         options.artifactBatch,
@@ -1041,7 +1041,7 @@ export class TestExecutor {
   ): RunOutputResult {
     if (details.length > 0) {
       this.context?.runResultStore?.ingest(
-        this.playwrightJsonParser.toStatusMap(details, workingDir)
+        this.playwrightJsonParser.toStatusMap(details, workingDir, "identity")
       );
     }
     return this.cancelledResult(start, workingDir, details);
@@ -1483,7 +1483,7 @@ export class TestExecutor {
     const scenarioResults = this.playwrightJsonParser.toStatusMap(scenarioDetails, workingDir);
     // Feed the badge store before the ephemeral report is gone: this is the extension-launched run
     // that leaves nothing on disk for the traceability panel to scan (§3.5).
-    this.context?.runResultStore?.ingest(scenarioResults);
+    this.context?.runResultStore?.ingest(this.playwrightJsonParser.toStatusMap(scenarioDetails, workingDir, "identity"));
     // Same seam feeds the richer artifact store. The shard carries already-parsed details before
     // the enclosing temporary-report lifetime ends.
     await this.contributeArtifactShard(

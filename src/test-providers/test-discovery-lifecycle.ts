@@ -20,10 +20,14 @@ export class TestDiscoveryLifecycle {
   private exactQueue: Promise<void> = Promise.resolve();
   private readonly latestExact = new Map<string, ExactTicket>();
 
-  constructor(private readonly discover: () => Promise<boolean>) {}
+  constructor(private readonly discover: () => Promise<boolean>, private readonly onFailure?: () => void) {}
 
   public get hasCanonicalSnapshot(): boolean {
     return this.canonicalValid;
+  }
+
+  public get discoveryFailed(): boolean {
+    return this.awaitingTrustRetry;
   }
 
   public get hasCanonicalPresentation(): boolean {
@@ -161,6 +165,7 @@ export class TestDiscoveryLifecycle {
       // applies only after the final pass settles, so another event during a follow-up can queue again.
       this.awaitingTrustRetry = this.followUp ? false : !valid;
     } while (!this.disposed && this.followUp);
+    if (!this.disposed && !this.canonicalValid) {this.onFailure?.();}
     return this.canonicalValid;
   }
 }

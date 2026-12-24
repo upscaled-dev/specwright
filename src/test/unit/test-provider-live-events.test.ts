@@ -410,6 +410,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
         featurePath: fixture.featurePath,
         lineNumber,
         scenarioName,
+        outlineName: lineNumber === 4 ? undefined : "Math",
         status: "skipped",
       }, completed, 3);
     }
@@ -435,11 +436,11 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     }, 1, 3);
     session.progress.onTestEnd?.({
       featurePath: fixture.featurePath, lineNumber: 12,
-      scenarioName: "Example #1", status: "skipped",
+      scenarioName: "Example #1", outlineName: "Math", status: "skipped",
     }, 2, 3);
     session.progress.onTestEnd?.({
       featurePath: fixture.featurePath, lineNumber: 13,
-      scenarioName: "Example #2", status: "skipped",
+      scenarioName: "Example #2", outlineName: "Math", status: "skipped",
     }, 3, 3);
     session.complete({ success: true, output: "", duration: 8, scenarioResults: {} });
 

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { indexScenarioEvidence, ScenarioSources } from "../core/scenario-evidence";
 import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
@@ -173,36 +174,18 @@ export function worstStatus(
   return worst;
 }
 
-// Mirrors PlaywrightBddTestProvider.resolveStatusForItem: outline example rows are titled
-// "Example #N" (or the substituted title) in the report, never the tree's synthetic row label,
-// so line-based match is primary, then the source name, then the substituted title.
-function lookupStatus(
-  statusMap: Record<string, ScenarioStatus>,
-  filePath: string,
-  line: number,
-  name: string,
-  substitutedName?: string
-): ScenarioStatus | undefined {
-  const key = normalizePathKey(filePath);
-  return (
-    statusMap[`${key}:${line}`] ??
-    statusMap[`${key}::${name}`] ??
-    (substitutedName ? statusMap[`${key}::${substitutedName}`] : undefined)
-  );
-}
-
 // N/M for a data-driven row: total = iterations that produced a result this run, passed = those that
 // passed. Iterations with no result (never ran) are excluded from both, so a partial run reports only
 // what actually ran. Flaky retries already collapse to passed in the parser, so they count as passed.
 function countIterations(
-  statusMap: Record<string, ScenarioStatus>,
+  lookupStatus: (file: string, line: number) => ScenarioStatus | undefined,
   filePath: string,
   rows: readonly OutlineExampleRow[]
 ): { passed: number; total: number } | undefined {
   let passed = 0;
   let total = 0;
   for (const row of rows) {
-    const status = lookupStatus(statusMap, filePath, row.lineNumber, row.name, row.substitutedName);
+    const status = lookupStatus(filePath, row.lineNumber);
     if (status !== undefined) {
       total += 1;
       if (status === "passed") {
@@ -251,6 +234,16 @@ export function buildTraceabilitySnapshot(
   keyGrammar: KeyGrammar,
   remote?: RemoteMetadataSnapshot
 ): TraceabilitySnapshot {
+  const sources = new ScenarioSources();
+  for (const { filePath, scenarios } of features) {
+    for (const scenario of scenarios) {
+      sources.add(filePath, scenario.lineNumber, scenario.name,
+        isOutlineExampleRow(scenario) ? scenario.substitutedName : undefined,
+        scenario.isScenarioOutline ? scenario.outlineName : undefined);
+    }
+  }
+  const evidence = indexScenarioEvidence(sources, statusMap);
+  const lookupStatus = (file: string, line: number) => evidence.get(`${normalizePathKey(file)}:${line}`)?.status;
   const links: TraceLink[] = [];
   const untraced: UntracedScenario[] = [];
 
@@ -343,9 +336,9 @@ export function buildTraceabilitySnapshot(
     if (outlineLevelRows.length > 0) {
       const reqKeys = unionReq(outlineLevelRows);
       const lastResult = worstStatus(
-        outlineLevelRows.map((r) => lookupStatus(statusMap, filePath, r.lineNumber, r.name, r.substitutedName))
+        outlineLevelRows.map((r) => lookupStatus(filePath, r.lineNumber))
       );
-      const iterations = countIterations(statusMap, filePath, outlineLevelRows);
+      const iterations = countIterations(lookupStatus, filePath, outlineLevelRows);
       const localGherkin = first.gherkin;
       const malformed = malformedTestTags(outlineTagsFor(rows), keyGrammar);
       const resultLines = outlineLevelRows.map((row) => row.lineNumber);
@@ -369,9 +362,9 @@ export function buildTraceabilitySnapshot(
       };
       const reqKeys = unionReq(blockRows);
       const lastResult = worstStatus(
-        blockRows.map((r) => lookupStatus(statusMap, filePath, r.lineNumber, r.name, r.substitutedName))
+        blockRows.map((r) => lookupStatus(filePath, r.lineNumber))
       );
-      const iterations = countIterations(statusMap, filePath, blockRows);
+      const iterations = countIterations(lookupStatus, filePath, blockRows);
       const localGherkin = sample.gherkin;
       const blockMalformed = malformedTestTags(sample.examplesBlockTags ?? [], keyGrammar);
       const resultLines = blockRows.map((row) => row.lineNumber);
@@ -410,7 +403,7 @@ export function buildTraceabilitySnapshot(
       const ref: ScenarioRef = isOutline
         ? { filePath, line, name, kind: "outline", outlineName: name }
         : { filePath, line, name, kind: "scenario" };
-      const lastResult = lookupStatus(statusMap, filePath, line, name);
+      const lastResult = lookupStatus(filePath, line);
 
       if (testKeys.length === 0) {
         untraced.push({ scenario: ref, reqKeys, malformedTags: malformedTestTags(scenario.tags ?? [], keyGrammar) });
@@ -591,7 +584,7 @@ export class TraceabilityModel implements vscode.Disposable {
       });
       return store;
     }
-    const scan = this.playwrightJsonParser.toStatusMap(scanned, found.root);
+    const scan = this.playwrightJsonParser.toStatusMap(scanned, found.root, "identity");
     return found.mtimeMs > this.runResultStore.lastIngestAt
       ? { ...store, ...scan }
       : { ...scan, ...store };

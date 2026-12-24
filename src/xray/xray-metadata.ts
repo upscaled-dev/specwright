@@ -64,16 +64,6 @@ function stateFromCached(cached: CachedMetadata): MetadataState {
 const EMPTY_DIRECTORY: ProjectDirectory = { projects: [], truncated: false };
 const MIN_DIRECTORY_TTL_MS = 60_000;
 
-function dedupe(keys: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const key of keys) {
-    if (!out.includes(key)) {
-      out.push(key);
-    }
-  }
-  return out;
-}
-
 export interface XrayMetadataDeps {
   client: XrayClient;
   cache: XrayMetadataCache;
@@ -289,7 +279,7 @@ export class XrayMetadataCapability
   }
 
   private async mergeKeysNow(keys: readonly string[], signal: AbortSignal): Promise<void> {
-    const wanted = dedupe(keys.map((key) => this.canonicalizeKey(key))).filter((key) => key !== "");
+    const wanted = [...new Set(keys.map((key) => this.canonicalizeKey(key)))].filter((key) => key !== "");
     if (wanted.length === 0) {
       return;
     }
@@ -340,8 +330,8 @@ export class XrayMetadataCapability
     if (signal?.aborted) {
       return;
     }
-    const projectKeys = dedupe(scope.projectKeys ?? []);
-    const testKeys = dedupe(scope.testKeys ?? []);
+    const projectKeys = [...new Set(scope.projectKeys)];
+    const testKeys = [...new Set(scope.testKeys)];
     if (projectKeys.length === 0 && testKeys.length === 0) {
       // Nothing to fetch and no errors possible; leave state, persistence, and listeners untouched.
       return;

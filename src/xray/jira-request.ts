@@ -1,0 +1,149 @@
+import type { Logger } from "../utils/logger";
+import { maskValues, scrubJwtLike } from "../utils/text";
+import type { XrayJiraCredentials } from "./xray-credential-store";
+import {
+  abortableRemoteSleep, operationIdentity, REMOTE_OPERATION_POLICY, RetryableRemoteError,
+  retryAfterMilliseconds, runRemoteOperation, type RemoteOperationName,
+} from "./remote-operation";
+
+const RESPONSE_LIMIT = 256 * 1024;
+
+export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+export interface JiraConnection {
+  readonly site: string;
+  readonly credentials: XrayJiraCredentials;
+  readonly logger: Logger;
+  readonly fetchImpl?: FetchLike | undefined;
+  readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
+  readonly random?: (() => number) | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export class JiraAccessError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "JiraAccessError";
+  }
+}
+
+export const JIRA_UNREACHABLE = "Could not reach Jira: check your network connection.";
+
+function basicAuthValue(credentials: XrayJiraCredentials): string {
+  return Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
+}
+
+export function jiraBasicAuthHeader(credentials: XrayJiraCredentials): string {
+  return `Basic ${basicAuthValue(credentials)}`;
+}
+
+export function jiraSecrets(credentials: XrayJiraCredentials): string[] {
+  return [basicAuthValue(credentials), credentials.token, credentials.email];
+}
+
+async function readBody(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {return "";}
+  const cancel = (): void => {reader.cancel().catch(() => undefined);};
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {return Buffer.concat(chunks).toString("utf8");}
+      total += value.byteLength;
+      if (total > RESPONSE_LIMIT) {
+        cancel();
+        throw new JiraAccessError("Jira response exceeded the size limit.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+interface JiraResponse {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly data: unknown;
+  readonly refusal: string;
+}
+
+// Parsing stays inside the operation so a missing write receipt still means an unknown outcome.
+export async function requestJira<T>(
+  deps: JiraConnection,
+  endpoint: string,
+  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined },
+  parse: (response: JiraResponse) => T
+): Promise<T> {
+  const { site, credentials, fetchImpl = fetch } = deps;
+  let url: URL;
+  try {url = new URL(`https://${site}/rest/api/3/${endpoint}`);} catch {throw new JiraAccessError("Enter a bare Jira site host.");}
+  if (url.hostname !== site) {throw new JiraAccessError("Enter a bare Jira site host.");}
+  const writing = REMOTE_OPERATION_POLICY[options.operation].class !== "read";
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new RetryableRemoteError(JIRA_UNREACHABLE)), writing ? 20_000 : 30_000);
+  const signal = deps.signal ? AbortSignal.any([deps.signal, deadline.signal]) : deadline.signal;
+  try {
+    return await runRemoteOperation(async () => {
+      let response: Response;
+      let text: string;
+      try {
+        response = await fetchImpl(url.href, {
+          method: options.method ?? "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: jiraBasicAuthHeader(credentials),
+            ...(options.body ? { "Content-Type": "application/json" } : {}),
+          },
+          body: options.body ? JSON.stringify(options.body) : null,
+          redirect: "error",
+          signal,
+        });
+        if (signal.aborted || response.status >= 500 || response.status === 408 || (!writing && response.status === 429)) {
+          response.body?.cancel().catch(() => undefined);
+          signal.throwIfAborted();
+          throw new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")));
+        }
+        // A terminal refusal remains authoritative even when its diagnostic body is unreadable.
+        text = response.ok ? await readBody(response, signal) : await readBody(response, signal).catch(() => "");
+      } catch (error) {
+        if (!writing) {
+          signal.throwIfAborted();
+          if (error instanceof JiraAccessError) {throw error;}
+        }
+        throw error instanceof RetryableRemoteError ? error : new RetryableRemoteError(JIRA_UNREACHABLE);
+      }
+      const refusal = response.ok ? "" : scrubJwtLike(maskValues(text, jiraSecrets(credentials)));
+      let data: unknown;
+      try {data = JSON.parse(response.ok ? text : refusal) as unknown;} catch {data = undefined;}
+      return parse({ ok: response.ok, status: response.status, data, refusal });
+    }, {
+      identity: operationIdentity(options.operation), logger: deps.logger, signal,
+      sleep: deps.sleep ?? abortableRemoteSleep, random: deps.random ?? Math.random,
+      abortError: () => signal.reason,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The Xray picker and connection check expose one user-facing error for exhausted transport retries.
+// Defects keeps the retryable error to distinguish offline mode from a permission failure.
+export async function readJira<T>(
+  deps: JiraConnection,
+  endpoint: string,
+  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object },
+  parse: (response: JiraResponse) => T
+): Promise<T> {
+  try {
+    return await requestJira(deps, endpoint, options, parse);
+  } catch (error) {
+    if (error instanceof RetryableRemoteError) {throw new JiraAccessError(JIRA_UNREACHABLE);}
+    throw error;
+  }
+}

@@ -114,8 +114,7 @@ class TestInsightsCapture implements RunCaptureObserver {
     this.open = undefined;
     const elapsedMs = Math.max(0, Math.round(this.monotonicNow() - open.monotonicStart));
     if (open.overflow) {
-      this.history.noteFailure("Test Insights could not save this run because it exceeds the capture limit.");
-      return Promise.resolve();
+      return this.history.noteCaptureFailure("Test Insights could not save this run because it exceeds the capture limit.");
     }
     const duplicates = new Set<string>();
     const seen = new Set<string>();

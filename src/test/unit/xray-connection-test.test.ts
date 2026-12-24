@@ -113,12 +113,7 @@ function capturingLogger(): { logger: Logger; lines: string[] } {
 }
 
 function makeResponse(status: number, body: string, headers: Record<string, string> = {}): Response {
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    text: (): Promise<string> => Promise.resolve(body),
-    headers: new Headers(headers),
-  } as unknown as Response;
+  return new Response(body, { status, headers });
 }
 
 const FAKE_JWT = `${"a".repeat(40)}.${"b".repeat(40)}.${"c".repeat(40)}`;
@@ -535,7 +530,7 @@ const JIRA_NAME = "Jane Tester";
 function jwtGraphqlAndJira(
   graphql: (query: string) => unknown,
   jira: { status: number; body: unknown },
-  identity: { status: number; body: unknown } = { status: 200, body: { displayName: JIRA_NAME } }
+  identity: { status: number; body: unknown } = { status: 200, body: { accountId: "test", displayName: JIRA_NAME } }
 ): ReturnType<typeof vi.fn> {
   return vi.fn((url: string, init?: RequestInit) => {
     if (url.endsWith("/authenticate")) {
@@ -674,6 +669,23 @@ describe("probeXrayConnection: Jira project view", () => {
     expect(outcome.message).toContain("2 Jira project(s) accessible");
   });
 
+  it("probes unlisted projects when Jira marks a malformed page as final", async () => {
+    const deps = await jiraSeededDeps(() => ["CALC-1", "MATH-1"]);
+    vi.stubGlobal("fetch", jwtGraphqlAndJira(
+      () => ({ data: { getTests: { total: 3, results: [] } } }),
+      { status: 200, body: { isLast: true, values: [{ key: "CALC" }, null] } },
+    ));
+
+    const outcome = await probeXrayConnection(deps);
+
+    expect(outcome.jiraTruncated).toBe(true);
+    expect(outcome.projects).toEqual([
+      { project: "CALC", totalTests: 3, existsOnSite: true },
+      { project: "MATH", totalTests: 3 },
+    ]);
+    expect(outcome.message).not.toContain("not found on this site");
+  });
+
   it("does not downgrade an absent project to not-found when the Jira list is truncated", async () => {
     const deps = await jiraSeededDeps(() => ["CALC-1"]);
     const jiraPage = JSON.stringify({
@@ -686,7 +698,7 @@ describe("probeXrayConnection: Jira project view", () => {
         return Promise.resolve(makeResponse(200, JSON.stringify(FAKE_JWT)));
       }
       if (url.includes("/rest/api/3/myself")) {
-        return Promise.resolve(makeResponse(200, JSON.stringify({ displayName: JIRA_NAME })));
+        return Promise.resolve(makeResponse(200, JSON.stringify({ accountId: "test", displayName: JIRA_NAME })));
       }
       if (url.includes("/rest/api/3/project/search")) {
         return Promise.resolve(makeResponse(200, jiraPage));

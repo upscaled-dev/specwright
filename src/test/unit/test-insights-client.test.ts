@@ -180,8 +180,13 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     expect(find("#details").textContent).toContain("2 failures in 3 executions");
     expect(document.querySelectorAll("#cases tr")).toHaveLength(1);
     set("#query", "shop-305", "input");
+    expect(find("#cases").textContent).toContain("SHOP-305");
+    set("#query", "", "input");
     find('#cases button[data-index="1"]').click();
     expect(find("#cases tr:first-child").textContent).toMatch(/Passed on retry.*1m 1s.*Needed retry/);
+    expect(find("#cases").textContent).not.toContain("SHOP-305");
+    set("#query", "shop-305", "input");
+    expect(find("#empty").hidden).toBe(false);
     set("#query", "firefox", "input");
     set("#result", "S");
     expect(find("#cases").textContent).toMatch(/firefox · Preview.*Skipped/);
@@ -237,6 +242,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
       const script = offline.window.document.querySelector("script")!;
       offline.window.eval(script.textContent!);
       expect(offline.window.document.querySelector("#cases")!.textContent).toContain(specName);
+      expect(offline.window.document.querySelector("#cases")!.textContent).not.toContain("SHOP-305");
       expect(offline.window.document.querySelector("#storage-notice")!.textContent).toMatch(/could not be read/);
       expect(offline.window.document.querySelector("#heading")!.textContent).toContain(ids[1]!.slice(0, 8));
       offline.window.document.querySelector<HTMLButtonElement>("#pdf")!.click();
@@ -444,6 +450,9 @@ it("refuses an oversized report and full storage without overwriting existing su
     await history.record(second);
     const day = utcDay(startedAt);
     await expect(history.report({ from: day, through: day })).rejects.toThrow(/50,001 results exceed/);
+    const single = await history.report({ from: day, through: day, runId: second.id });
+    expect(single.map(r => r.id)).toEqual([second.id]);
+    expect(single[0]?.results).toHaveLength(25_001);
     const oversized = path.join(directory, `${randomUUID()}.json`);
     await fs.writeFile(oversized, "");
     await fs.truncate(oversized, 64 * 1024 * 1024);
@@ -593,6 +602,14 @@ it("keeps ambiguous, unavailable and timed-out captures distinct and bounds in-f
     await capture.seal(3, { ...artifact, id: randomUUID() });
     expect(await history.catalog()).toHaveLength(1);
     expect(failure).toHaveBeenCalledWith(expect.stringContaining("exceeds the capture limit"), undefined);
+    await expect(history.overview(3)).resolves.toMatchObject({ totals: undefined, notice: expect.stringContaining("capture limit") });
+    await history.record({ ...recorded!, origin: "imported", id: randomUUID() });
+    await history.prune();
+    await expect(history.overview(3)).resolves.toMatchObject({ totals: undefined, notice: expect.stringContaining("capture limit") });
+    capture.begin(4);
+    await capture.addShard(4, shard);
+    await capture.seal(4, { ...artifact, id: randomUUID() });
+    await expect(history.overview(3)).resolves.toMatchObject({ totals: expect.any(Object), notice: "" });
   } finally {
     await history.dispose();
     await fs.rm(directory, { recursive: true, force: true });
@@ -618,6 +635,15 @@ it("handles empty and unavailable reports without inventing chart outcomes or en
     expect(find("#storage-notice").textContent).toBe("Could not read workspace storage.");
     find("#cleanup").click();
     expect(request).toHaveBeenLastCalledWith({ type: "cleanup" });
+    const earlier = { ...missing, id: randomUUID(), startedAt: Date.parse(period.from) };
+    post({ type: "catalog", runs: [earlier, missing], notice: "", selected: missing.id });
+    for (const id of ["period", "from", "through"]) {
+      expect(find<HTMLInputElement>(`#${id}`).disabled).toBe(false);
+    }
+    const periodSelect = find<HTMLSelectElement>("#period");
+    periodSelect.value = "7";
+    periodSelect.dispatchEvent(new window.Event("change"));
+    expect(request).toHaveBeenLastCalledWith({ type: "report", period });
     post({ type: "catalog", runs: [missing], notice: "" });
     expect(request).toHaveBeenLastCalledWith({ type: "report", period });
     post({ type: "error", period, message: "A concurrent cleanup removed this report." });
@@ -635,6 +661,24 @@ it("handles empty and unavailable reports without inventing chart outcomes or en
     expect(find("#message").textContent).toMatch(/50,001 results exceed/);
     find("#resetPeriod").click();
     expect(find<HTMLSelectElement>("#period").value).toBe("1");
+
+    const other = { ...missing, title: "Checkout second", id: randomUUID(), count: 26_000 };
+    post({ type: "catalog", runs: [{ ...missing, count: 26_000 }, other], notice: "" });
+    const picker = find<HTMLSelectElement>("#single-run");
+    expect(picker.textContent).toContain(other.title);
+    picker.value = other.id;
+    picker.dispatchEvent(new window.Event("change"));
+    const scope = { from: period.through, through: period.through, runId: other.id };
+    expect(request).toHaveBeenLastCalledWith({ type: "report", period: scope });
+    expect(parseInsightsRequest(request.mock.calls.at(-1)?.[0])).toEqual({ type: "report", period: scope });
+    post({ type: "report", period: scope, runs: [{ ...other, state: "complete", count: 1,
+      results: [{ name: "Checkout", id: "credit", source: "", context: "", project: "", environment: "", status: "P", attempts: 1, durationMs: 50 }] }], notice: "" });
+    post({ type: "report", period: { ...scope, runId: missing.id }, runs: [], notice: "" });
+    expect(find("#cases").textContent).toContain("Checkout");
+    find("#csv").click();
+    expect(request).toHaveBeenLastCalledWith({ type: "csv", period: scope, selected: other.id });
+    find("#cleanup").click();
+    expect(request).toHaveBeenLastCalledWith({ type: "cleanup", id: other.id });
 
     const jump = find<HTMLInputElement>(".pager input");
     jump.onkeydown?.(new window.KeyboardEvent("keydown", { key: "Enter" }));

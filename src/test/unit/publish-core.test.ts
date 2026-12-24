@@ -119,6 +119,16 @@ describe("publishableResults", () => {
     expect(result.excludedCount).toBe(1);
   });
 
+  it("keeps an exact exclusion when the test key changes", () => {
+    const scenario = ref("features/calc.feature", 5, "Add", "scenario");
+    const result = publishableResults(artifact(
+      [makeResult(scenario, { testKey: "CALC-3" })],
+      [{ scenario, testKey: "CALC-2", state: "invalid-key", outcome: "exclude" }]
+    ));
+    expect(result.publishable).toEqual([]);
+    expect(result.excludedCount).toBe(1);
+  });
+
   it("uses the mapped key to keep a same-titled outline out of another outline's exclusion", () => {
     const excluded = ref("features/calc.feature", 5, "Repeated title", "outline");
     const excludedResult = ref("features/calc.feature", 10, "Repeated title", "outline");

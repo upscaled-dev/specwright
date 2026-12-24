@@ -104,6 +104,41 @@ function makeCapability(options: CapabilityOptions): XrayMetadataCapability {
 }
 
 describe("XrayMetadataCapability sync", () => {
+  it("keeps the middle page of a server-limited catalogue and withholds absence on truncation", async () => {
+    const starts: number[] = [];
+    let truncate = false;
+    const client = new XrayClient({
+      region: "global", logger: silentLogger(), credentials: async () => ({ clientId: "id", clientSecret: "secret" }),
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/authenticate")) {return Response.json("test-jwt");}
+        const start = Number(/start: (\d+)/.exec(String(init.body))?.[1]);
+        starts.push(start);
+        const results = Array.from({ length: 50 }, (_, index) => ({ jira: { key: `CALC-${start + index + 1}` } }));
+        return Response.json({ data: { getTests: { total: truncate ? undefined : 150, results } } });
+      },
+    });
+    const capability = makeCapability({ client });
+    try {
+      await capability.sync({ projectKeys: ["CALC"] });
+      expect(starts).toEqual([0, 50, 100]);
+      expect(capability.snapshot().tests.has("CALC-75")).toBe(true);
+      expect(capability.snapshot().completeProjects).toEqual(["CALC"]);
+      truncate = true;
+      await capability.sync({ projectKeys: ["CALC"], testKeys: ["CALC-75"] });
+      expect(capability.snapshot().completeProjects).toEqual([]);
+      expect(capability.snapshot().verifiedAbsentKeys).toEqual([]);
+    } finally {await capability.dispose();}
+  });
+
+  it("preserves first occurrence order in a large batch of duplicate canonical keys", async () => {
+    const fetchTestsByKeys = vi.fn(async () => outcome([]));
+    const capability = makeCapability({ client: fakeClient({ fetchTestsByKeys }) });
+    const keys = Array.from({ length: 10_000 }, (_, index) => `CALC-${10_000 - index}`);
+    await capability.mergeKeys(keys.flatMap(key => [key.toLowerCase(), key]));
+    expect(fetchTestsByKeys).toHaveBeenCalledWith(keys, expect.any(AbortSignal));
+    await capability.dispose();
+  });
+
   it("does not fetch empty merge keys and batches duplicate canonical identities once", async () => {
     const fetchTestsByKeys = vi.fn(async () => outcome([{ key: "CALC-1", summary: "Checkout" }]));
     const capability = makeCapability({ client: fakeClient({ fetchTestsByKeys }) });
@@ -1370,6 +1405,8 @@ it.each([
   [200, JSON.stringify({ data: { getTests: { total: 0 } } })],
   [403, "Forbidden"],
   [200, JSON.stringify({ data: { getTests: { total: 1, results: [null] } } })],
+  [200, JSON.stringify({ data: { getTests: { total: 1, results: [{ jira: { key: "   " } }] } } })],
+  [200, JSON.stringify({ data: { getTests: { total: 1, results: [{ jira: { key: "CALC-invalid" } }] } } })],
 ] as const)("preserves known metadata and never verifies absence after an invalid remote response %s %s", async (status, body) => {
   let failed = false;
   const client = new XrayClient({

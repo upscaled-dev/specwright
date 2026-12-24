@@ -1,17 +1,15 @@
 import type { Logger } from "../utils/logger";
 import { maskValues, serverMessageOf } from "../utils/text";
 import { defectMarkdown } from "../webview/defect-markdown";
-import { jiraAccessError, jiraBasicAuthHeader, jiraSecrets, type FetchLike, type JiraAccessMessages } from "../xray/jira-project-search";
-import {
-  abortableRemoteSleep, operationIdentity, RetryableRemoteError, retryAfterMilliseconds, runRemoteOperation, type RemoteOperationName,
-} from "../xray/remote-operation";
+import { jiraAccessError, jiraSecrets, type FetchLike, type JiraAccessMessages } from "../xray/jira-project-search";
+import { RetryableRemoteError, type RemoteOperationName } from "../xray/remote-operation";
+import { requestJira } from "../xray/jira-request";
 import type { XrayJiraCredentials } from "../xray/xray-credential-store";
 import { canonicalizeXrayKey, JIRA_KEY_SHAPE, JIRA_PROJECT_KEY_SHAPE, projectFromKey } from "../xray/xray-adapter";
 
 const MAX_PROJECT_KEY_LENGTH = 64;
 const MAX_ISSUE_NUMBER_LENGTH = 19;
 const JIRA_SITE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net$/;
-const RESPONSE_LIMIT = 256 * 1024;
 
 export function jiraCloudSite(value: string): string | undefined {
   const host = value.trim().toLowerCase().replace(/^https:\/\//, "").replace(/\/$/, "");
@@ -50,28 +48,6 @@ export function normalizeJiraBugDraft(draft: JiraBugDraft): JiraBugDraft {
   return { project, summary, description: draft.description, priority: draft.priority.trim() };
 }
 
-async function readResponse(response: Response): Promise<unknown> {
-  const reader = response.body?.getReader();
-  if (!reader) {return undefined;}
-  try {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) {break;}
-      total += value.byteLength;
-      if (total > RESPONSE_LIMIT) {return undefined;}
-      chunks.push(value);
-    }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-  } catch {
-    return undefined;
-  } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
-}
-
 export class DefectJiraAccessError extends Error {
   constructor(public readonly status: number, public readonly access: Error) {
     super(access.message);
@@ -94,28 +70,11 @@ export async function requestDefectJira<T>(
   if (!jiraCloudSite(connection.site) || connection.site !== jiraCloudSite(connection.site)) {
     throw new Error("Enter a Jira Cloud site ending in .atlassian.net.");
   }
-  const writing = options.operation !== undefined;
-  const { site, credentials, logger, signal, fetchImpl = fetch } = connection;
-  const identity = operationIdentity(options.operation ?? "jira.issues.read");
-  return runRemoteOperation(async () => {
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-    let response: Response;
-    try {
-      response = await fetchImpl(`https://${site}/rest/api/3/${endpoint}`, {
-        method: options.method ?? "GET",
-        headers: { Authorization: jiraBasicAuthHeader(credentials), Accept: "application/json", "Content-Type": "application/json" },
-        body: options.body ? JSON.stringify(options.body) : null,
-        redirect: "error",
-        signal: deadline,
-      });
-    } catch {
-      throw new RetryableRemoteError("Jira did not return a response.");
-    }
-    if (response.status >= 500 || response.status === 408 || (!writing && response.status === 429)) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new RetryableRemoteError(`Jira returned HTTP ${response.status}.`, retryAfterMilliseconds(response.headers.get("retry-after")));
-    }
-    const data = await readResponse(response);
+  if (connection.signal.aborted) {throw new Error("The Jira request was cancelled.");}
+  return requestJira(connection, endpoint, {
+    operation: options.operation ?? "jira.issues.read", method: options.method, body: options.body,
+  }, (response) => {
+    const data = response.data;
     if (!response.ok) {
       const access = jiraAccessError(response.status, {
         ...options.access, ...(response.status === 400 && options.badRequest ? { badRequest: options.badRequest(data) } : {}),
@@ -123,7 +82,7 @@ export async function requestDefectJira<T>(
       throw options.wrapAccess ? new DefectJiraAccessError(response.status, access) : access;
     }
     return options.parse(data);
-  }, { identity, logger, signal, sleep: abortableRemoteSleep, random: Math.random, abortError: () => new Error("The Jira request was cancelled.") });
+  });
 }
 
 export function jiraIssueId(value: unknown): string | undefined {

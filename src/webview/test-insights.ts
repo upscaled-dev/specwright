@@ -120,10 +120,12 @@ class ReportView {
   private readonly period = choice("period");
   private readonly query = field("query");
   private readonly status = choice("result");
+  private readonly singleRun = choice("single-run");
   private readonly runSelection = choice("run-selection");
 
   constructor(private readonly request?: (message: InsightsRequest) => void) {
     element("limits").textContent = `Up to ${INSIGHTS_PERIOD_DAYS} days · ${number(INSIGHTS_RESULT_LIMIT)} results`;
+    this.singleRun.onchange = () => this.refresh();
     this.period.onchange = () => {this.preset();};
     this.from.oninput = this.through.oninput = () => {this.period.value = "custom"; this.refresh();};
     button("resetPeriod").onclick = () => {this.reset();};
@@ -179,11 +181,10 @@ class ReportView {
         this.focusSelection = true;
         this.period.value = "custom";
         this.from.value = this.through.value = utcDay(selected.startedAt);
-        this.refresh();
-        return;
       }
       this.preset();
-    } else if (message.period.from === this.from.value && message.period.through === this.through.value) {
+    } else if (message.period.from === this.from.value && message.period.through === this.through.value
+      && message.period.runId === this.dates.runId) {
       if (message.type === "report") {
         this.storageNotice(message.notice);
         this.populate(message.runs);
@@ -256,7 +257,10 @@ class ReportView {
     notice.hidden = !message;
   }
 
-  private get dates(): InsightPeriod {return { from: this.from.value, through: this.through.value };}
+  private get dates(): InsightPeriod {
+    const runId = this.singleRun.value;
+    return { from: this.from.value, through: this.through.value, ...(runId ? { runId } : {}) };
+  }
   private get pageSize(): number {return Number(choice("size").value);}
   private get pages(): number {return Math.max(1, Math.ceil(this.matches.length / this.pageSize));}
   private get latest(): InsightRun | undefined {return this.catalog.at(-1);}
@@ -271,6 +275,8 @@ class ReportView {
   private preset(): void {
     this.period.disabled = this.from.disabled = this.through.disabled = !this.latest;
     if (!this.latest) {
+      this.singleRun.replaceChildren();
+      element("single-run-picker").hidden = true;
       this.empty("No reports yet. Run tests in Specwright or import a report from Playwright’s JSON reporter.");
       return;
     }
@@ -308,14 +314,25 @@ class ReportView {
   }
 
   private refresh(): void {
+    const previous = this.offlineSelection ?? this.singleRun.value;
+    this.singleRun.replaceChildren();
+    element("single-run-picker").hidden = true;
     const error = periodError(this.dates);
     if (error) {this.empty(error); return;}
     const range = this.inPeriod(this.catalog);
     if (!range.length) {this.empty("No runs in this period."); return;}
     const count = range.reduce((sum, run) => sum + run.count, 0);
     if (count > INSIGHTS_RESULT_LIMIT) {
-      this.empty(`${number(count)} results exceed the ${number(INSIGHTS_RESULT_LIMIT)} limit. Choose a shorter period or a different day.`);
-      return;
+      this.singleRun.add(new Option("Choose a run", ""));
+      for (const run of range) {
+        const label = `${runLabel(run.id)} · ${run.title} · ${dateLabel.format(run.startedAt)} · ${number(run.count)} results`;
+        this.singleRun.add(new Option(label, run.id, false, run.id === previous));
+      }
+      element("single-run-picker").hidden = false;
+      if (!this.singleRun.value) {
+        this.empty(`${number(count)} results exceed the ${number(INSIGHTS_RESULT_LIMIT)} limit. Choose one run or a shorter period.`);
+        return;
+      }
     }
     if (this.request) {
       this.empty("Loading the selected report…", true);
@@ -442,7 +459,7 @@ class ReportView {
       row.insertCell().textContent = result.durationMs === null ? "N/A" : duration(result.durationMs);
       this.drawHistory(row.insertCell(), test, this.selected, !print);
       row.insertCell().textContent = recentPattern(test, this.selected, result.status);
-      row.insertCell().textContent = result.bug ?? [...test.bugs].join(", ");
+      row.insertCell().textContent = result.bug ?? "";
     }
   }
 
@@ -481,8 +498,7 @@ class ReportView {
     this.matches = run.rows.filter((row) => {
       if (this.status.value && row.status !== this.status.value) {return false;}
       if (this.exactCase) {return row.id === this.exactCase;}
-      const { bugs } = this.model.cases.get(row.id) as CaseHistory;
-      return [row.name, row.source, resultContext(row), ...bugs].join(" ").toLowerCase().includes(query);
+      return [row.name, row.source, resultContext(row), row.bug].join(" ").toLowerCase().includes(query);
     });
     const note = `${STATE_LABEL[run.state]} · ${number(run.failures)} failed · ${number(run.total.S)} skipped · ${duration(run.combinedMs)} recorded test time`;
     const result = this.matches.length === 1 ? this.matches[0] : undefined;

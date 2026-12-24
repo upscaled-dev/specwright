@@ -1,3 +1,5 @@
+import { exact, record } from "./protocol-validation";
+
 /**
  * The one spelling of the tab set. The wire union, the host projections, the tab markup, and the
  * client's filter placeholder all derive from it, so a tab is added or renamed here alone.
@@ -80,28 +82,19 @@ export interface TraceabilityEnvelope<T> {
   readonly body: T;
 }
 
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function text(value: unknown, limit = ID_LIMIT): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= limit;
 }
 
-function exact(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && actual.every((key) => keys.includes(key));
-}
-
 function envelope(value: unknown): value is TraceabilityEnvelope<Record<string, unknown>> {
-  return object(value)
+  return record(value)
     && exact(value, ["version", "session", "revision", "surface", "body"])
     && value["version"] === TRACEABILITY_VIEW_PROTOCOL_VERSION
     && text(value["session"], SESSION_LIMIT)
     && Number.isSafeInteger(value["revision"])
     && (value["revision"] as number) >= 0
     && value["surface"] === "traceability"
-    && object(value["body"]);
+    && record(value["body"]);
 }
 
 function withinMessageLimit(value: unknown): boolean {
@@ -147,7 +140,7 @@ function number(value: unknown): value is number {
 }
 
 function action(value: unknown): boolean {
-  return object(value) && exact(value, ["id", "label", "icon"])
+  return record(value) && exact(value, ["id", "label", "icon"])
     && text(value["id"], ACTION_LIMIT)
     && text(value["label"], 512)
     && icon(value["icon"]);
@@ -158,7 +151,7 @@ function icon(value: unknown): value is string {
 }
 
 function row(value: unknown): boolean {
-  if (!object(value)) {
+  if (!record(value)) {
     return false;
   }
   const keys = Object.keys(value);
@@ -182,17 +175,17 @@ function row(value: unknown): boolean {
     && (value["view"] === undefined || ROW_VIEWS.includes(value["view"] as string))
     && (defaultAction === undefined
       || text(defaultAction, ACTION_LIMIT)
-        && actions.some((candidate) => object(candidate) && candidate["id"] === defaultAction));
+        && actions.some((candidate) => record(candidate) && candidate["id"] === defaultAction));
 }
 
 function previewMember(value: unknown): boolean {
-  return object(value) && exact(value, ["label", "mapped"])
+  return record(value) && exact(value, ["label", "mapped"])
     && text(value["label"], TRACEABILITY_DISPLAY_TEXT_LIMIT)
     && typeof value["mapped"] === "boolean";
 }
 
 function preview(value: unknown): boolean {
-  if (!object(value) || !exact(value, ["previewId", "title", "remoteMembers", "runnable", "remoteOnly", "members", "displayTruncated"])) {return false;}
+  if (!record(value) || !exact(value, ["previewId", "title", "remoteMembers", "runnable", "remoteOnly", "members", "displayTruncated"])) {return false;}
   return text(value["previewId"])
     && text(value["title"], TRACEABILITY_DISPLAY_TEXT_LIMIT)
     && number(value["remoteMembers"])

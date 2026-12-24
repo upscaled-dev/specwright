@@ -81,6 +81,16 @@ Parameter values are inferred where possible:
 | `I have 5 items` | `I have {int} items` |
 | `the price is 3.14` | `the price is {float}` |
 
+## Workspace overview
+
+Choose **Workspace > Overview** in the Specwright sidebar or run **Specwright: Open Workspace Overview**. Overview reuses the tests discovered by Testing and starts discovery on demand if needed. It counts features with discovered scenarios, scenario declarations and individual example rows. An outline with 32 rows counts as one scenario and 32 examples. Select any count to open Testing.
+
+**Framework health** updates as Step Definitions indexes files. If the index is unavailable, run **Specwright: Refresh Steps Panel**. This also works with the sidebar closed. **Browse Steps** is available when the Step Definitions panel is enabled.
+
+**Latest Test Insights** lists up to three saved runs, including labelled Playwright imports. The pass rate identifies the source and time of the latest saved run and divides passes, including passes on retry, by passed and failed results. Skipped tests do not affect the rate. A fresh checkout, a cancelled or partial run, missing results and an all-skipped run have no pass rate. If a local capture fails, Overview labels previously saved results and hides the rate until the next successful local capture in this session.
+
+Select the named failure to open its saved evidence in **Defects**. The most recent local failure can come from an earlier run. Opening Overview does not run tests or contact Jira or Xray.
+
 ## Steps panel
 
 Open **Step Definitions** in the **Specwright** container in the Activity Bar. The panel is useful when a project has more step definitions than are practical to manage file by file. Right-click a panel header to hide or show panels, or drag a header to reorder or move it with VS Code's other native views.

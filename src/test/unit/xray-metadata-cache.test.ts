@@ -68,8 +68,13 @@ describe("cacheStorageKey", () => {
     expect(cacheStorageKey(identity(undefined), "xray", CACHE_SCHEMA_VERSION, undefined)).toBeUndefined();
   });
 
-  it("is at schema version 5: the bump that adds repository folder placement", () => {
-    expect(CACHE_SCHEMA_VERSION).toBe(5);
+  it("discards absence claims from version 5 catalogs that may have skipped a page", async () => {
+    const { memento, store } = fakeMemento();
+    const account = "client-a";
+    const oldKey = cacheStorageKey(identity(account), "xray", 5, account)!;
+    store.set(oldKey, { ...sample(), schemaVersion: 5, completeProjects: ["CALC"], verifiedAbsentKeys: ["CALC-75"] });
+    const restarted = new XrayMetadataCache(memento, identity(account));
+    await expect(restarted.load()).resolves.toBeUndefined();
   });
 });
 

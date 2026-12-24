@@ -289,6 +289,7 @@ function setEdit(field: DefectField, value: string): void {
 }
 
 function updateCleanupAction(): void {
+  element<HTMLButtonElement>("remove-unreadable").disabled = controlsLocked();
   const remove = element<HTMLButtonElement>("remove-selected");
   remove.textContent = cleanupIds.size ? `Clean up selected runs (${cleanupIds.size})…` : "Clean up selected runs…";
   remove.disabled = controlsLocked() || cleanupIds.size === 0;
@@ -475,6 +476,7 @@ element("manage-runs").addEventListener("click", () => {
 element("remove-selected").addEventListener("click", () => {
   if (cleanupIds.size) {post({ type: "removeRuns", runIds: [...cleanupIds] });}
 });
+element("remove-unreadable").addEventListener("click", () => post({ type: "removeUnreadable" }));
 element("enlarge-evidence").addEventListener("click", () => {
   const image = element<HTMLImageElement>("enlarged-screenshot");
   image.src = screenshot.src;
@@ -549,6 +551,8 @@ window.addEventListener("message", (event: MessageEvent<DefectsHostMessage>) => 
       runs = message.runs;
       site = message.site;
       trusted = message.trusted;
+      element("unreadable-runs").hidden = !message.hasUnreadableRuns;
+      element("remove-unreadable").hidden = !message.hasUnreadableRuns;
       const notice = element("history-full");
       notice.hidden = message.retentionNotice === undefined;
       notice.textContent = message.retentionNotice === "draft-cleaned" ? "An older draft was cleaned up to make room."

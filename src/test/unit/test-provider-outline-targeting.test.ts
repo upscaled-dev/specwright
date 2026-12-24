@@ -177,7 +177,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     return reporterPath;
   }
 
-  it("finishes a retried outline run and debugs one failing attempt", async () => {
+  function outlineProject(): string {
     fs.rmSync(fixture.root, { recursive: true, force: true });
     const root = fs.mkdtempSync(path.join(path.resolve(__dirname, "../../.."), ".specwright-outline-"));
     fixture = {
@@ -187,6 +187,74 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     };
     fs.mkdirSync(path.join(root, "features"));
     fs.mkdirSync(path.join(root, "steps"));
+    return root;
+  }
+
+  it("maps custom Examples, # title-format and examplesTitleFormat titles to their exact outline rows", async () => {
+    const root = outlineProject();
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Payments",
+      "  Scenario Outline: Checkout",
+      '    Given I pay by "<method>"',
+      "    Examples: Pay with <method>",
+      "      | method |",
+      "      | Visa   |",
+      "    # title-format: Charge <method>",
+      "    Examples:",
+      "      | method |",
+      "      | Cash   |",
+      "    Examples:",
+      "      | method |",
+      "      | Debit  |",
+    ].join("\n"));
+    fs.writeFileSync(path.join(root, "steps", "test.steps.ts"), [
+      'import { createBdd } from "playwright-bdd";',
+      'const { Given } = createBdd();',
+      'Given("I pay by {string}", async ({}, method: string) => {',
+      '  if (method === "Visa") {throw new Error("Visa declined");}',
+      '});',
+    ].join("\n"));
+    fs.writeFileSync(path.join(root, "playwright.config.ts"), [
+      'import { defineConfig } from "@playwright/test";',
+      'import { defineBddConfig } from "playwright-bdd";',
+      'const testDir = defineBddConfig({ features: "features/*.feature", steps: "steps/*.ts", examplesTitleFormat: "Configured <method>" });',
+      'export default defineConfig({ testDir, workers: 1 });',
+    ].join("\n"));
+    const reporterPath = await buildLiveReporter(root);
+    (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [{ uri: { fsPath: root } }];
+    const logger = Logger.create();
+    const shell: ShellRunner = (command, workingDir, extraEnv, signal, onOutput) => runBoundedCommand({
+      command, workingDir, logger,
+      ...(extraEnv ? { extraEnv: { ...extraEnv, PW_TEST_REPORTER: reporterPath } } : {}),
+      ...(signal ? { signal } : {}),
+      ...(onOutput ? { onOutput } : {}),
+    });
+    try {
+      const { provider, controller } = buildProvider(shell, undefined, true);
+      await provider.discoverTests();
+      const outline = controller.find(`${fixture.featurePath}${OUTLINE_ID_SEPARATOR}2:Checkout`);
+      expect(outline).toBeTruthy();
+      await runItem(controller, outline!);
+      const outcome = controller.runs.at(-1)!.outcome;
+      const output = outcome.output.join("");
+      expect(outcome.failed, output).toContainEqual({
+        id: `${fixture.featurePath}:6`, message: expect.stringContaining("Visa declined"),
+      });
+      expect(outcome.passed).toEqual(expect.arrayContaining([`${fixture.featurePath}:10`, `${fixture.featurePath}:13`]));
+      expect(outcome.skipped).toEqual([]);
+      expect(output).toMatch(/\[1 \/ 3\].*Visa.*failed/u);
+      expect(output).toMatch(/\[2 \/ 3\].*Cash.*passed/u);
+      expect(output).toMatch(/\[3 \/ 3\].*Debit.*passed/u);
+      for (const title of ["Pay with Visa", "Charge Cash", "Configured Debit"]) {
+        expect(output).toContain(title);
+      }
+    } finally {
+      logger.dispose();
+    }
+  }, 60_000);
+
+  it("finishes a retried outline run and debugs one failing attempt", async () => {
+    const root = outlineProject();
     fs.writeFileSync(fixture.featurePath, [
       "Feature: Outline completion",
       "",
@@ -322,15 +390,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
   }, 60_000);
 
   it("runs only the selected same-titled outline's rows through installed Playwright", async () => {
-    fs.rmSync(fixture.root, { recursive: true, force: true });
-    const root = fs.mkdtempSync(path.join(path.resolve(__dirname, "../../.."), ".specwright-outline-"));
-    fixture = {
-      root,
-      featurePath: path.join(root, "features", "test.feature"),
-      genSpecPath: path.join(root, ".features-gen", "features", "test.feature.spec.js"),
-    };
-    fs.mkdirSync(path.join(root, "features"));
-    fs.mkdirSync(path.join(root, "steps"));
+    const root = outlineProject();
     fs.writeFileSync(fixture.featurePath, [
       "Feature: Same title",
       "",
@@ -906,9 +966,9 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
 
     it("maps the example rows to their real statuses when the report's spec path is unresolvable (the user's environment)", async () => {
       // The user's environment: a custom featuresGenDir / cleaned gen dir means the parser can't
-      // read the generated spec, so resolveSourceLocation fails and each result's featurePath
-      // falls back to the RELATIVE spec path; no line-based or feature-path-based key can ever
-      // match. Only the substitutedName suffix scan connects report entries to the example rows.
+      // read the generated spec, so source resolution fails and each result's featurePath
+      // falls back to the relative spec path. Its feature and a unique substituted title still
+      // identify the example row even without an exact line.
       const { provider, controller } = buildProvider(
         substitutedShell(path.join(fixture.root, "no-such-gen-dir"))
       );

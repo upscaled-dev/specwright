@@ -227,7 +227,7 @@ describe("scoped Jira results", () => {
       expired.connect(connection, scope);
       expect(expired.state(scope).issues).toEqual([]);
 
-      const denied = jira(async () => new Response(null, { status: 403 }));
+      const denied = jira(async () => new Response(new Uint8Array(256 * 1024 + 1), { status: 403 }));
       await reopened.refresh(denied, scope);
       expect(reopened.state(scope)).toMatchObject({ health: "denied", issues: [] });
       expect(reopened.matches({ id: "pay-card", example: "visa" })).toEqual([]);
@@ -377,17 +377,15 @@ describe("selected failure tracking", () => {
     const display = messages.filter((message) => message.type === "associated").at(-1);
     expect(display).toMatchObject({ issues: [{ key: "SHOP-305" }, { key: "SHOP-300" }] });
     const count = messages.filter((message) => message.type === "associated").length;
-    let completed!: () => void;
-    const oldLookup = new Promise<void>((resolve) => {completed = resolve;});
-    const info = vi.spyOn(requestLogger, "info").mockImplementationOnce(() => completed());
-    try {
-      release(Response.json({ issues: [issue], isLast: true }));
-      await oldLookup;
-      await new Promise<void>((resolve) => {setImmediate(resolve);});
-      expect(messages.filter((message) => message.type === "associated")).toHaveLength(count);
-    } finally {
-      info.mockRestore();
-    }
+    let cancelled!: () => void;
+    const discarded = new Promise<void>((resolve) => {cancelled = resolve;});
+    release(new Response(new ReadableStream({
+      start(controller) {controller.enqueue(new TextEncoder().encode(JSON.stringify({ issues: [issue], isLast: true })));},
+      cancel: cancelled,
+    })));
+    await discarded;
+    await new Promise<void>((resolve) => {setImmediate(resolve);});
+    expect(messages.filter((message) => message.type === "associated")).toHaveLength(count);
     expect(await team.beforeCreate(target, failure)).toBe(true);
     expect(messages.filter((message) => message.type === "associated").at(-1)).toMatchObject({ issues: [{ key: "SHOP-305" }, { key: "SHOP-300" }] });
   });
@@ -1158,6 +1156,8 @@ it("navigates only recorded feature sources and leaves a missing source as a rea
     expect(locateDefectFailure([run], { uri: location, range: new vscode.Range(0, 0, 1, 0) }))
       .toBe("No recorded failures for this test.");
     expect(locateDefectFailure([run], { uri: location, canResolveChildren: true }))
+      .toEqual({ runId: "run", failureId: "failure" });
+    expect(locateDefectFailure([run], { runId: "run", failureId: "failure" }))
       .toEqual({ runId: "run", failureId: "failure" });
     await openDefectSource(failure, new WorkspaceTrust(() => true));
     expect(source).not.toHaveBeenCalled();

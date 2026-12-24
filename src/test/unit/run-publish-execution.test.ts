@@ -72,7 +72,8 @@ describe("runPublishBatch", () => {
       [{ kind: "scenario", ref: A }],
       decisions,
       "traceability-tree",
-      [A]
+      [A],
+      () => true
     )).resolves.toBe("run-1");
 
     expect(progressOptions?.title).toBe(
@@ -88,6 +89,7 @@ describe("runPublishBatch", () => {
       decisions,
       initiatedBy: "traceability-tree",
       artifactOwnership: [A],
+      preflightCurrent: expect.any(Function),
     });
     expect(execute).toHaveBeenCalledWith(
       preparedIntent,
@@ -124,7 +126,8 @@ describe("runPublishBatch", () => {
       [{ kind: "scenario", ref: A }],
       [],
       "traceability-tree",
-      []
+      [],
+      () => true
     );
 
     expect(execute).toHaveBeenCalledOnce();
@@ -153,6 +156,7 @@ describe("runPublishBatch", () => {
       [],
       "traceability-tree",
       [],
+      () => true,
       outputSink
     );
 

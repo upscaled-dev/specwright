@@ -439,6 +439,7 @@ export const workspace = {
   isTrusted: true,
   getConfiguration: (..._args: unknown[]) => defaultConfiguration,
   onDidChangeConfiguration: () => ({ dispose: () => {} }),
+  onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
   onDidGrantWorkspaceTrust: () => ({ dispose: () => {} }),
   findFiles: () => Promise.resolve([]),
   createFileSystemWatcher: (): StubFileWatcher => createStubFileWatcher(),

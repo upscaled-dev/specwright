@@ -314,6 +314,33 @@ describe("openLiveRunSession", () => {
     expect(errors).toEqual([]);
   });
 
+  it("refunds a near-limit live copy when a separate final report takes ownership", () => {
+    const budget = new DetailBudget(4096);
+    const observed: ScenarioResult[] = [];
+    const handle = openLiveRunSession({
+      liveReportPath: path.join(root, "live.jsonl"), reporterPath: "/extension/reporter.js",
+      detailBudget: budget, progress: { onTestEnd: (result) => observed.push(result) },
+      onError: (error) => {throw error;},
+    })!;
+    const record: LiveTestEndRecord = {
+      kind: "test-end", file: specPath, line: 7, title: "Login", titlePath: ["Login"],
+      status: "failed", expectedStatus: "passed", durationMs: 1, retry: 0, retries: 0,
+      projectName: "chromium", completed: 1, total: 1,
+      errorMessage: "é".repeat(1500), errorStack: "s".repeat(1000),
+    };
+    fs.appendFileSync(handle.env[LIVE_REPORT_FILE_ENV]!, JSON.stringify(record) + "\n");
+    handle.stream.finish();
+    const live = observed[0]!;
+    expect(budget.retain(live).detailBytes).toBe(0);
+    expect(budget.take(97)).toBe("refused");
+    const final = { ...live, errorStack: "f".repeat(1000) };
+    expect(handle.recoverResults([final])).toEqual([final]);
+    expect(budget.retain(final)).toEqual({ result: final, detailBytes: 4000 });
+    handle.recoverResults([final]);
+    expect(budget.take(97)).toBe("refused");
+    expect(budget.take(96)).toBe("charged");
+  });
+
   it("spends one detail budget across every session a run opens", () => {
     // Sized so the first case fits and a second copy cannot: with a budget per session instead of
     // per run, the second invocation would retain its stack too.

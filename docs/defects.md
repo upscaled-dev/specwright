@@ -44,7 +44,7 @@ The description and template support headings, ordered and unordered lists, bold
 
 ## Send a report to Jira
 
-In a trusted workspace, choose **Connect Jira Cloud**. Enter the site host, such as `acme.atlassian.net`, and use saved Jira credentials or enter your Atlassian email and API token. Specwright stores credentials in VS Code Secret Storage. Keep tokens out of workspace settings.
+In a trusted workspace, choose **Connect Jira Cloud**. Enter the site host, such as `acme.atlassian.net`, and use saved Jira credentials or enter your Atlassian email and API token. Specwright stores credentials in VS Code Secret Storage. Jira requests use HTTPS and the account email and API token for Basic authentication. When loading more projects, Specwright keeps the configured Jira site and project search path. Keep tokens out of workspace settings.
 
 Review the checked files **before** choosing a submit action. Creating or linking a bug can upload those files immediately. Clear every checkbox to send no evidence.
 
@@ -117,6 +117,8 @@ Use **Cancel verification** to stop the run. A cancelled, partial or unmatched r
 ## Keep or clean up runs
 
 **Pin run** protects up to eight runs from automatic cleanup. Defects keeps up to 30 runs within its storage limit, removing older unedited runs first and protecting unresolved Jira actions. Use **Clean up run** for one run or **Manage runs** to select several. Check pending Jira actions before confirming removal.
+
+If Defects cannot read a saved run, it keeps the record and counts it toward the storage limit. To discard only those records, choose **Manage runs** > **Clean up unreadable runs…** and confirm **Remove**. Check Jira first because unreadable records may contain drafts or pending actions.
 
 Cleanup removes local drafts and review records. Test output files, published results and Jira issues remain in place. Pinning keeps the record only. Export evidence before rerunning if Playwright may replace the files.
 

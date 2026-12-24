@@ -80,6 +80,20 @@ function link(links: TraceLink[], testKey: string): TraceLink {
 }
 
 describe("buildTraceabilitySnapshot", () => {
+  it("never badges an identically titled Rule sibling from a line or ambiguous title", () => {
+    const feature = parse([
+      "Feature: Login", "Rule: Staff", "@TEST_CALC-1", "Scenario: Log in", "  Given a badge",
+      "Rule: Visitors", "@TEST_CALC-2", "Scenario: Log in", "  Given a pass",
+    ].join("\n"));
+    const statuses = PlaywrightJsonParser.create(Logger.create()).toStatusMap([
+      { featurePath: FILE, scenarioName: "Log in", lineNumber: 4, status: "passed" },
+      { featurePath: FILE, scenarioName: "Log in", status: "failed" },
+    ]);
+    const snapshot = buildTraceabilitySnapshot([feature], statuses, GRAMMAR);
+    expect(link(snapshot.links, "CALC-1").lastResult).toBe("passed");
+    expect(link(snapshot.links, "CALC-2").lastResult).toBeUndefined();
+  });
+
   it.each([false, true])("keeps tagless parser records visible with multiple Examples blocks: %s", (multipleBlocks) => {
     const input = parse([
       "Feature: Checkout", "Scenario: Plain", "  Given a basket", "Scenario Outline: Pay",
@@ -674,6 +688,13 @@ describe("TraceabilityModel.rebuild badge precedence (readStatusMap)", () => {
     const store = new RunResultStore();
     store.ingest({ [key]: "passed" });
     expect(await rebuiltResult(featurePath, store)).toBe("passed");
+  });
+
+  it("ignores a report belonging to a different scenario at the same source line", async () => {
+    const { root, featurePath } = makeWorkspace();
+    writeReport(root, featurePath, "passed", Date.now());
+    fs.writeFileSync(featurePath, FEATURE_SRC.replace("Scenario: A", "Scenario: Another test"));
+    expect(await rebuiltResult(featurePath, new RunResultStore())).toBeUndefined();
   });
 
   it("badges from the scan when the store was never fed", async () => {

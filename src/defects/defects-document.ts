@@ -148,8 +148,12 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
   <aside class="workspace-panel">
     <div class="bar"><h2>Run history</h2><button id="manage-runs" class="text" aria-pressed="false">Manage runs</button></div>
     <p id="history-full" class="muted" hidden>History is full. Clean up a saved run to record another.</p>
+    <p id="unreadable-runs" class="muted" hidden>Some saved runs are unreadable. Use Manage runs to clean them up.</p>
     <div id="runs" aria-label="Recorded runs"></div>
-    <div class="bar" id="management-actions" hidden><button class="text" id="remove-selected" disabled>Clean up selected runs…</button></div>
+    <div class="bar" id="management-actions" hidden>
+      <button class="text" id="remove-selected" disabled>Clean up selected runs…</button>
+      <button class="text" id="remove-unreadable" hidden>Clean up unreadable runs…</button>
+    </div>
     <div class="bar" id="run-actions" hidden>
       <button class="text" id="pin">Pin run</button>
       <button class="text" id="remove">Clean up run…</button>

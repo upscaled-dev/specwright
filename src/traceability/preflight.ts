@@ -108,9 +108,18 @@ export function classifyPreflight(
 ): PreflightItem[] {
   const { sharedKeys, multiKeyScenarios } = duplicateMappings(snapshot.links);
 
+  const linksByScenario = new Map<string, TraceLink[]>();
+  for (const link of snapshot.links) {
+    const id = refIdentity(link.scenario);
+    const matches = linksByScenario.get(id);
+    if (matches) {matches.push(link);}
+    else {linksByScenario.set(id, [link]);}
+  }
+  const untracedByScenario = new Map(snapshot.untraced.map(row => [refIdentity(row.scenario), row]));
+
   return scenarios.map((scenario) => {
     const id = refIdentity(scenario);
-    const matching = snapshot.links.filter((link) => refIdentity(link.scenario) === id);
+    const matching = linksByScenario.get(id) ?? [];
     const primary = matching[0];
 
     if (primary) {
@@ -131,9 +140,7 @@ export function classifyPreflight(
       return { scenario, testKey: primary.testKey, ...withDetail(bound.state, bound.detail, warning) };
     }
 
-    const untraced = snapshot.untraced.find(
-      (u) => refIdentity(u.scenario) === id || sameScenario(u.scenario, scenario)
-    );
+    const untraced = untracedByScenario.get(id) ?? snapshot.untraced.find(u => sameScenario(u.scenario, scenario));
     const malformed = untraced?.malformedTags ?? [];
     if (malformed.length > 0) {
       return { scenario, state: "invalid-key" as const, detail: `Broken tag: ${malformed.join(", ")}` };

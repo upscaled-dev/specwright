@@ -191,6 +191,7 @@ export interface PlaywrightBddExtensionContext {
   extensionUri?: import("vscode").Uri | undefined;
   defects?: Pick<import("../defects/defects-panel").DefectsPanel, "open"> | undefined;
   testInsights?: Pick<import("../test-insights/panel").TestInsights, "open"> | undefined;
+  overview?: Pick<import("../workspace-overview/workspace-overview").WorkspaceOverview, "open"> | undefined;
   connections?: Pick<import("../connections/connections-panel").ConnectionsPanel, "open"> | undefined;
   bddgenDiagnostics?: import("../providers/bddgen-diagnostics-provider").BddgenDiagnosticsProvider | undefined;
   traceabilityAdapter: import("../traceability/contracts").TraceabilityAdapter;

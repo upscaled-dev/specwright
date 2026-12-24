@@ -82,6 +82,7 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
   if (!config || !Array.isArray(suites)) {throw new Error("is not a Playwright JSON reporter report.");}
   const root = text(config["rootDir"], MAX_TEXT * 4);
   const environments = projectEnvironments(config);
+  const outcomes = { expected: 0, unexpected: 0, flaky: 0, skipped: 0 };
   const rows: InsightResult[] = [];
   const repeats = new Map<string, number>();
   let summaryBytes = 0;
@@ -106,7 +107,15 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
         const attempts = Array.isArray(test?.["results"]) ? test["results"].map(object) : undefined;
         if (!test || !attempts || attempts.some((attempt) => !attempt)) {throw new Error("contains invalid test results.");}
         if (rows.length >= INSIGHTS_RESULT_LIMIT) {throw new Error(`exceeds the ${INSIGHTS_RESULT_LIMIT.toLocaleString()} result limit.`);}
-        const status = finalStatus(attempts as JsonObject[], text(test["expectedStatus"], 32));
+        const expected = text(test["expectedStatus"], 32)?.toLowerCase() ?? "passed";
+        const status = finalStatus(attempts as JsonObject[], expected);
+        // Reporter totals classify the whole retry sequence, even when the final attempt skipped.
+        const statuses = attempts.map(attempt => text(attempt?.["status"])?.toLowerCase());
+        const executed = statuses.filter(value => value !== "skipped" && value !== "interrupted");
+        if (!executed.length) {outcomes.skipped++;}
+        else if (executed.every(value => value === expected)) {outcomes.expected++;}
+        else if (statuses.includes(expected)) {outcomes.flaky++;}
+        else {outcomes.unexpected++;}
         partial ||= status === "I" || status === "U";
         const project = text(test["projectName"], 160) ?? "", projectId = text(test["projectId"], 160);
         const environment = projectId ? environments.get(projectId) ?? "" : "";
@@ -144,13 +153,6 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
     throw new Error("has contradictory test counts.");
   }
   if (!partial) {
-    const outcomes = { expected: 0, unexpected: 0, flaky: 0, skipped: 0 };
-    for (const row of rows) {
-      if (row.status === "P") {outcomes.expected += 1;}
-      else if (row.status === "R") {outcomes.flaky += 1;}
-      else if (row.status === "S") {outcomes.skipped += 1;}
-      else {outcomes.unexpected += 1;}
-    }
     if (!Object.entries(outcomes).every(([key, value]) => stats?.[key] === value)) {
       throw new Error("has contradictory outcome counts.");
     }

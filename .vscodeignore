@@ -23,6 +23,12 @@ CLAUDE.md
 # Build/test artifacts
 .local/**
 dist/*.vsix
+dist/*.vsix.sha256
+dist/*.artifact-set.json
+dist/*.sbom.cdx.json
+packages/**
+.specwright-*/**
+playwright-report/**
 out/**
 coverage/**
 **/*.map

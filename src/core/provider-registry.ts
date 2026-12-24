@@ -10,7 +10,7 @@ import { StepCompletionProvider } from "../providers/step-completion-provider";
 import { StepHoverProvider } from "../providers/step-hover-provider";
 import { TagCompletionProvider } from "../providers/tag-completion-provider";
 import { TagIndex } from "../providers/tag-index";
-import { StepUsageIndex } from "../providers/step-usage-index";
+import { StepUsageIndex, type CachedStepUsageSummary } from "../providers/step-usage-index";
 import { StepReferenceProvider } from "../providers/step-reference-provider";
 import { StepUsageCodeLensProvider } from "../providers/step-usage-codelens-provider";
 import { UnusedStepDiagnosticsProvider } from "../providers/unused-step-diagnostics-provider";
@@ -33,6 +33,7 @@ const FEATURE_SELECTORS: vscode.DocumentSelector = [
 ];
 
 const WORKSPACE_NAVIGATION_VIEWS = [
+  ["playwrightBddRunner.workspace", "workspace"],
   ["playwrightBddRunner.automation", "automation"],
   ["playwrightBddRunner.quality", "quality"],
   ["playwrightBddRunner.settings", "settings"],
@@ -63,6 +64,8 @@ export class ProviderRegistry implements vscode.Disposable {
   private tableFormattingDisposable: vscode.Disposable | undefined;
   private outlineDisposable: vscode.Disposable | undefined;
   private tagIndex: TagIndex | undefined;
+  private readonly stepHealthChanged = new vscode.EventEmitter<void>();
+  public readonly onDidChangeStepHealth = this.stepHealthChanged.event;
   private stepUsageIndex: StepUsageIndex | undefined;
   private stepsTreeProvider: StepsTreeDataProvider | undefined;
   private stepsTreeView: vscode.Disposable | undefined;
@@ -70,14 +73,13 @@ export class ProviderRegistry implements vscode.Disposable {
   private readonly workspaceNavigationProviders: ReadonlyMap<string, WorkspaceNavigationTreeDataProvider>;
   private lastTagIndexPattern: string | undefined;
   private lastStepPaths: readonly string[] | undefined;
-  private lastDiagnosticsStepPaths: readonly string[] | undefined;
+  private diagnosticsKey: string | undefined;
   private lastCompletionStepPaths: readonly string[] | undefined;
   private lastHoverStepPaths: readonly string[] | undefined;
   private lastReferencesStepPaths: readonly string[] | undefined;
   private lastUsageCodeLensStepPaths: readonly string[] | undefined;
-  private lastUnusedStepDiagnosticsPaths: readonly string[] | undefined;
+  private readonly foldersChanged: vscode.Disposable;
   private lastLiteralPromotionStepPaths: readonly string[] | undefined;
-  private lastUsageIndexStepPaths: readonly string[] | undefined;
   private readonly configChangeDisposable: vscode.Disposable;
   private readonly extensionsChangeDisposable: vscode.Disposable;
   private readonly stepResolver: StepResolver;
@@ -91,6 +93,7 @@ export class ProviderRegistry implements vscode.Disposable {
   ) {
     this.stepResolver = new StepResolver(logger);
     this.bddgenDiagnosticsProvider = new BddgenDiagnosticsProvider();
+    this.foldersChanged = vscode.workspace.onDidChangeWorkspaceFolders(() => this.applyCurrent());
     this.configChangeDisposable = config.addChangeListener(() => this.applyCurrent());
     this.extensionsChangeDisposable = vscode.extensions.onDidChange(() => this.applyCurrent());
     const navigation = WORKSPACE_NAVIGATION_VIEWS.map(([viewId, panel]) => [viewId, new WorkspaceNavigationTreeDataProvider(panel)] as const);
@@ -155,13 +158,15 @@ export class ProviderRegistry implements vscode.Disposable {
       this.lastStepPaths = undefined;
     }
 
+    const diagPaths = this.config.stepDefinitionPaths;
+    const key = this.stepResolver.discoveryKey(diagPaths);
+    const discoveryChanged = key !== this.diagnosticsKey;
+    this.diagnosticsKey = key;
     if (this.config.enableStepDiagnostics) {
-      const diagPaths = this.config.stepDefinitionPaths;
       if (!this.diagnosticsProvider) {
-        this.startDiagnostics(diagPaths);
-      } else if (!arraysEqual(diagPaths, this.lastDiagnosticsStepPaths)) {
+        this.startDiagnostics();
+      } else if (discoveryChanged) {
         this.diagnosticsProvider.setStepGlobs(diagPaths);
-        this.lastDiagnosticsStepPaths = diagPaths;
       }
     } else if (this.diagnosticsProvider) {
       this.stopDiagnostics();
@@ -172,11 +177,13 @@ export class ProviderRegistry implements vscode.Disposable {
     this.reconcileStepHover();
     this.reconcileStepReferences();
     this.reconcileStepUsageCodeLens();
-    this.reconcileUnusedStepDiagnostics();
+    this.reconcileUnusedStepDiagnostics(discoveryChanged);
     this.reconcileStepLiteralPromotion();
     this.reconcileTableFormatting();
+    const active = this.stepsPanelActive;
     this.reconcileStepsPanel();
-    this.reconcileUsageIndexGlobs();
+    if (active !== this.stepsPanelActive) {this.stepHealthChanged.fire();}
+    this.stepUsageIndex?.reconcileDiscovery();
   }
 
   private reconcileStepsPanel(): void {
@@ -204,6 +211,11 @@ export class ProviderRegistry implements vscode.Disposable {
     return this.ensureUsageIndex();
   }
 
+  /** Return only work the existing Steps index has already completed. */
+  public async cachedStepUsageSummary(): Promise<CachedStepUsageSummary | undefined> {
+    return this.stepUsageIndex?.cachedSummary();
+  }
+
   public async projectCapabilities(): Promise<ProjectCapabilities> {
     const [features, definitions] = await Promise.all([
       vscode.workspace.findFiles(this.config.testFilePattern, workspaceExcludeGlob()),
@@ -223,19 +235,11 @@ export class ProviderRegistry implements vscode.Disposable {
 
   private ensureUsageIndex(): StepUsageIndex {
     if (!this.stepUsageIndex) {
-      this.stepUsageIndex = new StepUsageIndex(this.config, this.stepResolver, this.logger);
-      this.lastUsageIndexStepPaths = this.config.stepDefinitionPaths;
+      const healthChanged = (): void => this.stepHealthChanged.fire();
+      this.stepUsageIndex = new StepUsageIndex(this.config, this.stepResolver, this.logger, healthChanged);
+      this.stepUsageIndex.onDidChangeUsages(healthChanged);
     }
     return this.stepUsageIndex;
-  }
-
-  private reconcileUsageIndexGlobs(): void {
-    if (!this.stepUsageIndex) {return;}
-    const paths = this.config.stepDefinitionPaths;
-    if (arraysEqual(paths, this.lastUsageIndexStepPaths)) {return;}
-    // The shared index caches defs and watchers built from the old globs.
-    this.stepUsageIndex.rescan();
-    this.lastUsageIndexStepPaths = paths;
   }
 
   private reconcileTableFormatting(): void {
@@ -422,7 +426,7 @@ export class ProviderRegistry implements vscode.Disposable {
     this.logger.info(`Step usage CodeLens enabled (paths: ${paths.join(", ")})`);
   }
 
-  private reconcileUnusedStepDiagnostics(): void {
+  private reconcileUnusedStepDiagnostics(discoveryChanged: boolean): void {
     const enabled = shouldRegisterCompletion(
       this.config.unusedStepDiagnosticsMode,
       isCucumberAutocompletePresent()
@@ -431,7 +435,6 @@ export class ProviderRegistry implements vscode.Disposable {
       if (this.unusedStepDiagnostics) {
         this.unusedStepDiagnostics.dispose();
         this.unusedStepDiagnostics = undefined;
-        this.lastUnusedStepDiagnosticsPaths = undefined;
       }
       this.maybeDisposeUsageIndex();
       return;
@@ -439,9 +442,8 @@ export class ProviderRegistry implements vscode.Disposable {
     const paths = this.config.stepDefinitionPaths;
     if (!this.unusedStepDiagnostics) {
       this.startUnusedStepDiagnostics(paths);
-    } else if (!arraysEqual(paths, this.lastUnusedStepDiagnosticsPaths)) {
+    } else if (discoveryChanged) {
       this.unusedStepDiagnostics.setStepGlobs(paths);
-      this.lastUnusedStepDiagnosticsPaths = paths;
     }
   }
 
@@ -454,7 +456,6 @@ export class ProviderRegistry implements vscode.Disposable {
     );
     provider.start();
     this.unusedStepDiagnostics = provider;
-    this.lastUnusedStepDiagnosticsPaths = paths;
     this.logger.info(`Unused step diagnostics enabled (paths: ${paths.join(", ")})`);
   }
 
@@ -468,7 +469,7 @@ export class ProviderRegistry implements vscode.Disposable {
     if (this.stepUsageIndex) {
       this.stepUsageIndex.dispose();
       this.stepUsageIndex = undefined;
-      this.lastUsageIndexStepPaths = undefined;
+      this.stepHealthChanged.fire();
     }
   }
 
@@ -556,6 +557,7 @@ export class ProviderRegistry implements vscode.Disposable {
 
   public dispose(): void {
     this.disposed = true;
+    this.foldersChanged.dispose();
     this.configChangeDisposable.dispose();
     this.extensionsChangeDisposable.dispose();
     this.workspaceNavigationViews.forEach((view) => view.dispose());
@@ -585,7 +587,6 @@ export class ProviderRegistry implements vscode.Disposable {
     this.usageCodeLensProvider = undefined;
     this.unusedStepDiagnostics?.dispose();
     this.unusedStepDiagnostics = undefined;
-    this.lastUnusedStepDiagnosticsPaths = undefined;
     this.literalPromotionDisposable?.dispose();
     this.literalPromotionDisposable = undefined;
     this.lastLiteralPromotionStepPaths = undefined;
@@ -597,9 +598,9 @@ export class ProviderRegistry implements vscode.Disposable {
     this.stepsTreeView = undefined;
     this.stepsTreeProvider?.dispose();
     this.stepsTreeProvider = undefined;
+    this.stepHealthChanged.dispose();
     this.stepUsageIndex?.dispose();
     this.stepUsageIndex = undefined;
-    this.lastUsageIndexStepPaths = undefined;
     this.stopDiagnostics();
     this.stepResolver.dispose();
     this.bddgenDiagnosticsProvider.dispose();
@@ -615,11 +616,10 @@ export class ProviderRegistry implements vscode.Disposable {
     this.logger.info(`Step definition navigation enabled (paths: ${paths.join(", ")})`);
   }
 
-  private startDiagnostics(paths: readonly string[]): void {
+  private startDiagnostics(): void {
     const provider = new StepDiagnosticsProvider(this.stepResolver, this.config, this.logger);
     provider.start();
     this.diagnosticsProvider = provider;
-    this.lastDiagnosticsStepPaths = paths;
 
     const codeActionProvider = new StepCodeActionProvider(provider);
     this.codeActionDisposable = vscode.languages.registerCodeActionsProvider(
@@ -655,7 +655,6 @@ export class ProviderRegistry implements vscode.Disposable {
     this.codeActionDisposable = undefined;
     this.diagnosticsProvider?.dispose();
     this.diagnosticsProvider = undefined;
-    this.lastDiagnosticsStepPaths = undefined;
   }
 }
 

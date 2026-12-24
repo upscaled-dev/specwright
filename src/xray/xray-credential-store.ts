@@ -68,7 +68,7 @@ export class XrayCredentialStore implements vscode.Disposable {
     }
   }
 
-  private async restore(key: string, value: string | undefined): Promise<void> {
+  private async write(key: string, value: string | undefined): Promise<void> {
     if (value === undefined) {
       await this.secrets.delete(key);
     } else {
@@ -76,12 +76,12 @@ export class XrayCredentialStore implements vscode.Disposable {
     }
   }
 
-  private async restorePair(
+  private async rollback(
     entries: ReadonlyArray<readonly [string, string | undefined]>,
     originalError: unknown
   ): Promise<never> {
     const results = await Promise.allSettled(entries.map(([key, value]) =>
-      this.restore(key, value)
+      this.write(key, value)
     ));
     const recoveryErrors = results.flatMap((result) => {
       return result.status === "rejected" ? [result.reason as unknown] : [];
@@ -108,45 +108,37 @@ export class XrayCredentialStore implements vscode.Disposable {
     return { clientId, clientSecret };
   }
 
-  public async setCredentials(siteUrl: string, clientId: string, clientSecret: string): Promise<void> {
+  private async update(site: string, fields: readonly (readonly [CredentialField, string?])[]): Promise<void> {
     this.workspaceTrust.require();
-    const idKey = credentialKey(siteUrl, "clientId");
-    const secretKey = credentialKey(siteUrl, "clientSecret");
-    const previousId = await this.secrets.get(idKey);
-    this.workspaceTrust.require();
-    const previousSecret = await this.secrets.get(secretKey);
-    this.workspaceTrust.require();
-    this.trackSelfWrites(idKey, secretKey);
-    try {
-      await this.secrets.store(idKey, clientId);
+    const entries = fields.map(([field, value]) => [credentialKey(site, field), value] as const);
+    const previous: [string, string | undefined][] = [];
+    for (const [key] of entries) {
+      previous.push([key, await this.secrets.get(key)]);
       this.workspaceTrust.require();
-      await this.secrets.store(secretKey, clientSecret);
-      this.workspaceTrust.require();
-    } catch (error) {
-      await this.restorePair([
-        [idKey, previousId],
-        [secretKey, previousSecret],
-      ], error);
     }
-    this._onDidChange.fire();
+    this.trackSelfWrites(...entries.map(([key]) => key));
+    let attempted = 0;
+    try {
+      for (const [key, value] of entries) {
+        attempted++;
+        await this.write(key, value);
+        this.workspaceTrust.require();
+      }
+    } catch (error) {
+      // A rejected storage operation may already have changed its key.
+      this.selfWrittenKeys.clear();
+      await this.rollback(previous.slice(0, attempted), error);
+    } finally {
+      this._onDidChange.fire();
+    }
   }
 
-  // Full teardown for a host: the Xray pair AND the optional Jira pair. Disconnect and a site switch
-  // both go through here so no half of either pair is left stranded under a key no command can reach.
-  public async clearCredentials(siteUrl: string): Promise<void> {
-    this.workspaceTrust.require();
-    const keys = [
-      credentialKey(siteUrl, "clientId"),
-      credentialKey(siteUrl, "clientSecret"),
-      credentialKey(siteUrl, "jiraEmail"),
-      credentialKey(siteUrl, "jiraToken"),
-    ];
-    this.trackSelfWrites(...keys);
-    for (const key of keys) {
-      this.workspaceTrust.require();
-      await this.secrets.delete(key);
-    }
-    this._onDidChange.fire();
+  public setCredentials(siteUrl: string, clientId: string, clientSecret: string): Promise<void> {
+    return this.update(siteUrl, [["clientId", clientId], ["clientSecret", clientSecret]]);
+  }
+
+  public clearCredentials(siteUrl: string): Promise<void> {
+    return this.update(siteUrl, [["clientId"], ["clientSecret"], ["jiraEmail"], ["jiraToken"]]);
   }
 
   public async hasCredentials(siteUrl: string): Promise<boolean> {
@@ -165,38 +157,12 @@ export class XrayCredentialStore implements vscode.Disposable {
     return { email, token };
   }
 
-  public async setJiraCredentials(siteUrl: string, email: string, token: string): Promise<void> {
-    this.workspaceTrust.require();
-    const emailKey = credentialKey(siteUrl, "jiraEmail");
-    const tokenKey = credentialKey(siteUrl, "jiraToken");
-    const previousEmail = await this.secrets.get(emailKey);
-    this.workspaceTrust.require();
-    const previousToken = await this.secrets.get(tokenKey);
-    this.workspaceTrust.require();
-    this.trackSelfWrites(emailKey, tokenKey);
-    try {
-      await this.secrets.store(emailKey, email);
-      this.workspaceTrust.require();
-      await this.secrets.store(tokenKey, token);
-      this.workspaceTrust.require();
-    } catch (error) {
-      await this.restorePair([
-        [emailKey, previousEmail],
-        [tokenKey, previousToken],
-      ], error);
-    }
-    this._onDidChange.fire();
+  public setJiraCredentials(siteUrl: string, email: string, token: string): Promise<void> {
+    return this.update(siteUrl, [["jiraEmail", email], ["jiraToken", token]]);
   }
 
-  public async clearJiraCredentials(siteUrl: string): Promise<void> {
-    this.workspaceTrust.require();
-    const emailKey = credentialKey(siteUrl, "jiraEmail");
-    const tokenKey = credentialKey(siteUrl, "jiraToken");
-    this.trackSelfWrites(emailKey, tokenKey);
-    await this.secrets.delete(emailKey);
-    this.workspaceTrust.require();
-    await this.secrets.delete(tokenKey);
-    this._onDidChange.fire();
+  public clearJiraCredentials(siteUrl: string): Promise<void> {
+    return this.update(siteUrl, [["jiraEmail"], ["jiraToken"]]);
   }
 
   public async hasJiraCredentials(siteUrl: string): Promise<boolean> {

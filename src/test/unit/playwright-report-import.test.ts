@@ -43,6 +43,18 @@ it("imports standard Playwright JSON without resolving report paths and keeps CI
   expect(parseImportedPlaywrightReport(unixRoot).results[0]?.source).toBe("tests/checkout.spec.ts:4");
 });
 
+it.each(["passed", "skipped"])("validates reporter counts separately when a retry skips and expected status is %s", expected => {
+  const input = report();
+  const test = input.suites[0]!.specs[0]!.tests[0]!;
+  test.expectedStatus = expected;
+  test.results[1]!.status = "skipped";
+  if (expected === "passed") {input.stats.flaky--; input.stats.unexpected++;}
+  expect(parseImportedPlaywrightReport(input).results[0]?.status).toBe("S");
+  input.stats.skipped++;
+  input.stats.unexpected--;
+  expect(() => parseImportedPlaywrightReport(input)).toThrow(/contradictory outcome/);
+});
+
 it("keeps project and expected-failure identities stable when Playwright reorders projects", () => {
   const base = report();
   const spec = base.suites[0]!.specs[0]!;
@@ -106,7 +118,7 @@ it("writes concurrent imports atomically and does not mistake a damaged matching
     const damaged = new TestInsightsHistory(directory, () => 0, failure);
     expect(await damaged.record(imported)).toBe("rejected");
     expect(await fs.readFile(path.join(directory, `${imported.id}.json`), "utf8")).toBe("corrupt");
-    expect(failure).toHaveBeenCalledWith("Test Insights could not save this run.", expect.anything());
+    expect(failure).toHaveBeenCalledWith("Test Insights could not save the imported report.", expect.anything());
     await damaged.dispose();
   } finally {await fs.rm(directory, { recursive: true, force: true });}
 });
@@ -227,10 +239,11 @@ it("does not keep the import action busy while its notification is unresolved", 
   await fs.writeFile(oversized, "");
   await fs.truncate(oversized, 16 * 1024 * 1024 + 1);
   let receive: ((value: unknown) => void) | undefined;
+  const catalog = vi.fn();
   const panel = vi.spyOn(vscode.window, "createWebviewPanel").mockReturnValue({ webview: {
     html: "", asWebviewUri: (uri: vscode.Uri) => uri,
     onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };},
-    postMessage: async () => true,
+    postMessage: async (message: { type: string }) => {if (message.type === "catalog") {catalog(message);} return true;},
   }, dispose() {}, onDidDispose: () => ({ dispose() {} }) } as unknown as vscode.WebviewPanel);
   const opaque = Array.from({ length: 93 }, () => vscode.Uri.parse("untitled:report.json"));
   const picker = vi.spyOn(vscode.window, "showOpenDialog")
@@ -244,10 +257,14 @@ it("does not keep the import action busy while its notification is unresolved", 
   const view = new TestInsights({ storageUri: vscode.Uri.file(directory), extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext,
     ExtensionConfig.create(undefined, false), new DefectHistory(state, FeatureParser.create(Logger.create())), Logger.create(), () => "");
   try {
+    await view.overview();
     view.open();
     receive?.({ type: "ready" });
+    await vi.waitFor(() => expect(catalog).toHaveBeenCalledOnce());
     receive?.({ type: "import" });
     await vi.waitFor(() => expect(warning).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(catalog).toHaveBeenCalledTimes(2));
+    expect(catalog.mock.calls[1]?.[0].selected).toBeTruthy();
     expect(warning.mock.calls[0]?.[0]).toContain("Imported 2 reports with 8 results. skipped 2 duplicates. skipped 2 expired reports. rejected 95 files");
     expect(warning.mock.calls[0]?.[0]).toContain("first.json: Already imported");
     expect(warning.mock.calls[0]?.[0]).toContain("expired-one.json: Outside your retention period");
@@ -259,6 +276,7 @@ it("does not keep the import action busy while its notification is unresolved", 
     receive?.({ type: "import" });
     await vi.waitFor(() => expect(notice).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(picker).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(catalog).toHaveBeenCalledTimes(3));
   } finally {
     await view.dispose();
     panel.mockRestore();

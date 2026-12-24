@@ -1,4 +1,6 @@
 import * as vscode from "vscode";
+import { scenarioTitleKey } from "../core/test-result-status";
+import { ScenarioSources } from "../core/scenario-evidence";
 import { SELECTED_SOURCE_CHANGED_MESSAGE, type RunOutputResult } from "../core/test-executor";
 import { formatRunProgress, type RunProgress, type RunProgressSession } from "../core/run-progress";
 import {
@@ -13,6 +15,8 @@ export interface LiveTestScenario {
     readonly lineNumber: number;
   };
   readonly name?: string | undefined;
+  readonly outlineName?: string | undefined;
+  readonly substitutedName?: string | undefined;
 }
 
 type ScenarioSource = LiveTestScenario["source"];
@@ -50,6 +54,8 @@ interface TrackedItem {
   readonly item: vscode.TestItem;
   readonly source?: ScenarioSource | undefined;
   readonly name: string;
+  readonly outlineName?: string | undefined;
+  readonly substitutedName?: string | undefined;
 }
 
 /**
@@ -65,6 +71,9 @@ export class LiveTestRunProgress {
   private readonly fallbackTarget: vscode.TestItem | undefined;
   private readonly onStatus: ((item: vscode.TestItem, status: ScenarioStatus) => void) | undefined;
   private readonly items: readonly TrackedItem[];
+  private readonly sources = new ScenarioSources(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath);
+  private readonly bySource = new Map<string, TrackedItem[]>();
+  private readonly fallbackItem: TrackedItem | undefined;
   private readonly statusByItem = new Map<vscode.TestItem, ScenarioStatus>();
   private readonly resultByItem = new Map<vscode.TestItem, ScenarioResult>();
   private readonly publishedByItem = new Map<vscode.TestItem, ScenarioStatus>();
@@ -82,6 +91,15 @@ export class LiveTestRunProgress {
     this.fallbackTarget = options.fallbackTarget;
     this.onStatus = options.onStatus;
     this.items = this.collectTrackedItems(options.roots, options.scenarioFor, options.fallbackTarget);
+    for (const tracked of this.items) {
+      if (tracked.item === this.fallbackTarget) {this.fallbackItem = tracked;}
+      if (!tracked.source) {continue;}
+      const key = this.sources.add(tracked.source.filePath, tracked.source.lineNumber, tracked.name,
+        tracked.substitutedName, tracked.outlineName);
+      const placements = this.bySource.get(key) ?? [];
+      placements.push(tracked);
+      this.bySource.set(key, placements);
+    }
   }
 
   public get completed(): number {
@@ -108,8 +126,12 @@ export class LiveTestRunProgress {
 
   /** Apply one completed scenario. Returns true when at least one TestItem changed state. */
   public apply(result: ScenarioResult, completed?: number, total?: number): boolean {
-    const matched = this.items.filter((tracked) => this.matches(tracked, result));
-    const targets = matched.length > 0 ? matched : this.fallback(result);
+    const key = this.sources.location(result.featurePath, result.lineNumber, result.scenarioName);
+    const identity = scenarioTitleKey(result.scenarioName, result.outlineName);
+    const matched = key && this.sources.matches(key, identity) ? this.bySource.get(key) : undefined;
+    const fallback = this.fallbackItem;
+    const targets = matched ?? (fallback && !fallback.source && scenarioTitleKey(fallback.name, fallback.outlineName) === identity
+      ? [fallback] : []);
     let changed = false;
 
     for (const tracked of targets) {
@@ -233,7 +255,7 @@ export class LiveTestRunProgress {
       const metadata = scenarioFor(item.id);
       const source = metadata?.source ?? this.sourceFromItem(item);
       if (source) {
-        items.set(item, { item, source, name: metadata?.name ?? item.label });
+        items.set(item, { ...metadata, item, source, name: metadata?.name ?? item.label });
       }
     };
     for (const root of roots) {visit(root);}
@@ -242,7 +264,8 @@ export class LiveTestRunProgress {
       const metadata = scenarioFor(fallbackTarget.id);
       items.set(fallbackTarget, {
         item: fallbackTarget,
-        ...(metadata?.source ? { source: metadata.source } : {}),
+        ...metadata,
+        source: metadata?.source ?? this.sourceFromItem(fallbackTarget),
         name: metadata?.name ?? fallbackTarget.label,
       });
     }
@@ -252,22 +275,6 @@ export class LiveTestRunProgress {
   private sourceFromItem(item: vscode.TestItem): ScenarioSource | undefined {
     if (!item.uri || !item.range) {return undefined;}
     return { filePath: item.uri.fsPath, lineNumber: item.range.start.line + 1 };
-  }
-
-  private matches(tracked: TrackedItem, result: ScenarioResult): boolean {
-    if (!tracked.source || normalizePathKey(tracked.source.filePath) !== normalizePathKey(result.featurePath)) {
-      return false;
-    }
-    if (result.lineNumber !== undefined) {
-      return tracked.source.lineNumber === result.lineNumber;
-    }
-    return tracked.name === result.scenarioName;
-  }
-
-  private fallback(result: ScenarioResult): readonly TrackedItem[] {
-    if (!this.fallbackTarget || this.fallbackTarget.children.size > 0) {return [];}
-    const target = this.items.find((tracked) => tracked.item === this.fallbackTarget);
-    return target ? [target] : [{ item: this.fallbackTarget, name: result.scenarioName }];
   }
 
   private appendProgress(

@@ -383,16 +383,6 @@ async function authenticate(
   return { ok: true, jwt: token };
 }
 
-function uniqueKeys(keys: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const key of keys) {
-    if (!out.includes(key)) {
-      out.push(key);
-    }
-  }
-  return out;
-}
-
 function projectPhrase(p: XrayProjectSummary): string {
   if (p.existsOnSite === false) {
     return `project ${p.project}: not found on this site`;
@@ -531,7 +521,7 @@ export async function probeXrayConnection(
     ...(jira.error !== undefined ? { jiraError: jira.error } : {}),
   });
 
-  const keys = uniqueKeys(knownTestKeys()).slice(0, MAX_PROBE_KEYS);
+  const keys = [...new Set(knownTestKeys())].slice(0, MAX_PROBE_KEYS);
   if (keys.length === 0) {
     logger.info("no @TEST_ tags found in workspace; skipped GraphQL probes");
     return finish({

@@ -19,6 +19,7 @@ import { DefectHistory } from "./defects/defect-history";
 import { readDefectCases } from "./defects/defect-cases";
 import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
+import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
 import { ConnectionsPanel } from "./connections/connections-panel";
 import { TestInsights } from "./test-insights/panel";
 import { TraceabilityAdapterRegistry } from "./traceability/adapter-registry";
@@ -462,6 +463,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
       () => executionSelection.begin().engine === "legacy-direct"
     );
     context.subscriptions.push(testProvider);
+
+    const overview = new WorkspaceOverview(testProvider, providerRegistry, activeTestInsights, defectHistory);
+    context.subscriptions.push(overview);
+    sharedContext.overview = overview;
 
     commandManager = CommandManager.create(sharedContext);
     commandManager.registerCommands(context);

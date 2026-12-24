@@ -16,6 +16,7 @@ suite("Jira attachment progress", () => {
   test("waits for Jira after streaming a report and retries only the unsent file after Cancel", async function () {
     if (process.platform === "win32") {this.skip();}
     const ui = await connectProgressUi();
+    if (!ui) {this.skip();}
     const logger = Logger.create();
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-upload-"));
     try {
@@ -42,7 +43,7 @@ suite("Jira attachment progress", () => {
           parts.push(value);
           const previous = received;
           received += value.length;
-          if (ui && previous < content.length / 2 && received >= content.length / 2) {
+          if (previous < content.length / 2 && received >= content.length / 2) {
             assert.ok(received < content.length);
             const item = await ui.expectNotification(/Uploading.*1 of 1.*browser-report\.zip/);
             await expect(item).toContainText(/(?:KiB|MiB).*\b[1-9]\d?%/);
@@ -64,11 +65,9 @@ suite("Jira attachment progress", () => {
         assert.ok(report && typeof report !== "string");
         assert.equal(report.name, name);
         assert.ok(Buffer.from(await report.arrayBuffer()).equals(content));
-        if (ui) {
-          const waiting = await ui.expectNotification(/Waiting for Jira.*browser-report\.zip/);
-          await expect(waiting).toContainText("99%");
-          await expect(waiting.locator("..").getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
-        }
+        const waiting = await ui.expectNotification(/Waiting for Jira.*browser-report\.zip/);
+        await expect(waiting).toContainText("99%");
+        await expect(waiting.locator("..").getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
       };
 
       // Keep assertion failures available even when the uploader classifies a lost response.
@@ -85,65 +84,63 @@ suite("Jira attachment progress", () => {
       await inspection;
       assert.deepEqual(result.uploaded, files);
 
-      if (ui) {
-        const tail = path.join(root, "next-report.txt");
-        fs.writeFileSync(tail, "Second file");
-        const batch = await spool.seal([source, tail]);
-        let requests = 0;
-        let observedAbort = false;
-        const interrupted = await uploadJiraAttachmentsWithProgress({
-          ...upload, files: batch,
+      const tail = path.join(root, "next-report.txt");
+      fs.writeFileSync(tail, "Second file");
+      const batch = await spool.seal([source, tail]);
+      let requests = 0;
+      let observedAbort = false;
+      const interrupted = await uploadJiraAttachmentsWithProgress({
+        ...upload, files: batch,
+        fetchImpl: async (url, init) => {
+          requests += 1;
+          const reader = new Request(url, init).body?.getReader();
+          assert.ok(reader);
+          await reader.read();
+          await reader.read();
+          const item = await ui.expectNotification(/Uploading.*1 of 2.*browser-report\.zip/);
+          await item.getByRole("button", { name: "Cancel" }).click();
+          await expect.poll(() => init.signal?.aborted).toBe(true);
+          observedAbort = true;
+          await reader.cancel();
+          throw new Error("Upload cancelled");
+        },
+      });
+      assert.ok(observedAbort, "The notification's Cancel button must abort the active request");
+      assert.equal(requests, 1);
+      assert.ok(interrupted.unknown);
+      assert.deepEqual(interrupted.unknown.file, batch[0]);
+      assert.deepEqual(interrupted.unknown.undispatched, batch.slice(1));
+
+      const ledger = new PublishLedger(fakeMemento(), logger);
+      const artifactId = "progress-run";
+      await ledger.record({
+        artifactId, site: upload.site, executionRef: upload.issueKey, account: "fixture",
+        publishedAt: Date.now(), pendingAttachments: interrupted.unknown.undispatched,
+      });
+      const entry = ledger.find(artifactId, upload.site);
+      assert.ok(entry);
+      const retry = await retryPendingAttachments({
+        ledger, entry,
+        discard: (removed) => spool.discard(removed),
+        upload: (pending, reserveRetry) => uploadJiraAttachmentsWithProgress({
+          ...upload, files: pending, reserveRetry,
           fetchImpl: async (url, init) => {
             requests += 1;
-            const reader = new Request(url, init).body?.getReader();
-            assert.ok(reader);
-            await reader.read();
-            await reader.read();
-            const item = await ui.expectNotification(/Uploading.*1 of 2.*browser-report\.zip/);
-            await item.getByRole("button", { name: "Cancel" }).click();
-            await expect.poll(() => init.signal?.aborted).toBe(true);
-            observedAbort = true;
-            await reader.cancel();
-            throw new Error("Upload cancelled");
+            const report = (await new Request(url, init).formData()).get("file");
+            assert.ok(report && typeof report !== "string");
+            assert.equal(report.name, "next-report.txt");
+            await ui.expectNotification(/Waiting for Jira.*1 of 1.*next-report\.txt/);
+            return Response.json([{ id: "43" }]);
           },
-        });
-        assert.ok(observedAbort, "The notification's Cancel button must abort the active request");
-        assert.equal(requests, 1);
-        assert.ok(interrupted.unknown);
-        assert.deepEqual(interrupted.unknown.file, batch[0]);
-        assert.deepEqual(interrupted.unknown.undispatched, batch.slice(1));
-
-        const ledger = new PublishLedger(fakeMemento(), logger);
-        const artifactId = "progress-run";
-        await ledger.record({
-          artifactId, site: upload.site, executionRef: upload.issueKey, account: "fixture",
-          publishedAt: Date.now(), pendingAttachments: interrupted.unknown.undispatched,
-        });
-        const entry = ledger.find(artifactId, upload.site);
-        assert.ok(entry);
-        const retry = await retryPendingAttachments({
-          ledger, entry,
-          discard: (removed) => spool.discard(removed),
-          upload: (pending, reserveRetry) => uploadJiraAttachmentsWithProgress({
-            ...upload, files: pending, reserveRetry,
-            fetchImpl: async (url, init) => {
-              requests += 1;
-              const report = (await new Request(url, init).formData()).get("file");
-              assert.ok(report && typeof report !== "string");
-              assert.equal(report.name, "next-report.txt");
-              await ui.expectNotification(/Waiting for Jira.*1 of 1.*next-report\.txt/);
-              return Response.json([{ id: "43" }]);
-            },
-          }),
-        });
-        assert.equal(requests, 2);
-        assert.equal(retry.uploaded, 1, retry.notes.join(" "));
-        assert.deepEqual(ledger.find(artifactId, upload.site)?.pendingAttachments, []);
-      }
+        }),
+      });
+      assert.equal(requests, 2);
+      assert.equal(retry.uploaded, 1, retry.notes.join(" "));
+      assert.deepEqual(ledger.find(artifactId, upload.site)?.pendingAttachments, []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
       logger.dispose();
-      await ui?.dispose();
+      await ui.dispose();
     }
   });
 });

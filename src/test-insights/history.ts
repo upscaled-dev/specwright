@@ -3,9 +3,12 @@ import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { EventEmitter } from "vscode";
+import { summarizeInsightRun, type InsightRunTotals } from "../webview/test-insights-model";
 import { DAY_MS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
   type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
 } from "../webview/test-insights-protocol";
+
+type HistoryOperation = "capture" | "import" | "prune" | "temporary";
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_RUNS = 2_000;
@@ -22,6 +25,7 @@ interface OwnedFile {
 
 interface StoredRun {
   readonly summary: InsightRun;
+  readonly totals: InsightRunTotals;
   readonly file: OwnedFile;
 }
 
@@ -41,8 +45,9 @@ function fileFingerprint(info: Stats): string {
   return `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
 }
 
-function summaryOf({ results: _results, ...summary }: InsightReportRun): InsightRun {
-  return summary;
+function catalogEntry(file: OwnedFile, run: InsightReportRun): StoredRun {
+  const { results, ...summary } = run;
+  return { file, summary, totals: summarizeInsightRun({ results }) };
 }
 
 function storedRun(value: unknown): value is InsightReportRun {
@@ -74,7 +79,7 @@ export class TestInsightsHistory {
   public readonly onDidChange = this.changed.event;
   private pending: Promise<unknown> = Promise.resolve();
   private readonly index = new Map<string, StoredRun>();
-  private captureFailure = "";
+  private readonly failures = new Map<HistoryOperation, string>();
   private scanFailure = "";
   private disposed = false;
 
@@ -85,12 +90,18 @@ export class TestInsightsHistory {
     private readonly now: () => number = Date.now,
   ) {}
 
-  public get notice(): string {return [this.captureFailure, this.scanFailure].filter(Boolean).join(" ");}
+  public get notice(): string {return [...this.failures.values(), this.scanFailure].filter(Boolean).join(" ");}
 
-  public noteFailure(message: string, error?: unknown): void {
-    this.captureFailure = message;
+  public noteCaptureFailure(message: string): Promise<void> {
+    return this.serial(() => {
+      this.noteFailure("capture", message);
+      this.changed.fire();
+    });
+  }
+
+  private noteFailure(operation: HistoryOperation, message: string, error?: unknown): void {
+    this.failures.set(operation, message);
     this.reportFailure(message, error);
-    this.changed.fire();
   }
 
   public async dispose(): Promise<void> {
@@ -101,9 +112,9 @@ export class TestInsightsHistory {
 
   public async prune(): Promise<void> {
     try {
-      await this.serial(async () => {await this.scan();});
+      await this.serial(async () => {await this.scan(); this.failures.delete("prune");});
     } catch (error) {
-      this.noteFailure("Test Insights could not clean up expired history.", error);
+      this.noteFailure("prune", "Test Insights could not clean up expired history.", error);
     }
     this.changed.fire();
   }
@@ -114,6 +125,7 @@ export class TestInsightsHistory {
   }
 
   public async record(run: InsightReportRun): Promise<"recorded" | "duplicate" | "rejected"> {
+    const operation = run.origin === "imported" ? "import" : "capture";
     let outcome: "recorded" | "duplicate" | "rejected" = "rejected";
     try {
       outcome = await this.serial(async () => {
@@ -129,7 +141,7 @@ export class TestInsightsHistory {
           throw new Error("An imported report ID conflicts with existing history.");
         }
         if (files >= MAX_RUNS || bytes + Buffer.byteLength(payload) > MAX_BYTES) {
-          this.noteFailure(CAPACITY);
+          this.noteFailure(operation, operation === "import" ? `Import failed. ${CAPACITY}` : CAPACITY);
           return "rejected";
         }
         await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -157,14 +169,16 @@ export class TestInsightsHistory {
             await fs.rm(temporary, { force: true });
           } catch (error) {
             if (!committed) {throw error;}
-            this.noteFailure("Test Insights saved a run but could not remove a temporary file.", error);
+            this.noteFailure("temporary", "Test Insights saved a run but could not remove a temporary file.", error);
           }
         }
         return "recorded";
       });
     } catch (error) {
-      this.noteFailure("Test Insights could not save this run.", error);
+      this.noteFailure(operation, operation === "import" ? "Test Insights could not save the imported report."
+        : "Test Insights could not save this run.", error);
     }
+    if (outcome !== "rejected") {this.failures.delete(operation);}
     this.changed.fire();
     return outcome;
   }
@@ -172,6 +186,17 @@ export class TestInsightsHistory {
   public async catalog(): Promise<readonly InsightRun[]> {
     const { entries } = await this.serial(() => this.scan());
     return entries.map(({ summary }) => summary);
+  }
+
+  /** Recheck file fingerprints, keeping only compact totals with each validated summary. */
+  public overview(limit: number) {
+    return this.serial(async () => {
+      const { entries, unavailable } = await this.scan();
+      const recent = entries.slice(-limit).reverse().map(({ summary }) => summary);
+      const incomplete = this.failures.has("capture") || unavailable.some(({ name }) => fileId(name));
+      const totals = incomplete ? undefined : entries.at(-1)?.totals;
+      return { recent, totals, notice: this.notice };
+    });
   }
 
   public async report(period: InsightPeriod): Promise<readonly InsightReportRun[]> {
@@ -183,7 +208,7 @@ export class TestInsightsHistory {
       if (!directory) {return [];}
       const matching = entries.filter(({ summary }) => {
         const day = utcDay(summary.startedAt);
-        return day >= period.from && day <= period.through;
+        return day >= period.from && day <= period.through && (!period.runId || period.runId === summary.id);
       });
       const count = matching.reduce((total, { summary }) => total + summary.count, 0);
       if (count > INSIGHTS_RESULT_LIMIT) {
@@ -251,7 +276,7 @@ export class TestInsightsHistory {
     }
   }
 
-  private serial<T>(operation: () => Promise<T>): Promise<T> {
+  private serial<T>(operation: () => Promise<T> | T): Promise<T> {
     if (this.disposed) {return Promise.reject(new Error("Test Insights history is closed."));}
     const next = this.pending.then(operation);
     this.pending = next.catch(() => undefined);
@@ -277,6 +302,7 @@ export class TestInsightsHistory {
       return { entries, unavailable, bytes, files };
     }
 
+    if (!children.some(({ name }) => isTemporary(name))) {this.failures.delete("temporary");}
     const seen = new Set<string>();
     for (const child of children) {
       const id = fileId(child.name);
@@ -298,7 +324,7 @@ export class TestInsightsHistory {
           }
           const cached = this.index.get(id);
           const record = cached?.file.fingerprint === file.fingerprint
-            ? cached : { file, summary: summaryOf(await this.read(directory, id)) };
+            ? cached : catalogEntry(file, await this.read(directory, id));
           if (this.expired(record.summary)) {
             await fs.rm(target, { force: true });
             continue;

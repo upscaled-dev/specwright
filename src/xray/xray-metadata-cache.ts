@@ -6,7 +6,8 @@ import { xrayBaseUrl, type XrayRegion } from "./xray-region";
 
 // Bump to invalidate every persisted snapshot when the stored shape changes. It is the last segment
 // of the storage key, so old-schema entries become unreachable rather than mis-parsed.
-export const CACHE_SCHEMA_VERSION = 5;
+// Version 5 could claim complete coverage after skipping a short page.
+export const CACHE_SCHEMA_VERSION = 6;
 
 export interface CachedMetadata {
   schemaVersion: number;

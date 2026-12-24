@@ -4,7 +4,6 @@ import { LiveRunStream } from "./live-run-stream";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { DetailBudget } from "./execution-limits";
 import { refIdentity, scenarioRefFromResult } from "../traceability/scenario-ref";
-import { truncate } from "../utils/text";
 import type { ScenarioResult, ScenarioStatus } from "../utils/playwright-json-parser";
 
 export interface LiveRunHandle {
@@ -42,8 +41,6 @@ interface RetainedResult {
   readonly detailBytes: number;
 }
 
-const BRIEF_ERROR_CHARS = 1024;
-
 function resolvedStatus(counts: Readonly<Record<ScenarioStatus, number>>): ScenarioStatus {
   if (counts.failed > 0) {return "failed";}
   if (counts.skipped > 0) {return "skipped";}
@@ -56,20 +53,6 @@ function scenarioKey(result: ScenarioResult): string {
 
 function executionKey(result: ScenarioResult): string {
   return `${scenarioKey(result)}\0${result.projectName ?? ""}`;
-}
-
-// What a case is worth once its bulky evidence is dropped: who ran, how it ended, how long it took,
-// and enough error text to read in a summary.
-function compactResult(result: ScenarioResult): ScenarioResult {
-  const compact: ScenarioResult = { ...result };
-  delete compact.steps;
-  delete compact.attachmentPaths;
-  delete compact.finalAttachmentPaths;
-  delete compact.errorStack;
-  if (compact.errorMessage !== undefined) {
-    compact.errorMessage = truncate(compact.errorMessage, BRIEF_ERROR_CHARS);
-  }
-  return compact;
 }
 
 /** Create one extension-owned reporter side channel. Failure leaves the test run usable. */
@@ -112,7 +95,7 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
       state.status = resolvedStatus(state.counts);
       adjustRunCount(state.status, 1);
     };
-    const retain = (result: ScenarioResult): void => {
+    const retain = (result: ScenarioResult): ScenarioResult => {
       const key = executionKey(result);
       const previous = resultByExecution.get(key);
       if (previous !== undefined) {
@@ -121,18 +104,10 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
           previous.detailBytes > 0 ? previous.result : undefined
         );
       }
-      const compact = compactResult(result);
-      const bytes =
-        Buffer.byteLength(JSON.stringify(result)) - Buffer.byteLength(JSON.stringify(compact));
-      // Keyed by the result object itself: the same object travels to the run accumulator via
-      // progress.onTestEnd, and its one bundle of steps, attachments, and error stack must not be
-      // charged twice against the one run budget.
-      const admitted = budget.take(bytes, result);
-      resultByExecution.set(key, {
-        result: admitted === "refused" ? compact : result,
-        detailBytes: admitted === "charged" ? bytes : 0,
-      });
+      const retained = budget.retain(result);
+      resultByExecution.set(key, retained);
       updateStatus(result);
+      return retained.result;
     };
     const stream = LiveRunStream.watch(options.liveReportPath, {
       onBegin: (record) => {
@@ -145,8 +120,7 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
         options.progress.onBegin?.(record.total);
       },
       onTestEnd: (result, record) => {
-        const observed = { ...result, projectName: record.projectName };
-        retain(observed);
+        const observed = retain({ ...result, projectName: record.projectName });
         if (options.signal?.aborted) {return;}
         completed = record.completed;
         total = record.total;
@@ -167,9 +141,15 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
     return {
       stream,
       recoverResults: (finalResults) => {
-        const recovered = new Map(resultByExecution);
-        for (const result of finalResults) {recovered.delete(executionKey(result));}
-        return [...recovered.values()].map(({ result }) => result).concat(finalResults);
+        // The final report now owns these executions. Refund each live copy exactly once.
+        for (const result of finalResults) {
+          const key = executionKey(result);
+          const live = resultByExecution.get(key);
+          if (!live) {continue;}
+          budget.release(live.detailBytes, live.result);
+          resultByExecution.delete(key);
+        }
+        return [...resultByExecution.values()].map(({ result }) => result).concat(finalResults);
       },
       env: {
         [LIVE_REPORT_FILE_ENV]: options.liveReportPath,

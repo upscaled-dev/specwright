@@ -893,7 +893,16 @@ describe("traceability view client", () => {
     expect(view.dom.window.document.activeElement?.getAttribute("data-id")).toBe("row-3");
     view.dom.window.document.querySelector<HTMLElement>("[data-id=row-3]")?.dispatchEvent(new view.dom.window.KeyboardEvent("keydown", { key: "End", bubbles: true }));
     expect(view.dom.window.document.querySelector("[data-id=row-39]")).not.toBeNull();
-    expect(view.dom.window.document.activeElement?.getAttribute("data-id")).toBe("row-39");
+    const { document } = view.dom.window;
+    const tree = document.getElementById("tree")!;
+    tree.dispatchEvent(new view.dom.window.Event("scroll"));
+    expect(document.activeElement?.getAttribute("data-id")).toBe("row-39");
+    document.activeElement?.dispatchEvent(new view.dom.window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    expect(document.activeElement?.getAttribute("data-id")).toBe("row-38");
+    tree.scrollTop = 0;
+    tree.dispatchEvent(new view.dom.window.Event("scroll"));
+    expect(document.activeElement?.getAttribute("data-id")).toBe("row-0");
+    expect(tree.querySelectorAll('[role=treeitem][tabindex="0"]')).toHaveLength(1);
   });
 
   it("keeps one range anchor across repeated Shift movement and preserves selection on Ctrl movement", async () => {

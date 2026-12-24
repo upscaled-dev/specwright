@@ -138,9 +138,9 @@ describe("Go to Step Definition command context", () => {
 
 describe("Refresh Steps Panel command", () => {
   it("rescans the active usage index so its change event can repaint the tree", async () => {
-    const rescan = vi.fn();
+    const refresh = vi.fn();
     const handlers = captureHandlers(makeContext(), (manager) => manager.setUsageIndexHost({
-      getUsageIndex: () => ({ rescan }) as never,
+      getUsageIndex: () => ({ refresh }) as never,
       projectCapabilities: () => Promise.resolve({
         workspace: true,
         featureFiles: 1,
@@ -151,7 +151,7 @@ describe("Refresh Steps Panel command", () => {
 
     await handlers.get("playwrightBddRunner.refreshStepsPanel")!();
 
-    expect(rescan).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
   });
 });
 
@@ -345,6 +345,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.diagnoseWorkspace",
       "playwrightBddRunner.discoverTests",
       "playwrightBddRunner.showDefects",
+      "playwrightBddRunner.openWorkspaceOverview",
       "playwrightBddRunner.openConnections",
       "playwrightBddRunner.openTestInsights",
       "playwrightBddRunner.runAllTests",
@@ -717,6 +718,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       executionGateway: { execute } as never,
       testExecutor: { discoverFeatureFiles: vi.fn().mockResolvedValue([]) } as never,
       defects: { open: () => {vscode.window.showInformationMessage("Defects");} },
+      overview: { open: () => {vscode.window.showInformationMessage("Workspace Overview");} },
       connections: { open: () => {vscode.window.showInformationMessage("Connections");} },
       testInsights: { open: () => {vscode.window.showInformationMessage("Test Insights");} },
     }));

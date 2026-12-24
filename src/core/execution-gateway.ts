@@ -26,7 +26,7 @@ import type { ArtifactCaptureTarget } from "../traceability/run-artifact-store";
 import type { RunArtifactState } from "../traceability/contracts";
 import type { OutlineExampleRow } from "../types";
 import { normalizePath, refIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
-import type { ScenarioResult, StepResult } from "../utils/playwright-json-parser";
+import type { ScenarioResult } from "../utils/playwright-json-parser";
 import { BoundedCommandOutput } from "./bounded-command-runner";
 import { ExecutionAdmission } from "./execution-admission";
 import type { WorkspaceTrust } from "./workspace-trust";
@@ -34,7 +34,7 @@ import type { LegacyDiscoveryPort } from "./legacy-discovery";
 import {
   exceedsSelectedBatchSourceLimit,
   groupSelectedSources,
-  reportsSelectedScenario,
+  reportedScenarios,
   type SelectedSourceTarget,
 } from "./selected-test-batch";
 
@@ -78,10 +78,6 @@ export class ExecutionFailure extends Error {
   }
 }
 
-function stepBytes(steps: readonly StepResult[]): number {
-  return Buffer.byteLength(JSON.stringify(steps));
-}
-
 interface RetainedCase {
   readonly result: ExecutionCaseResult;
   // What this copy charged, so replacing it gives back exactly its own share.
@@ -91,34 +87,15 @@ interface RetainedCase {
   readonly paidShare?: object | undefined;
 }
 
-// Steps and the error stack are the bulky half of a case and are retained for the whole run, so
-// both are charged to the run's budget as one bundle; past the cap the case keeps its identity,
-// outcome and message. A live-streamed case arrives as the very object the live session already
-// paid for (keyed by the result itself), so it is admitted without paying again and the effective
-// cap is the configured cap, not half of it. When a fresh copy's bundle does not fit, the small,
-// high-value error stack still gets its own chance before the detail is dropped.
 function retainCase(
-  detail: ScenarioResult,
+  source: ScenarioResult,
   scenario: ScenarioRef,
   budget: DetailBudget
 ): RetainedCase {
-  const stepsBytes = detail.steps ? stepBytes(detail.steps) : 0;
-  const stackBytes = detail.errorStack ? Buffer.byteLength(detail.errorStack) : 0;
-  const bundle = budget.take(stepsBytes + stackBytes, detail);
-  const stackAlone =
-    bundle === "refused" && stackBytes > 0 && budget.take(stackBytes) === "charged";
-  const steps = bundle !== "refused" && detail.steps
-    ? Object.freeze([...detail.steps])
-    : undefined;
-  const errorStack = (bundle !== "refused" || stackAlone) && detail.errorStack
-    ? detail.errorStack
-    : undefined;
-  let detailBytes = 0;
-  if (bundle === "charged") {detailBytes = stepsBytes + stackBytes;}
-  else if (stackAlone) {detailBytes = stackBytes;}
+  const { result: detail, detailBytes } = budget.retain(source);
   return {
     detailBytes,
-    ...(bundle === "charged" ? { paidShare: detail } : {}),
+    ...(detailBytes ? { paidShare: detail } : {}),
     result: Object.freeze({
       scenario,
       outcome: detail.outcome ?? detail.status,
@@ -129,8 +106,8 @@ function retainCase(
       ...(detail.projectName ? { project: detail.projectName.slice(0, 160) } : {}),
       ...(detail.environment ? { environment: detail.environment.slice(0, 160) } : {}),
       ...(detail.errorMessage ? { errorMessage: detail.errorMessage } : {}),
-      ...(errorStack ? { errorStack } : {}),
-      ...(steps ? { steps } : {}),
+      ...(detail.errorStack ? { errorStack: detail.errorStack } : {}),
+      ...(detail.steps ? { steps: Object.freeze([...detail.steps]) } : {}),
     }),
   };
 }
@@ -202,17 +179,51 @@ class RunResultAccumulator {
 
   constructor(private readonly budget: DetailBudget) {}
 
+  /** Fold each project's repetitions after Playwright has resolved retries within each entry. */
+  public *finalize(details: readonly ScenarioResult[]): Iterable<ExecutionCaseResult> {
+    const repetitions = new Map<string, { scenario: ScenarioRef; detail: ScenarioResult }>();
+    for (const detail of details) {
+      const scenario = Object.freeze(scenarioRefFromResult(detail));
+      const key = `${refIdentity(scenario)}\0${detail.projectName ?? ""}`;
+      const prior = repetitions.get(key)?.detail;
+      if (!prior) {
+        this.release(scenario, detail);
+        repetitions.set(key, { scenario, detail });
+      } else if (prior !== detail) {
+        const worst = OUTCOME_SEVERITY[detail.outcome ?? detail.status] > OUTCOME_SEVERITY[prior.outcome ?? prior.status]
+          ? detail : prior;
+        repetitions.set(key, { scenario, detail: {
+          ...worst,
+          durationMs: Math.max(prior.durationMs ?? 0, detail.durationMs ?? 0),
+          attempts: Math.max(prior.attempts ?? 1, detail.attempts ?? 1),
+          flaky: prior.flaky === true || detail.flaky === true,
+        } });
+      }
+    }
+    // Reserve failure diagnostics first, then publish in report order.
+    const failures = new Map<string, RetainedCase>();
+    for (const [key, { scenario, detail }] of repetitions) {
+      if (detail.status === "failed") {failures.set(key, retainCase(detail, scenario, this.budget));}
+    }
+    for (const [key, { scenario, detail }] of repetitions) {
+      yield this.record(detail.projectName ?? "", failures.get(key) ?? retainCase(detail, scenario, this.budget));
+    }
+  }
+
   public update(detail: ScenarioResult): ExecutionCaseResult {
     const scenario = Object.freeze(scenarioRefFromResult(detail));
-    const key = refIdentity(scenario);
-    const project = detail.projectName ?? "";
+    this.release(scenario, detail);
+    return this.record(detail.projectName ?? "", retainCase(detail, scenario, this.budget));
+  }
+
+  private release(scenario: ScenarioRef, detail: ScenarioResult): void {
+    const replaced = this.byScenario.get(refIdentity(scenario))?.byProject.get(detail.projectName ?? "");
+    if (replaced) {this.budget.release(replaced.detailBytes, replaced.paidShare);}
+  }
+
+  private record(project: string, retained: RetainedCase): ExecutionCaseResult {
+    const key = resultKey(retained.result);
     const state = this.byScenario.get(key);
-    // The report repeats what the live stream already reported. The replaced copy gives its share
-    // back before the replacement is charged, so detail that fits is never refused for room the
-    // copy it replaces is about to free.
-    const replaced = state?.byProject.get(project);
-    if (replaced !== undefined) {this.budget.release(replaced.detailBytes, replaced.paidShare);}
-    const retained = retainCase(detail, scenario, this.budget);
     if (state === undefined) {
       this.byScenario.set(key, {
         byProject: new Map([[project, retained]]),
@@ -444,8 +455,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         if (output.error && output.error !== "Cancelled") {emitOutput("stderr", output.error);}
       }
       const finalDetails = output.scenarioDetails ?? [];
-      for (const detail of finalDetails) {
-        const aggregate = runResults.update(detail);
+      for (const aggregate of runResults.finalize(finalDetails)) {
         const key = resultKey(aggregate);
         if (liveSignatures.get(key) !== resultSignature(aggregate)) {
           liveSignatures.set(key, resultSignature(aggregate));
@@ -835,9 +845,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       }
       return this.runSelectedScenarioBatch(right, signal, artifactBatch, progress, consume, sourceSnapshots);
     }
-    const missing = selected.filter(({ scenario }) => !(output.scenarioDetails ?? []).some((detail) =>
-      reportsSelectedScenario(detail, scenario)
-    ));
+    const reported = reportedScenarios(output.scenarioDetails ?? []);
+    const missing = selected.filter(({ scenario }) => !reported(scenario));
     return consume(missing.length === 0 ? output : {
       ...output,
       success: false,

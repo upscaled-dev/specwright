@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
+import { __fireFileWatcher, __fireFileWatcherAt, __resetFileWatchers } from "../__mocks__/vscode";
 import { ProviderRegistry, shouldRegisterCompletion } from "../../core/provider-registry";
 import type { ExtensionConfig } from "../../core/extension-config";
 import type { FeatureParser } from "../../parsers/feature-parser";
 import { StepResolver } from "../../providers/step-resolver";
+import { StepUsageIndex } from "../../providers/step-usage-index";
 import { StepDiagnosticsProvider } from "../../providers/step-diagnostics-provider";
 import { UnusedStepDiagnosticsProvider } from "../../providers/unused-step-diagnostics-provider";
 import type { Logger } from "../../utils/logger";
@@ -130,6 +132,202 @@ describe("ProviderRegistry", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it("invalidates cached health when the feature glob changes and reports panel availability", async () => {
+    const ctx = makeFakeConfig({ enableCodeLens: false, enableStepDefinitionNavigation: false,
+      stepDefinitionPaths: [], enableStepsPanel: true });
+    const registry = new ProviderRegistry(ctx.config, stubFeatureParser, stubLogger);
+    const changed = vi.fn();
+    registry.onDidChangeStepHealth(changed);
+    try {
+      registry.applyCurrent();
+      await registry.getUsageIndex().getAllUsages();
+      expect(await registry.cachedStepUsageSummary()).toEqual({ definitions: 0, unmatched: 0 });
+      changed.mockClear();
+      ctx.set({ testFilePattern: "other/**/*.feature" });
+      ctx.fireChange();
+      expect(changed).toHaveBeenCalledOnce();
+      expect(await registry.cachedStepUsageSummary()).toBeUndefined();
+      changed.mockClear();
+      ctx.set({ enableStepsPanel: false });
+      ctx.fireChange();
+      expect(changed).toHaveBeenCalled();
+      expect(registry.stepsPanelActive).toBe(false);
+    } finally {registry.dispose();}
+  });
+
+  it("withdraws warm health once while incremental feature reads overlap and restores it on completion", async () => {
+    __resetFileWatchers();
+    const feature = vscode.Uri.file("/ws/cart.feature");
+    vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue([feature]);
+    const read = vi.spyOn(vscode.workspace.fs, "readFile").mockResolvedValue(Buffer.from("Given a basket"));
+    const { config } = makeFakeConfig({ enableCodeLens: false, enableStepDefinitionNavigation: false,
+      stepDefinitionPaths: [], enableStepsPanel: true });
+    const registry = new ProviderRegistry(config, stubFeatureParser, stubLogger);
+    try {
+      registry.applyCurrent();
+      const index = registry.getUsageIndex();
+      await index.getAllUsages();
+      expect(await registry.cachedStepUsageSummary()).toEqual({ definitions: 0, unmatched: 1 });
+      const health = vi.fn();
+      const usages = vi.fn();
+      registry.onDidChangeStepHealth(health);
+      index.onDidChangeUsages(usages);
+      let finish!: (bytes: Uint8Array) => void;
+      read.mockReturnValue(new Promise<Uint8Array>((resolve) => {finish = resolve;}));
+      await __fireFileWatcher("change", feature);
+      await __fireFileWatcher("change", feature);
+      expect(health).toHaveBeenCalledOnce();
+      expect(usages).not.toHaveBeenCalled();
+      expect(await registry.cachedStepUsageSummary()).toBeUndefined();
+      finish(Buffer.from("Given a basket\nWhen I pay"));
+      await vi.waitFor(() => expect(health).toHaveBeenCalledTimes(2));
+      expect(usages).toHaveBeenCalledOnce();
+      expect(await registry.cachedStepUsageSummary()).toEqual({ definitions: 0, unmatched: 2 });
+    } finally {registry.dispose();}
+  });
+
+  it("reconciles warm health with folder-specific step paths, exclusions and workspace roots", async () => {
+    __resetFileWatchers();
+    const previous = vscode.workspace.workspaceFolders;
+    const app = { name: "app", uri: vscode.Uri.file("/app"), index: 0 };
+    const lib = { name: "lib", uri: vscode.Uri.file("/lib"), index: 1 };
+    const folders = new vscode.EventEmitter<vscode.WorkspaceFoldersChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders").mockImplementation(folders.event);
+    Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [app, lib] });
+    const settings = { stepDefinitionPaths: ["custom/*.ts"], stepDefinitionExcludePaths: [] as string[] };
+    const defaults = vscode.workspace.getConfiguration();
+    vi.spyOn(vscode.workspace, "getConfiguration").mockImplementation((_section, resource) =>
+      resource === lib.uri ? {
+        ...defaults,
+        get: (key: string, fallback: unknown) => settings[key as keyof typeof settings] ?? fallback,
+      } as vscode.WorkspaceConfiguration : defaults);
+    const watch = vi.spyOn(vscode.workspace, "createFileSystemWatcher");
+    const file = vscode.Uri.file("/lib/custom/cart.ts");
+    const find = vi.spyOn(vscode.workspace, "findFiles").mockImplementation(async (include, exclude) => {
+      if (typeof include === "string") {return [vscode.Uri.file("/app/cart.feature")];}
+      return include.baseUri.fsPath === "/lib" && include.pattern === "custom/*.ts" &&
+        !String(exclude).includes("**/custom/**") ? [file] : [];
+    });
+    vi.spyOn(vscode.workspace.fs, "readFile").mockResolvedValue(Buffer.from("Given a basket"));
+    vi.spyOn(StepResolver.prototype, "parseStepFile").mockReturnValue([
+      { pattern: "a basket", line: 0, regex: /^a basket$/, isRegex: false },
+    ]);
+    const ctx = makeFakeConfig({ enableCodeLens: false, enableStepDefinitionNavigation: false,
+      stepDefinitionPaths: ["steps/*.ts"], enableStepsPanel: true });
+    const registry = new ProviderRegistry(ctx.config, stubFeatureParser, stubLogger);
+    try {
+      registry.applyCurrent();
+      expect(find).not.toHaveBeenCalled();
+      const index = registry.getUsageIndex();
+      const summary = async () => {
+        await index.getAllUsages();
+        return registry.cachedStepUsageSummary();
+      };
+      expect(await summary()).toEqual({ definitions: 1, unmatched: 0 });
+      const watcher = watch.mock.calls.findIndex(([pattern]) =>
+        typeof pattern !== "string" && pattern.baseUri.fsPath === "/lib" && pattern.pattern === "custom/*.ts");
+      await __fireFileWatcherAt(watcher, "change", file);
+      expect(await registry.cachedStepUsageSummary()).toBeUndefined();
+      expect(await summary()).toEqual({ definitions: 1, unmatched: 0 });
+      settings.stepDefinitionExcludePaths = ["**/custom/**"];
+      ctx.fireChange();
+      expect(await summary()).toEqual({ definitions: 0, unmatched: 1 });
+      settings.stepDefinitionExcludePaths = [];
+      settings.stepDefinitionPaths = ["other/*.ts"];
+      ctx.fireChange();
+      expect(await summary()).toEqual({ definitions: 0, unmatched: 1 });
+      settings.stepDefinitionPaths = ["custom/*.ts"];
+      ctx.fireChange();
+      expect(await summary()).toEqual({ definitions: 1, unmatched: 0 });
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [app] });
+      folders.fire({ added: [], removed: [lib] });
+      expect(await summary()).toEqual({ definitions: 0, unmatched: 1 });
+    } finally {
+      registry.dispose();
+      folders.dispose();
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: previous });
+    }
+  });
+
+  it("exposes only the existing cached Steps summary to Workspace Overview", async () => {
+    const { config } = makeFakeConfig({
+      enableCodeLens: false,
+      enableStepDefinitionNavigation: false,
+      stepDefinitionPaths: [],
+      enableStepsPanel: true,
+    });
+    const cached = vi.spyOn(StepUsageIndex.prototype, "cachedSummary").mockResolvedValue({ definitions: 4, unmatched: 1 });
+    const registry = new ProviderRegistry(config, stubFeatureParser, stubLogger);
+    try {
+      registry.applyCurrent();
+      await expect(registry.cachedStepUsageSummary()).resolves.toEqual({ definitions: 4, unmatched: 1 });
+      expect(cached).toHaveBeenCalledOnce();
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("keeps a concrete Steps summary unavailable until its first scan has completed", async () => {
+    const resolver = new StepResolver(stubLogger);
+    vi.spyOn(resolver, "loadAllStepDefs").mockResolvedValue([
+      { pattern: "a basket", filePath: "/ws/steps/cart.ts", line: 2, regex: /^a basket$/, isRegex: false },
+    ]);
+    const index = new StepUsageIndex({
+      get testFilePattern(): string {return "**/*.feature";},
+      get stepDefinitionPaths(): string[] {return ["steps/**/*.ts"];},
+    } as ExtensionConfig, resolver, stubLogger);
+    try {
+      await expect(index.cachedSummary()).resolves.toBeUndefined();
+      await index.getAllUsages();
+      await expect(index.cachedSummary()).resolves.toEqual({ definitions: 1, unmatched: 0 });
+    } finally {
+      index.dispose();
+    }
+  });
+
+  it("keeps cached Steps health unavailable after a scan error until Refresh Steps retries", async () => {
+    const resolver = new StepResolver(stubLogger);
+    vi.spyOn(resolver, "loadAllStepDefs").mockResolvedValue([]);
+    const find = vi.spyOn(vscode.workspace, "findFiles").mockRejectedValueOnce(new Error("unavailable"));
+    const index = new StepUsageIndex({
+      get testFilePattern(): string {return "**/*.feature";},
+      get stepDefinitionPaths(): string[] {return [];},
+    } as ExtensionConfig, resolver, stubLogger);
+    try {
+      await index.getAllUsages();
+      await expect(index.cachedSummary()).resolves.toBeUndefined();
+      index.rescan();
+      await index.getAllUsages();
+      await expect(index.cachedSummary()).resolves.toEqual({ definitions: 0, unmatched: 0 });
+    } finally {
+      find.mockRestore();
+      index.dispose();
+    }
+  });
+
+  it("keeps cached Steps health unavailable after an unreadable feature until Refresh Steps retries", async () => {
+    const resolver = new StepResolver(stubLogger);
+    vi.spyOn(resolver, "loadAllStepDefs").mockResolvedValue([]);
+    const feature = vscode.Uri.file("/ws/checkout.feature");
+    const find = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue([feature]);
+    const read = vi.spyOn(vscode.workspace.fs, "readFile").mockRejectedValueOnce(new Error("denied"));
+    const index = new StepUsageIndex({
+      get testFilePattern(): string {return "**/*.feature";},
+      get stepDefinitionPaths(): string[] {return [];},
+    } as ExtensionConfig, resolver, stubLogger);
+    try {
+      await index.getAllUsages();
+      await expect(index.cachedSummary()).resolves.toBeUndefined();
+      index.rescan();
+      await index.getAllUsages();
+      await expect(index.cachedSummary()).resolves.toEqual({ definitions: 0, unmatched: 0 });
+    } finally {
+      find.mockRestore();
+      read.mockRestore();
+      index.dispose();
+    }
+  });
+
   it.each([undefined, [], [{ uri: vscode.Uri.file("/ws"), name: "shop", index: 0 }]])(
     "reports project capabilities from discovered features and step definitions for %j", async (folders) => {
       const previous = vscode.workspace.workspaceFolders;
@@ -150,6 +348,31 @@ describe("ProviderRegistry", () => {
       }
     },
   );
+
+  it("rebinds diagnostic watchers on a root change even with the Steps panel disabled", () => {
+    const folders = new vscode.EventEmitter<vscode.WorkspaceFoldersChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders").mockImplementation(folders.event);
+    const before = vscode.workspace.workspaceFolders;
+    const lib = { name: "lib", uri: vscode.Uri.file("/lib"), index: 1 };
+    const watch = vi.spyOn(vscode.workspace, "createFileSystemWatcher");
+    const ctx = makeFakeConfig({
+      enableStepDiagnostics: true, enableStepsPanel: false, stepDefinitionPaths: ["steps/*.ts"],
+      unusedStepDiagnosticsMode: "on", enableStepDefinitionNavigation: false, enableCodeLens: false,
+    });
+    const registry = new ProviderRegistry(ctx.config, stubFeatureParser, stubLogger);
+    try {
+      registry.applyCurrent();
+      watch.mockClear();
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [...before ?? [], lib] });
+      folders.fire({ added: [lib], removed: [] });
+      const watchers = watch.mock.calls.filter(([pattern]) => typeof pattern !== "string" && pattern.baseUri.fsPath === "/lib");
+      expect(watchers.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      registry.dispose();
+      folders.dispose();
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: before });
+    }
+  });
 
   it("refreshes enabled providers with changed step paths while reusing unchanged registrations", () => {
     vi.spyOn(StepResolver.prototype, "loadAllStepDefs").mockResolvedValue([]);

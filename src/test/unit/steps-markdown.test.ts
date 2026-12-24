@@ -178,6 +178,24 @@ describe("renderStepsMarkdown", () => {
     );
   });
 
+  it.each([0, 1])("allocates every folder and keyword link with usage count %i", (usageCount) => {
+    const folders = ["Unused", "Given-1", "登录", "登录"];
+    const md = renderStepsMarkdown(folders.map((folderName) => ({
+      folderName, defs: [def({ keyword: "Given", humanized: "a basket", usageCount })],
+    })));
+    const targets = [...md.matchAll(/^ *- \[([^\]]+)\]\(#([^)]+)\)$/gm)].map((match) => [match[1], match[2]]);
+    expect(targets).toEqual([
+      ["Unused", usageCount ? "unused" : "unused-1"], ["Given", "given"],
+      ["Given-1", "given-1"], ["Given", "given-2"],
+      ["登录", "登录"], ["Given", "given-3"], ["登录", "登录-1"], ["Given", "given-4"],
+    ]);
+    expect(md).toContain('<a id="given-2"></a>\n\n### Given');
+    expect(md.match(/^## .+$/gm)).toEqual([
+      "## Contents", "## Summary", ...(usageCount ? [] : ["## Unused"]),
+      ...folders.map((folder) => `## ${folder}`),
+    ]);
+  });
+
   it("suffixes duplicate keyword anchors across folders in document order", () => {
     const md = renderStepsMarkdown([
       { folderName: "web", defs: [def({ keyword: "Given", humanized: "a" })] },

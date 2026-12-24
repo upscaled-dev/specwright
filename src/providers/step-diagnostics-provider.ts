@@ -36,7 +36,7 @@ export class StepDiagnosticsProvider implements vscode.Disposable {
   private readonly logger: Logger;
   private collection: vscode.DiagnosticCollection | undefined;
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
-  private fsWatcher: vscode.FileSystemWatcher | undefined;
+  private fsWatcher: vscode.Disposable | undefined;
   private readonly disposables: vscode.Disposable[] = [];
   // Keyed by document uri then diagnostic value: VS Code reconstructs Diagnostic
   // instances for CodeActionContext, so object-identity (WeakMap) lookups never hit.
@@ -83,16 +83,7 @@ export class StepDiagnosticsProvider implements vscode.Disposable {
   }
 
   private installFsWatcher(globs: readonly string[]): void {
-    if (globs.length === 0) {return;}
-    const first = globs[0];
-    if (first === undefined) {return;}
-    const pattern = globs.length === 1 ? first : `{${globs.join(",")}}`;
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const onAny = (): void => this.refreshAllOpenFeatureDocs();
-    watcher.onDidCreate(onAny);
-    watcher.onDidChange(onAny);
-    watcher.onDidDelete(onAny);
-    this.fsWatcher = watcher;
+    this.fsWatcher = this.resolver.watchStepFiles(globs, () => this.refreshAllOpenFeatureDocs());
   }
 
   private refreshAllOpenFeatureDocs(): void {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -509,17 +509,82 @@ test("release orchestration keeps artifact gates mandatory and ordered", () => {
     "runPipeline();",
     "commitRelease(next);",
     "packageAndTest();",
-    "rollbackReleaseCommit(next);",
-    "tagRelease(next);",
+    "rollbackReleaseCommit(release);",
+    "tagRelease(next, release);",
   ].map((needle) => release.indexOf(needle));
   assert.ok(ordered.every((index) => index >= 0));
   assert.deepEqual(ordered, [...ordered].sort((left, right) => left - right));
   assert.ok(release.indexOf('log("  git push origin main")') < release.indexOf("git push origin v${next}"));
-  assert.match(release, /rollbackReleaseCommit\(next\)/u);
+  assert.doesNotMatch(release, /reset --hard/u);
   assert.equal(
     release.includes('--commit "$(git rev-parse v${next}^{})" --version ${next}'),
     true
   );
+});
+
+test("release gates preserve concurrent edits and commits and tag only the tested commit", () => {
+  const script = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8");
+  for (const change of ["clean", "fail", "unstaged", "staged", "commit", "switch", "before", "before-staged", "success-commit"]) {
+    const cwd = mkdtempSync(resolve(tmpdir(), "specwright-release-"));
+    const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+    try {
+      git("init", "-q", "-b", "main");
+      git("config", "user.name", "Fixture");
+      git("config", "user.email", "fixture@example.invalid");
+      git("config", "commit.gpgsign", "false");
+      git("config", "tag.gpgSign", "false");
+      mkdirSync(resolve(cwd, "scripts"));
+      const fixture = script.replace('  log(`$ ${cmd}`);', `
+        if (cmd === "npm run test:coverage" && "${change}".startsWith("before")) {
+          writeFileSync(CHANGELOG_PATH, "manual edit");
+          if ("${change}" === "before-staged") run("git add CHANGELOG.md");
+        }
+        if (cmd === "npm run verify:release") {
+          if (["unstaged", "staged", "commit", "success-commit"].includes("${change}")) {
+            writeFileSync(resolve(REPO_ROOT, "notes"), "keep me");
+            if ("${change}" !== "unstaged") run("git add notes");
+            if ("${change}".endsWith("commit")) {
+              run('git commit -m "chore(release): v1.0.1"');
+              writeFileSync(resolve(REPO_ROOT, ".git", "concurrent-head"), runCapture("git rev-parse HEAD"));
+            }
+          }
+          if ("${change}" === "switch") run("git switch -c other");
+          if (!["clean", "switch", "success-commit"].includes("${change}")) throw new Error("gate failed");
+        }
+        if (cmd.startsWith("npm ")) return;
+      `);
+      writeFileSync(resolve(cwd, "scripts/release.mjs"), fixture);
+      writeFileSync(resolve(cwd, "package.json"), '{"version":"1.0.0"}');
+      writeFileSync(resolve(cwd, "package-lock.json"), "{}");
+      writeFileSync(resolve(cwd, "CHANGELOG.md"), "## [Unreleased]\n");
+      writeFileSync(resolve(cwd, "notes"), "initial");
+      git("add", ".");
+      git("commit", "-qm", "initial");
+      const parent = git("rev-parse", "HEAD");
+      const result = spawnSync(process.execPath, ["scripts/release.mjs"], { cwd, encoding: "utf8" });
+      if (change.startsWith("before")) {
+        assert.equal(result.status, 2, result.stderr);
+        assert.equal(readFileSync(resolve(cwd, "CHANGELOG.md"), "utf8"), "manual edit");
+        assert.equal(git("rev-parse", "HEAD"), parent);
+        assert.equal(git("tag"), "");
+        continue;
+      }
+      assert.equal(result.status, change === "clean" ? 0 : ["switch", "success-commit"].includes(change) ? 2 : 1, result.stderr);
+      assert.equal(git("tag"), change === "clean" ? "v1.0.1" : "");
+      if (change === "clean") assert.equal(git("rev-parse", "v1.0.1^{}"), git("rev-parse", "HEAD"));
+      if (change === "fail") assert.equal(git("rev-parse", "HEAD"), parent);
+      if (["unstaged", "staged", "commit", "success-commit"].includes(change)) {
+        assert.equal(readFileSync(resolve(cwd, "notes"), "utf8"), "keep me");
+        assert.equal(git("diff", "--cached", "--name-only"), change === "staged" ? "notes" : "");
+        if (change.endsWith("commit")) {
+          assert.equal(git("rev-parse", "HEAD"), readFileSync(resolve(cwd, ".git", "concurrent-head"), "utf8"));
+        }
+        assert.equal(git("rev-list", "--count", "HEAD"), change.endsWith("commit") ? "3" : "2");
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  }
 });
 
 test("release dry run uses an explicit validated changelog date", () => {
@@ -792,7 +857,7 @@ test("CI builds the candidate after its gates and promotes it without rebuilding
     assert.AssertionError
   );
   assert.match(workflow, /package:\r?\n[\s\S]*?needs: \[quality, integration\]/u);
-  assert.match(workflow, /run: npm run package:release[\s\S]*?run: xvfb-run -a npm run test:vsix[\s\S]*?run: npm run verify:release/u);
+  assert.match(workflow, /run: npm run package:release[\s\S]*?run: xvfb-run -a npm run test:vsix:built[\s\S]*?run: npm run verify:release/u);
   assert.match(workflow, /name: specwright-\$\{\{ github\.sha \}\}[\s\S]*?retention-days: 90/u);
 
   const noTag = "if: ${{ !startsWith(github.ref, 'refs/tags/v') }}";
@@ -829,6 +894,11 @@ test("CI builds the candidate after its gates and promotes it without rebuilding
   assert.match(promotion, /name: specwright-\$\{\{ github\.ref_name \}\}[\s\S]*?retention-days: 90/u);
 
   const ignore = readFileSync(resolve(REPO_ROOT, ".vscodeignore"), "utf8");
+  const excluded = new Set(ignore.split(/\r?\n/u));
+  for (const pattern of ["packages/**", ".specwright-*/**", "playwright-report/**",
+    "dist/*.vsix", "dist/*.vsix.sha256", "dist/*.artifact-set.json", "dist/*.sbom.cdx.json"]) {
+    assert.ok(excluded.has(pattern), `Missing VSIX exclusion for ${pattern}`);
+  }
   assert.match(ignore, /^\.node-version$/mu);
   assert.match(ignore, /^\*\*\/\*\.map$/mu);
 });

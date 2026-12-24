@@ -602,6 +602,12 @@
     ],
     "commands": [
       {
+        "command": "playwrightBddRunner.openWorkspaceOverview",
+        "title": "Open Workspace Overview",
+        "category": "Specwright",
+        "icon": "$(home)"
+      },
+      {
         "command": "playwrightBddRunner.openTestInsights",
         "title": "Open Test Insights",
         "category": "Specwright",
@@ -1007,6 +1013,14 @@
     },
     "views": {
       "specwright": [
+        {
+          "id": "playwrightBddRunner.workspace",
+          "name": "Workspace",
+          "icon": "media/activity-bar-icon.svg",
+          "contextualTitle": "Specwright BDD",
+          "visibility": "visible",
+          "initialSize": 1
+        },
         {
           "id": "playwrightBddRunner.automation",
           "name": "Automation",
@@ -1509,7 +1523,8 @@
     "compile:integration": "tsc -p tsconfig.integration.json",
     "test:integration:built": "npm run compile:integration && node ./out/test/integration/runTest.js",
     "test:integration": "npm run build && npm run test:integration:built",
-    "test:vsix": "npm run compile:integration && node scripts/smoke-vsix.mjs",
+    "test:vsix": "npm run compile:integration && npm run test:vsix:built --",
+    "test:vsix:built": "node scripts/smoke-vsix.mjs",
     "test:all": "npm test && npm run test:integration",
     "check-types": "npm-run-all check-types:*",
     "check-types:extension": "tsc --noEmit",

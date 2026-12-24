@@ -194,6 +194,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.diagnoseWorkspace", title: "Diagnose Workspace", category: CATEGORY, handler: () => this.onboardingCommands.diagnoseWorkspace() },
         { command: "playwrightBddRunner.openTesting", title: "Open Testing", category: CATEGORY, handler: () => this.onboardingCommands.openTesting() },
         { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: (item) => this.context.defects?.open(item) },
+        { command: "playwrightBddRunner.openWorkspaceOverview", title: "Open Workspace Overview", category: CATEGORY, handler: () => this.context.overview?.open() },
         { command: "playwrightBddRunner.openConnections", title: "Open Connections", category: CATEGORY, handler: () => this.context.connections?.open() },
         { command: "playwrightBddRunner.openTestInsights", title: "Open Test Insights", category: CATEGORY, handler: () => this.context.testInsights?.open() },
         { command: "playwrightBddRunner.openSteps", title: "Open Steps", category: CATEGORY, handler: () => this.onboardingCommands.openSteps() },
@@ -435,9 +436,8 @@ export class CommandManager {
     return this.usageIndexHost;
   }
 
-  private refreshStepsPanel(): void {
-    // rescan() fires onDidChangeUsages, which the Steps tree provider maps to a tree refresh.
-    this.requireUsageIndexHost("Refresh Steps Panel")?.getUsageIndex().rescan();
+  private async refreshStepsPanel(): Promise<void> {
+    await this.requireUsageIndexHost("Refresh Steps Panel")?.getUsageIndex().refresh();
   }
 
   private async exportSteps(): Promise<void> {

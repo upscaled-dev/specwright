@@ -174,13 +174,14 @@ export class LiveRunStream {
 
   private toScenarioResult(record: LiveTestEndRecord): ScenarioResult {
     const specPath = this.resolveSpecPath(record.file);
-    const source = this.resolveSource(specPath, record.line);
-    const outlineName = bddOutlineName(record.title, record.titlePath.at(-2));
+    const source = this.resolveSource(specPath);
+    const lineNumber = source?.lineNumbers.get(record.line);
+    const outlineName = bddOutlineName(record.title, record.titlePath.at(-2), source, lineNumber);
     const attempts = record.retry + 1;
     const status = toScenarioStatus(record);
     return {
       featurePath: source?.featurePath ?? specPath,
-      ...(source?.lineNumber === undefined ? {} : { lineNumber: source.lineNumber }),
+      ...(lineNumber === undefined ? {} : { lineNumber }),
       scenarioName: record.title,
       status,
       ...(status === "failed" && record.retry < record.retries ? { finalAttempt: false } : {}),
@@ -202,7 +203,7 @@ export class LiveRunStream {
     return path.resolve(this.begin?.rootDir ?? process.cwd(), file);
   }
 
-  private resolveSource(specPath: string, pwTestLine: number) {
+  private resolveSource(specPath: string) {
     let source = this.sourceBySpecPath.get(specPath);
     if (!this.sourceBySpecPath.has(specPath)) {
       try {
@@ -216,9 +217,7 @@ export class LiveRunStream {
       }
       this.sourceBySpecPath.set(specPath, source);
     }
-    if (!source) {return undefined;}
-    const lineNumber = source.lineNumbers.get(pwTestLine);
-    return { featurePath: source.featurePath, ...(lineNumber === undefined ? {} : { lineNumber }) };
+    return source;
   }
 
   private callHandler(callback: () => void): void {

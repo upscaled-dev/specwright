@@ -94,6 +94,40 @@ function organization(
 }
 
 describe("TraceabilityViewProvider", () => {
+  it("retains the new preview when a superseded refresh finishes before its change event", async () => {
+    const changed = new vscode.EventEmitter<void>();
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => {finish = resolve;});
+    const refresh = async (key: string, signal?: AbortSignal) => {
+      if (key === "CALC-10") {
+        await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
+      } else {
+        await wait;
+        changed.fire();
+      }
+      return { status: "complete" as const, testSet: completeSet(key) };
+    };
+    const provider = new TraceabilityViewProvider(vscode.Uri.file("/dist"), Logger.create());
+    provider.attach({ snapshot, onDidChange: () => ({ dispose: () => undefined }) } as unknown as TraceabilityModel,
+      "Xray", "test", organization(refresh, undefined, changed.event));
+    const preview = provider as unknown as {
+      previewOrganizationRun(node: unknown): Promise<void>;
+      pendingPreview?: { selection: { testSetKey?: string } };
+    };
+    const run = (key: string) => preview.previewOrganizationRun({ kind: "testSet", testSetKey: key, testKey: key });
+    try {
+      const first = run("CALC-10");
+      const second = run("CALC-20");
+      await first;
+      finish();
+      await second;
+      expect(preview.pendingPreview?.selection.testSetKey).toBe("CALC-20");
+    } finally {
+      provider.dispose();
+      changed.dispose();
+    }
+  });
+
   it("lets a fast newer preview supersede and abort a slow first refresh", async () => {
     let firstSignal: AbortSignal | undefined;
     const refresh = vi.fn((key: string, operationSignal?: AbortSignal) => {

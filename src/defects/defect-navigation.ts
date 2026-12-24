@@ -9,6 +9,14 @@ import type { CapturedFailure, DefectRun } from "./defect-history";
 const MAX_TEST_LOCATIONS = 10_000;
 export type FailureTarget = { readonly runId: string; readonly failureId: string };
 
+function knownFailureTarget(runs: readonly DefectRun[], value: unknown): FailureTarget | undefined {
+  if (!value || typeof value !== "object" || !("runId" in value) || !("failureId" in value)
+    || typeof value.runId !== "string" || typeof value.failureId !== "string") {return undefined;}
+  const run = runs.find((candidate) => candidate?.id === value.runId);
+  return Array.isArray(run?.failures) && run.failures.some((failure) => failure?.id === value.failureId)
+    ? { runId: value.runId, failureId: value.failureId } : undefined;
+}
+
 function testLocations(value: unknown): ReadonlyMap<string, ReadonlySet<number> | undefined> {
   const locations = new Map<string, Set<number> | undefined>();
   if (!value || typeof value !== "object") {return locations;}
@@ -34,6 +42,8 @@ function testLocations(value: unknown): ReadonlyMap<string, ReadonlySet<number> 
 }
 
 export function locateDefectFailure(runs: readonly DefectRun[], item: unknown): FailureTarget | string {
+  const target = knownFailureTarget(runs, item);
+  if (target) {return target;}
   const locations = testLocations(item);
   if (!locations.size) {return "No source location is available for this test.";}
   for (const run of runs) {

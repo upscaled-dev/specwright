@@ -61,10 +61,16 @@ interface FolderEntry {
 
 function mappedByKey(snapshot: TraceabilitySnapshot | undefined): Map<string, ScenarioRef[]> {
   const output = new Map<string, ScenarioRef[]>();
-  for (const link of snapshot?.links ?? []) {
-    const refs = output.get(link.testKey) ?? [];
-    if (!refs.some((ref) => refIdentity(ref) === refIdentity(link.scenario))) {refs.push(link.scenario);}
-    output.set(link.testKey, refs);
+  const seen = new Map<string, Set<string>>();
+  for (const { testKey, scenario } of snapshot?.links ?? []) {
+    const ids = seen.get(testKey) ?? new Set<string>();
+    const id = refIdentity(scenario);
+    if (ids.has(id)) {continue;}
+    ids.add(id);
+    seen.set(testKey, ids);
+    const refs = output.get(testKey) ?? [];
+    refs.push(scenario);
+    output.set(testKey, refs);
   }
   return output;
 }
@@ -215,7 +221,7 @@ export function projectTraceabilityOrganization(
   const catalogue = organization === "absent" ? undefined : organization;
   const rows: TraceabilityWireRow[] = [];
   const nodes = new Map<string, OrganizationNode>();
-  const mapped = mappedByKey(snapshot);
+  const mapped = mappedByKey(catalogue?.repositories.length || catalogue?.testSetProjects.length ? snapshot : undefined);
   const truncatedViews = new Set<TraceabilityWireRow["view"]>();
   const add = (row: TraceabilityWireRow, node: OrganizationNode): void => {
     // Each rendered tab can still owe an overflow notice, so the cap holds a row back for each.

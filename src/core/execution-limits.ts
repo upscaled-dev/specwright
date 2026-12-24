@@ -1,3 +1,6 @@
+import type { ScenarioResult } from "../utils/playwright-json-parser";
+import { truncate } from "../utils/text";
+
 export const EXECUTION_LIMITS = {
   outputTailBytesPerStream: 256 * 1024,
   reportBytesPerRun: 16 * 1024 * 1024,
@@ -5,7 +8,7 @@ export const EXECUTION_LIMITS = {
   // worker with enough old-generation space for the maximum admitted 16 MiB report.
   reportParserWorkerHeapMb: 128,
   artifactBytesPerWorkspace: 8 * 1024 * 1024,
-  // Bounds only the bulky half of a live result (steps, stack, attachments). The identity, status
+  // Bounds only the bulky half of a result (messages, steps, stacks, attachments). The identity, status
   // and duration of every case stay retained so a cancelled run can still report what completed.
   liveDetailBytesPerRun: 4 * 1024 * 1024,
 } as const;
@@ -23,6 +26,38 @@ export class DetailBudget {
   private readonly paidShares = new WeakSet<object>();
 
   constructor(private readonly maxBytes: number = EXECUTION_LIMITS.liveDetailBytesPerRun) {}
+
+  /** Share one retained copy between live recovery and completion. Prefer diagnostics over steps. */
+  public retain(result: ScenarioResult): { result: ScenarioResult; detailBytes: number } {
+    const { errorMessage, errorStack, steps, attachmentPaths, finalAttachmentPaths } = result;
+    const bytes = Buffer.byteLength(errorMessage ?? "") + Buffer.byteLength(errorStack ?? "") +
+      (steps ? Buffer.byteLength(JSON.stringify(steps)) : 0) +
+      (attachmentPaths ? Buffer.byteLength(JSON.stringify(attachmentPaths)) : 0) +
+      (finalAttachmentPaths ? Buffer.byteLength(JSON.stringify(finalAttachmentPaths)) : 0);
+    const admission = this.take(bytes, result);
+    if (admission !== "refused") {
+      return { result, detailBytes: admission === "charged" ? bytes : 0 };
+    }
+
+    const compact = { ...result };
+    delete compact.steps;
+    delete compact.attachmentPaths;
+    delete compact.finalAttachmentPaths;
+    delete compact.errorStack;
+    delete compact.errorMessage;
+    // Copy the preview so a substring cannot keep the full message alive.
+    const preview = errorMessage ? Buffer.from(truncate(errorMessage, 1024)).toString() : "";
+    let detailBytes = Buffer.byteLength(preview);
+    if (detailBytes > this.maxBytes - this.used) {detailBytes = 0;}
+    if (detailBytes) {compact.errorMessage = preview;}
+    const stackBytes = Buffer.byteLength(errorStack ?? "");
+    if (errorStack && detailBytes + stackBytes <= this.maxBytes - this.used) {
+      compact.errorStack = errorStack;
+      detailBytes += stackBytes;
+    }
+    this.take(detailBytes, compact);
+    return { result: compact, detailBytes };
+  }
 
   /** Admit `bytes`, keyed by `share` when the structure can be retained by more than one owner. */
   public take(bytes: number, share?: object): BudgetAdmission {

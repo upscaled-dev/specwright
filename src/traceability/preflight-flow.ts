@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   AutomationBindingClassification,
   BatchSelection,
@@ -28,11 +29,6 @@ export function recordDecisions(
     }));
 }
 
-function isExcluded(ref: ScenarioRef, excluded: readonly ScenarioRef[]): boolean {
-  const id = refIdentity(ref);
-  return excluded.some((candidate) => refIdentity(candidate) === id);
-}
-
 // Removes excluded scenarios from the invocations. A per-scenario invocation is dropped outright; a
 // combined-grep invocation is rebuilt from its remaining refs (dropped if none survive), so
 // exclusion stays surgical for the all-mapped scope. A coarse invocation (path-filter/tags) runs a
@@ -51,10 +47,11 @@ export function invocationsAfterExclusions(
   if (excluded.length === 0) {
     return [...invocations];
   }
+  const ids = new Set(excluded.map(refIdentity));
   const out: BatchInvocation[] = [];
   for (const inv of invocations) {
     if (inv.kind === "scenario") {
-      if (!isExcluded(inv.ref, excluded)) {
+      if (!ids.has(refIdentity(inv.ref))) {
         out.push(inv);
       }
     } else {
@@ -81,19 +78,27 @@ export interface PreflightRunner {
   run(
     selection: BatchSelection,
     invocations: readonly BatchInvocation[],
-    decisions: readonly PreflightDecision[]
+    decisions: readonly PreflightDecision[],
+    snapshot: TraceabilitySnapshot
   ): Promise<void>;
 }
 
 export interface PreflightFlowDeps {
-  resolve(selection: BatchSelection): ResolvedBatch;
-  snapshot(): TraceabilitySnapshot;
+  resolve(selection: BatchSelection, snapshot: TraceabilitySnapshot): ResolvedBatch;
+  snapshot(): TraceabilitySnapshot | undefined;
   classifyBinding?: ((meta: TestCaseMetadata | undefined) => AutomationBindingClassification) | undefined;
   // Canonical member keys of the run's target Test Plan (slice 2d); a mapped scenario outside it
   // classifies `not-in-target-plan`. Absent → the state is never produced.
   targetPlanKeys?: ReadonlySet<string> | undefined;
   ui: PreflightUi;
   runner: PreflightRunner;
+}
+
+// Resolution, classification and row ownership use these two collections. A sync timestamp
+// or a refreshed list of orphan tests does not invalidate the user's decision.
+export function matchesPreflight(reviewed: TraceabilitySnapshot, current: TraceabilitySnapshot | undefined): boolean {
+  return current !== undefined && isDeepStrictEqual(reviewed.links, current.links)
+    && isDeepStrictEqual(reviewed.untraced, current.untraced);
 }
 
 // Guards the repair loop against an unrepairable item cycling forever.
@@ -106,15 +111,17 @@ const MAX_ROUNDS = 50;
  */
 export async function runPreflightFlow(selection: BatchSelection, deps: PreflightFlowDeps): Promise<boolean> {
   for (let round = 0; round < MAX_ROUNDS; round += 1) {
-    const resolved = deps.resolve(selection);
-    const items = classifyPreflight(resolved.scenarios, deps.snapshot(), {
+    const snapshot = deps.snapshot();
+    if (!snapshot) {return false;}
+    const resolved = deps.resolve(selection, snapshot);
+    const items = classifyPreflight(resolved.scenarios, snapshot, {
       classifyBinding: deps.classifyBinding,
       ...(deps.targetPlanKeys !== undefined ? { targetPlanKeys: deps.targetPlanKeys } : {}),
     });
     const nonReady = items.filter((item) => item.state !== "ready");
 
     if (nonReady.length === 0) {
-      await deps.runner.run(selection, resolved.invocations, []);
+      await deps.runner.run(selection, resolved.invocations, [], snapshot);
       return true;
     }
 
@@ -127,9 +134,11 @@ export async function runPreflightFlow(selection: BatchSelection, deps: Prefligh
       continue;
     }
 
+    // A changed mapping needs a new decision, even if the new key would now be ready.
+    if (!matchesPreflight(snapshot, deps.snapshot())) {return false;}
     const decisions = recordDecisions(items, choice.outcome);
     const excluded = choice.outcome === "exclude" ? nonReady.map((item) => item.scenario) : [];
-    await deps.runner.run(selection, invocationsAfterExclusions(resolved.invocations, excluded), decisions);
+    await deps.runner.run(selection, invocationsAfterExclusions(resolved.invocations, excluded), decisions, snapshot);
     return true;
   }
   return false;

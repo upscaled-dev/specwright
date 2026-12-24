@@ -493,6 +493,25 @@ describe("StepResolver.findStepFiles file-list cache", () => {
     resolver.dispose();
   });
 
+  it("refreshes diagnostics from the new list even when their watcher fires first", async () => {
+    const resolver = makeResolver();
+    const globs = ["features/steps/**/*.ts"];
+    let refresh: Promise<string[]> | undefined;
+    const diagnostics = resolver.watchStepFiles(globs, () => {refresh = resolver.findStepFiles(globs);});
+    try {
+      expect(await resolver.findStepFiles(globs)).toEqual([]);
+      const step = vscode.Uri.file("/ws/features/steps/x.ts");
+      findFilesMock.mockResolvedValueOnce([step]);
+      watchers[0]!.triggerCreate();
+      await expect(refresh).resolves.toEqual([step.fsPath]);
+      watchers[0]!.triggerDelete();
+      await expect(refresh).resolves.toEqual([]);
+    } finally {
+      diagnostics.dispose();
+      resolver.dispose();
+    }
+  });
+
   it("invalidates and re-fetches when a watcher onDidCreate handler fires", async () => {
     const resolver = makeResolver();
     const globs = ["features/steps/**/*.ts"];

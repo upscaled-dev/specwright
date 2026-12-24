@@ -31,12 +31,10 @@ interface PreparedFeature {
   title: string | null;
   units: Unit[];
   rawLines: string[];
-  slug: string;
 }
 
 interface PreparedSection {
   folderName?: string | undefined;
-  folderSlug?: string | undefined;
   features: PreparedFeature[];
 }
 
@@ -60,24 +58,15 @@ export function renderScenariosMarkdown(
 
   const multiRoot = sections.length > 1;
   const parser = FeatureParser.create();
-  const slugger = new MarkdownSlugger();
-  // Fixed headings claim their slugs first so a folder or feature sharing their text still
-  // gets the -N anchor GitHub would assign it.
-  slugger.slug("Feature Catalog");
-  slugger.slug("Contents");
-  slugger.slug("Summary");
-  slugger.slug("Tags");
-  slugger.slug("Browse by tag");
-  const prepared = sections.map((section): PreparedSection =>
-    prepareSection(parser, section, filter, slugger, multiRoot),
-  );
+  const prepared = sections.map((section) => prepareSection(parser, section, filter));
 
   const collapsed = options?.collapsed;
   const featureLevel = multiRoot ? "###" : "##";
   const scenarioLevel = multiRoot ? "####" : "###";
 
   const grand = grandCounts(prepared);
-  const tagCount = collectTagCounts(prepared).size;
+  const tags = sortedTagCounts(prepared);
+  const tagCount = tags.length;
   const stats = [
     countLabel(grand.featureCount, "feature"),
     countLabel(grand.total, "scenario"),
@@ -88,19 +77,38 @@ export function renderScenariosMarkdown(
     brandLine: options?.brandLine,
     stats,
   });
-  pushBlock(out, renderContents(prepared, multiRoot));
-  pushBlock(out, renderSummary(prepared, multiRoot, filterNote, collapsed));
-  pushBlock(out, renderTags(prepared, collapsed));
-  pushBlock(out, renderTagIndex(prepared, collapsed));
+  const slugger = new MarkdownSlugger();
+  slugger.slug("Feature Catalog");
+  if (multiRoot || grand.featureCount) {slugger.slug("Contents");}
+  slugger.slug("Summary");
+  if (tagCount) {
+    slugger.slug("Tags");
+    slugger.slug("Browse by tag");
+  }
 
+  const body: string[] = [];
+  const contents: string[] = [];
+  const featureLinks = new Map<PreparedFeature, string>();
   for (const section of prepared) {
     if (multiRoot) {
-      pushBlock(out, [`## ${escapeHtml(section.folderName ?? "")}`]);
+      const folder = section.folderName?.trim() ? section.folderName.trim() : "Workspace";
+      const { link, heading } = slugger.linkedHeading("##", folder);
+      contents.push(`- ${link}`);
+      pushBlock(body, [heading]);
     }
     for (const feature of section.features) {
-      pushBlock(out, renderFeature(feature, featureLevel, scenarioLevel, collapsed));
+      const title = feature.title ?? feature.pathRel;
+      const { link, heading } = slugger.linkedHeading(featureLevel, title);
+      featureLinks.set(feature, link);
+      contents.push(`${multiRoot ? "  " : ""}- ${link}`);
+      pushBlock(body, renderFeature(feature, heading, scenarioLevel, slugger, collapsed));
     }
   }
+  if (contents.length) {pushBlock(out, ["## Contents", ...contents]);}
+  pushBlock(out, renderSummary(prepared, multiRoot, filterNote, collapsed));
+  pushBlock(out, renderTags(tags, collapsed));
+  pushBlock(out, renderTagIndex(featureLinks, tags, collapsed));
+  pushBlock(out, body);
   pushBlock(out, renderFooter(stats));
 
   return `${out.join("\n")}\n`;
@@ -110,10 +118,8 @@ function prepareSection(
   parser: FeatureParser,
   section: ScenarioSection,
   filter: Set<string> | undefined,
-  slugger: MarkdownSlugger,
-  multiRoot: boolean,
 ): PreparedSection {
-  const collected: Array<Omit<PreparedFeature, "slug">> = [];
+  const collected: PreparedFeature[] = [];
   for (const feature of section.features) {
     const parsed = parser.parseFeatureContent(feature.rawText);
     const rawLines = feature.rawText.split("\n");
@@ -128,32 +134,7 @@ function prepareSection(
     collected.push({ pathRel: feature.pathRel, title: parsed.feature, units, rawLines });
   }
   collected.sort((a, b) => a.pathRel.localeCompare(b.pathRel));
-  // Slugs are claimed in emission order: the folder heading precedes its features. The slugger
-  // gets the RAW title (not entity-escaped) so anchors match GitHub's slugs of the rendered text.
-  const folderSlug = multiRoot ? slugger.slug(section.folderName ?? "") : undefined;
-  const features = collected.map((f): PreparedFeature => ({
-    ...f,
-    slug: slugger.slug(f.title ?? f.pathRel),
-  }));
-  return { folderName: section.folderName, folderSlug, features };
-}
-
-function renderContents(sections: PreparedSection[], multiRoot: boolean): string[] {
-  const lines: string[] = [];
-  for (const section of sections) {
-    if (multiRoot) {
-      lines.push(`- [${escapeHtml(section.folderName ?? "")}](#${section.folderSlug})`);
-      for (const feature of section.features) {
-        lines.push(`  - [${escapeHtml(feature.title ?? feature.pathRel)}](#${feature.slug})`);
-      }
-    } else {
-      for (const feature of section.features) {
-        lines.push(`- [${escapeHtml(feature.title ?? feature.pathRel)}](#${feature.slug})`);
-      }
-    }
-  }
-  if (lines.length === 0) {return [];}
-  return ["## Contents", ...lines];
+  return { folderName: section.folderName, features: collected };
 }
 
 function featureCounts(feature: PreparedFeature): FeatureCounts {
@@ -263,8 +244,7 @@ function sortedTagCounts(sections: PreparedSection[]): Array<[string, number]> {
 }
 
 /** Collapsible tag-frequency table; omitted entirely when the catalog carries no tags. */
-function renderTags(sections: PreparedSection[], collapsed?: boolean): string[] {
-  const sorted = sortedTagCounts(sections);
+function renderTags(sorted: Array<[string, number]>, collapsed?: boolean): string[] {
   if (sorted.length === 0) {return [];}
 
   // Two Tag/Count pairs per row so a long tag list stays compact instead of one tall column.
@@ -292,21 +272,22 @@ function renderTags(sections: PreparedSection[], collapsed?: boolean): string[] 
  * reader can navigate the catalog by tag. Features are deduped per tag and link to the anchors
  * the feature headings already own. Omitted when the catalog carries no tags.
  */
-function renderTagIndex(sections: PreparedSection[], collapsed?: boolean): string[] {
-  const sorted = sortedTagCounts(sections);
+function renderTagIndex(
+  featureLinks: ReadonlyMap<PreparedFeature, string>,
+  sorted: Array<[string, number]>,
+  collapsed?: boolean,
+): string[] {
   if (sorted.length === 0) {return [];}
 
-  const featuresByTag = new Map<string, PreparedFeature[]>();
-  for (const section of sections) {
-    for (const feature of section.features) {
-      const featureTags = new Set(
-        feature.units.flatMap((u) => unitScenarios(u)).flatMap((s) => s.tags ?? []),
-      );
-      for (const tag of featureTags) {
-        const list = featuresByTag.get(tag) ?? [];
-        list.push(feature);
-        featuresByTag.set(tag, list);
-      }
+  const featuresByTag = new Map<string, string[]>();
+  for (const [feature, link] of featureLinks) {
+    const featureTags = new Set(
+      feature.units.flatMap((u) => unitScenarios(u)).flatMap((s) => s.tags ?? []),
+    );
+    for (const tag of featureTags) {
+      const list = featuresByTag.get(tag) ?? [];
+      list.push(link);
+      featuresByTag.set(tag, list);
     }
   }
 
@@ -318,10 +299,7 @@ function renderTagIndex(sections: PreparedSection[], collapsed?: boolean): strin
   ];
   for (const [tag] of sorted) {
     lines.push(`- **${escapeHtml(tag)}**`);
-    for (const feature of featuresByTag.get(tag) ?? []) {
-      const name = escapeHtml(feature.title ?? feature.pathRel);
-      lines.push(`  - [${name}](#${feature.slug})`);
-    }
+    for (const link of featuresByTag.get(tag) ?? []) {lines.push(`  - ${link}`);}
   }
   lines.push("", "</details>");
   return lines;
@@ -329,12 +307,13 @@ function renderTagIndex(sections: PreparedSection[], collapsed?: boolean): strin
 
 function renderFeature(
   feature: PreparedFeature,
-  featureLevel: string,
+  heading: string,
   scenarioLevel: string,
+  slugger: MarkdownSlugger,
   collapsed?: boolean,
 ): string[] {
   if (feature.title === null) {
-    return [`${featureLevel} ${feature.pathRel}`, "", "_Could not parse_"];
+    return [heading, "", "_Could not parse_"];
   }
   const title = escapeHtml(feature.title);
   const units = [...feature.units].sort((a, b) => a.sortLine - b.sortLine);
@@ -345,11 +324,11 @@ function renderFeature(
     detailsTag(collapsed),
     `<summary><strong>${title}</strong>: ${count}</summary>`,
     "",
-    `${featureLevel} ${title}`,
+    heading,
     `\`${feature.pathRel}\``,
   ];
   for (const unit of units) {
-    const rendered = renderUnit(unit, scenarioLevel, feature.rawLines);
+    const rendered = renderUnit(unit, scenarioLevel, feature.rawLines, slugger);
     if (rendered.length > 0) {lines.push("", ...rendered);}
   }
   lines.push("", "</details>");
@@ -358,18 +337,18 @@ function renderFeature(
 
 function buildUnits(scenarios: Scenario[]): Unit[] {
   const units: Unit[] = [];
-  const seenOutlines = new Set<number>();
+  const outlines = new Map<number, OutlineExampleRow[]>();
   for (const s of scenarios) {
     if (!s.isScenarioOutline) {
       units.push({ kind: "regular", sortLine: s.line, scenario: s });
     } else if (isOutlineExampleRow(s)) {
-      if (seenOutlines.has(s.outlineLineNumber)) {continue;}
-      seenOutlines.add(s.outlineLineNumber);
-      const rows = scenarios.filter(
-        (x): x is OutlineExampleRow =>
-          isOutlineExampleRow(x) && x.outlineLineNumber === s.outlineLineNumber,
-      );
-      units.push({ kind: "outline", sortLine: s.outlineLineNumber, rows });
+      let rows = outlines.get(s.outlineLineNumber);
+      if (!rows) {
+        rows = [];
+        outlines.set(s.outlineLineNumber, rows);
+        units.push({ kind: "outline", sortLine: s.outlineLineNumber, rows });
+      }
+      rows.push(s);
     } else {
       units.push({ kind: "stub", sortLine: s.outlineLineNumber, scenario: s });
     }
@@ -391,17 +370,21 @@ function unitMatches(unit: Unit, filter: Set<string> | undefined): boolean {
   return false;
 }
 
-function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[]): string[] {
+function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[], slugger: MarkdownSlugger): string[] {
+  const heading = (title: string) => {
+    slugger.slug(title);
+    return `${scenarioLevel} ${escapeHtml(title)}`;
+  };
   if (unit.kind === "regular") {
     return renderScenarioLines(
-      `${scenarioLevel} Scenario: ${escapeHtml(unit.scenario.name)}`,
+      heading(`Scenario: ${unit.scenario.name}`),
       unit.scenario.tags ?? [],
       unit.scenario.steps,
     );
   }
   if (unit.kind === "stub") {
     const lines = renderScenarioLines(
-      `${scenarioLevel} Scenario Outline: ${escapeHtml(unit.scenario.outlineName)}`,
+      heading(`Scenario Outline: ${unit.scenario.outlineName}`),
       unit.scenario.tags ?? [],
       unit.scenario.steps,
     );
@@ -412,7 +395,7 @@ function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[]): stri
   const first = unit.rows[0];
   if (!first) {return [];}
   const lines = renderScenarioLines(
-    `${scenarioLevel} Scenario Outline: ${escapeHtml(first.outlineName)}`,
+    heading(`Scenario Outline: ${first.outlineName}`),
     outlineLevelTags(first),
     first.steps,
   );
@@ -469,5 +452,5 @@ function sliceExamplesTable(rawLines: string[], examplesBlockLineNumber: number)
 function pushBlock(out: string[], block: string[]): void {
   if (block.length === 0) {return;}
   if (out.length > 0) {out.push("");}
-  out.push(...block);
+  for (const line of block) {out.push(line);}
 }

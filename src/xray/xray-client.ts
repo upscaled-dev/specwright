@@ -2,6 +2,7 @@ import { Logger } from "../utils/logger";
 import { isTrustRevocation } from "../core/workspace-trust";
 import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
 import { AddTestsToContainerResult, NormalizedStatus, TestContainerKind, TestContainerTarget } from "../traceability/contracts";
+import { JIRA_KEY_SHAPE } from "./xray-adapter";
 import { XrayCredentials } from "./xray-credential-store";
 import { XrayRegion, xrayBaseUrl } from "./xray-region";
 import { describeJwt, graphqlErrorSummaries } from "./xray-diagnostics";
@@ -32,9 +33,9 @@ const JWT_REUSE_MS = 23 * 60 * 60 * 1000;
 // count is getTests + testType + status + coverableIssues = 4, well under 25 (§5).
 const PAGE_LIMIT = 100;
 const COVERABLE_LIMIT = 20;
-// Hard ceiling on items paginated per scope (§5's documented 10 000-item budget). A server that
-// reports monotonically growing totals would otherwise page forever; stop here, marked incomplete.
+// Keep the original request budget even when the provider returns fewer rows than requested.
 const MAX_SCOPE_ITEMS = 10_000;
+const MAX_SCOPE_PAGES = 100;
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -192,16 +193,6 @@ export async function withBackoff<T>(run: () => Promise<T>, deps: BackoffDeps): 
   });
 }
 
-function dedupe(keys: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const key of keys) {
-    if (!out.includes(key)) {
-      out.push(key);
-    }
-  }
-  return out;
-}
-
 function chunk<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -243,7 +234,7 @@ interface RawTest {
 
 function toTestRecord(raw: RawTest | null): XrayTestRecord | undefined {
   const key = readString(raw?.jira?.key)?.toUpperCase();
-  if (!key) {
+  if (!key || !JIRA_KEY_SHAPE.test(key)) {
     return undefined;
   }
   const record: {
@@ -280,15 +271,15 @@ function toTestRecord(raw: RawTest | null): XrayTestRecord | undefined {
   if (gherkin !== undefined) {
     record.gherkin = gherkin;
   }
-  const coverageKeys: string[] = [];
+  const coverageKeys = new Set<string>();
   for (const entry of raw?.coverableIssues?.results ?? []) {
     const coverageKey = readString(entry?.jira?.key)?.toUpperCase();
-    if (coverageKey && !coverageKeys.includes(coverageKey)) {
-      coverageKeys.push(coverageKey);
+    if (coverageKey) {
+      coverageKeys.add(coverageKey);
     }
   }
-  if (coverageKeys.length > 0) {
-    record.coverageKeys = coverageKeys;
+  if (coverageKeys.size > 0) {
+    record.coverageKeys = [...coverageKeys];
   }
   return record;
 }
@@ -317,9 +308,12 @@ type PageTermination =
 // Decides whether pagination continues after a page. `start + count` is the index past this page's
 // last item; reaching `total` means every item was seen. An empty page before `total`, or crossing
 // the item cap, terminates the scope as incomplete (value-free diagnostic).
-function pageTermination(jql: string, start: number, page: TestPage): PageTermination {
+function pageTermination(jql: string, start: number, page: TestPage, pageCount: number): PageTermination {
   const seen = start + page.results.length;
-  if (page.total === undefined || seen >= page.total) {
+  if (page.total === undefined || !Number.isSafeInteger(page.total) || seen > page.total) {
+    return { done: true, truncated: false, error: "Xray returned no reliable total; pagination incomplete." };
+  }
+  if (seen === page.total && seen <= MAX_SCOPE_ITEMS) {
     return { done: true, truncated: false };
   }
   if (page.results.length === 0) {
@@ -329,15 +323,15 @@ function pageTermination(jql: string, start: number, page: TestPage): PageTermin
       error: `${jql}: empty page at start ${start} with total ${page.total}; pagination incomplete`,
     };
   }
-  const nextStart = start + PAGE_LIMIT;
-  if (nextStart >= MAX_SCOPE_ITEMS) {
+  if (seen >= MAX_SCOPE_ITEMS || pageCount >= MAX_SCOPE_PAGES) {
+    const limit = seen >= MAX_SCOPE_ITEMS ? `${MAX_SCOPE_ITEMS}-item` : `${MAX_SCOPE_PAGES}-page`;
     return {
       done: true,
       truncated: true,
-      error: `${jql}: reached the ${MAX_SCOPE_ITEMS}-item pagination cap; scope truncated, marked incomplete`,
+      error: `${jql}: reached the ${limit} pagination cap; scope truncated, marked incomplete`,
     };
   }
-  return { done: false, nextStart };
+  return { done: false, nextStart: seen };
 }
 
 function testsQuery(jql: string, start: number): string {
@@ -467,7 +461,7 @@ export class XrayClient {
 
   public async fetchTestsByKeys(keys: readonly string[], signal?: AbortSignal): Promise<XrayFetchOutcome> {
     const outcome: XrayFetchOutcome = { tests: [], pages: [], complete: true, truncated: false, errors: [] };
-    for (const batch of chunk(dedupe([...keys]), PAGE_LIMIT)) {
+    for (const batch of chunk([...new Set(keys)], PAGE_LIMIT)) {
       const page = await this.fetchScope(buildKeysJql(batch), signal);
       outcome.tests.push(...page.tests);
       outcome.pages.push(...page.pages);
@@ -511,6 +505,7 @@ export class XrayClient {
   ): Promise<XrayFetchOutcome> {
     const outcome: XrayFetchOutcome = { tests: [], pages: [], complete: true, truncated: false, errors: [] };
     let start = 0;
+    const seenKeys = new Set<string>();
     for (;;) {
       if (signal?.aborted) {
         throw new XrayAbortError();
@@ -521,11 +516,21 @@ export class XrayClient {
         outcome.complete = false;
         return outcome;
       }
-      const records = page.results.map(toTestRecord).filter((record) => record !== undefined);
-      outcome.tests.push(...records);
-      if (records.length !== page.results.length) {
+      if (outcome.pages.length > 0 && outcome.pages[0]?.total !== page.total) {
         outcome.complete = false;
-        outcome.errors.push("Xray returned unreadable test records.");
+        outcome.errors.push("Xray changed the test count during pagination.");
+        return outcome;
+      }
+      const rows = page.results.slice(0, MAX_SCOPE_ITEMS - start);
+      const records = rows.map(toTestRecord).filter((record) => record !== undefined);
+      for (const record of records) {
+        if (seenKeys.has(record.key)) {
+          outcome.complete = false;
+          outcome.errors.push("Xray repeated a test key; pagination incomplete.");
+          return outcome;
+        }
+        seenKeys.add(record.key);
+        outcome.tests.push(record);
       }
       outcome.pages.push({ fetchedAt: this.now(), query: jql, start, total: page.total });
       // Progress is best effort, so a sink that throws costs its own report, never the fetch.
@@ -534,7 +539,12 @@ export class XrayClient {
       } catch (error) {
         this.deps.logger.warn(`${jql}: progress report failed: ${scrubJwtLike(errMsg(error))}`);
       }
-      const next = pageTermination(jql, start, page);
+      if (records.length !== rows.length) {
+        outcome.complete = false;
+        outcome.errors.push("Xray returned unreadable test records.");
+        return outcome;
+      }
+      const next = pageTermination(jql, start, page, outcome.pages.length);
       if (next.done) {
         outcome.truncated ||= next.truncated;
         if (next.error !== undefined) {

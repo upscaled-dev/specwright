@@ -187,7 +187,6 @@ function runPipeline() {
 
 // 7. Commit the exact source state that the artifact identifies.
 function commitRelease(newVersion) {
-  run("git add package.json package-lock.json CHANGELOG.md");
   run(`git commit -m "chore(release): v${newVersion}"`);
 }
 
@@ -196,27 +195,31 @@ function packageAndTest() {
   run("npm run build:release");
   run("npm run package:release");
   run("npm run test:integration:built");
-  run("npm run test:vsix");
+  run("npm run test:vsix:built");
   run("npm run verify:release");
 }
 
-// 9. Tag only after every artifact gate passes.
-function tagRelease(newVersion) {
-  run(`git tag -a v${newVersion} -m "Release v${newVersion}"`);
+// Never change a different checkout or discard edits made while the artifact gates ran.
+function unchangedRelease(release) {
+  return tryCapture("git rev-parse HEAD") === release.sha
+    && tryCapture("git symbolic-ref HEAD") === release.branch
+    && tryCapture("git status --porcelain") === "";
 }
 
-// The artifact gates need the release commit in place (release-artifact.mjs demands a
-// clean worktree recording that exact commit), so a gate failure would otherwise strand
-// an untagged, version-bumped commit: the next release run reads the bumped version and
-// skips this one forever. Remove the commit so a rerun starts from the same version.
-function rollbackReleaseCommit(newVersion) {
-  const subject = tryCapture("git log -1 --format=%s");
-  if (subject !== `chore(release): v${newVersion}`) {
-    warn(`HEAD is not the v${newVersion} release commit; leaving git state untouched.`);
+function tagRelease(newVersion, release) {
+  if (!isDryRun && !unchangedRelease(release)) {
+    die(2, "Checkout changed during artifact tests. No tag was created.");
+  }
+  run(`git tag -a v${newVersion} ${release.sha} -m "Release v${newVersion}"`);
+}
+
+function rollbackReleaseCommit(release) {
+  if (!unchangedRelease(release)) {
+    warn(`Checkout changed during artifact tests. Leaving untagged commit ${release.sha} and local edits intact.`);
     return;
   }
-  run("git reset --hard HEAD~1");
-  warn(`artifact gate failed: removed the v${newVersion} release commit and version bump. Fix and rerun.`);
+  run(`git reset --keep ${release.parent}`);
+  warn("Artifact gate failed. Removed the release commit and version bump.");
 }
 
 // --- main ---
@@ -233,17 +236,32 @@ function rollbackReleaseCommit(newVersion) {
   ensureCleanTree();
   ensureTagFree(next);
 
+  const parent = runCapture("git rev-parse HEAD");
+  const branch = isDryRun ? "" : runCapture("git symbolic-ref HEAD");
   updatePackageVersion(next);
   updateChangelog(next, releaseDate);
+  // Freeze the release inputs before running the gates. Never stage changes made during testing.
+  if (!isDryRun && runCapture("git diff --cached --name-only")) {die(2, "Index changed during version bump.");}
+  run("git add package.json package-lock.json CHANGELOG.md");
+  const tree = isDryRun ? "" : runCapture("git write-tree");
   runPipeline();
+  if (!isDryRun && (runCapture("git rev-parse HEAD") !== parent || runCapture("git symbolic-ref HEAD") !== branch
+    || runCapture("git write-tree") !== tree || runCapture("git diff --name-only"))) {
+    die(2, "Checkout or index changed before the release commit.");
+  }
   commitRelease(next);
+  const release = { parent, branch, sha: runCapture("git rev-parse HEAD") };
+  if (!isDryRun && (runCapture("git rev-parse HEAD~1") !== parent
+    || runCapture("git show -s --format=%T HEAD") !== tree || !unchangedRelease(release))) {
+    die(2, "Unexpected release commit or local changes. No tag was created.");
+  }
   try {
     packageAndTest();
   } catch (error) {
-    rollbackReleaseCommit(next);
+    rollbackReleaseCommit(release);
     die(1, error instanceof Error ? error.message : String(error));
   }
-  tagRelease(next);
+  tagRelease(next, release);
 
   log("");
   log(`✓ release ${next} prepared`);
@@ -265,5 +283,5 @@ function rollbackReleaseCommit(newVersion) {
   log("");
   log("If something is wrong, remove the tag and the release commit:");
   log(`  git tag -d v${next}`);
-  log(`  git reset --hard HEAD~1`);
+  log(`  git revert ${release.sha}`);
 })();

@@ -1,7 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, vi, expect } from "vitest";
 import * as vscode from "vscode";
 import { StepUsageCodeLensProvider } from "../../providers/step-usage-codelens-provider";
-import { ParsedStepDefWithFile } from "../../providers/step-resolver";
 import { StepUsageIndex } from "../../providers/step-usage-index";
 
 class FakeDocument {
@@ -27,9 +26,9 @@ function makeFakeIndex(): FakeIndex {
   const counts = new Map<string, number>();
   const subscribers: Array<() => void> = [];
   const asIndex = {
-    countUsagesForDef: async (def: ParsedStepDefWithFile): Promise<number> => {
-      return counts.get(`${def.filePath}:${def.line}`) ?? 0;
-    },
+    usageCountsForFile: async (filePath: string) => new Map([...counts]
+      .filter(([key]) => key.startsWith(`${filePath}:`))
+      .map(([key, count]) => [Number(key.slice(filePath.length + 1)), count])),
     onDidChangeUsages: (cb: () => void): { dispose: () => void } => {
       subscribers.push(cb);
       return {
@@ -105,6 +104,7 @@ describe("StepUsageCodeLensProvider", () => {
     ].join("\n");
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
+    const snapshot = vi.spyOn(fake.asIndex, "usageCountsForFile");
     fake.setCount(filePath, 0, 2);
     fake.setCount(filePath, 1, 1);
     fake.setCount(filePath, 2, 0);
@@ -115,6 +115,7 @@ describe("StepUsageCodeLensProvider", () => {
     expect(lenses).toHaveLength(3);
     const titles = lenses.map((l) => (l.command as { title: string }).title);
     expect(titles).toEqual(["Used 2 times", "Used 1 time", "Unused"]);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(filePath);
     provider.dispose();
   });
 

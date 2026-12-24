@@ -906,7 +906,7 @@ describe("PlaywrightJsonParser", () => {
     });
   });
 
-  it("toStatusMap emits both line and name keys", () => {
+  it("toStatusMap never aliases a known source line to another line with the same title", () => {
     const results = parser.parse(JSON.stringify({
       suites: [{
         specs: [{
@@ -921,8 +921,8 @@ describe("PlaywrightJsonParser", () => {
     const map = parser.toStatusMap(results, "/repo");
     expect(map["/repo/features/x.feature:7"]).toBe("passed");
     expect(map["features/x.feature:7"]).toBe("passed");
-    expect(map["/repo/features/x.feature::Annotated scenario"]).toBe("passed");
-    expect(map["features/x.feature::Annotated scenario"]).toBe("passed");
+    expect(map["/repo/features/x.feature::Annotated scenario"]).toBeUndefined();
+    expect(map["features/x.feature::Annotated scenario"]).toBeUndefined();
   });
 
   it("toStatusMap marks a scenario failed when any project failed it", () => {
@@ -946,7 +946,7 @@ describe("PlaywrightJsonParser", () => {
     const map = parser.toStatusMap(results, "/repo");
     expect(map["/repo/features/x.feature:7"]).toBe("failed");
     expect(map["features/x.feature:7"]).toBe("failed");
-    expect(map["features/x.feature::Cross-browser scenario"]).toBe("failed");
+    expect(map["features/x.feature::Cross-browser scenario"]).toBeUndefined();
   });
 
   it("toStatusMap merges duplicate keys by severity: failed > skipped > passed", () => {
@@ -978,9 +978,9 @@ describe("PlaywrightJsonParser", () => {
       "/repo/app"
     );
     expect(map["/repo/app/features/x.feature:5"]).toBe("passed");
-    expect(map["/repo/app/features/x.feature::S"]).toBe("passed");
+    expect(map["/repo/app/features/x.feature::S"]).toBeUndefined();
     expect(map["features/x.feature:5"]).toBe("passed");
-    expect(map["features/x.feature::S"]).toBe("passed");
+    expect(map["features/x.feature::S"]).toBeUndefined();
   });
 
   it("toStatusMap normalizes Windows-style absolute paths and cwd to forward-slash keys", () => {
@@ -995,8 +995,8 @@ describe("PlaywrightJsonParser", () => {
     );
     expect(map["C:/repo/features/x.feature:7"]).toBe("passed");
     expect(map["features/x.feature:7"]).toBe("passed");
-    expect(map["C:/repo/features/x.feature::S"]).toBe("passed");
-    expect(map["features/x.feature::S"]).toBe("passed");
+    expect(map["C:/repo/features/x.feature::S"]).toBeUndefined();
+    expect(map["features/x.feature::S"]).toBeUndefined();
   });
 
   it("toStatusMap resolves Windows-style relative report paths against a Windows cwd", () => {
@@ -1010,9 +1010,9 @@ describe("PlaywrightJsonParser", () => {
       "C:\\repo\\app"
     );
     expect(map["C:/repo/app/features/x.feature:5"]).toBe("passed");
-    expect(map["C:/repo/app/features/x.feature::S"]).toBe("passed");
+    expect(map["C:/repo/app/features/x.feature::S"]).toBeUndefined();
     expect(map["features/x.feature:5"]).toBe("passed");
-    expect(map["features/x.feature::S"]).toBe("passed");
+    expect(map["features/x.feature::S"]).toBeUndefined();
   });
 
   it("paints with real ESC control characters at runtime", () => {

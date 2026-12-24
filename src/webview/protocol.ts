@@ -1,3 +1,5 @@
+import { exact, record } from "./protocol-validation";
+
 export const WEBVIEW_PROTOCOL_VERSION = 1 as const;
 
 export type SurfaceName = "board" | "publish" | "link";
@@ -248,15 +250,6 @@ export const WEBVIEW_ATTACHMENT_LIMIT = 64;
 const ATTACHMENT_TRANSPORT_LIMIT = 128;
 const SESSION_LIMIT = 128;
 const HOST_PROJECTION_LIMIT = 50_000;
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function exact(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && actual.every((key) => keys.includes(key));
-}
 
 function text(value: unknown, limit = STRING_LIMIT): value is string {
   return typeof value === "string" && value.length <= limit;

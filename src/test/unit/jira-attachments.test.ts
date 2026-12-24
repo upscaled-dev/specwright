@@ -558,7 +558,7 @@ describe("fetchJiraAttachmentMeta", () => {
     const sleep = vi.fn(async () => undefined);
     await expect(fetchJiraAttachmentMeta({ ...deps(fetchImpl), sleep, random: () => 0 })).resolves.toEqual({ enabled: true, uploadLimit: 1234 });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(1000, undefined);
+    expect(sleep).toHaveBeenCalledWith(1000, expect.any(AbortSignal));
   });
 
   it.each(["before request", "during request", "during retry"])("preserves cancellation %s instead of returning fallback settings", async (stage) => {

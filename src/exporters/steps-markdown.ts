@@ -12,48 +12,41 @@ export interface StepDefExport {
 
 const KEYWORD_ORDER: Array<"Given" | "When" | "Then"> = ["Given", "When", "Then"];
 
-interface KeywordGroup {
-  keyword: "Given" | "When" | "Then";
-  defs: StepDefExport[];
-  slug: string;
-}
-
-interface SectionPlan {
-  folderName: string;
-  folderSlug?: string | undefined;
-  groups: KeywordGroup[];
-}
-
 export function renderStepsMarkdown(
   sections: Array<{ folderName?: string; defs: StepDefExport[] }>,
   options?: { brandLine?: string | undefined; collapsed?: boolean | undefined },
 ): string {
   const multiRoot = sections.length > 1;
   const collapsed = options?.collapsed;
+  const allDefs = sections.flatMap((s) => s.defs);
+  const unusedDefs = allDefs.filter((d) => d.usageCount === 0);
   const slugger = new MarkdownSlugger();
-  // Fixed headings claim their slugs first so a folder or group sharing their text still
-  // gets the -N anchor GitHub would assign it.
   slugger.slug("Step Definitions");
+  if (multiRoot || allDefs.length) {slugger.slug("Contents");}
   slugger.slug("Summary");
-  slugger.slug("Unused");
-  slugger.slug("Contents");
+  if (unusedDefs.length) {slugger.slug("Unused");}
 
-  const plans: SectionPlan[] = sections.map((section) => {
-    const folderName = section.folderName ?? "";
-    const folderSlug = multiRoot ? slugger.slug(folderName) : undefined;
-    const groups: KeywordGroup[] = [];
+  const keywordLevel = multiRoot ? "###" : "##";
+  const body: string[] = [];
+  const contents: string[] = [];
+  for (const section of sections) {
+    if (multiRoot) {
+      const folder = section.folderName?.trim() ? section.folderName.trim() : "Workspace";
+      const { link, heading } = slugger.linkedHeading("##", folder);
+      contents.push(`- ${link}`);
+      pushBlock(body, [heading]);
+    }
     for (const keyword of KEYWORD_ORDER) {
       const defs = section.defs
         .filter((d) => d.keyword === keyword)
         .sort((a, b) => a.humanized.localeCompare(b.humanized));
       if (defs.length === 0) {continue;}
-      groups.push({ keyword, defs, slug: slugger.slug(keyword) });
+      const { link, heading } = slugger.linkedHeading(keywordLevel, keyword);
+      contents.push(`${multiRoot ? "  " : ""}- ${link}`);
+      pushBlock(body, renderGroup(keyword, defs, heading, collapsed));
     }
-    return { folderName, folderSlug, groups };
-  });
+  }
 
-  const allDefs = sections.flatMap((s) => s.defs);
-  const unusedDefs = allDefs.filter((d) => d.usageCount === 0);
   const stats = [countLabel(allDefs.length, "definition")];
   if (unusedDefs.length > 0) {stats.push(`${unusedDefs.length} unused`);}
 
@@ -61,57 +54,32 @@ export function renderStepsMarkdown(
     brandLine: options?.brandLine,
     stats,
   });
-  pushBlock(out, renderContents(plans, multiRoot));
+  if (contents.length) {pushBlock(out, ["## Contents", ...contents]);}
   pushBlock(out, renderSummary(sections, collapsed));
   pushBlock(out, renderUnused(unusedDefs, collapsed));
 
-  const keywordLevel = multiRoot ? "###" : "##";
-  for (const plan of plans) {
-    if (multiRoot) {
-      pushBlock(out, [`## ${plan.folderName}`]);
-    }
-    for (const group of plan.groups) {
-      pushBlock(out, renderGroup(group, keywordLevel, collapsed));
-    }
-  }
+  pushBlock(out, body);
   pushBlock(out, renderFooter(stats));
 
   return `${out.join("\n")}\n`;
 }
 
-function renderContents(plans: SectionPlan[], multiRoot: boolean): string[] {
-  const lines: string[] = [];
-  for (const plan of plans) {
-    if (multiRoot) {
-      lines.push(`- [${plan.folderName}](#${plan.folderSlug})`);
-      for (const group of plan.groups) {
-        lines.push(`  - [${group.keyword}](#${group.slug})`);
-      }
-    } else {
-      for (const group of plan.groups) {
-        lines.push(`- [${group.keyword}](#${group.slug})`);
-      }
-    }
-  }
-  if (lines.length === 0) {return [];}
-  return ["## Contents", ...lines];
-}
-
 function renderGroup(
-  group: KeywordGroup,
-  keywordLevel: string,
+  keyword: StepDefExport["keyword"],
+  defs: StepDefExport[],
+  heading: string,
   collapsed?: boolean,
 ): string[] {
-  const count = countLabel(group.defs.length, "definition");
+  const count = countLabel(defs.length, "definition");
   // The heading lives inside the details block so its anchor exists; the blank lines after
   // <summary> and before </details> are required for the inner Markdown to render.
   const lines = [
     detailsTag(collapsed),
-    `<summary><strong>${group.keyword}</strong>: ${count}</summary>`,
+    `<summary><strong>${keyword}</strong>: ${count}</summary>`,
     "",
-    `${keywordLevel} ${group.keyword}`,
+    heading,
   ];
-  for (const def of group.defs) {
+  for (const def of defs) {
     lines.push(`- **\`${def.humanized}\`**: ${usageSuffix(def.usageCount)}`);
     lines.push(`  - Pattern: \`${def.verbatim}\``);
     lines.push(`  - Source: \`${def.sourceRel}:${def.line}\``);
@@ -181,5 +149,5 @@ function usageSuffix(count: number): string {
 function pushBlock(out: string[], block: string[]): void {
   if (block.length === 0) {return;}
   if (out.length > 0) {out.push("");}
-  out.push(...block);
+  for (const line of block) {out.push(line);}
 }

@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { ExecutionActivityRow, ExecutionRow, UnknownExecutionRow } from "../webview/protocol";
 import type { KeyGrammar, SyncProgressEvent } from "./contracts";
 import { isOutcomeUnknownEntry, type LedgerEntry } from "./publish-ledger";
 import { executionLabel, hasExecutionRef } from "./publish-core";
@@ -8,6 +9,8 @@ import type {
   TraceLink,
   UntracedScenario,
 } from "./traceability-model";
+
+export type { ExecutionActivityRow, ExecutionGroup, ExecutionRow, UnknownExecutionRow } from "../webview/protocol";
 
 // An untraced scenario rendered as a card in the board's left column. `location` is the
 // workspace-relative "path:line" the card shows; `dropId` is its unambiguous drag-to-link identity
@@ -428,41 +431,6 @@ export function resolveBoardUnlink(
   const link = resolveBoardLink(snapshot, dropId, key);
   return link ? { ref: link.scenario, key } : undefined;
 }
-
-// One child in a keyed execution's activity history. Every cell is render-ready text: dates are ISO
-// days, and an older ledger entry that recorded no counts carries a plain dash.
-export interface ExecutionActivityRow {
-  readonly action: string;
-  readonly resultsImported: string;
-  readonly passRate: string;
-  readonly publishedAt: string;
-}
-
-// One parent in the Executions tab. The key and summary appear once; its ordered children retain every
-// create/append activity this workspace recorded. `key` is the raw reference the panel opens, while
-// `keyLabel` is what it prints.
-export interface ExecutionGroup {
-  readonly kind: "group";
-  readonly key: string;
-  readonly keyLabel: string;
-  readonly summary: string;
-  readonly latestPublishedAt: string;
-  readonly activityCount: number;
-  readonly activities: readonly ExecutionActivityRow[];
-}
-
-// An import response that named no execution cannot be safely grouped with another blank reference. It
-// remains a standalone activity row, with the printable missing-reference phrase decided here rather
-// than in the webview.
-export interface UnknownExecutionRow extends ExecutionActivityRow {
-  readonly kind: "unknown";
-  readonly key: "";
-  readonly keyLabel: string;
-  readonly summary: string;
-  readonly activityCount: 1;
-}
-
-export type ExecutionRow = ExecutionGroup | UnknownExecutionRow;
 
 interface ExecutionGroupAccumulator {
   readonly key: string;

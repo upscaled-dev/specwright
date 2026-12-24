@@ -66,6 +66,38 @@ function deps(choose: PreflightChoice[], harness: FlowHarness) {
   };
 }
 
+it("keeps an exclusion through a sync that only updates the timestamp", async () => {
+  const harness: FlowHarness = { runs: [], repairs: [] };
+  const flow = deps([], harness);
+  let syncedAt = 1;
+  const ran = await runPreflightFlow(SELECTION, {
+    ...flow,
+    snapshot: () => ({ ...flowSnapshot(), syncedAt }),
+    ui: { ...flow.ui, choose: async () => {
+      syncedAt++;
+      return { kind: "run", outcome: "exclude" };
+    } },
+  });
+  expect(ran).toBe(true);
+  expect(harness.runs[0]?.invocations).toEqual([{ kind: "scenario", ref: MAPPED }]);
+});
+
+it("cancels a stale exclusion when the mapping changes during the chooser", async () => {
+  const harness: FlowHarness = { runs: [], repairs: [] };
+  const flow = deps([], harness);
+  let key = "CALC-2";
+  const ran = await runPreflightFlow(SELECTION, {
+    ...flow,
+    snapshot: () => snapshot({ links: [{ testKey: key, scenario: MAPPED, reqKeys: [], remoteMissing: true }] }),
+    ui: { ...flow.ui, choose: async () => {
+      key = "CALC-3";
+      return { kind: "run", outcome: "exclude" };
+    } },
+  });
+  expect(ran).toBe(false);
+  expect(harness.runs).toEqual([]);
+});
+
 describe("recordDecisions", () => {
   it("records the outcome for every non-ready item and skips ready ones", () => {
     const items: PreflightItem[] = [

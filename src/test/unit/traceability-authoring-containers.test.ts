@@ -1,211 +1,17 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import * as vscode from "vscode";
-import { AuthoringCommandDeps, TraceabilityAuthoringCommands } from "../../commands/traceability-authoring-commands";
-import { trustedWorkspace } from "./helpers/test-workspace-trust";
-import {
-  AuthoredTest,
-  AddTestsToContainerResult,
-  NewContainerSpec,
-  NewExecutionSpec,
-  TestContainerKind,
-  TestContainerTarget,
-  TraceabilityAdapter,
-} from "../../traceability/contracts";
-import type { ScenarioRef } from "../../traceability/scenario-ref";
-import type { TraceabilitySnapshot } from "../../traceability/traceability-model";
-import { Logger } from "../../utils/logger";
+import type { AddTestsToContainerResult, AuthoredTest, TestContainerKind, TestContainerTarget } from "../../traceability/contracts";
+import { captureProgressCancel, containerRig, nameAndConfirm, type WarnCalls } from "./helpers/authoring-container";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
-
-const FEATURE = "/ws/a.feature";
-const LOGIN: ScenarioRef = { filePath: FEATURE, line: 3, name: "Log in", kind: "scenario" };
-
-
-// A workspace whose documents actually change: every applied edit is replayed into the file's text, so
-// a later write in the same batch reads the lines the earlier one shifted. A path with no entry here is
-// a file that no longer exists and refuses to open.
-
-// A snapshot the board's test cards come from: CALC-1 is mapped, CALC-2 is available, and CALC-3 was
-// synced without an issue id (the only handle a container create takes).
-const CONTAINER_SNAPSHOT: TraceabilitySnapshot = {
-  links: [{ testKey: "CALC-1", scenario: LOGIN, reqKeys: [], meta: { key: "CALC-1", issueId: "45678" } }],
-  untraced: [],
-  orphans: [
-    { testKey: "CALC-2", meta: { key: "CALC-2", issueId: "45679" } },
-    { testKey: "CALC-3", meta: { key: "CALC-3" } },
-  ],
-  stale: false,
-  completeProjects: ["CALC"],
-  errors: [],
-};
-
-interface ContainerRig {
-  commands: TraceabilityAuthoringCommands;
-  sets: NewContainerSpec[];
-  plans: NewContainerSpec[];
-  executions: NewExecutionSpec[];
-  signals: Array<AbortSignal | undefined>;
-  resolved: Array<{ kind: TestContainerKind; key: string }>;
-  additions: Array<{ kind: TestContainerKind; issueId: string; testIssueIds: readonly string[] }>;
-  // What the standalone create wrote to the publish ledger.
-  recorded: Array<{ key: string; summary: string }>;
-  logger: Logger;
-  recoveries: Array<{ project: string; diagnostics?: readonly string[] }>;
-}
-
-interface ContainerRigOptions {
-  selected?: string[];
-  project?: string | undefined;
-  seams?: boolean;
-  credentials?: boolean;
-  snapshot?: TraceabilitySnapshot;
-  created?: AuthoredTest;
-  create?: (signal?: AbortSignal) => Promise<AuthoredTest>;
-  recordError?: Error;
-  target?: TestContainerTarget | undefined;
-  resolve?: ((
-    kind: TestContainerKind,
-    key: string,
-    signal?: AbortSignal
-  ) => Promise<TestContainerTarget | undefined>) | undefined;
-  addResult?: AddTestsToContainerResult;
-  add?: ((signal?: AbortSignal) => Promise<AddTestsToContainerResult>) | undefined;
-}
-
-function containerRig(options: ContainerRigOptions = {}): ContainerRig {
-  const sets: NewContainerSpec[] = [];
-  const plans: NewContainerSpec[] = [];
-  const executions: NewExecutionSpec[] = [];
-  const signals: Array<AbortSignal | undefined> = [];
-  const resolved: Array<{ kind: TestContainerKind; key: string }> = [];
-  const additions: Array<{ kind: TestContainerKind; issueId: string; testIssueIds: readonly string[] }> = [];
-  const recorded: Array<{ key: string; summary: string }> = [];
-  const recoveries: Array<{ project: string; diagnostics?: readonly string[] }> = [];
-  const created = options.created ?? { key: "CALC-90", issueId: "9000", warnings: [] };
-  const create = options.create ?? ((): Promise<AuthoredTest> => Promise.resolve(created));
-  const adapter = {
-    label: "Xray",
-    keyGrammar: {
-      testPrefix: "TEST_",
-      reqPrefix: "REQ_",
-      keyShape: /^[A-Za-z][A-Za-z0-9_-]*-\d+$/,
-      canonicalizeKey: (key: string) => key.toUpperCase(),
-      projectOf: (key: string) => key.replace(/-\d+$/, ""),
-    },
-    testAuthoring: {
-      createTest: () => Promise.resolve<AuthoredTest>({ key: "CALC-1", warnings: [] }),
-      ...(options.seams === false
-        ? {}
-        : {
-            createTestSet: (spec: NewContainerSpec, signal?: AbortSignal) => {
-              sets.push(spec);
-              signals.push(signal);
-              return create(signal);
-            },
-            createTestPlan: (spec: NewContainerSpec, signal?: AbortSignal) => {
-              plans.push(spec);
-              signals.push(signal);
-              return create(signal);
-            },
-            createTestExecution: (spec: NewExecutionSpec, signal?: AbortSignal) => {
-              executions.push(spec);
-              signals.push(signal);
-              return create(signal);
-            },
-            resolveTestContainer: (kind: TestContainerKind, key: string, signal?: AbortSignal) => {
-              resolved.push({ kind, key });
-              return options.resolve
-                ? options.resolve(kind, key, signal)
-                : Promise.resolve("target" in options
-                  ? options.target
-                  : { kind, key, issueId: kind === "test-set" ? "5000" : "6000" });
-            },
-            addTestsToContainer: (
-              kind: TestContainerKind,
-              issueId: string,
-              testIssueIds: readonly string[],
-              signal?: AbortSignal
-            ) => {
-              additions.push({ kind, issueId, testIssueIds });
-              signals.push(signal);
-              return options.add
-                ? options.add(signal)
-                : Promise.resolve(options.addResult ?? { addedTests: [...testIssueIds] });
-            },
-          }),
-    },
-  } as unknown as TraceabilityAdapter;
-  const logger = Logger.create();
-  const deps: AuthoringCommandDeps = {
-    workspaceTrust: trustedWorkspace(),
-    snapshot: () => options.snapshot ?? CONTAINER_SNAPSHOT,
-    adapter: () => adapter,
-    selectedScenarios: () => [],
-    selectedTests: () => options.selected ?? ["CALC-1", "CALC-2"],
-    targetProject: () => ("project" in options ? options.project : "CALC"),
-    credentialsPresent: () => Promise.resolve(options.credentials !== false),
-    siteUrl: () => "https://acme.atlassian.net",
-    merge: () => undefined,
-    recordExecution: (key, summary) => {
-      recorded.push({ key, summary });
-      return options.recordError ? Promise.reject(options.recordError) : Promise.resolve();
-    },
-    scheduleProjectSync: (project, diagnostics) => recoveries.push({
-      project,
-      ...(diagnostics !== undefined ? { diagnostics: [...diagnostics] } : {}),
-    }),
-  };
-  return {
-    commands: new TraceabilityAuthoringCommands(logger, deps),
-    sets,
-    plans,
-    executions,
-    signals,
-    resolved,
-    additions,
-    recorded,
-    logger,
-    recoveries,
-  };
-}
-
-interface WarnCalls {
-  mock: { calls: unknown[][] };
-}
 
 function modalCall(warn: WarnCalls): unknown[] | undefined {
   return warn.mock.calls.find((call) => (call[1] as { modal?: boolean } | undefined)?.modal === true);
-}
-
-// The name prompt and the modal, both answered: a container create runs on a named, confirmed batch.
-function nameAndConfirm(kind: string, name: string | undefined = "Regression suite"): WarnCalls {
-  vi.spyOn(vscode.window, "showInputBox").mockResolvedValue(name as never);
-  return vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(`Create ${kind}` as never);
 }
 
 function targetAndConfirm(noun: string, key = "CALC-90"): WarnCalls {
   vi.spyOn(vscode.window, "showInputBox").mockResolvedValue(key as never);
   return vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(`Add to ${noun}` as never);
 }
-
-function captureProgressCancel(): () => void {
-  let cancel = (): void => {};
-  vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) =>
-    (task as (progress: unknown, token: unknown) => Thenable<unknown>)(
-      { report: () => {} },
-      {
-        isCancellationRequested: false,
-        onCancellationRequested: (listener: () => void) => {
-          cancel = listener;
-          return { dispose: () => {} };
-        },
-      }
-    )
-  );
-  return () => cancel();
-}
-
-const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
 
 describe("TraceabilityAuthoringCommands container creates", () => {
   afterEach(() => vi.restoreAllMocks());
@@ -429,7 +235,7 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     });
 
     const pending = commands.createTestSet();
-    await flush();
+    await vi.waitFor(() => expect(sets).toHaveLength(1));
     cancel();
     await pending;
 
@@ -452,13 +258,12 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     });
 
     const first = commands.createTestSet();
-    await flush();
-    const second = commands.createTestSet();
-    await flush();
+    await vi.waitFor(() => expect(sets).toHaveLength(1));
+    expect(commands.createTestSet()).toBe(first);
     expect(sets).toHaveLength(1);
 
     release();
-    await Promise.all([first, second]);
+    await first;
 
     expect(sets).toHaveLength(1);
   });
@@ -476,14 +281,13 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     });
 
     const set = commands.createTestSet();
-    await flush();
-    const plan = commands.createTestPlan();
-    await flush();
+    await vi.waitFor(() => expect(sets).toHaveLength(1));
+    expect(commands.createTestPlan()).toBe(set);
     expect(sets).toHaveLength(1);
     expect(plans).toEqual([]);
 
     release();
-    await Promise.all([set, plan]);
+    await set;
 
     expect(sets).toHaveLength(1);
     expect(plans).toEqual([]);
@@ -606,7 +410,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     const { commands, additions } = containerRig({ resolve });
 
     const pending = commands.addToTestPlan();
-    await flush();
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
     cancel();
     await pending;
 
@@ -638,7 +442,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     const { commands, additions } = containerRig({ resolve });
 
     const pending = commands.addToTestSet();
-    await flush();
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
     cancel();
     await pending;
 
@@ -783,7 +587,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     const { commands, additions } = containerRig({ add });
 
     const pending = commands.addToTestPlan();
-    await flush();
+    await vi.waitFor(() => expect(add).toHaveBeenCalledOnce());
     cancel();
     await pending;
 
@@ -802,14 +606,13 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     });
 
     const append = commands.addToTestSet();
-    await flush();
-    const create = commands.createTestSet();
-    await flush();
+    await vi.waitFor(() => expect(additions).toHaveLength(1));
+    expect(commands.createTestSet()).toBe(append);
     expect(additions).toHaveLength(1);
     expect(sets).toEqual([]);
 
     release();
-    await Promise.all([append, create]);
+    await append;
     expect(sets).toEqual([]);
   });
 });
