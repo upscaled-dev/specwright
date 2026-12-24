@@ -6,7 +6,6 @@ import { EVIDENCE_MAX_FILE_BYTES, EVIDENCE_MAX_TOTAL_BYTES } from "../traceabili
 import type { Logger } from "../utils/logger";
 import { createNonce } from "../utils/webview";
 import { DEFECT_ATTACHMENT_LIMIT, defectSubmissionId, parseDefectsClientMessage, type DefectsClientMessage, type DefectsHostMessage } from "../webview/defects-protocol";
-import { fetchJiraIdentity, type FetchLike } from "../xray/jira-project-search";
 import type { XrayCredentialStore } from "../xray/xray-credential-store";
 import { captureDefectFile, exportDefectDraft, readDefectFile, screenshotType, usableDefectFile } from "./defect-evidence";
 import { defectRunRows, defectText, type CapturedFailure, type DefectHistory } from "./defect-history";
@@ -14,16 +13,15 @@ import { DefectReports, failureFiles, selectedFiles } from "./defect-reports";
 import { renderDefectsDocument } from "./defects-document";
 import { jiraCloudSite, type DefectJiraConnection } from "./jira-defects";
 import { DefectsTeamPanel } from "./defects-team-panel";
+import { jiraConnectionSite, noRedirect, onDidSaveJiraConnection, setupJiraConnection } from "./jira-connection-setup";
 import type { ExecutionGateway } from "../core/run-contracts";
 import type { DefectCases } from "./defect-cases";
 import { locateDefectFailure, openDefectSource, type FailureTarget } from "./defect-navigation";
 
 const VIEW_TYPE = "playwrightBddRunner.defects";
-const JIRA_SITE_KEY = "specwright.defects.jiraSite";
 const DRAFT_QUIET_MS = 250;
 const UNSAVED_DRAFT = "Could not save Defects draft changes. The edits are still in this window. Retry the action to save them.";
 const RUN_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
-const noRedirect: FetchLike = (url, init) => fetch(url, { ...init, redirect: "error" });
 type DraftEdit = Extract<DefectsClientMessage, { type: "edit" }>;
 type DraftEdits = Map<string, DraftEdit>;
 
@@ -71,6 +69,9 @@ export class DefectsPanel implements vscode.Disposable {
         if (change === "recorded" && this.ready) {this.enqueue(() => this.refreshSelected(), this.lifetime.signal);}
       }),
       credentials.onDidChange(() => {
+        if (!this.changingJira) {this.refreshConnection(true).catch((error: unknown) => this.connectionError(error));}
+      }),
+      onDidSaveJiraConnection(() => {
         if (!this.changingJira) {this.refreshConnection(true).catch((error: unknown) => this.connectionError(error));}
       }),
       vscode.workspace.onDidGrantWorkspaceTrust(() => {
@@ -300,53 +301,21 @@ export class DefectsPanel implements vscode.Disposable {
 
   private async readConnection(): Promise<Pick<DefectJiraConnection, "site" | "credentials"> | undefined> {
     if (!this.trust.available) {return undefined;}
-    const site = jiraCloudSite(this.context.workspaceState.get<string>(JIRA_SITE_KEY) ?? this.config.xraySiteUrl);
+    const site = jiraConnectionSite(this.context.workspaceState, this.config.xraySiteUrl);
     if (!site) {return undefined;}
     const credentials = await this.credentials.getJiraCredentials(site);
     return credentials ? { site, credentials } : undefined;
   }
 
   private async setup(signal: AbortSignal): Promise<void> {
-    const current = this.context.workspaceState.get<string>(JIRA_SITE_KEY) ?? this.config.xraySiteUrl;
-    const address = await vscode.window.showInputBox({
-      title: "Connect Jira Cloud for Defects", prompt: "Enter the Jira Cloud site",
-      value: current, placeHolder: "acme.atlassian.net",
-      validateInput: (value) => (jiraCloudSite(value) ? undefined : "Enter a Jira Cloud host ending in .atlassian.net."),
-    });
-    if (!address) {return;}
-    const site = jiraCloudSite(address);
-    if (!site) {return;}
-    const known = await this.credentials.getJiraCredentials(site);
-    let credentials = known;
-    if (known) {
-      const existing = "Use saved Jira credentials";
-      const selection = await vscode.window.showQuickPick([existing, "Enter a new API token"], { title: "Jira Cloud sign-in" });
-      if (!selection) {return;}
-      if (selection !== existing) {credentials = undefined;}
-    }
-    if (!credentials) {
-      const email = (await vscode.window.showInputBox({
-        title: "Jira Cloud account", prompt: "Enter the email address for your Atlassian account",
-        validateInput: (value) => (/^[^\s:@]+@[^\s:@]+$/.test(value.trim()) && value.length <= 320 ? undefined : "Enter a valid email address."),
-      }))?.trim();
-      if (!email) {return;}
-      const token = (await vscode.window.showInputBox({
-        title: "Jira Cloud API token", prompt: "Enter your Atlassian API token", password: true, ignoreFocusOut: true,
-        validateInput: (value) => (value.trim() && value.length <= 4096 ? undefined : "Enter an API token."),
-      }))?.trim();
-      if (!token) {return;}
-      credentials = { email, token };
-    }
-    signal.throwIfAborted();
-    await fetchJiraIdentity({ site, credentials, logger: this.logger, signal, fetchImpl: noRedirect });
-    signal.throwIfAborted();
     this.changingJira = true;
     try {
-      if (credentials !== known) {await this.credentials.setJiraCredentials(site, credentials.email, credentials.token);}
-      await this.context.workspaceState.update(JIRA_SITE_KEY, site);
+      const site = await setupJiraConnection(
+        this.context.workspaceState, this.config.xraySiteUrl, this.credentials, this.logger, signal
+      );
+      if (site) {await this.refreshConnection(true);}
     } finally {
       this.changingJira = false;
-      await this.refreshConnection(true);
     }
   }
 

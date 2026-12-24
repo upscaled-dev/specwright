@@ -174,6 +174,24 @@ describe("XrayConnectionCommands.saveConnection", () => {
 });
 
 describe("XrayConnectionCommands.connect", () => {
+  it("discloses that Xray disconnect also removes the shared Jira access used by Defects", async () => {
+    const site = "acme.atlassian.net";
+    stubWorkspaceConfig({}, { "xray.siteUrl": site });
+    const { commands, store } = makeCommands(site);
+    await store.setCredentials(site, "xray-id", "xray-secret");
+    await store.setJiraCredentials(site, "person@example.test", "jira-token");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Disconnect" as never);
+
+    await commands.disconnect();
+
+    expect(warning).toHaveBeenCalledWith(
+      "Disconnect from Xray at acme.atlassian.net? This removes saved Xray and Jira credentials used by Defects for this host.",
+      { modal: true }, "Disconnect"
+    );
+    expect(await store.getCredentials(site)).toBeUndefined();
+    expect(await store.getJiraCredentials(site)).toBeUndefined();
+  });
+
   it.each([
     ["connect", "playwrightBddRunner.traceability.connect"],
     ["update", "playwrightBddRunner.traceability.connect"],
@@ -258,6 +276,8 @@ describe("XrayConnectionCommands.connect", () => {
     expect(panel.viewType).toBe("playwrightBddRunner.xraySetup");
     expect(panel.title).toBe("Set up Xray");
     expect(panel.webview.html).toContain("Set up Xray");
+    expect(panel.webview.html).toContain("Changing the host removes saved Xray and Jira credentials for Defects from the previous host.");
+    expect(panel.webview.html).toContain("Saving both blank removes saved Jira access for this host.");
   });
 
   it("prefills and HTML-escapes the current site host", async () => {

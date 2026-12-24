@@ -119,6 +119,7 @@ export function renderXraySetupDocument(
   <label for="site">Site host</label>
   <input id="site" type="text" placeholder="acme.atlassian.net" value="${siteValue}" spellcheck="false" autocapitalize="off" autocomplete="url" aria-describedby="err-site">
   <div id="err-site" class="field-error" aria-live="polite"></div>
+  <p class="hint">Changing the host removes saved Xray and Jira credentials for Defects from the previous host.</p>
 
   <label for="region">API region</label>
   <select id="region" aria-describedby="err-region">
@@ -138,7 +139,7 @@ export function renderXraySetupDocument(
   <div id="err-clientSecret" class="field-error" aria-live="polite"></div>
 
   <h2>Jira access (optional)</h2>
-  <p class="hint" id="jira-description">Add a Jira email and API token to list the projects you can access and verify your tagged projects exist. Leave both blank to skip.</p>
+  <p class="hint" id="jira-description">Add a Jira email and API token to list the projects you can access and verify your tagged projects exist. Saving both blank removes saved Jira access for this host.</p>
 
   <label for="jiraEmail">Jira email</label>
   <input id="jiraEmail" type="email" placeholder="you@example.com" value="${jiraValue}" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="jira-description err-jiraEmail">

@@ -130,3 +130,7 @@ Cleanup removes local drafts and review records. Test output files, published re
 | Jira is offline or access is denied | Continue editing or exporting locally. Offline, a saved list for the same account and scope can be restored for up to seven days. Jira changes are disabled until the connection recovers. Access denial clears cached issue details. |
 
 **Disconnect Jira** clears the local tracking cache and the saved Jira email and token for the site. This also affects Jira actions in [Xray traceability](traceability.md) that use those credentials. The Xray client ID and secret remain saved.
+
+## Connections
+
+Open **Specwright: Open Connections** from the Command Palette, or expand **Connections** in the Settings panel. It reports whether Jira Cloud for Defects and Xray are unavailable, unconfigured, have credentials saved, failed a local test, or verified. Opening it only reads local state. Connecting and testing are explicit actions. Jira has no metadata sync. The editor shows the default Xray project and whether Sync uses an explicit project list or the automatic workspace scope. The last metadata sync is the last sync that produced data. It can include partial results. Disconnecting Jira Cloud clears only its Jira credentials. Disconnecting Xray clears both Xray and Jira credentials saved for that host.

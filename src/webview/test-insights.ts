@@ -140,6 +140,7 @@ class ReportView {
     this.status.onchange = () => {this.findCases();};
     choice("size").onchange = () => {this.showPage(1);};
     this.runSelection.onchange = () => {this.select(Number(this.runSelection.value));};
+    this.bindSectionNavigation();
     for (const id of ["outcomes", "times", "cases"]) {
       element(id).onclick = (event) => {
         const node = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-index]");
@@ -147,6 +148,17 @@ class ReportView {
       };
     }
     this.pagers.forEach((pager, i) => {this.bindPager(pager, i);});
+  }
+
+  private bindSectionNavigation(): void {
+    for (const link of document.querySelectorAll<HTMLAnchorElement>("#section-navigation a")) {
+      link.onclick = (event) => {
+        event.preventDefault();
+        const target = document.querySelector<HTMLElement>(link.hash);
+        target?.scrollIntoView();
+        target?.focus({ preventScroll: true });
+      };
+    }
   }
 
   public update(message: InsightsUpdate): void {

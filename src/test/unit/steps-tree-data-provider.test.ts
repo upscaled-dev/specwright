@@ -260,7 +260,7 @@ describe("steps panel node presentation", () => {
       unmatched: [["/ws/a.feature", [unmatched("missing action", 4)]]],
     }).index, makeConfig().config);
     const roots = await provider.getChildren();
-    expect(roots.map(node => provider.getTreeItem(node).label)).toEqual(["Step definitions", "Unmatched steps"]);
+    expect(roots.map(node => provider.getTreeItem(node).label)).toEqual(["By keyword", "Unmatched steps"]);
     const groups = await provider.getChildren(roots[0]);
     expect(groups.map(node => provider.getTreeItem(node).label)).toEqual(["Given"]);
     const files = await provider.getChildren(roots[1]);

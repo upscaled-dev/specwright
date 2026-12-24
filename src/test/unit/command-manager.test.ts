@@ -345,6 +345,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.diagnoseWorkspace",
       "playwrightBddRunner.discoverTests",
       "playwrightBddRunner.showDefects",
+      "playwrightBddRunner.openConnections",
       "playwrightBddRunner.openTestInsights",
       "playwrightBddRunner.runAllTests",
       "playwrightBddRunner.runScenario",
@@ -716,6 +717,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       executionGateway: { execute } as never,
       testExecutor: { discoverFeatureFiles: vi.fn().mockResolvedValue([]) } as never,
       defects: { open: () => {vscode.window.showInformationMessage("Defects");} },
+      connections: { open: () => {vscode.window.showInformationMessage("Connections");} },
       testInsights: { open: () => {vscode.window.showInformationMessage("Test Insights");} },
     }));
 

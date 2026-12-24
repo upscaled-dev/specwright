@@ -302,6 +302,7 @@ export const window = {
     __lastTreeView = view;
     return view;
   },
+  registerTreeDataProvider: (_viewId: string, _provider: unknown): { dispose: () => void } => ({ dispose: () => {} }),
   // Settable by tests that exercise active-editor commands (insert step, go to definition).
   activeTextEditor: undefined as unknown,
   // Settable by tests that exercise editor decorations; empty so nothing is decorated by default.

@@ -1,12 +1,12 @@
 # Test Insights
 
-Run your Playwright BDD tests with Specwright, then choose **Specwright: Open Test Insights** from the Command Palette or the **Testing** view. Specwright records summaries of the results it receives from its run and debug commands in the current VS Code workspace.
+Run your Playwright BDD tests with Specwright, then select **Test Insights** in the **Quality** view in the Specwright Activity Bar. You can also choose **Specwright: Open Test Insights** from the Command Palette or the **Testing** view. Specwright records summaries of the results it receives from its run and debug commands in the current VS Code workspace.
 
 ## Build a report
 
 Test Insights opens to the latest seven calendar days ending on the most recent recorded run. Use **Latest day**, **Last 3 days**, or **Custom dates** to change the window. Dates are UTC and both endpoints are included. Reports cover up to 30 days and 50,000 recorded results. If the period exceeds the result limit, choose a shorter period to include complete runs.
 
-- Use either chart or **Selected run** to see a run’s results. Elapsed time measures the whole run, including setup, while test durations come from the reporter. The failure rate includes final failures and timeouts among final executed results.
+- Use the **Summary and trends**, **Frequent failures**, and **Selected run** links to move through a populated report with a keyboard. Use either chart or **Selected run** to see a run’s results. Elapsed time measures the whole run, including setup, while test durations come from the reporter. The failure rate includes final failures and timeouts among final executed results.
 - Open one of the five cases in **Most frequent failures** to see its latest failure. Search by case, context, source or known Jira issue key, or filter the selected run by result. A dash in the case history means that run has no result for the case. For longer reports, the table shows up to 20 runs around the selected run. The first column and headings stay visible while you scroll either table. Long case names wrap in the first column, and changing a filter, page, or selected run returns the table to its top.
 - Coverage shows the days with recorded runs and identifies periods with partial, cancelled, or unavailable results. Cases reported as skipped, interrupted, and unavailable appear separately. Configuration, project, and environment help distinguish otherwise identical cases. Jira issue keys appear when an existing Defects record confirms the association for the same captured failure.
 

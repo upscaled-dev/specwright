@@ -241,7 +241,7 @@ export class XrayConnectionCommands {
       return;
     }
     const confirm = await vscode.window.showWarningMessage(
-      `Disconnect from Xray and remove stored credentials for ${normalized}?`,
+      `Disconnect from Xray at ${normalized}? This removes saved Xray and Jira credentials used by Defects for this host.`,
       { modal: true },
       "Disconnect"
     );

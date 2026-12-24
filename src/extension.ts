@@ -19,6 +19,7 @@ import { DefectHistory } from "./defects/defect-history";
 import { readDefectCases } from "./defects/defect-cases";
 import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
+import { ConnectionsPanel } from "./connections/connections-panel";
 import { TestInsights } from "./test-insights/panel";
 import { TraceabilityAdapterRegistry } from "./traceability/adapter-registry";
 import { createInMemoryAdapterFactory } from "./traceability/in-memory-adapter";
@@ -401,6 +402,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   // Commands need only offline grammar and browse URLs when the panel is off. The live adapter and
   // all of its subscriptions belong exclusively to TraceabilitySubsystem's reversible lifecycle.
   const traceabilityAdapter = new XrayAdapter(config);
+  const connections = new ConnectionsPanel(
+    context,
+    config,
+    credentialStore,
+    workspaceTrust,
+    logger,
+    probe,
+    () => traceabilitySubsystem?.knownTestKeys() ?? [],
+    () => traceabilitySubsystem?.getActiveAdapter(),
+    traceabilitySubsystem.onDidChangeSnapshot,
+  );
+  context.subscriptions.push(connections);
+  providerRegistry.setConnections(connections);
 
   const sharedContext: PlaywrightBddExtensionContext = {
     logger,
@@ -417,6 +431,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     extensionUri: context.extensionUri,
     defects,
     testInsights: activeTestInsights,
+    connections,
     bddgenDiagnostics: providerRegistry.bddgenDiagnostics,
     traceabilityAdapter,
     runResultStore,

@@ -290,7 +290,7 @@
             "order": 60,
             "type": "boolean",
             "default": true,
-            "description": "Show the Specwright Steps panel in the Activity Bar: all step definitions grouped by keyword with usage counts, plus Gherkin steps with no matching definition. Disabling releases the panel and its share of the step-usage index."
+            "description": "Show Step Definitions in the Specwright sidebar. Browse definitions by keyword, check usage counts and find unmatched Gherkin steps. Disabling releases the panel and its share of the step-usage index."
           },
           "playwrightBddRunner.collapseMarkdownExportSections": {
             "order": 70,
@@ -492,7 +492,7 @@
             "order": 10,
             "type": "boolean",
             "default": false,
-            "description": "Show the experimental Xray Traceability panel beneath the Steps panel. Existing Xray settings or traceability tags reveal it automatically unless this setting is explicitly false. Disabling releases the panel and its watchers."
+            "description": "Show the experimental Xray Traceability panel in the Specwright Activity Bar. Existing Xray settings or traceability tags reveal it automatically unless this setting is explicitly false. Disabling releases the panel and its watchers."
           },
           "playwrightBddRunner.traceability.provider": {
             "order": 20,
@@ -612,6 +612,12 @@
         "title": "Open Defects",
         "category": "Specwright",
         "icon": "$(bug)"
+      },
+      {
+        "command": "playwrightBddRunner.openConnections",
+        "title": "Open Connections",
+        "category": "Specwright",
+        "icon": "$(plug)"
       },
       {
         "command": "playwrightBddRunner.openSupportSnapshot",
@@ -1002,11 +1008,28 @@
     "views": {
       "specwright": [
         {
-          "id": "playwrightBddRunner.stepsExplorer",
-          "name": "Steps",
+          "id": "playwrightBddRunner.automation",
+          "name": "Automation",
           "icon": "media/activity-bar-icon.svg",
           "contextualTitle": "Specwright BDD",
-          "when": "config.playwrightBddRunner.enableStepsPanel"
+          "visibility": "visible",
+          "initialSize": 1
+        },
+        {
+          "id": "playwrightBddRunner.stepsExplorer",
+          "name": "Step Definitions",
+          "icon": "media/activity-bar-icon.svg",
+          "contextualTitle": "Specwright BDD",
+          "when": "config.playwrightBddRunner.enableStepsPanel",
+          "initialSize": 4
+        },
+        {
+          "id": "playwrightBddRunner.quality",
+          "name": "Quality",
+          "icon": "media/activity-bar-icon.svg",
+          "contextualTitle": "Specwright BDD",
+          "visibility": "visible",
+          "initialSize": 1
         },
         {
           "id": "playwrightBddRunner.traceability",
@@ -1015,6 +1038,14 @@
           "icon": "media/activity-bar-icon.svg",
           "contextualTitle": "Specwright BDD",
           "when": "playwrightBddRunner.traceability.enabled"
+        },
+        {
+          "id": "playwrightBddRunner.settings",
+          "name": "Settings",
+          "icon": "media/activity-bar-icon.svg",
+          "contextualTitle": "Specwright BDD",
+          "visibility": "collapsed",
+          "initialSize": 1
         }
       ]
     },
@@ -1412,7 +1443,7 @@
           {
             "id": "specwright.coreWorkflow.steps",
             "title": "Open Steps",
-            "description": "Open the Steps panel to browse definitions, usage counts, and unmatched Gherkin steps.\n[Open Steps](command:playwrightBddRunner.openSteps)",
+            "description": "Open Step Definitions to browse definitions by keyword, check usage counts, and find unmatched Gherkin steps.\n[Open Steps](command:playwrightBddRunner.openSteps)",
             "media": {
               "markdown": "media/walkthrough/core-steps.md"
             },

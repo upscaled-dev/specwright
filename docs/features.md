@@ -83,11 +83,11 @@ Parameter values are inferred where possible:
 
 ## Steps panel
 
-Open the **Specwright** container in the Activity Bar and select **Steps**. The panel is useful when a project has more step definitions than are practical to manage file by file.
+Open **Step Definitions** in the **Specwright** container in the Activity Bar. The panel is useful when a project has more step definitions than are practical to manage file by file. Right-click a panel header to hide or show panels, or drag a header to reorder or move it with VS Code's other native views.
 
 It provides:
 
-- Definitions grouped by `Given`, `When`, and `Then`, including usage counts and unused markers.
+- The **By keyword** group, with definitions grouped by `Given`, `When`, and `Then`, including usage counts and unused markers.
 - Unmatched steps grouped by feature file.
 - One-click generation for a single unmatched step or every missing step in a file.
 - **Insert Step…**, which inserts a known step pattern into the active feature file as a snippet.

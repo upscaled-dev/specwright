@@ -5,8 +5,8 @@ import { canonicalizeXrayKey, normalizeSiteUrl, projectFromKey, XrayAdapter } fr
 import { XrayClient } from "./xray-client";
 import { JiraProjectSearchResult, searchJiraProjects } from "./jira-project-search";
 import { XrayMetadataCapability } from "./xray-metadata";
-import { currentWorkspaceId, XrayMetadataCache } from "./xray-metadata-cache";
-import { parseXrayRegion, xrayBaseUrl } from "./xray-region";
+import { xrayMetadataCacheIdentity, XrayMetadataCache } from "./xray-metadata-cache";
+import { parseXrayRegion } from "./xray-region";
 import { XrayCredentialStore } from "./xray-credential-store";
 import type { XrayConnectionOutcome, XrayProbe } from "./xray-connection-test";
 import { StepResolver } from "./execution-importers";
@@ -87,11 +87,7 @@ export function createXrayAdapterFactory(
       // Account = the non-secret client id, read from SecretStorage per §7 (never a hashed secret).
       const account = async (): Promise<string | undefined> =>
         (await credentialStore.getCredentials(ctx.config.xraySiteUrl))?.clientId;
-      const cacheIdentity = {
-        endpoint: new URL(xrayBaseUrl(region)).host,
-        account,
-        workspaceId: currentWorkspaceId(),
-      };
+      const cacheIdentity = xrayMetadataCacheIdentity(region, account);
       const cache = new XrayMetadataCache(memento, cacheIdentity);
       // The project directory rides the Jira REST credentials, which are optional: without them the
       // connection can still read Xray, so "no Jira access" is an empty directory, not a failure.

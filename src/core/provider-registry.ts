@@ -19,6 +19,8 @@ import { FeatureDocumentSymbolProvider } from "../providers/feature-document-sym
 import { FeatureTableFormatter } from "../providers/feature-table-formatter";
 import { BddgenDiagnosticsProvider } from "../providers/bddgen-diagnostics-provider";
 import { StepsTreeDataProvider } from "../providers/steps-tree-data-provider";
+import { WorkspaceNavigationTreeDataProvider } from "../providers/workspace-navigation-tree-data-provider";
+import type { ConnectionsPanel } from "../connections/connections-panel";
 import { isCucumberAutocompletePresent } from "../utils/cucumber-autocomplete-detector";
 import { workspaceExcludeGlob } from "../utils/discovery-excludes";
 import type { ProjectCapabilities } from "./onboarding";
@@ -29,6 +31,12 @@ const FEATURE_SELECTORS: vscode.DocumentSelector = [
   { language: "gherkin", scheme: "file" },
   { language: "feature", scheme: "file" },
 ];
+
+const WORKSPACE_NAVIGATION_VIEWS = [
+  ["playwrightBddRunner.automation", "automation"],
+  ["playwrightBddRunner.quality", "quality"],
+  ["playwrightBddRunner.settings", "settings"],
+] as const;
 
 export function shouldRegisterCompletion(
   mode: "auto" | "on" | "off",
@@ -58,6 +66,8 @@ export class ProviderRegistry implements vscode.Disposable {
   private stepUsageIndex: StepUsageIndex | undefined;
   private stepsTreeProvider: StepsTreeDataProvider | undefined;
   private stepsTreeView: vscode.Disposable | undefined;
+  private readonly workspaceNavigationViews: readonly vscode.Disposable[];
+  private readonly workspaceNavigationProviders: ReadonlyMap<string, WorkspaceNavigationTreeDataProvider>;
   private lastTagIndexPattern: string | undefined;
   private lastStepPaths: readonly string[] | undefined;
   private lastDiagnosticsStepPaths: readonly string[] | undefined;
@@ -83,7 +93,16 @@ export class ProviderRegistry implements vscode.Disposable {
     this.bddgenDiagnosticsProvider = new BddgenDiagnosticsProvider();
     this.configChangeDisposable = config.addChangeListener(() => this.applyCurrent());
     this.extensionsChangeDisposable = vscode.extensions.onDidChange(() => this.applyCurrent());
+    const navigation = WORKSPACE_NAVIGATION_VIEWS.map(([viewId, panel]) => [viewId, new WorkspaceNavigationTreeDataProvider(panel)] as const);
+    this.workspaceNavigationProviders = new Map(navigation);
+    this.workspaceNavigationViews = navigation.map(([viewId, provider]) =>
+      vscode.window.registerTreeDataProvider(viewId, provider),
+    );
     this.registerStaticProviders();
+  }
+
+  public setConnections(panel: ConnectionsPanel): void {
+    this.workspaceNavigationProviders.get("playwrightBddRunner.settings")?.setConnectionSource(panel);
   }
 
   public get bddgenDiagnostics(): BddgenDiagnosticsProvider {
@@ -539,6 +558,8 @@ export class ProviderRegistry implements vscode.Disposable {
     this.disposed = true;
     this.configChangeDisposable.dispose();
     this.extensionsChangeDisposable.dispose();
+    this.workspaceNavigationViews.forEach((view) => view.dispose());
+    this.workspaceNavigationProviders.forEach((provider) => provider.dispose());
     this.codeLensDisposable?.dispose();
     this.codeLensDisposable = undefined;
     this.definitionDisposable?.dispose();

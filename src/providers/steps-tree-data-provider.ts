@@ -95,7 +95,7 @@ export class StepsTreeDataProvider
         return item;
       }
       case "section": {
-        const label = node.section === "definitions" ? "Step definitions" : "Unmatched steps";
+        const label = node.section === "definitions" ? "By keyword" : "Unmatched steps";
         return new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Expanded);
       }
       case "keyword":

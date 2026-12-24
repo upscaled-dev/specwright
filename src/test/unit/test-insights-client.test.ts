@@ -135,6 +135,18 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     const reportStyles = document.querySelector("style")?.textContent ?? "";
     expect(reportStyles).toMatch(/@media screen\{[\s\S]*?th\{position:sticky;top:0/);
     expect(reportStyles).toMatch(/@media screen\{[\s\S]*?th:first-child,td:first-child\{position:sticky;left:0/);
+    const sections = [...document.querySelectorAll<HTMLAnchorElement>("#section-navigation a")];
+    expect(sections.map((link) => link.getAttribute("href"))).toEqual([
+      "#summary", "#leaders", "#report",
+    ]);
+    const leaders = find("#leaders");
+    const scrollToLeaders = vi.fn();
+    leaders.scrollIntoView = scrollToLeaders;
+    sections[1]!.click();
+    expect(scrollToLeaders).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(leaders);
+    expect(find("#summary").classList).toContain("workspace-panel");
+    expect(find("#cases").closest("table")?.classList).toContain("workspace-table");
     expect(find("#cases").textContent).toContain(literalTitle);
     expect(document.querySelector("#cases strong")).toBeNull();
     expect(find("#cases").textContent).toContain("Pay with Visa");

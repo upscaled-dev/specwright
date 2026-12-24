@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as vscode from "vscode";
 import { TestCaseMetadata } from "../traceability/contracts";
 import { XrayCachePage } from "./xray-client";
+import { xrayBaseUrl, type XrayRegion } from "./xray-region";
 
 // Bump to invalidate every persisted snapshot when the stored shape changes. It is the last segment
 // of the storage key, so old-schema entries become unreachable rather than mis-parsed.
@@ -29,6 +30,14 @@ export interface XrayCacheIdentity {
   // A non-secret account identifier (the Xray client id). Never derived by hashing a secret.
   readonly account: () => Promise<string | undefined>;
   readonly workspaceId: string;
+}
+
+/** One cache identity shape for both the live adapter and read-only connection status. */
+export function xrayMetadataCacheIdentity(
+  region: XrayRegion,
+  account: () => Promise<string | undefined>,
+): XrayCacheIdentity {
+  return { endpoint: new URL(xrayBaseUrl(region)).host, account, workspaceId: currentWorkspaceId() };
 }
 
 // §7 identity: traceability:{namespace}:{endpoint}:{account}:{workspace}:{schemaVersion}. Keying on
