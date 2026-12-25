@@ -265,15 +265,18 @@ test("assertPackageContents reports missing and unexpected files", () => {
   );
 });
 
-test("production SBOM includes bundled Codicons and Marked and excludes development dependencies", () => {
+test("production SBOM includes bundled dependencies and their runtime dependencies", () => {
   const sbom = releaseSbom();
   const packageJson = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
   assert.equal(packageJson.dependencies["@vscode/codicons"], "^0.0.46-24");
   assertRequiredSbomComponents(sbom);
-  assert.deepEqual(sbom.components.map(({ name }) => name).sort(), ["@vscode/codicons", "marked"]);
+  assert.deepEqual(sbom.components.map(({ name }) => name).sort(), [
+    "@babel/helper-string-parser", "@babel/helper-validator-identifier", "@babel/parser", "@babel/types", "@vscode/codicons", "marked",
+  ]);
   const root = sbom.metadata.component["bom-ref"];
   const runtimeRefs = sbom.components.map((component) => component["bom-ref"]).sort();
-  assert.deepEqual(sbom.dependencies.find(({ ref }) => ref === root).dependsOn.sort(), runtimeRefs);
+  const direct = sbom.components.filter(({ name }) => Object.hasOwn(packageJson.dependencies, name)).map((component) => component["bom-ref"]).sort();
+  assert.deepEqual(sbom.dependencies.find(({ ref }) => ref === root).dependsOn.sort(), direct);
   assert.deepEqual(sbom.dependencies.map(({ ref }) => ref).sort(), [root, ...runtimeRefs].sort());
 });
 
@@ -399,7 +402,7 @@ test("verifyReleaseArtifact rejects an SBOM missing shipped components", () => {
     writeFileSync(artifact, "tested");
     const digest = sha256(artifact);
     writeFileSync(`${artifact}.sha256`, `${digest}  specwright.vsix\n`);
-    for (const name of ["@vscode/codicons", "marked"]) {
+    for (const name of ["@babel/parser", "@vscode/codicons", "marked"]) {
       const withoutComponent = {
         ...releaseSbom(),
         components: releaseSbom().components.filter((component) => component.name !== name),

@@ -20,6 +20,7 @@ import { readDefectCases } from "./defects/defect-cases";
 import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
 import { StoryPanel } from "./stories/story-panel";
+import { FrameworkMapPanel } from "./framework-map/panel";
 import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
 import { ConnectionsPanel } from "./connections/connections-panel";
 import { TestInsights } from "./test-insights/panel";
@@ -465,6 +466,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     );
     context.subscriptions.push(testProvider);
 
+    const frameworkMap = new FrameworkMapPanel(context, config, featureParser, workspaceTrust);
+    context.subscriptions.push(frameworkMap);
+    sharedContext.frameworkMap = frameworkMap;
     const overview = new WorkspaceOverview(testProvider, providerRegistry, activeTestInsights, defectHistory);
     context.subscriptions.push(overview);
     sharedContext.overview = overview;

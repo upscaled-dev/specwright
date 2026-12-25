@@ -197,6 +197,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: (item) => this.context.defects?.open(item) },
         { command: "playwrightBddRunner.openStoryExplorer", title: "Open Story Explorer", category: CATEGORY, handler: () => this.context.stories?.open("stories") },
         { command: "playwrightBddRunner.openCoverage", title: "Open Coverage", category: CATEGORY, handler: () => this.context.stories?.open("coverage") },
+        { command: "playwrightBddRunner.openFrameworkMap", title: "Open Framework Map", category: CATEGORY, handler: () => this.context.frameworkMap?.open() },
         { command: "playwrightBddRunner.openWorkspaceOverview", title: "Open Workspace Overview", category: CATEGORY, handler: () => this.context.overview?.open() },
         { command: "playwrightBddRunner.openConnections", title: "Open Connections", category: CATEGORY, handler: () => this.context.connections?.open() },
         { command: "playwrightBddRunner.openTestInsights", title: "Open Test Insights", category: CATEGORY, handler: () => this.context.testInsights?.open() },

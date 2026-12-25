@@ -2,6 +2,8 @@ import * as fs from "fs";
 import * as vscode from "vscode";
 import { OutlineExampleRow, OutlineStub, ParsedFeature, RegularScenario, Scenario } from "../types/index";
 import { Logger } from "../utils/logger";
+import { parseRow } from "../providers/feature-table-formatter-helpers";
+import { STEP_KEYWORDS } from "../providers/step-keywords";
 import {
   docStringFenceState,
   docStringMask,
@@ -11,17 +13,17 @@ import {
 } from "./gherkin-slice";
 import { tagTokens } from "./tag-regex";
 import { substituteOutlineValues } from "./outline-values";
+import { isOutlineExampleRow } from "./scenario-display";
 
-export function isOutlineExampleRow(s: Scenario): s is OutlineExampleRow {
-  return s.isScenarioOutline && "examplesBlockLineNumber" in s;
+export { isOutlineExampleRow, scenarioDisplayName } from "./scenario-display";
+
+interface FeatureParseOptions {
+  readonly deferExampleSubstitution?: true;
+  readonly captureStepLocations?: true;
+  readonly expansionBudget?: { remaining: number };
 }
 
-/** The title shown for a parsed scenario without changing its execution identity. */
-export function scenarioDisplayName(s: Scenario): string {
-  return isOutlineExampleRow(s) && s.substitutedName?.trim() && s.substitutedName !== s.outlineName
-    ? s.substitutedName
-    : s.name;
-}
+const STEP_LINE = new RegExp(`^(?:${STEP_KEYWORDS})[ \\t]`);
 
 /** The outline a parsed scenario belongs to, for a caller holding only a line and/or a title. */
 export function outlineNameForScenario(
@@ -69,7 +71,7 @@ export class FeatureParser {
    * @param content - Feature file content
    * @returns Parsed feature data with line number information
    */
-  public parseFeatureContent(content: string, options?: { readonly deferExampleSubstitution: true }): ParsedFeature | null {
+  public parseFeatureContent(content: string, options?: FeatureParseOptions): ParsedFeature | null {
     try {
       const lines = content.split("\n");
       const featureInfo = this.extractFeatureInfo(lines);
@@ -80,7 +82,7 @@ export class FeatureParser {
       }
 
       // Pass featureLineNumber to extractScenarios
-      const scenarios = this.extractScenarios(lines, featureInfo.lineNumber, options?.deferExampleSubstitution ?? false);
+      const scenarios = this.extractScenarios(lines, featureInfo.lineNumber, options);
 
       return {
         feature: featureInfo.name,
@@ -126,7 +128,7 @@ export class FeatureParser {
    * @param lines - Feature file lines
    * @returns Array of scenarios with expanded examples
    */
-  private extractScenarios(lines: string[], featureLineNumber: number, deferExampleSubstitution: boolean): Scenario[] {
+  private extractScenarios(lines: string[], featureLineNumber: number, options?: FeatureParseOptions): Scenario[] {
     interface ExamplesBlock {
       name?: string;
       tags: string[];
@@ -141,6 +143,7 @@ export class FeatureParser {
       range: vscode.Range;
       lineNumber: number;
       steps: string[];
+      stepLines?: number[];
       gherkin: string;
       tags: string[];
       filePath: string;
@@ -149,6 +152,7 @@ export class FeatureParser {
       featureLineNumber: number;
       ruleName?: string;
       backgroundSteps?: string[];
+      backgroundStepLines?: number[];
     }
     interface OutlineCollect {
       scenario: ScenarioDraft;
@@ -156,13 +160,19 @@ export class FeatureParser {
       outlineLineNumber: number;
     }
 
-    const isStepLine = (s: string): boolean =>
-      /^(Given|When|Then|And|But|\*) /.test(s);
     const isTableRow = (s: string): boolean =>
       s.startsWith("|") && s.endsWith("|");
     // Empty cells must survive so values stay aligned with their headers.
-    const parseTableRow = (s: string): string[] =>
-      s.substring(1, s.length - 1).split("|").map((c) => c.trim());
+    const captureStepLocations = options?.captureStepLocations === true;
+    const chargeExpansion = (characters: number, slots: number): void => {
+      const budget = options?.expansionBudget;
+      if (!budget) {return;}
+      budget.remaining -= characters * 2 + slots * 8;
+      if (budget.remaining < 0) {throw new Error("Feature expansion exceeds its limit.");}
+    };
+    const parseTableRow = (s: string): string[] => (captureStepLocations
+      ? parseRow(s).map((cell) => cell.replace(/\\([\\|n])/g, (_escape, character: string) => (character === "n" ? "\n" : character)))
+      : s.substring(1, s.length - 1).split("|").map((c) => c.trim()));
 
     const regularDrafts: ScenarioDraft[] = [];
     const scenarioOutlines: OutlineCollect[] = [];
@@ -176,6 +186,8 @@ export class FeatureParser {
 
     let featureBackgroundSteps: string[] = [];
     let ruleBackgroundSteps: string[] = [];
+    const featureBackgroundLines: number[] = [];
+    const ruleBackgroundLines: number[] = [];
     let currentRuleName: string | undefined;
     let backgroundTarget: "feature" | "rule" | null = null; // active Background collection
 
@@ -239,6 +251,7 @@ export class FeatureParser {
         flushCurrentScenario();
         currentRuleName = trimmed.substring(5).trim() || undefined;
         ruleBackgroundSteps = [];
+        ruleBackgroundLines.length = 0;
         backgroundTarget = null;
         if (pendingTags.length > 0) {
           this.logger.warn(
@@ -255,8 +268,10 @@ export class FeatureParser {
         backgroundTarget = currentRuleName ? "rule" : "feature";
         if (backgroundTarget === "feature") {
           featureBackgroundSteps = [];
+          featureBackgroundLines.length = 0;
         } else {
           ruleBackgroundSteps = [];
+          ruleBackgroundLines.length = 0;
         }
         pendingTags = []; // Background can't be tagged
         lineNumber++;
@@ -276,12 +291,15 @@ export class FeatureParser {
         }
 
         const scenarioTags = consumeTags();
+        chargeExpansion(name.length, 16 + featureTags.length + scenarioTags.length
+          + (featureBackgroundSteps.length + ruleBackgroundSteps.length) * (captureStepLocations ? 2 : 1));
         const scenario: ScenarioDraft = {
           name: name || (isOutline ? "Unnamed Scenario Outline" : "Unnamed Scenario"),
           line: lineNumber,
           range: new vscode.Range(lineNumber - 1, 0, lineNumber - 1, 0),
           lineNumber,
           steps: [],
+          ...(captureStepLocations ? { stepLines: [] } : {}),
           // Captured here because the raw lines are only in hand at parse time, and this text (not a
           // reconstruction from `steps`) is what the drift badge and the push both compare.
           gherkin: scenarioGherkinSlice(lines, lineNumber),
@@ -293,7 +311,10 @@ export class FeatureParser {
         };
         if (currentRuleName) {scenario.ruleName = currentRuleName;}
         const bg = combinedBackgroundSteps();
-        if (bg.length > 0) {scenario.backgroundSteps = bg;}
+        if (bg.length > 0) {
+          scenario.backgroundSteps = bg;
+          if (captureStepLocations) {scenario.backgroundStepLines = [...featureBackgroundLines, ...ruleBackgroundLines];}
+        }
 
         if (isOutline) {
           currentOutline = { scenario, examplesBlocks: [], outlineLineNumber: lineNumber };
@@ -332,13 +353,16 @@ export class FeatureParser {
         continue;
       }
 
-      if (isStepLine(trimmed)) {
+      if (STEP_LINE.test(trimmed)) {
         if (backgroundTarget === "feature") {
           featureBackgroundSteps.push(trimmed);
+          if (captureStepLocations) {featureBackgroundLines.push(lineNumber);}
         } else if (backgroundTarget === "rule") {
           ruleBackgroundSteps.push(trimmed);
+          if (captureStepLocations) {ruleBackgroundLines.push(lineNumber);}
         } else if (currentScenario) {
           currentScenario.steps.push(trimmed);
+          currentScenario.stepLines?.push(lineNumber);
         }
         lineNumber++;
         continue;
@@ -373,6 +397,8 @@ export class FeatureParser {
       };
       if (draft.ruleName) {regular.ruleName = draft.ruleName;}
       if (draft.backgroundSteps) {regular.backgroundSteps = draft.backgroundSteps;}
+      if (draft.stepLines) {regular.stepLines = draft.stepLines;}
+      if (draft.backgroundStepLines) {regular.backgroundStepLines = draft.backgroundStepLines;}
       finalScenarios.push(regular);
     }
 
@@ -399,6 +425,8 @@ export class FeatureParser {
         };
         if (outline.scenario.ruleName) {stubScenario.ruleName = outline.scenario.ruleName;}
         if (outline.scenario.backgroundSteps) {stubScenario.backgroundSteps = outline.scenario.backgroundSteps;}
+        if (outline.scenario.stepLines) {stubScenario.stepLines = outline.scenario.stepLines;}
+        if (outline.scenario.backgroundStepLines) {stubScenario.backgroundStepLines = outline.scenario.backgroundStepLines;}
         finalScenarios.push(stubScenario);
         continue;
       }
@@ -411,9 +439,15 @@ export class FeatureParser {
 
       let exampleIndex = 0;
       for (const block of outline.examplesBlocks) {
+        const headerCharacters = options?.expansionBudget ? block.headers.reduce((sum, header) => sum + header.length, 0) : 0;
         for (let i = 0; i < block.data.length; i++) {
           const row = block.data[i];
           if (!row) {continue;}
+          if (options?.expansionBudget) {
+            const rowCharacters = row.reduce((sum, value) => sum + value.length, 0);
+            chargeExpansion(outline.scenario.name.length + headerCharacters + rowCharacters + row.length * 12,
+              16 + outline.scenario.tags.length + block.tags.length);
+          }
           exampleIndex++;
           const exampleLine = block.lineNumbers[i] ?? outline.scenario.line + exampleIndex;
           const exampleValues = row
@@ -443,9 +477,10 @@ export class FeatureParser {
             featureLineNumber,
             examplesBlockLineNumber: block.blockLineNumber,
           };
-          if (deferExampleSubstitution) {
+          if (options?.deferExampleSubstitution || captureStepLocations) {
             exampleScenario.exampleValues = { headers: block.headers, values: row };
-          } else if (titleHasPlaceholders) {
+          }
+          if (!options?.deferExampleSubstitution && titleHasPlaceholders) {
             exampleScenario.substitutedName = substituteOutlineValues(
               outline.scenario.name,
               block.headers,
@@ -456,6 +491,8 @@ export class FeatureParser {
           if (block.tags.length > 0) {exampleScenario.examplesBlockTags = block.tags;}
           if (outline.scenario.ruleName) {exampleScenario.ruleName = outline.scenario.ruleName;}
           if (outline.scenario.backgroundSteps) {exampleScenario.backgroundSteps = outline.scenario.backgroundSteps;}
+          if (outline.scenario.stepLines) {exampleScenario.stepLines = outline.scenario.stepLines;}
+          if (outline.scenario.backgroundStepLines) {exampleScenario.backgroundStepLines = outline.scenario.backgroundStepLines;}
           finalScenarios.push(exampleScenario);
         }
       }

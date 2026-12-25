@@ -1,0 +1,154 @@
+import * as path from "node:path";
+import { JSDOM } from "jsdom";
+import { expect, it } from "vitest";
+import * as vscode from "vscode";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
+import { StepResolver } from "../../providers/step-resolver";
+import { MapBrowser, diagramSvg } from "../../framework-map/browser";
+import { addFrameworkCalls } from "../../framework-map/calls";
+import { buildFrameworkGraph } from "../../framework-map/graph";
+import { mapDocument } from "../../framework-map/document";
+import { serializeGraph } from "../../framework-map/storage";
+import { mapAction, type MapAction, type MapGraph, type MapMessage, type MapNode } from "../../webview/framework-map-protocol";
+import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
+
+async function checkout() {
+  const root = path.resolve("checkout");
+  const parsed = FeatureParser.create().parseFeatureContent([
+    "Feature: Checkout", "  Scenario Outline: Pay with <card>", '    When I pay with "<card>"',
+    "    Examples:", "      | card |", "      | Visa |", "      | <img src=x> |",
+    ...Array.from({ length: 4998 }, (_, i) => `      | Test ${i + 3} |`),
+  ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true })!;
+  const source = "When('I pay with {string}', async ({request}) => { await request.post('/payments?token=private'); });";
+  const graph = buildFrameworkGraph(root,
+    parsed.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") })),
+    extractStepDefsFromSource(source).map((def) => ({ ...def, filePath: path.join(root, "pay.steps.ts") })), new StepResolver());
+  await addFrameworkCalls(graph, async () => source);
+  return new MapBrowser(graph);
+}
+
+it("renders real checkout rows in the built client, scopes the reverse preview and never executes labels", async () => {
+  const browser = await checkout();
+  const json = serializeGraph(browser.graph);
+  expect(json).not.toContain("private");
+  expect(browser.scenarios).toHaveLength(5000);
+  const last = browser.search({ type: "search", query: "", page: 199, filter: "scenarios" });
+  expect(last.rows).toHaveLength(25);
+  expect(last.rows.at(-1)).toMatchObject({ title: "Pay with Test 5000", line: 5005 });
+  const root = vscode.Uri.file("/extension");
+  const html = mapDocument({ asWebviewUri: (value) => value } as vscode.Webview, root);
+  const dom = new JSDOM(html, { runScripts: "outside-only" });
+  const { document } = dom.window;
+  expect(document.querySelector("script")?.getAttribute("src")).toBe(vscode.Uri.joinPath(root, "dist", "framework-map.js").toString());
+  const actions: MapAction[] = [];
+  const send = (data: MapMessage) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data }));
+  const show = () => {
+    const slice = browser.slice()!;
+    send({ type: "view", roots: ["checkout"], index: 0, notice: "", cached: false, saved: false, stale: false,
+      snapshot: "different", nodes: browser.graph.nodes.length, edges: browser.graph.edges.length, total: 5000,
+      diagram: { ...slice, svg: diagramSvg(slice, true), snippet: "handler" } });
+  };
+  const postMessage = (action: MapAction) => {
+    expect(mapAction(action)).toBe(true);
+    actions.push(action);
+    if (action.type === "select") {browser.select(action.id); show();}
+    if (action.type === "usage") {browser.mode(true); show();}
+    if (action.type === "search") {send(browser.search(action));}
+    if (action.type === "ready") {show();}
+  };
+  Object.assign(dom.window, {
+    acquireVsCodeApi: () => ({ postMessage }),
+    ResizeObserver: class { observe() {} },
+  });
+  dom.window.Element.prototype.scrollIntoView = () => {};
+  dom.window.HTMLDialogElement.prototype.showModal = function () {this.open = true;};
+  dom.window.HTMLDialogElement.prototype.close = function () {this.open = false;};
+  dom.window.eval(await browserClientCode("framework-map"));
+  const control = (id: string) => document.getElementById(id) as HTMLButtonElement;
+  expect(control("heading").textContent).toBe("Pay with Visa");
+  control("gherkin").click();
+  expect(control("source").textContent).toBe("pay.steps.ts:1");
+  expect(control("related").textContent).toContain("POST /payments");
+  control("usage").click();
+  expect(control("summary").textContent).toContain("3 of 5,000");
+  const preview = browser.slice()!;
+  expect(preview.view.scope).toBe("usage-preview");
+  expect(preview.view.totalScenarios).toBe(5000);
+  expect(preview.view.nodes).toHaveLength(7);
+  const svg = diagramSvg(preview, false);
+  expect(svg).toContain("&lt;img src=x&gt;");
+  expect(svg).not.toMatch(/<img|<script|data-node=|foreignObject|href=/);
+  expect(control("canvas").querySelector("img")).toBeNull();
+  expect(control("canvas").querySelectorAll("g[marker-end] path")).toHaveLength(6);
+  control("all-usage").click();
+  control("last").click();
+  expect(control("page").textContent).toContain("Page 200 of 200");
+  control("results").querySelectorAll("button")[24]!.click();
+  expect(control("heading").textContent).toBe("Pay with Test 5000");
+  control("source").click();
+  expect(actions.at(-1)).toEqual({ type: "source" });
+  expect(browser.selected?.line).toBe(5005);
+  control("storage-open").click();
+  expect(control("save").disabled).toBe(true);
+  control("replace").click();
+  control("save").click();
+  expect(actions.at(-1)).toEqual({ type: "save", replace: true });
+  control("storage-close").click();
+  control("export").click();
+  document.querySelector<HTMLInputElement>("input[value=full]")!.click();
+  control("export-save").click();
+  expect(actions.at(-1)).toEqual({ type: "export", format: "full" });
+  expect(serializeGraph(browser.graph) === json).toBe(true);
+  dom.window.close();
+});
+
+it("keeps ambiguous fan-out paged and the selected path visible beyond both preview limits", () => {
+  const nodes = (type: MapNode["type"], count: number): MapNode[] => Array.from({ length: count }, (_, index) => ({
+    id: type + index, type, title: type + index, file: "checkout.feature", line: index + 1,
+  }));
+  const scenarios = nodes("Scenario", 2);
+  const steps = nodes("Step", 101);
+  const defs = nodes("Step definition", 900);
+  const graph: MapGraph = {
+    schemaVersion: 1, scope: "full", nodes: [...scenarios, ...steps, ...defs],
+    edges: [
+      { from: scenarios[0]!.id, to: steps[0]!.id },
+      ...steps.map((step) => ({ from: scenarios[1]!.id, to: step.id })),
+      ...steps.flatMap((step) => defs.map((def) => ({ from: step.id, to: def.id }))),
+    ],
+  };
+  expect(serializeGraph(graph).length).toBeGreaterThan(1_000_000);
+  const browser = new MapBrowser(graph, scenarios[1]!.id);
+  browser.select(steps[100]!.id);
+  const slice = browser.slice()!;
+  expect(slice.steps).toHaveLength(25);
+  expect(slice.steps[0]).toEqual({ step: steps[0], count: 900 });
+  expect(slice.related).toHaveLength(25);
+  expect(slice.relatedCount).toBe(900);
+  expect(slice.view.nodes).toContain(steps[100]);
+  expect(diagramSvg(slice, false).match(/Step · Ambiguous/g)).toHaveLength(99);
+  expect(browser.search({ type: "search", filter: "steps", page: 4, query: "" }).rows).toEqual([steps[100]]);
+  expect(browser.search({ type: "search", filter: "related", page: 35, query: "" }).rows.at(-1)).toBe(defs[899]);
+  browser.select(defs[899]!.id);
+  expect(browser.slice()?.scenario).toBe(scenarios[1]);
+  browser.mode(true);
+  const usage = browser.slice()!;
+  expect(usage.view.nodes).toContain(defs[899]);
+  expect(usage.view.anchorId).toBe(defs[899]!.id);
+  expect(usage.view.edges.some((edge) => edge.to === usage.view.anchorId)).toBe(true);
+});
+
+it("separates a password from an escaped backslash in the preceding Examples cell", () => {
+  const root = path.resolve("checkout");
+  const feature = FeatureParser.create().parseFeatureContent([
+    "Feature: Checkout", "Scenario Outline: Name <path>", "  Given x <path>", "Examples:",
+    "|path|password|", "|A\\\\|fake-private-value|",
+  ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true })!;
+  const graph = buildFrameworkGraph(root,
+    feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") })),
+    extractStepDefsFromSource("Given(/^x .+$/, () => {});").map((def) => ({ ...def, filePath: path.join(root, "pay.ts") })),
+    new StepResolver());
+  expect(graph.nodes.map((node) => node.title)).toEqual(["Name A\\", "Given x A\\", "Given step definition"]);
+  expect(serializeGraph(graph)).not.toContain("fake-private-value");
+});

@@ -76,8 +76,8 @@ export function parseRow(row: string): string[] {
   let buf = "";
   for (let i = 0; i < inner.length; i++) {
     const ch = inner[i];
-    if (ch === "\\" && inner[i + 1] === "|") {
-      buf += String.raw`\|`;
+    if (ch === "\\" && (inner[i + 1] === "|" || inner[i + 1] === "\\")) {
+      buf += inner.slice(i, i + 2);
       i++;
       continue;
     }

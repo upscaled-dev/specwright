@@ -346,6 +346,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.discoverTests",
       "playwrightBddRunner.showDefects",
       "playwrightBddRunner.openWorkspaceOverview",
+      "playwrightBddRunner.openFrameworkMap",
       "playwrightBddRunner.openStoryExplorer",
       "playwrightBddRunner.openCoverage",
       "playwrightBddRunner.openConnections",
@@ -722,6 +723,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       defects: { open: () => {vscode.window.showInformationMessage("Defects");} },
       stories: { linkFromBoard: async () => undefined, open: async view => {vscode.window.showInformationMessage(view);} },
       overview: { open: () => {vscode.window.showInformationMessage("Workspace Overview");} },
+      frameworkMap: { open: () => {vscode.window.showInformationMessage("Framework Map");} },
       connections: { open: () => {vscode.window.showInformationMessage("Connections");} },
       testInsights: { open: () => {vscode.window.showInformationMessage("Test Insights");} },
     }));

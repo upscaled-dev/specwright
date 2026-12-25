@@ -24,6 +24,8 @@ interface ScenarioBase {
   range: vscode.Range;
   lineNumber: number;
   steps: string[];
+  /** Source lines captured on request by the feature parser, in step order. */
+  stepLines?: readonly number[] | undefined;
   /**
    * The scenario's verbatim source slice (`scenarioGherkinSlice`), captured at parse time because the
    * raw lines are only in hand there. This is the local text every remote comparison uses: the drift
@@ -40,6 +42,7 @@ interface ScenarioBase {
   featureLineNumber?: number | undefined;
   ruleName?: string | undefined;
   backgroundSteps?: string[] | undefined;
+  backgroundStepLines?: readonly number[] | undefined;
 }
 
 export interface RegularScenario extends ScenarioBase {
@@ -192,6 +195,7 @@ export interface PlaywrightBddExtensionContext {
   defects?: Pick<import("../defects/defects-panel").DefectsPanel, "open"> | undefined;
   testInsights?: Pick<import("../test-insights/panel").TestInsights, "open"> | undefined;
   stories?: Pick<import("../stories/story-panel").StoryPanel, "open" | "linkFromBoard"> | undefined;
+  frameworkMap?: Pick<import("../framework-map/panel").FrameworkMapPanel, "open">;
   overview?: Pick<import("../workspace-overview/workspace-overview").WorkspaceOverview, "open"> | undefined;
   connections?: Pick<import("../connections/connections-panel").ConnectionsPanel, "open"> | undefined;
   bddgenDiagnostics?: import("../providers/bddgen-diagnostics-provider").BddgenDiagnosticsProvider | undefined;

@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as fs from "node:fs";
+import { relativeChildPath } from "../utils/working-dir";
 import { Logger } from "../utils/logger";
 import {
   extractStepDefsFromSource,
@@ -11,6 +12,7 @@ import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { buildExcludeGlob, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
 import { toWorkspaceRelative } from "../utils/workspace-path";
+import { findStepMatches } from "./match-step-definitions";
 
 export interface UnmatchedStep {
   line: number;
@@ -35,10 +37,12 @@ const STEP_LINE_WITH_KEYWORD_RE = new RegExp(`^\\s*(${STEP_KEYWORDS})\\s+(.+?)\\
 const CONFIG_NAMESPACE = "playwrightBddRunner";
 const STEP_PATHS_KEY = "stepDefinitionPaths";
 const STEP_EXCLUDE_PATHS_KEY = "stepDefinitionExcludePaths";
+const MAX_ONE_SHOT_GLOBS = 64;
+const MAX_ONE_SHOT_GLOB_LENGTH = 2048;
 
 interface DiscoveryTarget {
   folder: vscode.WorkspaceFolder | undefined;
-  globs: string[];
+  globs: readonly string[];
   // Brace-glob of directories excluded from findFiles (node_modules, generated/output dirs).
   exclude: string;
   // Directory names (slash-normalized) used to filter watcher events.
@@ -58,12 +62,19 @@ export function isStepSourceFile(fsPath: string): boolean {
   return STEP_FILE_EXTENSIONS.has(fsPath.slice(dot).toLowerCase());
 }
 
-function readExcludePaths(resource: vscode.Uri | undefined): string[] {
-  return vscode.workspace
-    .getConfiguration(CONFIG_NAMESPACE, resource)
-    .get<string[]>(STEP_EXCLUDE_PATHS_KEY, [])
-    .map((g) => g.trim())
-    .filter((g) => g.length > 0);
+function discoverySettings(folder: vscode.WorkspaceFolder | undefined, fallbackGlobs: readonly string[]) {
+  const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE, folder?.uri);
+  return {
+    globs: folder ? config.get<readonly string[]>(STEP_PATHS_KEY, fallbackGlobs) : fallbackGlobs,
+    extraExcludes: config.get<string[]>(STEP_EXCLUDE_PATHS_KEY, []),
+    excludeFragments: excludedDirFragments(folder?.uri),
+  };
+}
+
+function discoveryTarget(folder: vscode.WorkspaceFolder | undefined, settings: ReturnType<typeof discoverySettings>): DiscoveryTarget {
+  const { globs, extraExcludes, excludeFragments } = settings;
+  const exclude = buildExcludeGlob(excludeFragments, extraExcludes.map((g) => g.trim()).filter((g) => g.length > 0));
+  return { folder, globs, exclude, excludeFragments };
 }
 
 /**
@@ -80,28 +91,7 @@ function readExcludePaths(resource: vscode.Uri | undefined): string[] {
  */
 function resolveDiscoveryTargets(fallbackGlobs: string[]): DiscoveryTarget[] {
   const folders = vscode.workspace.workspaceFolders;
-  if (!folders || folders.length === 0) {
-    const fragments = excludedDirFragments(undefined);
-    return [
-      {
-        folder: undefined,
-        globs: fallbackGlobs,
-        exclude: buildExcludeGlob(fragments, readExcludePaths(undefined)),
-        excludeFragments: fragments,
-      },
-    ];
-  }
-  return folders.map((folder) => {
-    const fragments = excludedDirFragments(folder.uri);
-    return {
-      folder,
-      globs: vscode.workspace
-        .getConfiguration(CONFIG_NAMESPACE, folder.uri)
-        .get<string[]>(STEP_PATHS_KEY, fallbackGlobs),
-      exclude: buildExcludeGlob(fragments, readExcludePaths(folder.uri)),
-      excludeFragments: fragments,
-    };
-  });
+  return (folders?.length ? folders : [undefined]).map((folder) => discoveryTarget(folder, discoverySettings(folder, fallbackGlobs)));
 }
 
 function discoveryKey(targets: DiscoveryTarget[]): string {
@@ -159,7 +149,7 @@ function signatureOf(defs: ParsedStepDef[]): string {
  * the original's workspace-relative path. Only the nested duplicate is dropped;
  * two files that merely share patterns (a genuine runtime ambiguity) are both kept.
  */
-function dropStructuralCopies(entries: FileDefs[]): FileDefs[] {
+export function dropStructuralCopies(entries: FileDefs[]): FileDefs[] {
   const bySignature = new Map<string, FileDefs[]>();
   for (const entry of entries) {
     if (entry.defs.length === 0) {continue;}
@@ -190,6 +180,40 @@ function findNestedCopies(group: FileDefs[]): string[] {
       )
     )
     .map((c) => c.file);
+}
+
+/** A bounded folder scan for callers that own cancellation and do not need live discovery. */
+export async function findStepFilesInFolder(
+  folder: vscode.WorkspaceFolder,
+  fallbackGlobs: readonly string[],
+  maxFiles: number,
+  token: vscode.CancellationToken,
+): Promise<string[] | undefined> {
+  if (token.isCancellationRequested || maxFiles < 0 || !Number.isSafeInteger(maxFiles + 1)) {return undefined;}
+  const settings = discoverySettings(folder, fallbackGlobs);
+  if ([settings.globs, settings.extraExcludes, settings.excludeFragments].some((globs) =>
+    !Array.isArray(globs) || globs.length > MAX_ONE_SHOT_GLOBS
+    || globs.some((glob) => typeof glob !== "string" || glob.length > MAX_ONE_SHOT_GLOB_LENGTH))) {return undefined;}
+
+  const target = discoveryTarget(folder, settings);
+  const root = folder.uri.fsPath;
+  const folderKey = folder.uri.toString();
+  const files = new Set<string>();
+  for (const glob of new Set(target.globs)) {
+    const uris = await vscode.workspace.findFiles(stepPattern(target, glob), target.exclude, maxFiles + 1, token);
+    if (token.isCancellationRequested || uris.length > maxFiles) {return undefined;}
+    for (const uri of uris) {
+      if (uri.scheme !== folder.uri.scheme || !isStepSourceFile(uri.fsPath)) {continue;}
+      const relative = relativeChildPath(root, uri.fsPath);
+      if (!relative
+        || isUnderExcludedDir(`/${relative}`, target.excludeFragments)
+        || vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== folderKey) {continue;}
+      if (files.has(uri.fsPath)) {continue;}
+      if (files.size >= maxFiles) {return undefined;}
+      files.add(uri.fsPath);
+    }
+  }
+  return [...files];
 }
 
 export class StepResolver implements vscode.Disposable {
@@ -358,11 +382,7 @@ export class StepResolver implements vscode.Disposable {
   }
 
   public findStepMatches<T extends ParsedStepDef>(stepText: string, defs: T[]): T[] {
-    const matches: T[] = [];
-    for (const def of defs) {
-      if (def.regex.test(stepText)) {matches.push(def);}
-    }
-    return matches;
+    return findStepMatches(stepText, defs);
   }
 
   public isStepMatched(stepText: string, defs: ParsedStepDef[]): boolean {

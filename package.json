@@ -634,6 +634,12 @@
         "icon": "$(checklist)"
       },
       {
+        "command": "playwrightBddRunner.openFrameworkMap",
+        "title": "Open Framework Map",
+        "category": "Specwright",
+        "icon": "$(type-hierarchy)"
+      },
+      {
         "command": "playwrightBddRunner.openWorkspaceOverview",
         "title": "Open Workspace Overview",
         "category": "Specwright",
@@ -1580,6 +1586,7 @@
     "prepare": "husky"
   },
   "dependencies": {
+    "@babel/parser": "7.29.9",
     "@vscode/codicons": "^0.0.46-24",
     "marked": "^18.1.0"
   },

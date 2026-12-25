@@ -1,0 +1,56 @@
+import { exact, record } from "./protocol-validation";
+
+export const MAP_TYPES = ["Scenario", "Example", "Step", "Step definition", "Method", "API request"] as const;
+export interface MapNode {
+  id: string;
+  type: typeof MAP_TYPES[number];
+  title: string;
+  file: string;
+  line: number;
+}
+export interface MapGraph {
+  schemaVersion: 1;
+  scope: "full";
+  nodes: MapNode[];
+  edges: { from: string; to: string }[];
+}
+
+export type MapAction =
+  | { type: "ready" | "refresh" | "check" | "saved" | "live" | "usage" | "flow" | "source" }
+  | { type: "select"; id: string }
+  | { type: "search"; query: string; page: number; filter: "scenarios" | "nodes" | "usage" | "steps" | "related" }
+  | { type: "root"; index: number }
+  | { type: "save"; replace: boolean }
+  | { type: "cache"; enabled: boolean }
+  | { type: "export"; format: "svg" | "view" | "full" };
+
+export function mapAction(input: unknown): input is MapAction {
+  if (!record(input)) {return false;}
+  const index = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  switch (input["type"]) {
+    case "ready": case "refresh": case "check": case "saved": case "live": case "usage": case "flow": case "source":
+      return exact(input, ["type"]);
+    case "select": return exact(input, ["type", "id"]) && typeof input["id"] === "string" && input["id"].length <= 4096;
+    case "search": return exact(input, ["type", "query", "page", "filter"]) && index(input["page"])
+      && typeof input["query"] === "string" && input["query"].length <= 256
+      && (input["filter"] === "scenarios" || input["filter"] === "nodes" || input["filter"] === "usage"
+        || input["filter"] === "steps" || input["filter"] === "related");
+    case "root": return exact(input, ["type", "index"]) && index(input["index"]);
+    case "save": return exact(input, ["type", "replace"]) && typeof input["replace"] === "boolean";
+    case "cache": return exact(input, ["type", "enabled"]) && typeof input["enabled"] === "boolean";
+    case "export": return exact(input, ["type", "format"])
+      && (input["format"] === "svg" || input["format"] === "view" || input["format"] === "full");
+    default: return false;
+  }
+}
+
+export type SnapshotStatus = "absent" | "current" | "different" | "protected" | "unavailable";
+export type MapMessage =
+  | { type: "busy"; busy: boolean }
+  | { type: "notice"; text: string }
+  | { type: "results"; rows: MapNode[]; page: number; pages: number; total: number }
+  | { type: "view"; roots: string[]; index: number; notice: string; snapshot: SnapshotStatus; cached: boolean;
+      saved: boolean; total: number; nodes: number; edges: number; stale: boolean;
+      diagram?: { svg: string; heading: string; summary: string; selected: MapNode; usage: boolean;
+        steps: { step: MapNode; count: number; target?: MapNode }[]; stepCount: number;
+        scenario: MapNode; snippet: string; related: MapNode[]; relatedCount: number } };

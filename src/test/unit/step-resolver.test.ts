@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
-import { isStepSourceFile, StepResolver } from "../../providers/step-resolver";
+import { findStepFilesInFolder, isStepSourceFile, StepResolver } from "../../providers/step-resolver";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
 
 function makeResolver(): StepResolver {
@@ -744,6 +744,88 @@ describe("StepResolver.findStepFiles per-folder discovery (monorepo)", () => {
     expect(exclude).toContain("**/reports/**");
     expect(exclude).toContain("**/generated/**");
     resolver.dispose();
+  });
+});
+
+describe("findStepFilesInFolder", () => {
+  const root = path.resolve("one-shot-steps");
+  const app = { name: "app", index: 0, uri: vscode.Uri.file(path.join(root, "app")) };
+  const nested = { name: "nested", index: 1, uri: vscode.Uri.file(path.join(app.uri.fsPath, "nested")) };
+  const sibling = { name: "sibling", index: 2, uri: vscode.Uri.file(path.join(root, "sibling")) };
+  const a = vscode.Uri.file(path.join(app.uri.fsPath, "steps", "a.ts"));
+  const b = vscode.Uri.file(path.join(app.uri.fsPath, "steps", "b.ts"));
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("uses only the selected folder's settings and leaves sibling and nested roots untouched", async () => {
+    const configuration = vi.spyOn(vscode.workspace, "getConfiguration").mockImplementation((_section, scope) => {
+      expect(scope).toBe(app.uri);
+      return { get: (key: string, fallback: unknown) => ({
+        stepDefinitionPaths: ["steps/**/*.ts", "steps/**/*.ts", "test/steps/**/*.ts"],
+        stepDefinitionExcludePaths: ["**/artifacts/**"],
+        featuresGenDir: "build/generated",
+      })[key] ?? fallback } as vscode.WorkspaceConfiguration;
+    });
+    const source = new vscode.CancellationTokenSource();
+    const nestedStep = vscode.Uri.file(path.join(nested.uri.fsPath, "n.ts"));
+    const siblingStep = vscode.Uri.file(path.join(sibling.uri.fsPath, "s.ts"));
+    const outside = vscode.Uri.file(path.join(root, "outside.ts"));
+    const search = vi.spyOn(vscode.workspace, "findFiles").mockImplementation(async (include, exclude, max, token) => {
+      if (typeof include === "string" || include.baseUri.fsPath !== app.uri.fsPath) {throw new Error("Unrelated root failed");}
+      expect(exclude).toEqual(expect.stringContaining("**/artifacts/**"));
+      expect(exclude).toEqual(expect.stringContaining("**/build/generated/**"));
+      expect(max).toBe(9);
+      expect(token).toBe(source.token);
+      return [a, nestedStep, siblingStep, outside];
+    });
+    vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockImplementation((uri) => {
+      if (uri === siblingStep) {return sibling;}
+      if (uri === nestedStep) {return nested;}
+      return app;
+    });
+    const watch = vi.spyOn(vscode.workspace, "createFileSystemWatcher");
+    try {
+      await expect(findStepFilesInFolder(app, ["fallback/**/*.ts"], 8, source.token)).resolves.toEqual([a.fsPath]);
+      expect(configuration).toHaveBeenCalled();
+      expect(search.mock.calls.map(([include]) => (include as vscode.RelativePattern).pattern)).toEqual([
+        "steps/**/*.ts", "test/steps/**/*.ts",
+      ]);
+      expect(watch).not.toHaveBeenCalled();
+    } finally {
+      source.dispose();
+    }
+  });
+
+  it("stops after the path or glob budget is exceeded", async () => {
+    const source = new vscode.CancellationTokenSource();
+    vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockReturnValue(app);
+    const search = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValueOnce([a]).mockResolvedValueOnce([b]);
+    try {
+      await expect(findStepFilesInFolder(app, ["a", "b", "c"], 1, source.token)).resolves.toBeUndefined();
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(search.mock.calls.map(([, , max]) => max)).toEqual([2, 2]);
+      search.mockClear();
+      await expect(findStepFilesInFolder(app, Array.from({ length: 65 }, (_, index) => `glob${index}`), 10, source.token))
+        .resolves.toBeUndefined();
+      expect(search).not.toHaveBeenCalled();
+    } finally {
+      source.dispose();
+    }
+  });
+
+  it("drops partial results when the active finder is cancelled", async () => {
+    const source = new vscode.CancellationTokenSource();
+    const search = vi.spyOn(vscode.workspace, "findFiles").mockImplementationOnce(async (_include, _exclude, _max, token) => {
+      expect(token).toBe(source.token);
+      source.cancel();
+      return [a];
+    });
+    try {
+      await expect(findStepFilesInFolder(app, ["a", "b"], 2, source.token)).resolves.toBeUndefined();
+      expect(search).toHaveBeenCalledTimes(1);
+    } finally {
+      source.dispose();
+    }
   });
 });
 

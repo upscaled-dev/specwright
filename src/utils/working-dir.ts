@@ -14,6 +14,13 @@ interface FolderLike {
   uri: { fsPath: string };
 }
 
+/** A file must be strictly below the root. A sibling, the root itself and other drives are excluded. */
+export function relativeChildPath(root: string, file: string): string | undefined {
+  const relative = path.relative(root, file);
+  return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+    ? relative : undefined;
+}
+
 function comparable(p: string, caseInsensitive: boolean): string {
   const normalized = path.normalize(p);
   return caseInsensitive ? normalized.toLowerCase() : normalized;

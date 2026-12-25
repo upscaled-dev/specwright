@@ -25,6 +25,7 @@ const DESTINATIONS = {
     { label: "Coverage", command: "playwrightBddRunner.openCoverage", icon: "checklist" },
   ],
   automation: [
+    { label: "Framework Map", command: "playwrightBddRunner.openFrameworkMap", icon: "type-hierarchy" },
     { label: "Test Explorer", command: "playwrightBddRunner.openTesting", icon: "beaker" },
   ],
   quality: [

@@ -11,7 +11,7 @@ const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const PACKAGE_PATH = resolve(REPO_ROOT, "package.json");
 const CONTENTS_PATH = resolve(SCRIPT_DIR, "package-contents.json");
 const DIST_DIR = resolve(REPO_ROOT, "dist");
-const REQUIRED_SBOM_COMPONENTS = ["@vscode/codicons", "marked"];
+const REQUIRED_SBOM_COMPONENTS = ["@babel/parser", "@vscode/codicons", "marked"];
 
 // git resolves to git.exe and spawns directly on every platform. npm and npx are
 // .cmd shims on Windows, which Node refuses to spawn without a shell (EINVAL since
