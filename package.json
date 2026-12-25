@@ -485,6 +485,26 @@
       },
       {
         "type": "object",
+        "title": "Specwright: Story Explorer",
+        "order": 37,
+        "properties": {
+          "playwrightBddRunner.stories.criteriaField": {
+            "order": 10,
+            "type": "string",
+            "default": "description",
+            "pattern": "^(description|customfield_[0-9]+)$",
+            "description": "Jira field containing explicitly labelled acceptance criteria, for example AC-VISA: Card accepted. Use description or a custom field ID such as customfield_12345."
+          },
+          "playwrightBddRunner.stories.criterionType": {
+            "order": 20,
+            "type": "string",
+            "default": "Acceptance Criterion",
+            "description": "Exact Jira subtask type used for acceptance criteria in Story Explorer."
+          }
+        }
+      },
+      {
+        "type": "object",
         "title": "Specwright: Xray",
         "order": 40,
         "properties": {
@@ -601,6 +621,18 @@
       }
     ],
     "commands": [
+      {
+        "command": "playwrightBddRunner.openStoryExplorer",
+        "title": "Open Story Explorer",
+        "category": "Specwright",
+        "icon": "$(book)"
+      },
+      {
+        "command": "playwrightBddRunner.openCoverage",
+        "title": "Open Coverage",
+        "category": "Specwright",
+        "icon": "$(checklist)"
+      },
       {
         "command": "playwrightBddRunner.openWorkspaceOverview",
         "title": "Open Workspace Overview",

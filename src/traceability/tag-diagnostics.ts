@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { KeyGrammar } from "./contracts";
 import { extractKeys, stateless } from "./tag-extraction";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { tagTokens } from "../parsers/tag-regex";
 import { docStringFenceState } from "../parsers/gherkin-slice";
 
 export type TagDiagnosticSeverity = "warning" | "information";
@@ -42,7 +42,7 @@ export function prefixesOverlap(grammar: KeyGrammar): boolean {
 
 function collectTestTags(lineText: string, lineIdx: number, grammar: KeyGrammar): TagRef[] {
   const tags: TagRef[] = [];
-  for (const match of lineText.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+  for (const match of tagTokens(lineText)) {
     const token = match[0];
     const key = extractKeys([token], grammar).testKeys[0];
     if (key !== undefined) {
@@ -60,7 +60,7 @@ function collectTestTags(lineText: string, lineIdx: number, grammar: KeyGrammar)
 function collectSuggestionTags(lineText: string, lineIdx: number, grammar: KeyGrammar): SuggestionRef[] {
   const keyShape = stateless(grammar.keyShape);
   const tags: SuggestionRef[] = [];
-  for (const match of lineText.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+  for (const match of tagTokens(lineText)) {
     const token = match[0];
     const extracted = extractKeys([token], grammar);
     if (extracted.testKeys.length > 0 || extracted.reqKeys.length > 0) {

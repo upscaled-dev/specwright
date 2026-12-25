@@ -458,6 +458,7 @@ export class PlaywrightBddTestProvider {
       : {
           ...outline,
           examplesBlockLineNumber: parameterized.blockLine,
+          ...(parameterized.blockTags ? { examplesBlockTags: [...parameterized.blockTags] } : {}),
           ...(parameterized.blockName ? { examplesBlockName: parameterized.blockName } : {}),
           ...(parameterized.substitutedName ? { substitutedName: parameterized.substitutedName } : {}),
         };
@@ -700,7 +701,7 @@ export class PlaywrightBddTestProvider {
       roots,
       mode,
       scenarioFor: (id) => this.scenarioByTestId.get(id),
-      sourceVersionFor: (item) => this.itemSourceVersions.get(item),
+      sourceVersionFor: (item) => this.sourceVersionFor(item),
       scenariosInFile: (filePath) => this.scenariosInFile(filePath),
       isFeatureFile: (id) => this.isFeatureFileTest(id),
       ...(maxWorkers !== undefined ? { maxWorkers } : {}),
@@ -1372,6 +1373,10 @@ export class PlaywrightBddTestProvider {
 
   public get testIdToScenarioMap(): ReadonlyMap<string, Scenario> {
     return this.scenarioByTestId;
+  }
+
+  public sourceVersionFor(item: vscode.TestItem): string | undefined {
+    return this.itemSourceVersions.get(item);
   }
 
   public get registeredRunProfiles(): readonly vscode.TestRunProfile[] {

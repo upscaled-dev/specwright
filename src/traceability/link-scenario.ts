@@ -1,7 +1,7 @@
 import { AuthoredTest, KeyGrammar, NewTestSpec, RemoteMetadataSnapshot } from "./contracts";
 import { keyForPrefix, stateless } from "./tag-extraction";
 import { stripCr } from "../parsers/gherkin-slice";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { TAG_TOKEN_PATTERN, tagLineContent } from "../parsers/tag-regex";
 import { providerWarnings } from "./provider-warnings";
 
 export interface LinkScenarioPick {
@@ -9,7 +9,7 @@ export interface LinkScenarioPick {
   readonly summary?: string | undefined;
 }
 
-function tagFor(prefix: string, key: string): string {
+export function tagFor(prefix: string, key: string): string {
   return `@${prefix}${key}`;
 }
 
@@ -77,7 +77,7 @@ export function computeLinkEdit(
     // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip it here so replaceLine
     // text is EOL-free and the caller writes it in front of the document's own "\r\n".
     const line = stripCr(lines[idx] ?? "");
-    const existing = tagOnLine(line, prefix, grammar);
+    const existing = tagOnLine(tagLineContent(line), prefix, grammar);
     if (existing) {
       if (grammar.canonicalizeKey(existing.key) === newKey) {
         return { kind: "unchanged" };
@@ -88,9 +88,18 @@ export function computeLinkEdit(
     }
   }
 
-  const nearest = tagLineIndices.at(-1);
+  return appendTags(lines, scenarioLine, newTag);
+}
+
+export function appendTags(lines: readonly string[], scenarioLine: number, newTag: string): LinkEdit {
+  const scenIdx = scenarioLine - 1;
+  const nearest = lines[scenIdx - 1]?.trim().startsWith("@") ? scenIdx - 1 : undefined;
   if (nearest !== undefined) {
-    return { kind: "replaceLine", line: nearest, text: `${(lines[nearest] ?? "").trimEnd()} ${newTag}` };
+    const line = stripCr(lines[nearest] ?? "");
+    const content = tagLineContent(line);
+    const tags = content.trimEnd();
+    const comment = content.length === line.length ? "" : line.slice(tags.length);
+    return { kind: "replaceLine", line: nearest, text: `${tags} ${newTag}${comment}` };
   }
 
   return { kind: "insertLine", line: scenIdx, text: `${leadingWhitespace(lines[scenIdx] ?? "")}${newTag}` };
@@ -143,19 +152,22 @@ export function computeUnlinkEdit(
     // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip it here so replaceLine
     // text is EOL-free and the caller writes it in front of the document's own "\r\n".
     const line = stripCr(lines[idx] ?? "");
-    const found = tagForKey(line, key, prefix, grammar);
+    const content = tagLineContent(line);
+    const found = tagForKey(content, key, prefix, grammar);
     if (found === undefined) {
       continue;
     }
     const after = found.at + found.token.length;
-    if ((line.slice(0, found.at) + line.slice(after)).trim() === "") {
-      return { kind: "deleteLine", line: idx };
+    if ((content.slice(0, found.at) + content.slice(after)).trim() === "") {
+      if (content.length === line.length) {return { kind: "deleteLine", line: idx };}
+      const comment = line.slice(content.length).trimStart();
+      return { kind: "replaceLine", line: idx, text: leadingWhitespace(line) + comment };
     }
     // Take one adjoining space with the token: the following space when there is one (so a leading or
     // interior tag closes up), otherwise the preceding space (a trailing tag).
     let start = found.at;
     let end = after;
-    if (line[end] === " ") {
+    if (end < content.length && line[end] === " ") {
       end += 1;
     } else if (found.at > 0 && line[found.at - 1] === " ") {
       start -= 1;

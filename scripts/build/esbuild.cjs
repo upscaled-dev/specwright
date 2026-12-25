@@ -61,6 +61,7 @@ async function main() {
       "xray-setup": "src/webview/xray-setup.ts",
       "defects": "src/webview/defects.ts",
       "test-insights": "src/webview/test-insights.ts",
+      "story-explorer": "src/webview/story-explorer.ts",
     },
     bundle: true,
     format: "iife",

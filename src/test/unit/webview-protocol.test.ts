@@ -124,6 +124,18 @@ describe("webview protocol", () => {
     expect(parseClientEnvelope(client("publish", { type: "confirm", runId: "run", request: { mode: "append", executionKey: "CALC-1" }, attachments: Array(129).fill("a") }))).toBeUndefined();
   });
 
+  it("accepts only a story action mode and its scenario row handle", () => {
+    const body = { type: "linkStory", scenario: "/ws/checkout.feature\n3\nPay by card", mode: "story" };
+    expect(parseClientEnvelope(client("board", body))).toBeDefined();
+    expect(parseClientEnvelope(client("board", { ...body, mode: "criterion", key: "SHOP-1" }))).toBeDefined();
+    for (const invalid of [
+      { mode: "test" }, { scenario: "" }, { scenario: 3 }, { key: "" }, { key: null }, { filePath: "/ws/other.feature" },
+    ]) {
+      expect(parseClientEnvelope(client("board", { ...body, ...invalid }))).toBeUndefined();
+    }
+    expect(parseClientEnvelope(client("link", body))).toBeUndefined();
+  });
+
   // The Executions rows and the test card keys share this message, and the key is the whole request.
   it("accepts an open request only for a non-empty issue key", () => {
     expect(parseClientEnvelope(client("board", { type: "open", key: "CALC-1" }))).toBeDefined();

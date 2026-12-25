@@ -229,6 +229,14 @@ export class ExtensionConfig {
     return this.config.get<string>("traceability.reqTagPrefix", "REQ_");
   }
 
+  public get storyCriteriaField(): string {
+    return this.config.get<string>("stories.criteriaField", "description");
+  }
+
+  public get storyCriterionType(): string {
+    return this.config.get<string>("stories.criterionType", "Acceptance Criterion");
+  }
+
   public get xraySiteUrl(): string {
     return this.config.get<string>("xray.siteUrl", "");
   }

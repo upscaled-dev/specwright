@@ -126,6 +126,7 @@ export interface BoardSurfaceDeps {
   // The push seam: the same {scenario, key} handle, routed to the push command, which owns the fresh
   // remote read, the confirm, the write, and the reporting. Nothing is decided here.
   pushText(scenario: string, key: string): void;
+  linkStory(message: Extract<BoardIncoming, { type: "linkStory" }>): void;
   // The persistent Sync button runs the same traceability sync the palette runs. Its enabled state
   // is host-owned, and this surface enforces that state again before starting the read.
   runSync(): Promise<void>;
@@ -278,6 +279,7 @@ export class BoardSurface {
     },
     unlink: (message) => this.unlinkRow(message.scenario, message.key),
     pushText: (message) => this.deps.pushText(message.scenario, message.key),
+    linkStory: (message) => this.deps.linkStory(message),
     open: (message) => this.deps.openIssue(message.key),
     sync: () => this.syncNow(),
     selectSyncProjects: () => {

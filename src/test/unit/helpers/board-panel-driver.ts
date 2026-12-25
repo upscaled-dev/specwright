@@ -220,6 +220,7 @@ export function deps(over: Partial<BoardPanelDeps> = {}): BoardPanelDeps {
     applyDrop: () => Promise.resolve(),
     applyUnlink: () => Promise.resolve(),
     pushText: () => undefined,
+    linkStory: () => undefined,
     runSync: () => Promise.resolve(),
     syncProjects: () => PROJECTS,
     selectSyncProjects: () => undefined,

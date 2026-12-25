@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { tagTokens } from "../parsers/tag-regex";
 import { workspaceExcludeGlob } from "../utils/discovery-excludes";
 import { errMsg } from "../utils/text";
 import type { Logger } from "../utils/logger";
@@ -39,7 +39,7 @@ export async function hasTraceabilityTagEvidence(
     const content = Buffer.from(bytes).toString("utf-8");
     for (const line of content.split("\n")) {
       if (!line.trimStart().startsWith("@")) {continue;}
-      for (const match of line.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+      for (const match of tagTokens(line)) {
         const tag = match[0].slice(1).toUpperCase();
         if (prefixes.some((prefix) => tag.startsWith(prefix))) {
           return true;

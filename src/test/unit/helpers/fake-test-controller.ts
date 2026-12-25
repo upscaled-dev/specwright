@@ -4,7 +4,7 @@
  * __mocks__/vscode.ts, this records run outcomes so a test can assert what got marked
  * passed/failed/skipped and what was written to the Test Results output.
  */
-import { Range } from "../../__mocks__/vscode";
+import { CancellationTokenSource, Range } from "../../__mocks__/vscode";
 
 export interface RunOutcome {
   passed: string[];
@@ -46,6 +46,7 @@ export class FakeTestItem {
 }
 
 export class FakeTestRun {
+  public readonly token = new CancellationTokenSource().token;
   public readonly outcome: RunOutcome = {
     passed: [], failed: [], skipped: [], started: [], output: [], ended: false, durations: {},
   };

@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { ExtensionConfig } from "../core/extension-config";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { tagTokens } from "../parsers/tag-regex";
 import {
   isUnderExcludedDir,
   workspaceExcludeFragments,
@@ -115,7 +115,7 @@ function extractTagsFromContent(content: string): Set<string> {
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("@")) {continue;}
-    for (const m of trimmed.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+    for (const m of tagTokens(trimmed)) {
       tags.add(m[0]);
     }
   }

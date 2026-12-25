@@ -70,6 +70,8 @@ const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   "traceability.provider": (c) => c.traceabilityProvider,
   "traceability.testTagPrefix": (c) => c.traceabilityTestTagPrefix,
   "traceability.reqTagPrefix": (c) => c.traceabilityReqTagPrefix,
+  "stories.criteriaField": (c) => c.storyCriteriaField,
+  "stories.criterionType": (c) => c.storyCriterionType,
   "xray.siteUrl": (c) => c.xraySiteUrl,
   "xray.apiRegion": (c) => c.xrayApiRegion,
   "xray.syncProjectKeys": (c) => c.xraySyncProjectKeys,
@@ -152,13 +154,14 @@ describe("package.json setting organization", () => {
     }> };
   }).contributes.configuration;
 
-  it("uses the stable Execution, Authoring, Compatibility, Defects, Test Insights, and Xray order", () => {
+  it("uses the stable Execution, Authoring, Compatibility, Defects, Test Insights, Story Explorer, and Xray order", () => {
     expect(groups.map(({ title, order }) => [title, order])).toEqual([
       ["Specwright: Execution", 10],
       ["Specwright: Authoring", 20],
       ["Specwright: Compatibility", 30],
       ["Specwright: Defects", 35],
       ["Specwright: Test Insights", 36],
+      ["Specwright: Story Explorer", 37],
       ["Specwright: Xray", 40],
     ]);
   });

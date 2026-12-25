@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Memento } from "vscode";
+import { EXECUTION_LIMITS } from "../../core/execution-limits";
 import {
   CORE_SCHEMA_PROFILE,
   ExecutionSelectionOwner,
@@ -26,18 +27,25 @@ describe("SelectedArtifactCatalog", () => {
     let engine: "legacy-direct" | "core-client" = "legacy-direct";
     const selection = new ExecutionSelectionOwner({ userProfile: () => engine });
     const legacy = new RunArtifactStore(memento(), Logger.create());
-    legacy.sealBatch(legacy.beginBatch({ kind: "suite" }), "complete");
+    const retained = legacy.sealBatch(legacy.beginBatch({ kind: "suite" }), "complete");
+    const dropped = legacy.beginBatch({ kind: "suite" });
+    legacy.contributeShard(dropped, { workingDir: "/ws", command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace),
+      success: true, exitCode: 0, details: [] });
+    expect(legacy.sealBatch(dropped, "complete")).toBeUndefined();
     const catalog = new SelectedArtifactCatalog(selection, new Map([
       [`legacy-direct:${LEGACY_SCHEMA_PROFILE}`, legacy],
     ]));
 
     expect(catalog.list()).toHaveLength(1);
+    expect(catalog.coverageGapAfter()).toBe(retained?.id);
     engine = "core-client";
     expect(catalog.list()).toEqual([]);
     expect(catalog.latest()).toBeUndefined();
+    expect(catalog.coverageGapAfter()).toBeUndefined();
     expect(catalog.clear()).toBe(0);
     engine = "legacy-direct";
     expect(catalog.list()).toHaveLength(1);
+    expect(catalog.coverageGapAfter()).toBe(retained?.id);
 
     catalog.dispose();
   });

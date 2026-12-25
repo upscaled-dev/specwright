@@ -72,7 +72,9 @@ const BOARD_CSS = `
   .board-pane .card.drop-target { outline: 2px dashed var(--vscode-focusBorder); outline-offset: -2px; }
   .board-pane .link-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0.35rem 0.5rem; padding-top: 0.4rem; margin-top: 0.45rem; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent)); }
   .board-pane .link-row .name { flex: 1 1 12rem; min-width: 0; word-break: break-word; }
-  .board-pane .link-row .row-actions { display: flex; flex-wrap: nowrap; gap: 0.3rem; margin-left: auto; }
+  .board-pane .row-actions { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+  .board-pane .card > .row-actions { margin-top: 0.35rem; }
+  .board-pane .link-row .row-actions { margin-left: auto; }
   .board-pane .matrix-scroll { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent)); border-radius: 5px; }
   .board-pane table.matrix { border-collapse: collapse; width: 100%; font-size: 0.9em; }
   .board-pane table.matrix th, .board-pane table.matrix td { text-align: left; padding: 0.4rem 0.6rem; white-space: nowrap; border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent)); }

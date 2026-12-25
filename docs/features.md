@@ -91,6 +91,46 @@ Choose **Workspace > Overview** in the Specwright sidebar or run **Specwright: O
 
 Select the named failure to open its saved evidence in **Defects**. The most recent local failure can come from an earlier run. Opening Overview does not run tests or contact Jira or Xray.
 
+## Story Explorer and Coverage
+
+Choose **Workspace > Story Explorer** or **Workspace > Coverage** in the Specwright sidebar. Both views also open from Overview. Search for a story key such as `SHOP-142` or a test name. An exact key opens a story even when no local test references it.
+
+### Link from the form
+
+1. Search **Story Explorer** for a key such as `SHOP-142` and open the story. You can start with a story that has no mapped tests.
+2. Choose **Link to story** or **Link to acceptance criterion**. For a criterion, you can also start from a mapping gap in **Coverage**.
+3. Search by scenario name or feature path and select a scenario or Examples block. A block link applies to all its rows. To give individual examples different coverage, put them in separate blocks.
+4. For criteria, choose **Load Jira details** to read the saved Jira field and subtasks, then check one or more criteria. Without Jira you can reuse known local IDs or enter a stable ID such as `CARD`. The form lists up to 200 local criteria and keeps the criterion you opened from Coverage selected.
+5. Review the target and tags. **Save link** saves the local feature file and refreshes discovery. **Cancel** discards the form. If the feature changed, save it and reopen the form to review the new target.
+
+The form adds missing tags and keeps existing mappings. It never creates Jira issues, changes Xray coverage or publishes a run. Run selection checkboxes control execution separately.
+
+### How the tags work
+
+A requirement tag links a test to a story. Add a stable criterion ID when the test also verifies a specific acceptance criterion.
+
+```gherkin
+@REQ_SHOP-142 @AC_SHOP-142_CARD
+Scenario: Authorize a card
+  Given I pay with "Visa"
+```
+
+Use the same identifier in Jira, for example `AC-CARD: Authorize a valid card`. Keep the ID when you reorder or reword the criteria. Use letters, digits or underscores after `AC-`, up to 48 characters. Give each criterion its own line and a unique ID. Duplicate IDs are ignored.
+
+- **Local only** shows explicit mappings from discovered tests. Coverage cannot identify criteria that have never been tagged until you load their definitions.
+- **Jira Cloud** uses the saved Jira connection when you choose **Load Jira details**. Specwright reads the issue summary, subtasks and description. To read a custom text field instead, set `playwrightBddRunner.stories.criteriaField` to its ID, such as `customfield_12345`. If your criteria are Jira subtasks, set `playwrightBddRunner.stories.criterionType` to the exact type name (default `Acceptance Criterion`). Tag the test with the child key, such as `@REQ_SHOP-143`, then load the parent to see the mapping.
+- **Xray Cloud** also uses [synced test links](traceability.md#tag-scenarios-in-your-feature-files) when a test such as `@TEST_SHOP-6` resolves uniquely and the same site's metadata is current and complete. A test linked only to the parent story supplies no evidence about individual criteria. Text IDs such as `AC-CARD` exist only in Specwright. For criterion coverage inside Xray, use Jira subtasks configured as requirements and link the Xray tests to them. Story Explorer does not import arbitrary Jira issue links.
+
+Opening the views uses local data. Loading Jira details is read-only and keeps up to 50 stories in the open panel, with up to 200 criteria per story. Close the panel to clear these details. If Jira is unavailable, local tags remain usable.
+
+**Coverage** distinguishes a mapping gap from a mapped test with incomplete evidence. Open a criterion to see its tests. Choose individual examples and select **Run selected**. Selections persist across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
+
+Results come from retained local runs and must match the saved feature version, scenario and example line. **No result** includes missing, skipped, cancelled, partial and outdated evidence. A cancelled or partial run with a known scope leaves results outside that scope available. After editing a feature, save and rerun the relevant examples. A local run does not publish results to Xray.
+
+An outline run leaves results from separately mapped Examples blocks available. A batch that runs individual scenarios also keeps prior results for scenarios excluded during preflight.
+
+If a run is too large to retain, Story Explorer and Coverage stop using results from before that run. Rerun the affected examples to verify their coverage.
+
 ## Steps panel
 
 Open **Step Definitions** in the **Specwright** container in the Activity Bar. The panel is useful when a project has more step definitions than are practical to manage file by file. Right-click a panel header to hide or show panels, or drag a header to reorder or move it with VS Code's other native views.

@@ -96,6 +96,8 @@ describe("WorkspaceOverview", () => {
         ["Browse Steps", "playwrightBddRunner.openSteps", []],
         ["Diagnose workspace", "playwrightBddRunner.diagnoseWorkspace", []],
         ["Open Test Insights", "playwrightBddRunner.openTestInsights", []],
+        ["Story Explorer", "playwrightBddRunner.openStoryExplorer", []],
+        ["Coverage", "playwrightBddRunner.openCoverage", []],
         ["Card is declined <again>", "playwrightBddRunner.showDefects", [{ runId: "failure-run", failureId: "failure-1" }]],
         ["Open Defects", "playwrightBddRunner.showDefects", []],
       ]);

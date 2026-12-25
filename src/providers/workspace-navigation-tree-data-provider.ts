@@ -21,6 +21,8 @@ type NavigationNode = Destination | { readonly label: "Connections" } | {
 const DESTINATIONS = {
   workspace: [
     { label: "Overview", command: "playwrightBddRunner.openWorkspaceOverview", icon: "home" },
+    { label: "Story Explorer", command: "playwrightBddRunner.openStoryExplorer", icon: "book" },
+    { label: "Coverage", command: "playwrightBddRunner.openCoverage", icon: "checklist" },
   ],
   automation: [
     { label: "Test Explorer", command: "playwrightBddRunner.openTesting", icon: "beaker" },

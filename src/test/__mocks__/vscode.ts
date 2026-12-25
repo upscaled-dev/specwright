@@ -133,6 +133,7 @@ interface StubWebview {
   html: string;
   options: unknown;
   cspSource: string;
+  asWebviewUri: (uri: unknown) => unknown;
   __posted: unknown[];
   postMessage: (message: unknown) => Promise<boolean>;
   onDidReceiveMessage: (listener: (message: unknown) => unknown) => { dispose: () => void };
@@ -173,6 +174,7 @@ function createStubWebviewPanel(
     html: "",
     options,
     cspSource: "vscode-webview://stub",
+    asWebviewUri: (uri: unknown) => uri,
     __posted: [],
     postMessage: (message: unknown): Promise<boolean> => {
       webview.__posted.push(message);
@@ -437,6 +439,7 @@ export function __resetFileWatchers(): void {
 
 export const workspace = {
   isTrusted: true,
+  asRelativePath: (uri: { fsPath: string }) => uri.fsPath,
   getConfiguration: (..._args: unknown[]) => defaultConfiguration,
   onDidChangeConfiguration: () => ({ dispose: () => {} }),
   onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),

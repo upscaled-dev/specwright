@@ -16,6 +16,10 @@ const messages = (feature: string, grammar: KeyGrammar = GRAMMAR): string[] =>
   computeTagDiagnostics(feature, grammar).map((d) => d.message);
 
 describe("computeTagDiagnostics rule 1: one test tag per unit", () => {
+  it("ignores test keys and requirement suggestions mentioned in tag comments", () => {
+    expect(messages("Feature: F\n@TEST_CALC-1  # @TEST_CALC-2 @CALC-3\nScenario: A\n Given x")).toEqual([]);
+  });
+
   it("flags each test tag when a scenario carries more than one", () => {
     const feature = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario: A\n  Given x\n";
     const diags = computeTagDiagnostics(feature, GRAMMAR);

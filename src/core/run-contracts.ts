@@ -46,6 +46,7 @@ export interface ExecutionDefinition {
     readonly groupLine: number;
     readonly blockLine?: number | undefined;
     readonly blockName?: string | undefined;
+    readonly blockTags?: readonly string[] | undefined;
     readonly substitutedName?: string | undefined;
   } | undefined;
 }

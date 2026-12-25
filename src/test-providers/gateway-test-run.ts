@@ -81,12 +81,16 @@ export async function runGatewayTestRequest(options: {
   const run = options.controller.createTestRun(options.request);
   const live = options.createLive(run);
   const abort = new AbortController();
-  const cancelSub = options.token.onCancellationRequested(() => abort.abort());
-  if (options.token.isCancellationRequested) {abort.abort();}
-  options.roots.forEach((root) => options.start(root, run));
+  const cancelSubscriptions: vscode.Disposable[] = [];
   let completion: RunCompletion | undefined;
   let unrecoverable: string | undefined;
   try {
+    const tokens = [options.token, run.token];
+    for (const token of tokens) {
+      cancelSubscriptions.push(token.onCancellationRequested(() => abort.abort()));
+    }
+    if (tokens.some((token) => token.isCancellationRequested)) {abort.abort();}
+    options.roots.forEach((root) => options.start(root, run));
     completion = await startExecution(options.gateway, options.intent, {
       signal: abort.signal,
       onEvent: (event) => {
@@ -115,8 +119,8 @@ export async function runGatewayTestRequest(options: {
       options.logger.error("Test execution failed", { error: unrecoverable });
     }
   } finally {
-    cancelSub.dispose();
     try {
+      cancelSubscriptions.forEach((subscription) => subscription.dispose());
       if (completion !== undefined) {
         appendFailureLine(live, completion);
       }

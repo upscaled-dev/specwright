@@ -95,6 +95,24 @@ describe("FeatureParser.parseFeatureContent: invalid input", () => {
 });
 
 describe("FeatureParser.parseFeatureContent: plain feature", () => {
+  it("ignores commented keys on feature, outline and Examples tag lines", () => {
+    const parser = FeatureParser.create();
+    const content = lines(
+      "@feature # @REQ_SHOP-1",
+      "Feature: Payments",
+      "  @payment#card  # @REQ_SHOP-2",
+      "  Scenario Outline: Pay <amount>",
+      "    Given a payment of <amount>",
+      "    @invoice\t# @TEST_SHOP-3",
+      "    Examples: Invoices",
+      "      | amount |",
+      "      | 10     |",
+    );
+    expect(parser.parseFeatureContent(content)?.scenarios).toMatchObject([
+      { tags: ["@feature", "@payment#card", "@invoice"], examplesBlockTags: ["@invoice"] },
+    ]);
+  });
+
   it("parses two scenarios with names and tags", () => {
     const parser = FeatureParser.create();
     const content = lines(

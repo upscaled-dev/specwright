@@ -146,6 +146,8 @@ export class WorkspaceOverview implements vscode.Disposable {
     const panel = vscode.window.createWebviewPanel(VIEW_TYPE, "Workspace Overview", vscode.ViewColumn.Active, {
       enableCommandUris: [
         COMMAND,
+        "playwrightBddRunner.openStoryExplorer",
+        "playwrightBddRunner.openCoverage",
         "playwrightBddRunner.openTesting",
         "playwrightBddRunner.openSteps",
         "playwrightBddRunner.diagnoseWorkspace",
@@ -324,6 +326,12 @@ ${renderWorkspaceHeader("Specwright", "Workspace / Overview", `${action("Refresh
       ${recentRuns(insights)}
       ${action("Open Test Insights", "playwrightBddRunner.openTestInsights")}
     </article>
+  </section>
+  <section class="workspace-panel">
+    <h2>Stories and coverage</h2>
+    <p>Find a requirement, inspect its examples or review gaps in acceptance criteria.</p>
+    ${action("Story Explorer", "playwrightBddRunner.openStoryExplorer")}
+    ${action("Coverage", "playwrightBddRunner.openCoverage")}
   </section>
   <section class="workspace-panel">
     <h2>Recent local failure evidence</h2>

@@ -1,10 +1,12 @@
 import * as vscode from "vscode";
 import { configurationTarget, ExtensionConfig } from "../core/extension-config";
 import { FeatureParser } from "../parsers/feature-parser";
+import type { StoryPanel } from "../stories/story-panel";
 import {
   buildBoardViewModel,
   buildExecutionRows,
   RENDERING_PROGRESS,
+  resolveBoardStoryScenario,
   syncProgressText,
 } from "../traceability/board-data";
 import { affectsBoard, BoardPanel, BoardPanelDeps } from "../traceability/board-panel";
@@ -63,6 +65,7 @@ export interface TraceabilityCommandDeps {
   readonly executionGateway: ExecutionGateway;
   readonly featureParser: FeatureParser;
   readonly workspaceTrust: WorkspaceTrust;
+  readonly linkStory: StoryPanel["linkFromBoard"];
 }
 
 export class TraceabilityCommands {
@@ -335,6 +338,15 @@ export class TraceabilityCommands {
         this.boardMutation(() => this.getAuthoringCommands().pushScenarioText(scenario, key)),
         "Push scenario text from the board failed"
       ),
+      linkStory: ({ scenario, key, mode }) => {
+        const current = this.deps.subsystem();
+        const ref = resolveBoardStoryScenario(
+          current?.getSnapshot(), scenario, key, this.selectedProject(), current?.getActiveAdapter()?.keyGrammar.projectOf
+        );
+        if (ref) {
+          this.fireAndForget(this.deps.linkStory(ref, mode), "Linking the scenario from the board failed");
+        }
+      },
       runSync: () => this.boardPrivileged(() => this.syncTraceability()),
       // The same resolution an ordinary Sync takes, off cached sources only.
       syncProjects: () =>

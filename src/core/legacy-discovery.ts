@@ -63,6 +63,7 @@ export class LegacyExecutionDiscovery implements LegacyDiscoveryPort {
               ...("examplesBlockLineNumber" in scenario
                 ? {
                     blockLine: scenario.examplesBlockLineNumber,
+                    ...(scenario.examplesBlockTags ? { blockTags: Object.freeze([...scenario.examplesBlockTags]) } : {}),
                     ...(scenario.examplesBlockName ? { blockName: scenario.examplesBlockName } : {}),
                     ...(scenario.substitutedName ? { substitutedName: scenario.substitutedName } : {}),
                   }

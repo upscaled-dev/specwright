@@ -8,6 +8,7 @@ export interface ExecutionArtifactCatalog {
   list(): RunArtifact[];
   latest(): RunArtifact | undefined;
   latestOutcome(testKey: string): RunArtifactOutcome | undefined;
+  coverageGapAfter(): string | null | undefined;
   clear(): number;
 }
 
@@ -28,6 +29,7 @@ export class SelectedArtifactCatalog implements ExecutionArtifactCatalog {
 
   public list(): RunArtifact[] {return this.selected()?.list() ?? [];}
   public latest(): RunArtifact | undefined {return this.selected()?.latest();}
+  public coverageGapAfter(): string | null | undefined {return this.selected()?.coverageGapAfter();}
   public latestOutcome(testKey: string): RunArtifactOutcome | undefined {
     return this.selected()?.latestOutcome(testKey);
   }

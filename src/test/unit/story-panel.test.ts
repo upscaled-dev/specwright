@@ -1,0 +1,1028 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as vscode from "vscode";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DefectRun } from "../../defects/defect-history";
+import { storyCatalog } from "../../stories/story-catalog";
+import { StoryPanel } from "../../stories/story-panel";
+import { StoryBrowser } from "../../stories/story-browser";
+import { isStoryAction, type StoryView, type StoryAction } from "../../webview/story-protocol";
+import { sourceFileVersion } from "../../traceability/file-version";
+import { buildTraceabilitySnapshot } from "../../traceability/traceability-model";
+import { resolveBatchSelection } from "../../traceability/batch-selection";
+import type { BatchSelection, PreflightDecision, RemoteMetadataSnapshot, RunArtifact } from "../../traceability/contracts";
+import { ArtifactBuilder, RunArtifactStore, scopeArtifactDetails, type ArtifactCaptureTarget } from "../../traceability/run-artifact-store";
+import { normalizePath, outlineRef, scenarioRefFromScenario, type ScenarioRef } from "../../traceability/scenario-ref";
+import { EXECUTION_LIMITS } from "../../core/execution-limits";
+import { startExecution } from "../../core/run-contracts";
+import type { TestExecutor } from "../../core/test-executor";
+import { withExecutionClientContext } from "../../ui/execution-client-context";
+import { executionTargets } from "../../commands/run-publish-selection";
+import { invocationsAfterExclusions } from "../../traceability/preflight-flow";
+import { runnableRuns } from "../../traceability/publish-flow";
+import { Logger } from "../../utils/logger";
+import { JIRA_SITE_KEY } from "../../defects/jira-connection-setup";
+import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import { applyWsEdit, type EditEntry } from "./helpers/workspace-edit";
+import { FakeTestController } from "./helpers/fake-test-controller";
+
+vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
+
+const feature = `Feature: Payments
+  @REQ_SHOP-142 @AC_SHOP-142_CARD @TEST_SHOP-6
+  Scenario Outline: Authorize <method>
+    Given a "<method>"
+    Examples:
+      | method |
+      | Visa |
+      | Amex |
+  @REQ_SHOP-143
+  Scenario: Receipt
+    Given payment
+`;
+
+const splitFeature = `Feature: Payments
+  @REQ_SHOP-142 @TEST_SHOP-6
+  Scenario Outline: Authorize <method>
+    Given a "<method>"
+    Examples: common
+      | method |
+      | Visa |
+    @TEST_SHOP-7
+    Examples: separate
+      | method |
+      | Amex |
+  @REQ_SHOP-142
+  Scenario: Receipt
+    Given payment
+`;
+
+const windowStub = vscode.window as unknown as {
+  __resetWebviewPanels(): void;
+  __webviewPanels: Array<{ webview: { __posted: StoryView[] }; __receive(value: unknown): Promise<void> }>;
+};
+const artifacts: RunArtifact[] = [];
+const directories: string[] = [];
+
+afterEach(() => {
+  windowStub.__resetWebviewPanels();
+  for (const dir of directories.splice(0)) {fs.rmSync(dir, { recursive: true, force: true });}
+  artifacts.length = 0;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function open(options: {
+  xray?: boolean; site?: string; error?: boolean; additionalFeatures?: string[]; file?: string; content?: string; runStore?: RunArtifactStore;
+} = {}) {
+  const content = options.content ?? feature;
+  const file = options.file ?? writeTempFeature(content);
+  if (!options.file) {directories.push(path.dirname(file));}
+  const files = [file, ...(options.additionalFeatures ?? []).map(relative => {
+    const source = path.join(path.dirname(file), relative);
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, content);
+    return source;
+  })];
+  const change = new vscode.EventEmitter<void>();
+  const reset = new vscode.EventEmitter<void>();
+  const shared = makeContext();
+  const site = "fixture.atlassian.net";
+  vi.spyOn(shared.config, "xraySiteUrl", "get").mockReturnValue(site);
+  shared.runArtifactStore = options.runStore ?? {
+    list: () => artifacts, onDidChange: change.event, coverageGapAfter: () => undefined,
+  } as typeof shared.runArtifactStore;
+  const state = memento();
+  await state.update(JIRA_SITE_KEY, options.site ?? site);
+  const parsed = shared.featureParser.parseFeatureContent(content)!.scenarios.sort((a, b) => a.lineNumber - b.lineNumber);
+  const cases = files.flatMap(filePath => parsed.map(s => ({ ...s, filePath })));
+  const controller = new FakeTestController();
+  const group = controller.createTestItem("group", "Cards");
+  controller.items.add(group);
+  const items = cases.map(s => controller.createTestItem(`${s.filePath}:${s.lineNumber}`, s.name, vscode.Uri.file(s.filePath)));
+  items.forEach(item => group.children.add(item));
+  controller.items.add(items[0]!);
+  controller.items.add(controller.createTestItem("unmapped", "Ignore"));
+  const version = sourceFileVersion(file)!;
+  const versions = new Map(files.map(source => [source, source === file ? version : sourceFileVersion(source)!]));
+  const testIdToScenarioMap = new Map(items.map((item, index) => [item.id, cases[index]!]));
+  const sourceVersionFor = vi.fn((item: (typeof items)[number]) => versions.get(item.uri!.fsPath));
+  const runHandler = vi.fn();
+  const discovery = new vscode.EventEmitter<void>();
+  const overviewSnapshot = vi.fn().mockResolvedValue({});
+  if (options.error) {overviewSnapshot.mockRejectedValueOnce(new Error());}
+  const metadata: RemoteMetadataSnapshot = { syncedAt: 12, stale: false, errors: [], fetchedScopes: [],
+    completeProjects: ["SHOP"], catalogueProjects: ["SHOP"], verifiedAbsentKeys: [],
+    tests: new Map([["SHOP-6", { key: "SHOP-6", coverageKeys: ["SHOP-777"] }]]) };
+  const snapshot = buildTraceabilitySnapshot([{ filePath: file, scenarios: cases }], {}, shared.traceabilityAdapter.keyGrammar, metadata);
+  const getJiraCredentials = vi.fn().mockResolvedValue({ email: "tester@example.invalid", token: "dummy" });
+  const getSnapshot = vi.fn(() => snapshot);
+  const getMetadata = vi.fn(() => metadata);
+  const refreshExternalRunSource = vi.fn();
+  const defects: DefectRun[] = [];
+  const panel = new StoryPanel({
+    context: { extensionUri: shared.extensionUri, workspaceState: state }, shared, controller,
+    provider: {
+      overviewSnapshot, refreshExternalRunSource, onDidChangeDiscovery: discovery.event, sourceVersionFor,
+      testIdToScenarioMap,
+      registeredRunProfiles: [{ kind: vscode.TestRunProfileKind.Run, label: "Run", runHandler }],
+    },
+    traceability: {
+      traceabilityPanelActive: !!options.xray, getSnapshot,
+      getActiveAdapter: () => ({ metadata: { snapshot: getMetadata } }), onDidChangeSnapshot: reset.event,
+    },
+    defects: { onDidChange: change.event, list: () => defects },
+    credentials: { getJiraCredentials, onDidChange: reset.event },
+  } as unknown as ConstructorParameters<typeof StoryPanel>[0]);
+  await panel.open("stories");
+  const host = windowStub.__webviewPanels.at(-1)!;
+  const view = () => host.webview.__posted.at(-1)!;
+  await vi.waitFor(() => expect(view().busy).toBe(false));
+  const send = async (action: StoryAction) => {
+    await host.__receive({ revision: view().revision, ...action });
+    return view();
+  };
+  const story = (key = "SHOP-142", criterion = "") => send({ type: "story", key, criterion });
+  const detail = () => {
+    const data = view();
+    if (data.view !== "detail") {throw new Error("Expected a story");}
+    return data;
+  };
+  return { defects, refreshExternalRunSource, send, story, view, detail, change, reset, discovery, host, metadata, items, file, panel, shared,
+    getSnapshot, getMetadata, getJiraCredentials, version, runHandler, cases, versions, testIdToScenarioMap, sourceVersionFor };
+}
+
+function passedScenarios(h: Awaited<ReturnType<typeof open>>, cases = h.cases, selection: BatchSelection = { kind: "suite" }) {
+  const builder = new ArtifactBuilder(selection, scenario => ({ scenario, testKey: "SHOP-6" }));
+  builder.addShard({ workingDir: path.dirname(h.file), command: "run", success: true, exitCode: 0,
+    fileVersions: new Map([...h.versions].map(([file, version]) => [normalizePath(file), version])),
+    details: cases.map(s => ({ featurePath: s.filePath, lineNumber: s.lineNumber, scenarioName: s.name,
+      ...(s.isScenarioOutline ? { outlineName: s.outlineName } : {}), status: "passed" })) });
+  return { ...builder.seal("complete"), startedAt: Date.now() + 1000 };
+}
+
+function recordPassedScenarios(h: Awaited<ReturnType<typeof open>>): void {
+  artifacts.push(passedScenarios(h));
+  h.change.fire();
+}
+
+function scopedRunGateway(h: Awaited<ReturnType<typeof open>>, store: RunArtifactStore, mappedScenarios: readonly ScenarioRef[]) {
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1000);
+  return makeContext({ runArtifactStore: store, mappedScenarios, featureParser: h.shared.featureParser,
+    testExecutor: {
+      registerArtifactSink: () => ({ dispose: () => undefined }),
+      runScenarioWithOutput: async ({ artifactBatch }: { artifactBatch: number }, target: ArtifactCaptureTarget) => {
+        const workingDir = path.dirname(h.file);
+        const details = scopeArtifactDetails(h.cases.map(s => ({ featurePath: s.filePath, lineNumber: s.lineNumber,
+          scenarioName: s.name, ...(s.isScenarioOutline ? { outlineName: s.outlineName } : {}), status: "failed" })), target, workingDir);
+        store.contributeShard(artifactBatch, { workingDir, command: "run", success: false, exitCode: 1,
+          fileVersions: new Map([[normalizePath(h.file), h.version]]), details, invocation: target.scenario });
+        return { success: false, output: "", duration: 1, scenarioDetails: details };
+      },
+    } as unknown as TestExecutor,
+  }).executionGateway;
+}
+
+describe("Story Explorer", () => {
+  it("runs the selected leaf, keeps its exact source and ignores obsolete or forged messages", async () => {
+    const h = await open();
+    const revision = h.view().revision;
+    await h.host.__receive({ type: "ready" });
+    await h.send({ type: "search", query: "Visa" });
+    await h.story();
+    expect(h.detail().rows.map(r => r.name)).toEqual(["Authorize Visa", "Authorize Amex"]);
+    const show = vi.spyOn(vscode.window, "showTextDocument");
+    await h.send({ type: "source", id: 0 });
+    expect(show).toHaveBeenCalledWith(h.items[0]!.uri, expect.objectContaining({ selection: h.cases[0]!.range }));
+    await h.host.__receive({ type: "select", revision, id: 0, selected: true });
+    await h.send({ type: "select", id: 2, selected: true });
+    await h.send({ type: "run" });
+    expect(h.runHandler).not.toHaveBeenCalled();
+    await h.send({ type: "select", id: 0, selected: true });
+    await h.send({ type: "run" });
+    expect(h.runHandler.mock.calls[0]?.[0].include).toEqual([h.items[0]]);
+    expect(h.getJiraCredentials).not.toHaveBeenCalled();
+    fs.appendFileSync(h.file, "\n# changed");
+    await h.send({ type: "run" });
+    expect(h.view().notice).toContain("Feature changed");
+    expect(h.runHandler).toHaveBeenCalledOnce();
+    await h.send({ type: "source", id: 0 });
+    expect(show).toHaveBeenCalledOnce();
+    await h.send({ type: "back" });
+    expect(h.view().query).toBe("Visa");
+    await h.panel.open("coverage");
+    expect(h.view()).toMatchObject({ view: "coverage", total: 1 });
+    h.panel.dispose();
+  });
+
+  it("reads each selected feature once per run and rechecks that feature on the next run", async () => {
+    const h = await open({ additionalFeatures: ["other.feature"] });
+    await h.story();
+    const ids = h.detail().rows.map(row => row.id);
+    expect(ids).toEqual([0, 1, 3, 4]);
+    for (const id of ids) {await h.send({ type: "select", id, selected: true });}
+    const stat = vi.spyOn(fs, "statSync");
+    const sourceReads = () => stat.mock.calls.map(([file]) => file).filter(file => typeof file === "string" && h.versions.has(file));
+    await h.send({ type: "run" });
+    expect(h.runHandler.mock.calls[0]?.[0].include).toEqual(ids.map(id => h.items[id]));
+    expect(sourceReads()).toEqual([...h.versions.keys()]);
+    stat.mockClear();
+    fs.appendFileSync(h.items[4]!.uri!.fsPath, "\n# changed");
+    await h.send({ type: "run" });
+    expect(h.view().notice).toContain("Feature changed");
+    expect(h.runHandler).toHaveBeenCalledOnce();
+    expect(sourceReads()).toEqual([...h.versions.keys()]);
+  });
+
+  it.each(["mismatched version", "missing version", "changed identity", "unsaved edits"])(
+    "rejects a selected example with %s even when another example shares its file", async reason => {
+      const h = await open();
+      const second = h.items[1]!;
+      const documents = vscode.workspace.textDocuments;
+      try {
+        if (reason === "mismatched version" || reason === "missing version") {
+          h.sourceVersionFor.mockImplementation(item => item === second
+            ? reason === "missing version" ? undefined : "previous-version" : h.version);
+          await h.send({ type: "refresh" });
+        } else if (reason === "changed identity") {
+          h.testIdToScenarioMap.set(second.id, { ...h.cases[1]! });
+        } else {
+          Reflect.set(vscode.workspace, "textDocuments", [{ uri: second.uri, isDirty: true }]);
+        }
+        await h.story();
+        await h.send({ type: "select", id: 0, selected: true });
+        await h.send({ type: "select", id: 1, selected: true });
+        expect(h.detail().selected).toBe(2);
+        await h.send({ type: "run" });
+        expect(h.detail()).toMatchObject({ selected: 0, notice: expect.stringContaining("Feature changed") });
+        expect(h.runHandler).not.toHaveBeenCalled();
+      } finally {
+        Reflect.set(vscode.workspace, "textDocuments", documents);
+      }
+    });
+
+  it("keeps separate row evidence across a successful run, a cancelled rerun and an in-flight edit", async () => {
+    const h = await open();
+    const builder = new ArtifactBuilder({ kind: "suite" });
+    builder.addShard({ workingDir: path.dirname(h.file), command: "run", success: false, exitCode: 1,
+      fileVersions: new Map([[normalizePath(h.file), h.version]]), details: [7, 8].map(lineNumber => ({
+        featurePath: h.file, lineNumber, scenarioName: "same", outlineName: "Authorize <method>",
+        status: lineNumber === 7 ? "passed" : "failed",
+      })) });
+    const run = { ...builder.seal("complete"), startedAt: Date.now() + 1000 };
+    expect(run.results.flatMap(r => r.iterations?.map(i => i.sourceLine))).toEqual([7, 8]);
+    artifacts.push(run);
+    h.change.fire();
+    await h.story();
+    const outcomes = () => h.detail().rows.map(row => row.status);
+    expect(outcomes()).toEqual(["Passed", "Failed"]);
+    const visa = run.results[0]!.scenario;
+    artifacts.unshift(new ArtifactBuilder({ kind: "scenario", scenario: visa }).seal("cancelled"));
+    h.change.fire();
+    expect(outcomes()).toEqual(["No result", "Failed"]);
+    artifacts[0] = new ArtifactBuilder({ kind: "multi-select", scenarios: run.results.map(r => r.scenario) }).seal("partial");
+    h.change.fire();
+    expect(outcomes()).toEqual(["No result", "No result"]);
+    for (const [kind, line] of [["outline", 3], ["examplesBlock", 5]] as const) {
+      artifacts[0] = new ArtifactBuilder({ kind: "scenario", scenario: { ...visa, kind, line } }).seal("cancelled");
+      h.change.fire();
+      expect(outcomes()).toEqual(["No result", "No result"]);
+    }
+    for (const filePath of [h.file, "other.feature"]) {
+      artifacts[0] = new ArtifactBuilder({ kind: "feature", filePath }).seal("cancelled");
+      h.change.fire();
+      expect(outcomes()).toEqual(filePath === h.file ? ["No result", "No result"] : ["Passed", "Failed"]);
+    }
+    artifacts[0] = { ...run, startedAt: 1 };
+    h.change.fire();
+    expect(outcomes()).toEqual(["No result", "No result"]);
+  });
+
+  it("clears interrupted folder evidence only inside the selected directory boundary", async () => {
+    const h = await open({ additionalFeatures: ["checks/card.feature", "checks/nested/card.feature", "checks-copy/card.feature"] });
+    recordPassedScenarios(h);
+    await h.story("SHOP-143");
+    const outcomes = () => h.detail().rows.map(row => row.status);
+    expect(outcomes()).toEqual(["Passed", "Passed", "Passed", "Passed"]);
+    const folderPath = `${normalizePath(path.dirname(h.file))}\\checks/`;
+    for (const state of ["cancelled", "partial"] as const) {
+      artifacts.unshift(new ArtifactBuilder({ kind: "folder", folderPath }).seal(state));
+      h.change.fire();
+      expect(outcomes()).toEqual(["Passed", "No result", "No result", "Passed"]);
+      artifacts.shift();
+    }
+  });
+
+  it("clears a named line-zero selection only for that target in its feature", async () => {
+    const h = await open({ additionalFeatures: ["other.feature"] });
+    recordPassedScenarios(h);
+    const outcomes = () => h.detail().rows.map(row => row.status);
+    await h.story();
+    expect(outcomes()).toEqual(["Passed", "Passed", "Passed", "Passed"]);
+    artifacts.unshift(new ArtifactBuilder({ kind: "scenario", scenario: outlineRef(h.file, "Authorize <method>") }).seal("cancelled"));
+    h.change.fire();
+    expect(outcomes()).toEqual(["No result", "No result", "Passed", "Passed"]);
+    await h.send({ type: "back" });
+    await h.story("SHOP-143");
+    expect(outcomes()).toEqual(["Passed", "Passed"]);
+    artifacts[0] = new ArtifactBuilder({ kind: "scenario", scenario: { filePath: h.file, line: 0, name: "Receipt", kind: "scenario" } }).seal("partial");
+    h.change.fire();
+    expect(outcomes()).toEqual(["No result", "Passed"]);
+    await h.send({ type: "back" });
+    await h.story();
+    expect(outcomes()).toEqual(["Passed", "Passed", "Passed", "Passed"]);
+  });
+
+  it("keeps a split Examples block's evidence across parent runs and claims it when explicitly selected", async () => {
+    const saved = memento();
+    const store = new RunArtifactStore(saved, Logger.create());
+    const h = await open({ content: splitFeature, runStore: store });
+    const mapped = h.getSnapshot().links.map(link => link.scenario);
+    const outline = mapped.find(ref => ref.kind === "outline")!;
+    const block = mapped.find(ref => ref.kind === "examplesBlock")!;
+    expect([outline.line, block.line]).toEqual([3, 9]);
+    const gateway = scopedRunGateway(h, store, mapped);
+    store.append(passedScenarios(h));
+    await h.story();
+    const outcomes = (view: ReturnType<typeof h.detail>) => view.rows.map(row => [row.name, row.status]);
+    expect(outcomes(h.detail())).toEqual([["Authorize Visa", "Passed"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"]]);
+
+    const run = (refs: ScenarioRef[], cancelled = false) => startExecution(gateway, withExecutionClientContext({ mode: "run",
+      targets: refs.map(scenario => ({ kind: "scenario", scenario })) }, { selection: { kind: "multi-select", scenarios: refs } }),
+    cancelled ? { signal: AbortSignal.abort() } : undefined);
+    const complete = await run([outline]);
+    expect(complete.state).toBe("complete");
+    expect(outcomes(h.detail())).toEqual([["Authorize Visa", "Failed"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"]]);
+    const cancelled = await run([outlineRef(h.file, outline.name)], true);
+    expect(cancelled.state).toBe("cancelled");
+    expect(outcomes(h.detail())).toEqual([["Authorize Visa", "No result"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"]]);
+
+    const reloaded = new RunArtifactStore(saved, Logger.create());
+    const reopened = await open({ file: h.file, content: splitFeature, runStore: reloaded });
+    await reopened.story();
+    expect(outcomes(reopened.detail())).toEqual(outcomes(h.detail()));
+
+    expect((await run([block])).state).toBe("complete");
+    expect(outcomes(h.detail())).toEqual([["Authorize Visa", "No result"], ["Authorize Amex", "Failed"], ["Receipt", "Passed"]]);
+    await run([outline, block], true);
+    expect(outcomes(h.detail())).toEqual([["Authorize Visa", "No result"], ["Authorize Amex", "No result"], ["Receipt", "Passed"]]);
+  });
+
+  it("keeps split evidence for an outline selected with a whole feature in another file", async () => {
+    const store = new RunArtifactStore(memento(), Logger.create());
+    const h = await open({ content: splitFeature, additionalFeatures: ["whole.feature"], runStore: store });
+    const whole = path.join(path.dirname(h.file), "whole.feature");
+    const snapshot = buildTraceabilitySnapshot([h.file, whole].map(filePath => ({
+      filePath, scenarios: h.cases.filter(s => s.filePath === filePath),
+    })), {}, h.shared.traceabilityAdapter.keyGrammar);
+    const mapped = snapshot.links.map(link => link.scenario);
+    const outline = mapped.find(ref => ref.filePath === h.file && ref.kind === "outline")!;
+    const wholeOutline = mapped.find(ref => ref.filePath === whole && ref.kind === "outline")!;
+    const wholeReceipt = scenarioRefFromScenario(h.cases.find(s => s.filePath === whole && s.name === "Receipt")!);
+    const gateway = scopedRunGateway(h, store, mapped);
+    store.append(passedScenarios(h));
+    await h.story();
+    const outcomes = () => h.detail().rows.map(row => [path.basename(row.source), row.name, row.status]);
+    expect(h.detail().rows.map(row => row.status)).toEqual(Array(6).fill("Passed"));
+
+    const selection = { kind: "multi-select", scenarios: [wholeOutline, wholeReceipt, outline] } as const;
+    const intent = withExecutionClientContext({ mode: "run", targets: [
+      { kind: "path", path: whole }, { kind: "scenario", scenario: outline },
+    ] }, { selection, initiatedBy: "test-explorer" });
+    expect((await startExecution(gateway, intent, { signal: AbortSignal.abort() })).state).toBe("cancelled");
+    expect(outcomes()).toEqual([
+      ["tmp.feature:7", "Authorize Visa", "No result"],
+      ["tmp.feature:11", "Authorize Amex", "Passed"],
+      ["tmp.feature:13", "Receipt", "Passed"],
+      ["whole.feature:7", "Authorize Visa", "No result"],
+      ["whole.feature:11", "Authorize Amex", "No result"],
+      ["whole.feature:13", "Receipt", "No result"],
+    ]);
+    expect(store.latest()).toMatchObject({ selection, coverage: { splitBlocks: { [normalizePath(h.file)]: [9] } } });
+    expect(store.latest()?.coverage?.scenarios).toBeUndefined();
+  });
+
+  it("keeps prior evidence for a scenario excluded from the prepared per-scenario run", async () => {
+    const store = new RunArtifactStore(memento(), Logger.create());
+    const h = await open({ content: splitFeature, runStore: store });
+    const gateway = scopedRunGateway(h, store, []);
+    store.append(passedScenarios(h));
+    await h.story();
+    const selected = [h.cases[0]!, h.cases[2]!].map(scenarioRefFromScenario);
+    const excluded = selected[1]!;
+    const decisions: PreflightDecision[] = [{ scenario: excluded, state: "unmapped", outcome: "exclude" }];
+    const invocations = invocationsAfterExclusions(selected.map(ref => ({ kind: "scenario", ref })), [excluded]);
+    const intent = withExecutionClientContext({ mode: "run", targets: executionTargets(invocations) },
+      { selection: { kind: "multi-select", scenarios: selected }, decisions, initiatedBy: "traceability-tree" });
+    expect((await startExecution(gateway, intent)).state).toBe("complete");
+    expect(h.detail().rows.map(row => [row.name, row.status])).toEqual([
+      ["Authorize Visa", "Failed"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"],
+    ]);
+    expect((await startExecution(gateway, intent, { signal: AbortSignal.abort() })).state).toBe("cancelled");
+    expect(h.detail().rows.map(row => [row.name, row.status])).toEqual([
+      ["Authorize Visa", "No result"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"],
+    ]);
+  });
+
+  it("keeps another project's passes when an all-mapped project run is cancelled without exclusions", async () => {
+    const store = new RunArtifactStore(memento(), Logger.create());
+    const content = splitFeature.replace("@TEST_SHOP-6", "@TEST_QA-6").replace("@TEST_SHOP-7", "@TEST_OTHER-7");
+    const h = await open({ content, runStore: store });
+    const snapshot = h.getSnapshot();
+    const gateway = scopedRunGateway(h, store, snapshot.links.map(link => link.scenario));
+    store.append(passedScenarios(h));
+    await h.story();
+    expect(h.detail().rows.map(row => row.status)).toEqual(["Passed", "Passed", "Passed"]);
+
+    const selection = { kind: "all-mapped", project: "QA" } as const;
+    const { scenarios, invocations } = resolveBatchSelection(selection, snapshot, {
+      projectOf: h.shared.traceabilityAdapter.keyGrammar.projectOf,
+    });
+    expect(scenarios.map(ref => [ref.kind, ref.line])).toEqual([["outline", 3]]);
+    const intent = withExecutionClientContext({ mode: "run", targets: executionTargets(invocations) },
+      { selection, initiatedBy: "traceability-tree" });
+    expect((await startExecution(gateway, intent, { signal: AbortSignal.abort() })).state).toBe("cancelled");
+    expect(h.detail().rows.map(row => [row.name, row.status])).toEqual([
+      ["Authorize Visa", "No result"], ["Authorize Amex", "Passed"], ["Receipt", "Passed"],
+    ]);
+    expect(store.latest()?.coverage?.scenarios).toEqual(scenarios);
+  });
+
+  it.each(["complete", "cancelled"] as const)(
+    "does not present older passes as current after an oversized %s run, including after reload", async state => {
+      const saved = memento();
+      const logger = Logger.create();
+      const store = new RunArtifactStore(saved, logger);
+      const h = await open({ runStore: store });
+      const earlier = passedScenarios(h);
+      store.append(earlier);
+      await h.story();
+      const outcomes = (view: ReturnType<typeof h.detail>) => view.rows.map(row => row.status);
+      expect(outcomes(h.detail())).toEqual(["Passed", "Passed"]);
+
+      const batch = store.beginBatch({ kind: "suite" });
+      store.contributeShard(batch, { workingDir: path.dirname(h.file),
+        command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace), success: false, exitCode: 1,
+        details: [{ featurePath: h.file, lineNumber: 7, scenarioName: "Authorize Visa",
+          outlineName: "Authorize <method>", status: "failed" }] });
+      expect(store.sealBatch(batch, state)).toBeUndefined();
+      expect(outcomes(h.detail())).toEqual(["No result", "No result"]);
+      expect(h.detail().notice).toContain("too large to retain");
+      expect(runnableRuns(store.list()).map(run => run.id)).toEqual([earlier.id]);
+
+      h.panel.dispose();
+      const reloaded = new RunArtifactStore(saved, logger);
+      const reopened = await open({ file: h.file, runStore: reloaded });
+      await reopened.story();
+      expect(outcomes(reopened.detail())).toEqual(["No result", "No result"]);
+      const onlyVisa = reopened.cases[0]!;
+      reopened.runHandler.mockImplementationOnce(() => {
+        reloaded.append(passedScenarios(reopened, [onlyVisa], { kind: "scenario", scenario: scenarioRefFromScenario(onlyVisa) }));
+      });
+      await reopened.send({ type: "select", id: 0, selected: true });
+      await reopened.send({ type: "run" });
+      expect(reopened.runHandler.mock.calls[0]?.[0].include).toEqual([reopened.items[0]]);
+      expect(outcomes(reopened.detail())).toEqual(["Passed", "No result"]);
+      expect(reopened.detail().notice).toContain("too large to retain");
+      expect(runnableRuns(reloaded.list()).at(-1)?.id).toBe(earlier.id);
+    });
+
+  it("warns about an oversized first run until a completed run is retained", async () => {
+    const store = new RunArtifactStore(memento(), Logger.create());
+    const h = await open({ runStore: store });
+    await h.story();
+    const oversized = new ArtifactBuilder({ kind: "suite" });
+    oversized.addShard({ workingDir: path.dirname(h.file),
+      command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace), success: true, exitCode: 0, details: [] });
+    store.append(oversized.seal("complete"));
+    expect(h.detail().rows.map(row => row.status)).toEqual(["No result", "No result"]);
+    expect(h.detail().notice).toContain("too large to retain");
+    store.append(new ArtifactBuilder({ kind: "suite" }).seal("cancelled"));
+    expect(h.detail().notice).toContain("too large to retain");
+    store.append(passedScenarios(h));
+    expect(h.detail().rows.map(row => row.status)).toEqual(["Passed", "Passed"]);
+    expect(h.detail().notice).toBe("");
+  });
+
+  it("opens only the unique failure for this source line in the same retained run", async () => {
+    const h = await open();
+    const builder = new ArtifactBuilder({ kind: "suite" });
+    builder.addShard({ workingDir: path.dirname(h.file), command: "run", success: false, exitCode: 1,
+      fileVersions: new Map([[normalizePath(h.file), h.version]]), details: [{
+        featurePath: h.file, lineNumber: 10, scenarioName: "Receipt", status: "failed",
+      }] });
+    const run = { ...builder.seal("complete"), startedAt: Date.now() + 1000 };
+    artifacts.push(run);
+    const failure = { id: "failure", name: "Receipt", sourceRoot: path.dirname(h.file), source: path.basename(h.file),
+      sourceLine: 10, outcome: "failed", attempt: 0, evidence: [], steps: [], error: "Declined",
+      report: { kind: "linked", key: "SHOP-305", site: "fixture.atlassian.net" } } as const;
+    const record: DefectRun = { id: run.id, name: "Run", count: 1, omitted: 0, pinned: false, status: "failed",
+      createdAt: run.startedAt, failures: [failure] };
+    h.defects.push(record);
+    h.change.fire();
+    await h.story("SHOP-143");
+    expect(h.detail().rows[0]).toMatchObject({ status: "Failed", failure: "SHOP-305" });
+    const execute = vi.spyOn(vscode.commands, "executeCommand");
+    await h.send({ type: "failure", id: 2 });
+    expect(execute).toHaveBeenCalledWith("playwrightBddRunner.showDefects", { runId: run.id, failureId: "failure" });
+    h.defects[0] = { ...record, failures: [failure, { ...failure, id: "other" }] };
+    h.change.fire();
+    expect(h.detail().rows[0]?.failure).toBeUndefined();
+    await h.send({ type: "failure", id: 2 });
+    expect(execute).toHaveBeenCalledOnce();
+    const interrupted = new ArtifactBuilder({ kind: "suite" }).seal("partial");
+    const selection = { kind: "suite", scenarios: { unexpected: true } } as const;
+    artifacts.unshift({ ...interrupted, selection });
+    h.change.fire();
+    expect(h.detail().rows[0]?.status).toBe("No result");
+  });
+
+  it("never treats a text ID as a matching Jira subtask key when the text field is missing", async () => {
+    const h = await open();
+    const scenario = { ...h.cases[0]!, tags: ["@REQ_SHOP-142", "@AC_SHOP-142_123"] };
+    const jira = new Map([["SHOP-142", { title: "Payment", readable: false, notice: "",
+      criteria: new Map([["AC-123", "Subtask"]]), children: new Set(["AC-123"]) }]]);
+    const { stories } = storyCatalog([{ scenario, source: h.file, version: h.version }],
+      h.shared.traceabilityAdapter.keyGrammar, undefined, jira, [], []);
+    expect(stories.get("SHOP-142")!.criteria.get("AC-123")!.total).toBe(0);
+  });
+
+  it("shares a bounded tag preview across thousands of story links per example", async () => {
+    const h = await open();
+    const tags = Array.from({ length: 5000 }, (_, i) => `@REQ_SHOP-${i + 1}`);
+    const targets = Array.from({ length: 10 }, () => ({
+      scenario: { ...h.cases[0]!, tags }, source: h.file, version: h.version,
+    }));
+    const { stories } = storyCatalog(targets, h.shared.traceabilityAdapter.keyGrammar, undefined, new Map(), [], []);
+    const first = stories.get("SHOP-1")!.rows;
+    expect(first).toHaveLength(10);
+    expect(first[0]!.tags.at(-1)).toBe("+4970 more tags");
+    expect(first[0]!.tags).toBe(stories.get("SHOP-5000")!.rows[0]!.tags);
+  });
+
+  it("uses an explicit Jira read with Xray off, keeps gaps separate and discards disconnected details", async () => {
+    const h = await open();
+    const transport = vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-CARD: Authorize card\nAC-NEW: Future",
+      subtasks: [{ key: "SHOP-143", fields: { summary: "Receipt", issuetype: { name: "Acceptance Criterion" } } }],
+    } }));
+    vi.stubGlobal("fetch", transport);
+    await h.story();
+    expect(transport).not.toHaveBeenCalled();
+    await h.send({ type: "jira" });
+    expect(transport).toHaveBeenCalledWith("https://fixture.atlassian.net/rest/api/3/issue/SHOP-142?fields=summary,subtasks,description",
+      expect.objectContaining({ method: "GET", redirect: "error" }));
+    expect(h.detail().story).toMatchObject({ title: "Payments", criteria: 3, unmapped: 1, total: 3 });
+    await h.send({ type: "filter", criterion: "SHOP-143" });
+    expect(h.detail().rows.map(r => r.name)).toEqual(["Receipt"]);
+    await h.send({ type: "filter", criterion: "AC-NEW" });
+    expect(h.detail().rows).toEqual([]);
+    h.reset.fire();
+    expect(h.detail().story.title).toBeUndefined();
+    expect(h.detail().rows).toHaveLength(2);
+    h.getJiraCredentials.mockResolvedValue(undefined);
+    await h.send({ type: "jira" });
+    expect(h.view().notice).toContain("unavailable");
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("preserves selection, loaded criteria and a reviewed link across unrelated settings changes", async () => {
+    const configuration = new vscode.EventEmitter<vscode.ConfigurationChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeConfiguration").mockImplementation(configuration.event);
+    const changeSetting = (changed: string) => configuration.fire({
+      affectsConfiguration: setting => changed === setting || changed.startsWith(`${setting}.`),
+    });
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-NEXT: Pay later", subtasks: [],
+    } })));
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "select", id: 0, selected: true });
+    const selection = h.detail();
+    expect(selection).toMatchObject({ selected: 1, criteria: [expect.objectContaining({ id: "AC-NEXT", label: "Pay later" })] });
+    changeSetting("playwrightBddRunner.testInsights.retentionDays");
+    expect(h.detail()).toEqual(selection);
+    await h.send({ type: "linkCriterion" });
+    await h.send({ type: "linkCheck", id: "AC-NEXT", checked: true });
+    const review = await h.send({ type: "linkScope", id: 1 });
+    expect(review.form?.tags).toEqual(["@REQ_SHOP-142", "@AC_SHOP-142_NEXT"]);
+    changeSetting("playwrightBddRunner.testInsights.retentionDays");
+    expect(h.view()).toEqual(review);
+    changeSetting("playwrightBddRunner.stories.criteriaField");
+    expect(h.detail().form).toBeUndefined();
+    expect(h.detail().selected).toBe(0);
+    expect(h.detail().story.title).toBeUndefined();
+    expect(h.detail().criteria.map(criterion => criterion.id)).toEqual(["AC-CARD"]);
+  });
+
+  it.each([{ stale: true }, { truncated: true }, { errors: ["incomplete"] }, { syncedAt: 13 }])(
+    "rechecks remote scope before running and keeps local mappings %j", async change => {
+      const h = await open({ xray: true });
+      await h.story("SHOP-777");
+      expect(h.detail().rows[0]?.tags).toContain("Xray · SHOP-777");
+      await h.send({ type: "select", id: 0, selected: true });
+      h.getMetadata.mockReturnValue({ ...h.metadata, ...change });
+      await h.send({ type: "run" });
+      expect(h.runHandler).not.toHaveBeenCalled();
+      expect(h.detail().rows).toEqual([]);
+      await h.send({ type: "back" });
+      await h.story();
+      expect(h.detail().rows).toHaveLength(2);
+    }
+  );
+
+  it("recovers discovery, suppresses a different tenant's mappings and gates the board", async () => {
+    const h = await open({ xray: true, error: true, site: "other.atlassian.net" });
+    expect(h.view().notice).toContain("retry");
+    await h.send({ type: "refresh" });
+    await h.story("SHOP-777");
+    expect(h.view().view).toBe("stories");
+    const execute = vi.spyOn(vscode.commands, "executeCommand");
+    await h.send({ type: "xray" });
+    expect(execute).toHaveBeenCalledWith("playwrightBddRunner.traceability.openBoard");
+    h.discovery.fire();
+    await vi.waitFor(() => expect(h.view().busy).toBe(false));
+    await h.story();
+    expect(h.detail().rows).toHaveLength(2);
+  });
+
+  it("checks capacity before requesting credentials and still refreshes previously loaded stories", async () => {
+    const h = await open();
+    const fetchStory = vi.fn(async (url: string) => Response.json({
+      key: new URL(url).pathname.split("/").at(-1), fields: { summary: "Checkout", description: null },
+    }));
+    vi.stubGlobal("fetch", fetchStory);
+    const load = async (key: string) => {
+      await h.send({ type: "search", query: key });
+      await h.story(key);
+      await h.send({ type: "jira" });
+    };
+    for (let i = 1; i <= 50; i++) {
+      await load(`SHOP-${1000 + i}`);
+      await h.send({ type: "back" });
+    }
+    await load("SHOP-2000");
+    expect(h.view().notice).toContain("50 loaded");
+    expect(h.getJiraCredentials).toHaveBeenCalledTimes(50);
+    await h.send({ type: "back" });
+    await load("SHOP-1001");
+    expect(fetchStory).toHaveBeenCalledTimes(51);
+    expect(h.detail().story.title).toBe("Checkout");
+  });
+
+  it("finds an untagged Jira key without inventing a mapping", async () => {
+    const h = await open();
+    await h.send({ type: "search", query: "shop-999" });
+    await h.story("SHOP-999");
+    expect(h.detail().story.total).toBe(0);
+    await h.send({ type: "back" });
+    await h.send({ type: "search", query: "unrelated" });
+    expect(h.view().total).toBe(0);
+    expect(new StoryBrowser().visibleRow(0)).toBeUndefined();
+  });
+
+  it("limits messages to the rendered revision and rejects commands, paths and non-integer IDs", () => {
+    for (const value of [null, {}, { type: "source", id: "0" }, { type: "story", key: "SHOP-1" },
+      { type: "page", page: -1 }, { type: "page", page: 2.1 }, { type: "source", id: 0, path: "/other" },
+      { type: "select", id: 1, selected: 1 }, { type: "search", query: "x".repeat(201) }, { type: "exec" }]) {
+      expect(isStoryAction(value && { ...value, revision: 1 }, 1)).toBe(false);
+    }
+  });
+});
+
+it("keeps selection across pages within the same filter and rejects actions outside the visible page", async () => {
+  const h = await open();
+  const { storyCatalog } = await import("../../stories/story-catalog");
+  const targets = Array.from({ length: 101 }, (_, id) => ({
+    item: h.items[0]! as unknown as vscode.TestItem, version: h.version, source: `payments:12${id}`,
+    scenario: { ...h.cases[0]!, name: `Card ${id}`, lineNumber: id + 1, substitutedName: `Card ${id}` },
+  }));
+  const { stories } = storyCatalog(targets, h.shared.traceabilityAdapter.keyGrammar, undefined, new Map(), [], []);
+  const browser = new StoryBrowser();
+  const state = { jira: false, jiraNotice: "", xray: false, busy: false, notice: "" };
+  const render = () => browser.render(stories, state);
+  render();
+  browser.navigate({ type: "story", key: "SHOP-142", criterion: "" });
+  expect(render()).toMatchObject({ total: 101, page: 1 });
+  browser.navigate({ type: "select", id: 0, selected: true });
+  browser.navigate({ type: "page", page: 3 });
+  expect(render()).toMatchObject({ rows: [{ id: 100, selected: false }], selected: 1 });
+  browser.navigate({ type: "select", id: 0, selected: false });
+  expect(browser.selected.size).toBe(1);
+  browser.navigate({ type: "select", id: 100, selected: true });
+  browser.navigate({ type: "select", id: 100, selected: false });
+  browser.navigate({ type: "clear" });
+  browser.navigate({ type: "search", query: "payments:12100" });
+  expect(render()).toMatchObject({ total: 1, page: 1, selected: 0 });
+  browser.navigate({ type: "filter", criterion: "wrong" });
+  browser.navigate({ type: "coverage" });
+  browser.navigate({ type: "search", query: "CARD" });
+  expect(render()).toMatchObject({ total: 1 });
+  browser.navigate({ type: "story", key: "SHOP-142", criterion: "AC-CARD" });
+  expect(render()).toMatchObject({ origin: "coverage", criterion: "AC-CARD", total: 101 });
+  browser.navigate({ type: "back" });
+  browser.navigate({ type: "stories" });
+  browser.navigate({ type: "search", query: "Card 100" });
+  expect(render()).toMatchObject({ total: 1 });
+});
+
+it("keeps local AC tags with a missing field, blocks duplicate IDs and refuses competing subtask parents", async () => {
+  const h = await open();
+  const task = { key: "SHOP-143", fields: { summary: "Receipt", issuetype: { name: "Acceptance Criterion" } } };
+  const read = vi.fn()
+    .mockResolvedValueOnce(Response.json({ key: "SHOP-142", fields: { summary: "Cards", subtasks: [task] } }))
+    .mockResolvedValueOnce(Response.json({ key: "SHOP-222", fields: { summary: "Refund", subtasks: [task] } }))
+    .mockResolvedValueOnce(Response.json({ key: "SHOP-142", fields: { summary: "Cards", description: "AC-CARD: One\nAC-CARD: Two" } }));
+  vi.stubGlobal("fetch", read);
+  await h.story();
+  await h.send({ type: "jira" });
+  expect(h.detail().criteria.map(c => c.id)).toEqual(["SHOP-143", "AC-CARD"]);
+  expect(h.detail().jiraNotice).toContain("unavailable");
+  await h.send({ type: "back" });
+  await h.send({ type: "search", query: "SHOP-222" });
+  await h.story("SHOP-222");
+  await h.send({ type: "jira" });
+  expect(h.detail().rows).toEqual([]);
+  const conflict = (await h.send({ type: "linkCriterion" })).form!;
+  expect(conflict.criteria).toEqual([]);
+  expect(conflict.hint).toContain("conflicting parents");
+  await h.send({ type: "linkScope", id: 0 });
+  expect((await h.send({ type: "linkCheck", id: "SHOP-143", checked: true })).form?.tags).toEqual([]);
+  await h.send({ type: "linkCancel" });
+  await h.send({ type: "back" });
+  await h.send({ type: "search", query: "Cards" });
+  await h.story();
+  expect(h.detail().rows).toHaveLength(2);
+  await h.send({ type: "jira" });
+  expect(h.detail().criteria).toEqual([]);
+  expect(h.detail().jiraNotice).toContain("Duplicate");
+});
+
+it("surfaces run errors and refuses source, board and failure actions without a matching row", async () => {
+  const h = await open();
+  const command = vi.spyOn(vscode.commands, "executeCommand");
+  await h.send({ type: "xray" });
+  await h.send({ type: "source", id: 0 });
+  await h.send({ type: "jira" });
+  await h.story();
+  await h.send({ type: "failure", id: 0 });
+  expect(command).not.toHaveBeenCalled();
+  await h.send({ type: "select", id: 0, selected: true });
+  vi.spyOn(h.shared.executionGateway, "running", "get").mockReturnValueOnce(true);
+  await h.send({ type: "run" });
+  expect(h.view().notice).toContain("unavailable");
+  h.runHandler.mockRejectedValueOnce(new Error("failed"));
+  await h.send({ type: "run" });
+  expect(h.view().notice).toContain("could not finish");
+  expect(h.view().busy).toBe(false);
+});
+
+it("discards in-flight Jira data when credentials or the panel are retired", async () => {
+  const h = await open();
+  await h.story();
+  let finish!: () => void;
+  h.getJiraCredentials.mockReturnValue(new Promise<void>(resolve => { finish = resolve; }));
+  const pending = h.send({ type: "jira" });
+  await vi.waitFor(() => expect(h.getJiraCredentials).toHaveBeenCalledOnce());
+  await h.send({ type: "jira" });
+  expect(h.getJiraCredentials).toHaveBeenCalledOnce();
+  h.reset.fire();
+  finish();
+  await pending;
+  expect(h.view().busy).toBe(false);
+  expect(h.detail().story.title).toBeUndefined();
+});
+
+describe("story linking form", () => {
+  function editor(initial = feature) {
+    let text = initial;
+    const doc = {
+      version: 1, isDirty: false, isClosed: false, eol: vscode.EndOfLine.LF, getText: () => text,
+      lineAt: (n: number) => ({ text: text.split("\n")[n] }),
+      save: vi.fn().mockResolvedValue(true),
+    };
+    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
+    const apply = vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(async edit => {
+      text = applyWsEdit(text, (edit as unknown as { __entries: EditEntry[] }).__entries);
+      doc.isDirty = true;
+      doc.version++;
+      return true;
+    });
+    return { doc, apply };
+  }
+
+  const keyField = (value: string) => ({ type: "linkField", field: "key", value } as const);
+  const local = (value: string) => ({ type: "linkField", field: "localId", value } as const);
+  const scope = (id: number) => ({ type: "linkScope", id } as const);
+  const save = (preview: number) => ({ type: "linkSave", preview } as const);
+
+  it("adds only the reviewed tags, keeps the prior requirement and refreshes one file", async () => {
+    const h = await open();
+    const { doc, apply } = editor();
+    await h.story();
+    await h.send({ type: "linkCriterion" });
+    const form = (await h.send(scope(1))).form!;
+    expect(form.scopes.map(s => s.label)).toEqual(["Authorize <method> · Examples", "Receipt"]);
+    expect(form.fixedStory).toBe(true);
+    await h.send(keyField("OTHER-2"));
+    await h.send({ type: "linkCheck", id: "FORGED-2", checked: true });
+    await h.send({ type: "linkCheck", id: "AC-CARD", checked: true });
+    expect((await h.send(local("bad @TEST_HACK-1"))).form?.tags).toEqual([]);
+    const review = (await h.send(local("ac-receipt"))).form!;
+    expect(review.tags).toEqual(["@REQ_SHOP-142", "@AC_SHOP-142_CARD", "@AC_SHOP-142_RECEIPT"]);
+    await h.send(save(form.preview));
+    expect(apply).not.toHaveBeenCalled();
+    await h.send(save(review.preview));
+    expect(doc.getText()).toEqual(feature.replace("@REQ_SHOP-143", "@REQ_SHOP-143 " + review.tags.join(" ")));
+    expect(doc.save).toHaveBeenCalledOnce();
+    expect(h.refreshExternalRunSource).toHaveBeenCalledWith(h.file);
+    expect(h.view().form).toBeUndefined();
+    expect(h.getJiraCredentials).not.toHaveBeenCalled();
+  });
+
+  it("scopes the board to the exact file, honors synced links and cancels without a write", async () => {
+    const h = await open({ xray: true });
+    const { apply } = editor();
+    const name = "Authorize <method>";
+    const ref = { filePath: h.file, line: 3, name, kind: "outline" } as const;
+    await h.panel.linkFromBoard({ ...ref, line: 19 }, "story");
+    expect(h.view().form?.error).toContain("No matching");
+    await h.panel.linkFromBoard(ref, "story");
+    expect(h.view().form?.target).toContain("All 2 examples");
+    expect((await h.send(keyField("shop-777"))).form?.hint).toContain("already");
+    expect((await h.send(keyField("SHOP-142"))).form?.tags).toEqual([]);
+    expect((await h.send(keyField("bad"))).form?.tags).toEqual([]);
+    const next = (await h.send(keyField("SHOP-805"))).form!;
+    expect(next.tags).toEqual(["@REQ_SHOP-805"]);
+    h.getMetadata.mockReturnValue({ ...h.metadata, stale: true });
+    expect((await h.send(save(next.preview))).form?.error).toContain("changed");
+    await h.send({ type: "linkCancel" });
+    expect(h.view().form).toBeUndefined();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("reuses the Jira child key and writes one Examples tag without touching the outline", async () => {
+    const h = await open();
+    const { doc } = editor();
+    await h.story();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Cards", description: "AC-CARD: Pay by card", subtasks: [
+        { key: "SHOP-500", fields: { issuetype: { name: "Acceptance Criterion" }, summary: "Pay" } },
+      ],
+    } })));
+    await h.send({ type: "linkCriterion" });
+    await h.send({ type: "linkField", field: "query", value: "Authorize" });
+    expect((await h.send(scope(1))).form?.scopeId).toBe(-1);
+    await h.send(scope(0));
+    await h.send({ type: "linkLoad" });
+    expect(h.view().form?.local).toBe(false);
+    await h.send(local("FAKE"));
+    await h.send({ type: "linkCheck", id: "AC-CARD", checked: true });
+    expect(h.view().form?.hint).toContain("already");
+    const review = (await h.send({ type: "linkCheck", id: "SHOP-500", checked: true })).form!;
+    expect(review.tags).toEqual(["@REQ_SHOP-500"]);
+    await h.send(save(review.preview));
+    expect(doc.getText()).toBe(feature.replace("    Examples:", "    @REQ_SHOP-500\n    Examples:"));
+  });
+
+  it("refuses changed files, dirty buffers and rejected saves without claiming success", async () => {
+    const h = await open();
+    const { apply, doc } = editor();
+    await h.story();
+    await h.send({ type: "linkStory" });
+    const review = (await h.send(scope(1))).form!;
+    doc.isDirty = true;
+    expect((await h.send(save(review.preview))).form?.error).toContain("save the feature");
+    expect(apply).not.toHaveBeenCalled();
+    doc.isDirty = false;
+    apply.mockResolvedValueOnce(false);
+    const retry = (await h.send(scope(1))).form!;
+    expect((await h.send(save(retry.preview))).form?.error).toContain("Could not save");
+    fs.appendFileSync(h.file, "# external edit\n");
+    const stale = (await h.send(scope(1))).form!;
+    expect((await h.send(save(stale.preview))).form?.error).toContain("changed");
+    expect(apply).toHaveBeenCalledOnce();
+    expect(h.refreshExternalRunSource).not.toHaveBeenCalled();
+  });
+
+  it("uses custom requirement prefixes and rejects ambiguous or multiline tags", async () => {
+    const h = await open();
+    await h.story();
+    for (const prefix of ["STORY_", "TEST_", "REQ_\n@other"]) {
+      vi.spyOn(h.shared.config, "traceabilityReqTagPrefix", "get").mockReturnValue(prefix);
+      await h.send({ type: "linkStory" });
+      const form = (await h.send(scope(1))).form!;
+      if (prefix === "STORY_") {expect(form.tags).toEqual(["@STORY_SHOP-142"]);}
+      else {expect(form.error).toContain("prefixes");}
+      await h.send({ type: "linkCancel" });
+    }
+  });
+
+  it("requires another review when a different feature takes the same test key between preview and save", async () => {
+    const h = await open({ xray: true });
+    const { apply } = editor();
+    await h.story("SHOP-777");
+    await h.send({ type: "linkCriterion" });
+    await h.send(scope(0));
+    const review = (await h.send(local("visa"))).form!;
+    expect(review.tags).toEqual(["@AC_SHOP-777_VISA"]);
+    const original = h.getSnapshot();
+    const other = path.join(path.dirname(h.file), "second.feature");
+    const duplicate = buildTraceabilitySnapshot([
+      { filePath: h.file, scenarios: h.cases },
+      { filePath: other, scenarios: h.cases.map(s => ({ ...s, filePath: other })) },
+    ], {}, h.shared.traceabilityAdapter.keyGrammar, h.metadata);
+    expect(duplicate.syncedAt).toBe(original.syncedAt);
+    h.getSnapshot.mockReturnValue(duplicate);
+    expect((await h.send(save(review.preview))).form?.error).toContain("changed");
+    expect(apply).not.toHaveBeenCalled();
+    await h.send({ type: "linkCancel" });
+    await h.panel.linkFromBoard({ filePath: h.file, line: 3, name: "Authorize <method>", kind: "outline" }, "criterion");
+    await h.send(keyField("SHOP-777"));
+    const second = (await h.send(local("visa"))).form!;
+    expect(second.tags).toEqual(["@REQ_SHOP-777", "@AC_SHOP-777_VISA"]);
+    h.getSnapshot.mockReturnValue(original);
+    expect((await h.send(save(second.preview))).form?.error).toContain("changed");
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("will not save or report success after a concurrent undo", async () => {
+    const h = await open();
+    const { apply, doc } = editor();
+    await h.story();
+    await h.send({ type: "linkStory" });
+    const form = (await h.send(scope(1))).form!;
+    apply.mockImplementationOnce(async () => {
+      doc.version += 2;
+      doc.isDirty = false;
+      return true;
+    });
+    expect((await h.send(save(form.preview))).form?.error).toContain("Could not save");
+    expect(doc.save).not.toHaveBeenCalled();
+    expect(h.refreshExternalRunSource).not.toHaveBeenCalled();
+  });
+
+  it("guards the active Test prefix against a local AC tag conflict", async () => {
+    const h = await open();
+    vi.spyOn(h.shared.config, "traceabilityTestTagPrefix", "get").mockReturnValue("AC_");
+    await h.story();
+    await h.send({ type: "linkCriterion" });
+    await h.send(scope(1));
+    const form = (await h.send(local("visa"))).form!;
+    expect(form.error).toContain("prefixes");
+    expect(form.tags).toEqual([]);
+  });
+
+  it("keeps one save in flight and recovers when discovery fails after a successful edit", async () => {
+    const h = await open({ xray: true });
+    const { apply, doc } = editor();
+    await h.panel.linkFromBoard({ filePath: h.file, line: 10, kind: "scenario", name: "Receipt" }, "story");
+    const form = (await h.send(keyField("SHOP-900"))).form!;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => {release = resolve;});
+    doc.save.mockImplementationOnce(async () => {await pending; return true;});
+    h.refreshExternalRunSource.mockRejectedValueOnce(new Error("watcher"));
+    const saving = h.send(save(form.preview));
+    await vi.waitFor(() => expect(doc.save).toHaveBeenCalledOnce());
+    await h.panel.open("stories");
+    await h.send(save(form.preview));
+    await h.send({ type: "linkCancel" });
+    expect(h.view().form?.saving).toBe(true);
+    release();
+    await saving;
+    expect(apply).toHaveBeenCalledOnce();
+    expect(h.view().notice).toContain("refresh discovery");
+    expect(h.view().query).toBe("SHOP-900");
+  });
+
+  it("cancels a pending Jira read and falls back to local IDs after connection failure", async () => {
+    const h = await open();
+    await h.send({ type: "linkStory" });
+    expect(h.view().form).toBeUndefined();
+    await h.story();
+    await h.send({ type: "linkCriterion" });
+    let done!: () => void;
+    h.getJiraCredentials.mockReturnValueOnce(new Promise<void>(resolve => {done = resolve;}));
+    const pending = h.send({ type: "linkLoad" });
+    await vi.waitFor(() => expect(h.getJiraCredentials).toHaveBeenCalledOnce());
+    await h.send({ type: "linkLoad" });
+    await h.send({ type: "linkCancel" });
+    done();
+    await pending;
+    expect(h.view().form).toBeUndefined();
+    await h.send({ type: "linkCriterion" });
+    h.getJiraCredentials.mockResolvedValueOnce(undefined);
+    expect((await h.send({ type: "linkLoad" })).form?.error).toContain("unavailable");
+    await h.send(scope(1));
+    expect((await h.send(local("refund"))).form?.tags).toContain("@AC_SHOP-142_REFUND");
+  });
+
+  it("allows only bounded form actions with the current revision", () => {
+    for (const value of [keyField("A".repeat(101)), local("x".repeat(52)), scope(1.5), save(-0.4),
+      { type: "linkField", field: "tags", value: "TAG" }, { type: "linkPage", page: 0 },
+      { type: "linkCheck", id: "SHOP-1", checked: "true" }, { type: "linkSave", preview: 1, path: "/b" }]) {
+      expect(isStoryAction({ ...value, revision: 2 }, 2)).toBe(false);
+    }
+  });
+});

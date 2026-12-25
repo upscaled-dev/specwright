@@ -23,6 +23,7 @@ export type BoardClientMessage =
   | { type: "drop"; scenario: string; key: string }
   | { type: "unlink"; scenario: string; key: string }
   | { type: "pushText"; scenario: string; key: string }
+  | { type: "linkStory"; scenario: string; mode: "story" | "criterion"; key?: string }
   | { type: "open"; key: string }
   | { type: "scope"; project: string }
   | { type: "select"; target: "scenario" | "test"; id: string; on: boolean }
@@ -304,6 +305,14 @@ function validBoard(body: Record<string, unknown>): boolean {
   if (body["type"] === "page") {return exact(body, ["type", "section", "step"]) && oneOf(body["section"], [...section, "matrix"] as const) && oneOf(body["step"], ["prev", "next"] as const);}
   if (body["type"] === "pageSize") {return exact(body, ["type", "size"]) && Number.isSafeInteger(body["size"]) && (body["size"] as number) >= 1 && (body["size"] as number) <= 100;}
   if (oneOf(body["type"], ["drop", "unlink", "pushText"] as const)) {return exact(body, ["type", "scenario", "key"]) && text(body["scenario"]) && text(body["key"]);}
+  if (body["type"] === "linkStory") {
+    const required = ["type", "scenario", "mode"];
+    const key = body["key"];
+    return exact(body, key === undefined ? required : [...required, "key"]) &&
+      text(body["scenario"], PATH_LIMIT) && body["scenario"] !== "" &&
+      oneOf(body["mode"], ["story", "criterion"] as const) &&
+      (key === undefined || (text(key) && key !== ""));
+  }
   // Both the Executions rows and the test cards post this; an issue key is the whole request, so an empty
   // one is not a request at all.
   if (body["type"] === "open") {return exact(body, ["type", "key"]) && text(body["key"]) && body["key"] !== "";}

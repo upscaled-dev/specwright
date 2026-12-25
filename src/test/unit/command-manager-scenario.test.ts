@@ -411,8 +411,8 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       },
     });
     expect(store.latest()?.results[0]?.iterations).toEqual([
-      { name: "Example #1", outcome: "passed", durationMs: 0, attempts: 1 },
-      { name: "Example #2", outcome: "passed", durationMs: 0, attempts: 1 },
+      { name: "Example #1", sourceLine: 8, outcome: "passed", durationMs: 0, attempts: 1 },
+      { name: "Example #2", sourceLine: 9, outcome: "passed", durationMs: 0, attempts: 1 },
     ]);
   });
 
@@ -486,7 +486,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       expect.objectContaining({ resultLines: [8] })
     );
     expect(store.latest()?.results[0]?.iterations).toEqual([
-      { name: "Example #8", outcome: "passed", durationMs: 0, attempts: 1 },
+      { name: "Example #8", sourceLine: 8, outcome: "passed", durationMs: 0, attempts: 1 },
     ]);
   });
 

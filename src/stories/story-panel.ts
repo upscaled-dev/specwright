@@ -1,0 +1,405 @@
+import * as vscode from "vscode";
+import type { PlaywrightBddTestProvider } from "../test-providers/playwright-bdd-test-provider";
+import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
+import type { PlaywrightBddExtensionContext } from "../types";
+import type { DefectHistory } from "../defects/defect-history";
+import type { XrayCredentialStore } from "../xray/xray-credential-store";
+import { jiraConnectionSite, onDidSaveJiraConnection } from "../defects/jira-connection-setup";
+import { jiraCloudSite } from "../defects/jira-defects";
+import { sourceFileVersion } from "../traceability/file-version";
+import { isStoryAction } from "../webview/story-protocol";
+import type { ScenarioRef } from "../traceability/scenario-ref";
+import { addStoryTags } from "../traceability/tag-edit";
+import { StoryLink } from "./story-link";
+import { StoryBrowser } from "./story-browser";
+import { storyCatalog, type StoryTarget } from "./story-catalog";
+import { renderStoryDocument } from "./story-document";
+import { fetchStory, type JiraStory } from "./jira-story";
+
+const STORY_SETTINGS = [
+  "playwrightBddRunner.stories",
+  "playwrightBddRunner.traceability",
+  "playwrightBddRunner.testFilePattern",
+  "playwrightBddRunner.xray.siteUrl",
+  "playwrightBddRunner.xray.apiRegion",
+  "playwrightBddRunner.xray.syncProjectKeys",
+  "playwrightBddRunner.xray.cacheTtlMinutes",
+];
+
+interface Dependencies {
+  context: vscode.ExtensionContext;
+  shared: PlaywrightBddExtensionContext;
+  provider: PlaywrightBddTestProvider;
+  controller: vscode.TestController;
+  traceability: TraceabilitySubsystem;
+  defects: DefectHistory;
+  credentials: XrayCredentialStore;
+}
+
+function discoveredTargets({ provider, controller }: Dependencies): StoryTarget[] {
+  const targets: StoryTarget[] = [];
+  const seen = new Set<string>();
+  const visit = (item: vscode.TestItem): void => {
+    if (item.children.size) {item.children.forEach(visit); return;}
+    const scenario = provider.testIdToScenarioMap.get(item.id);
+    if (!scenario || !item.uri || seen.has(item.id)) {return;}
+    seen.add(item.id);
+    targets.push({ scenario, item, version: provider.sourceVersionFor(item),
+      source: `${vscode.workspace.asRelativePath(item.uri)}:${scenario.lineNumber}` });
+  };
+  controller.items.forEach(visit);
+  return targets;
+}
+
+export class StoryPanel implements vscode.Disposable {
+  private panel: vscode.WebviewPanel | undefined;
+  private browser = new StoryBrowser();
+  private targets: StoryTarget[] = [];
+  private catalog: ReturnType<typeof storyCatalog> = { stories: new Map(), failures: new Map(), parentOf: new Map(), evidenceGap: false };
+  private readonly jira = new Map<string, JiraStory>();
+  private request: AbortController | undefined;
+  private syncedAt: number | undefined;
+  private loading = false;
+  private running = false;
+  private form: StoryLink | undefined;
+  private saving = false;
+  private notice = "";
+
+  constructor(private readonly deps: Dependencies) {}
+
+  public async open(view: "stories" | "coverage"): Promise<void> {
+    if (this.saving) {this.panel?.reveal(); return;}
+    if (this.form) {this.cancelLink();}
+    this.browser.navigate({ type: view });
+    if (this.panel) {
+      this.panel.reveal();
+      this.rebuild(false);
+      return;
+    }
+    const { context, provider, shared, traceability, defects, credentials } = this.deps;
+    const panel = vscode.window.createWebviewPanel("playwrightBddRunner.storyExplorer", "Story Explorer",
+      vscode.ViewColumn.Active, { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, "dist")] });
+    this.panel = panel;
+    const reset = (): void => {
+      this.request?.abort();
+      this.request = undefined;
+      this.notice = "";
+      this.form = undefined;
+      this.jira.clear();
+      this.rebuild(true);
+    };
+    const subscriptions = [
+      panel.webview.onDidReceiveMessage((value: unknown) => {
+        return this.receive(value).catch(() => {
+          if (panel !== this.panel) {return;}
+          this.notice = "This action could not finish. Refresh the workspace and try again.";
+          this.render();
+        });
+      }),
+      provider.onDidChangeDiscovery(() => {if (!this.loading) {this.load("presentation").catch(() => undefined);}}),
+      traceability.onDidChangeSnapshot(() => this.rebuild(true)),
+      defects.onDidChange(() => this.rebuild(false)),
+      credentials.onDidChange(reset), onDidSaveJiraConnection(reset),
+      vscode.workspace.onDidChangeConfiguration(e => {
+        if (STORY_SETTINGS.some(setting => e.affectsConfiguration(setting))) {reset();}
+      }),
+      shared.runArtifactStore?.onDidChange(() => this.rebuild(false)),
+    ];
+    panel.onDidDispose(() => {
+      subscriptions.forEach(s => s?.dispose());
+      this.request?.abort();
+      this.request = undefined;
+      this.panel = undefined;
+      this.targets = [];
+      this.catalog = { stories: new Map(), failures: new Map(), parentOf: new Map(), evidenceGap: false };
+      this.browser = new StoryBrowser();
+      this.form = undefined;
+      this.jira.clear();
+      this.loading = false;
+      this.notice = "";
+    });
+    panel.webview.html = renderStoryDocument(panel.webview, context.extensionUri);
+    await this.load("ensure");
+  }
+
+  public dispose(): void {this.panel?.dispose();}
+
+  private async load(source: "ensure" | "presentation"): Promise<void> {
+    const panel = this.panel;
+    this.loading = true;
+    this.notice = "Reading local mappings…";
+    this.render();
+    try {
+      await this.deps.provider.overviewSnapshot(source);
+      if (panel !== this.panel) {return;}
+      this.targets = discoveredTargets(this.deps);
+      this.notice = "";
+    } catch {
+      if (panel !== this.panel) {return;}
+      this.targets = [];
+      this.notice = "Could not read local tests. Refresh to retry discovery.";
+    }
+    this.loading = false;
+    this.rebuild(true);
+  }
+
+  private get site(): string | undefined {
+    return jiraConnectionSite(this.deps.context.workspaceState, this.deps.shared.config.xraySiteUrl);
+  }
+
+  private syncedMappings() {
+    const { shared, traceability } = this.deps;
+    if (!traceability.traceabilityPanelActive || !shared.workspaceTrust.available ||
+      (this.site && this.site !== jiraCloudSite(shared.config.xraySiteUrl))) {return undefined;}
+    try {
+      const snapshot = traceability.getSnapshot();
+      const remote = traceability.getActiveAdapter()?.metadata?.snapshot();
+      return snapshot?.syncedAt && snapshot.syncedAt === remote?.syncedAt &&
+        !snapshot.stale && !remote.stale && !remote.truncated && !snapshot.errors.length && !remote.errors.length
+        ? snapshot : undefined;
+    } catch {return undefined;}
+  }
+
+  private rebuild(mappingChanged: boolean): void {
+    if (!this.panel) {return;}
+    const { shared, defects } = this.deps;
+    const snapshot = this.syncedMappings();
+    this.catalog = storyCatalog(this.targets, shared.traceabilityAdapter.keyGrammar,
+      snapshot, this.jira, shared.runArtifactStore?.list() ?? [], defects.list(), shared.runArtifactStore?.coverageGapAfter());
+    if (mappingChanged || this.syncedAt !== snapshot?.syncedAt) {
+      this.syncedAt = snapshot?.syncedAt;
+      if (!this.form) {this.browser.revision++;}
+      this.browser.selected.clear();
+    }
+    this.render();
+  }
+
+  private render(): void {
+    if (!this.panel) {return;}
+    const details = this.jira.get(this.browser.key);
+    const jira = !!this.site && this.deps.shared.workspaceTrust.available;
+    const jiraNotice = details?.notice ?? (jira ? "Load Jira details to compare criteria with local mappings."
+      : "Jira details unavailable. Only known mappings are shown.");
+    const busy = this.loading || this.running || this.saving || !!this.request;
+    const gapNotice = this.catalog.evidenceGap ? "A recent run was too large to retain. Rerun tests with no result to verify coverage." : "";
+    const view = this.browser.render(this.catalog.stories, {
+      notice: [this.notice, gapNotice].filter(Boolean).join(" "), jira, jiraNotice, busy, xray: this.deps.traceability.traceabilityPanelActive,
+    }, this.form?.render(this.catalog, this.jira, jira, this.saving));
+    this.panel.title = view.view === "coverage" ? "Coverage" : "Story Explorer";
+    Promise.resolve(this.panel.webview.postMessage(view)).catch(() => undefined);
+  }
+
+  private async receive(action: unknown): Promise<void> {
+    if (!isStoryAction(action, this.browser.revision)) {return;}
+    if (action.type === "ready") {this.rebuild(false); return;}
+    if (this.saving) {return;}
+    if (this.form && action.type === "linkCancel") {this.cancelLink(); return;}
+    if (this.form) {
+      if (this.request) {return;}
+      if (action.type === "linkSave") {if (!this.loading) {await this.saveLink(this.form, action.preview);} return;}
+      if (action.type === "linkLoad") {
+        if (this.form.mode === "criterion" && this.form.storyKey) {await this.loadJira(this.form.storyKey);}
+        return;
+      }
+      this.form.change(action);
+      this.render();
+      return;
+    }
+    if (this.loading) {return;}
+    switch (action.type) {
+      case "refresh": await this.load("ensure"); return;
+      case "xray":
+        if (this.deps.traceability.traceabilityPanelActive) {
+          await vscode.commands.executeCommand("playwrightBddRunner.traceability.openBoard");
+        }
+        return;
+      case "source": case "failure": {
+        const target = this.targets[action.id];
+        if (!target || !this.browser.visibleRow(action.id)) {return;}
+        if (action.type === "failure") {
+          const failure = this.catalog.failures.get(action.id);
+          if (failure) {await vscode.commands.executeCommand("playwrightBddRunner.showDefects", failure);}
+        } else if (this.current([target]) && target.item.uri) {
+          await vscode.window.showTextDocument(target.item.uri, { selection: target.scenario.range, preview: false });
+        } else {this.stale();}
+        return;
+      }
+      case "linkStory": case "linkCriterion":
+        if (this.browser.key) {this.beginLink(action.type === "linkStory" ? "story" : "criterion");}
+        return;
+      case "jira": return this.loadJira();
+      case "run": return this.run();
+      default:
+        this.browser.navigate(action);
+        this.render();
+    }
+  }
+
+  private current(targets: readonly (StoryTarget | undefined)[]): targets is readonly StoryTarget[] {
+    const { provider } = this.deps;
+    const dirtyFiles = new Set(vscode.workspace.textDocuments.filter(d => d.isDirty).map(d => d.uri.fsPath));
+    const versions = new Map<string, string | undefined>();
+    return targets.every(target => {
+      if (!target) {return false;}
+      const { scenario, version, item } = target;
+      const { filePath } = scenario;
+      if (!version || provider.testIdToScenarioMap.get(item.id) !== scenario ||
+        provider.sourceVersionFor(item) !== version || dirtyFiles.has(filePath)) {return false;}
+      if (!versions.has(filePath)) {versions.set(filePath, sourceFileVersion(filePath));}
+      return versions.get(filePath) === version;
+    });
+  }
+
+  private stale(): void {
+    this.browser.selected.clear();
+    this.notice = "Feature changed. Save it and review your selection again.";
+    this.render();
+  }
+
+  private async run(): Promise<void> {
+    if (this.running || this.request || !this.browser.selected.size) {return;}
+    const { shared, provider } = this.deps;
+    shared.workspaceTrust.require();
+    if (this.syncedAt !== this.syncedMappings()?.syncedAt) {
+      this.notice = "Xray mappings changed. Review the available tests before running.";
+      this.rebuild(true);
+      return;
+    }
+    const targets: readonly (StoryTarget | undefined)[] = Array.from(this.browser.selected, id => this.targets[id]);
+    if (!this.current(targets)) {this.stale(); return;}
+    const items = targets.map(target => target.item);
+    const profile = provider.registeredRunProfiles.find(p => p.kind === vscode.TestRunProfileKind.Run && p.label === "Run");
+    if (!profile || shared.executionGateway.running) {
+      this.notice = "Run unavailable. Wait for the active run to finish and try again.";
+      this.render();
+      return;
+    }
+    this.running = true;
+    this.notice = "Running selected tests…";
+    this.render();
+    try {
+      await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: "Running selected story tests", cancellable: true,
+      }, async (_, token) => {
+        await profile.runHandler(new vscode.TestRunRequest(items, undefined, profile), token);
+      });
+      this.notice = "Showing the latest recorded results for this checkout. See Testing for run details.";
+    } finally {
+      this.running = false;
+      this.rebuild(false);
+    }
+  }
+
+  public async linkFromBoard(ref: ScenarioRef, mode: "story" | "criterion"): Promise<void> {
+    if (!this.deps.traceability.traceabilityPanelActive || this.saving || this.running || this.request) {return;}
+    await this.open("stories");
+    if (this.panel) {this.beginLink(mode, ref);}
+  }
+
+  private beginLink(mode: "story" | "criterion", board?: ScenarioRef): void {
+    if (this.request || this.running || this.loading) {return;}
+    const view = this.browser.view;
+    const filter = !board && view?.view === "detail" ? view.criterion : "";
+    const snapshot = this.syncedMappings();
+    if (this.syncedAt !== snapshot?.syncedAt) {this.rebuild(true);}
+    this.form = new StoryLink(mode, this.deps.shared.traceabilityAdapter.keyGrammar, this.targets,
+      snapshot, board ? "" : this.browser.key, filter, board);
+    this.browser.revision++;
+    this.render();
+  }
+
+  private cancelLink(): void {
+    this.request?.abort();
+    this.request = undefined;
+    this.form = undefined;
+    this.notice = "";
+    this.browser.revision++;
+    this.render();
+  }
+
+  private async saveLink(form: StoryLink, preview: number): Promise<void> {
+    const { shared, provider } = this.deps;
+    const tags = form.reviewed(preview);
+    const scope = form.scope;
+    const target = scope?.targets[0];
+    const key = form.storyKey;
+    if (!tags || !scope || !target || !key) {this.render(); return;}
+    const current = (): boolean => {
+      const active = provider.testIdToScenarioMap.get(target.item.id);
+      return this.form === form && (!form.board || this.deps.traceability.traceabilityPanelActive) &&
+        form.current(this.syncedMappings()) &&
+        active?.filePath === scope.ref.filePath && active.lineNumber === target.scenario.lineNumber &&
+        !!target.version && sourceFileVersion(scope.ref.filePath) === target.version;
+    };
+    this.saving = true;
+    this.render();
+    try {
+      shared.workspaceTrust.require();
+      if (!current()) {form.error = "The feature or mappings changed. Cancel and reopen the form."; return;}
+      const result = await addStoryTags(scope.ref, tags, shared.workspaceTrust, current);
+      if (result !== "inserted") {
+        form.error = "Could not save the link. Check the feature editor before retrying.";
+        return;
+      }
+      if (this.form === form) {
+        this.form = undefined;
+        this.browser.revision++;
+        this.browser.selected.clear();
+        if (form.board) {
+          this.browser.navigate({ type: "search", query: key });
+        }
+      }
+      await provider.refreshExternalRunSource(scope.ref.filePath);
+      this.notice = `Linked ${scope.label} to ${key} in the local feature file.`;
+    } catch {
+      if (this.form === form) {form.error = "Could not apply the link. Check workspace trust and save the feature before retrying.";}
+      else {this.notice = "Check the saved feature and refresh discovery to see the latest mappings.";}
+    } finally {
+      this.saving = false;
+      this.render();
+    }
+  }
+
+  private readJira(key: string, site: string, abort: AbortSignal): Promise<JiraStory> {
+    const { shared, credentials } = this.deps;
+    return shared.workspaceTrust.run(async signal => {
+      const auth = await credentials.getJiraCredentials(site);
+      if (!auth) {throw new Error("No saved Jira credentials.");}
+      return fetchStory({ site, credentials: auth, logger: shared.logger, signal }, key,
+        shared.config.storyCriteriaField, shared.config.storyCriterionType);
+    }, abort);
+  }
+
+  private async loadJira(key = this.browser.key): Promise<void> {
+    const site = this.site;
+    if (!key || !site || this.request || this.running) {return;}
+    if (this.jira.size >= 50 && !this.jira.has(key)) {
+      this.notice = "Close Story Explorer to clear the 50 loaded Jira stories before loading another.";
+      if (this.form) {this.form.error = this.notice;}
+      this.render();
+      return;
+    }
+    const request = new AbortController();
+    this.request = request;
+    this.notice = "Reading Jira story…";
+    this.render();
+    try {
+      const details = await this.readJira(key, site, request.signal);
+      if (request.signal.aborted || this.site !== site) {return;}
+      this.jira.set(key, details);
+      this.form?.loaded();
+      this.notice = "";
+    } catch {
+      if (request.signal.aborted) {return;}
+      this.jira.delete(key);
+      this.form?.loaded();
+      this.notice = "Jira details unavailable. Check Connections and your issue access. Local mappings remain available.";
+      if (this.form) {this.form.error = this.notice;}
+    } finally {
+      if (this.request === request) {
+        this.request = undefined;
+        this.rebuild(true);
+      }
+    }
+  }
+}

@@ -225,6 +225,7 @@ export type RunArtifactState = "complete" | "partial" | "cancelled";
 
 // One example row of a Scenario Outline run.
 export interface RunArtifactIteration {
+  readonly sourceLine?: number;
   readonly evidenceRefs?: readonly string[] | undefined;
   readonly steps?: readonly RunStep[] | undefined;
   readonly name: string;
@@ -277,6 +278,7 @@ export interface PreflightDecision {
 // One immutable, multi-test capture of a local run: a batch opens a builder, each executor
 // invocation contributes a shard, and closing the batch seals exactly one of these.
 export interface RunArtifact {
+  readonly startedAt?: number;
   readonly id: string;
   readonly createdAt: number;
   readonly results: readonly RunArtifactResult[];
@@ -285,6 +287,11 @@ export interface RunArtifact {
   readonly selection: BatchSelection;
   // The recorded resolutions for every non-`ready` scenario in the batch; empty when all were ready.
   readonly preflight: readonly PreflightDecision[];
+  // Exceptions to the recorded selection's local evidence scope, frozen when the run starts.
+  readonly coverage?: {
+    readonly scenarios?: readonly ScenarioRef[];
+    readonly splitBlocks?: Readonly<Record<string, readonly number[]>>;
+  };
   readonly state: RunArtifactState;
 }
 
@@ -294,6 +301,7 @@ export interface RunArtifactStore {
   latestOutcome(testKey: string): RunArtifactOutcome | undefined;
   latest(): RunArtifact | undefined;
   list(): RunArtifact[];
+  coverageGapAfter(): string | null | undefined;
   append(artifact: RunArtifact): void;
 }
 

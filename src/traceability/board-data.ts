@@ -377,6 +377,10 @@ export interface BoardDropResolution {
   readonly key: string;
 }
 
+function resolveUntracedScenario(snapshot: TraceabilitySnapshot | undefined, dropId: string): ScenarioRef | undefined {
+  return snapshot?.untraced.find((item) => scenarioDropId(item.scenario) === dropId)?.scenario;
+}
+
 /**
  * Validate a drag-to-link drop against the CURRENT snapshot and resolve the scenario it names to a
  * `ScenarioRef` for the tag insert. `dropId` is the dragged card's `scenarioDropId` (absolute path +
@@ -393,8 +397,8 @@ export function resolveBoardDrop(
   if (!snapshot) {
     return undefined;
   }
-  const untraced = snapshot.untraced.find((item) => scenarioDropId(item.scenario) === dropId);
-  if (!untraced) {
+  const ref = resolveUntracedScenario(snapshot, dropId);
+  if (!ref) {
     return undefined;
   }
   const known =
@@ -402,7 +406,7 @@ export function resolveBoardDrop(
   if (!known) {
     return undefined;
   }
-  return { ref: untraced.scenario, key };
+  return { ref, key };
 }
 
 /**
@@ -417,6 +421,18 @@ export function resolveBoardLink(
   key: string
 ): TraceLink | undefined {
   return snapshot?.links.find((item) => scenarioDropId(item.scenario) === dropId && item.testKey === key);
+}
+
+export function resolveBoardStoryScenario(
+  snapshot: TraceabilitySnapshot | undefined,
+  dropId: string,
+  key: string | undefined,
+  project: string | undefined,
+  projectOf: KeyGrammar["projectOf"]
+): ScenarioRef | undefined {
+  if (key === undefined) {return resolveUntracedScenario(snapshot, dropId);}
+  if (project !== undefined && keyProject(projectOf, key) !== project) {return undefined;}
+  return resolveBoardLink(snapshot, dropId, key)?.scenario;
 }
 
 /**

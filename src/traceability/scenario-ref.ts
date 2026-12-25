@@ -21,6 +21,11 @@ export function normalizePath(p: string): string {
   return /^[a-z]:\//.test(slashed) ? slashed.charAt(0).toUpperCase() + slashed.slice(1) : slashed;
 }
 
+export function underFolder(filePath: string, folderPath: string): boolean {
+  const folder = normalizePath(folderPath).replace(/\/+$/, "");
+  return normalizePath(filePath).startsWith(`${folder}/`);
+}
+
 // A strict, order-stable identity string for a ref (path + line + title + kind). Used wherever refs
 // must be grouped/compared by exact identity (duplicate-mapping detection and scope enumeration),
 // as opposed to the fuzzy `sameScenario` used to reconcile an input ref against the snapshot.

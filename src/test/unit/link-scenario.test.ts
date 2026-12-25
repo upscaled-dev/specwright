@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { FeatureParser } from "../../parsers/feature-parser";
 import {
+  appendTags,
   authorScenarioTest,
   buildTestTag,
   computeLinkEdit,
@@ -111,6 +112,23 @@ describe("computeLinkEdit", () => {
     const feature = "Feature: F\n\n@REQ_CALC-9\nScenario: A\n  Given x\n";
     const edit = computeLinkEdit(lines(feature), 4, "CALC-1", JIRA_GRAMMAR);
     expect(edit).toEqual({ kind: "replaceLine", line: 2, text: "@REQ_CALC-9 @TEST_CALC-1" });
+  });
+
+  it("writes a story and criterion before an inline comment while preserving the CRLF line", () => {
+    const feature = "Feature: F\r\n  @smoke#ui \t# UI @REQ_CALC-1 @REQ_CALC-2  \r\n  Scenario: A\r\n    Given x\r\n";
+    const edit = appendTags(lines(feature), 3, "@REQ_CALC-1 @AC_CALC-1_PAYMENT");
+    const result = applyLinkEditExact(feature, edit);
+    expect(result).toBe(feature.replace("@smoke#ui", "@smoke#ui @REQ_CALC-1 @AC_CALC-1_PAYMENT"));
+    expect(FeatureParser.create().parseFeatureContent(result)?.scenarios[0]?.tags).toEqual([
+      "@smoke#ui", "@REQ_CALC-1", "@AC_CALC-1_PAYMENT",
+    ]);
+  });
+
+  it("links a test key when the key appears only in an inline comment", () => {
+    const feature = "Feature: F\n@smoke # check @TEST_CALC-1 and @TEST_CALC-2\nScenario: A\n  Given x\n";
+    expect(computeLinkEdit(lines(feature), 3, "CALC-1", JIRA_GRAMMAR)).toEqual({
+      kind: "replaceLine", line: 1, text: "@smoke @TEST_CALC-1 # check @TEST_CALC-1 and @TEST_CALC-2",
+    });
   });
 
   it("is idempotent: re-linking the same key is a no-op", () => {
@@ -263,6 +281,21 @@ describe("computeUnlinkEdit", () => {
   it("is a no-op when the key is not tagged on the scenario", () => {
     const feature = "Feature: F\n\n@REQ_CALC-9\nScenario: A\n  Given x\n";
     expect(computeUnlinkEdit(lines(feature), 4, "CALC-1", JIRA_GRAMMAR)).toEqual({ kind: "unchanged" });
+  });
+
+  it("skips commented keys and leaves the comment in place when unlinking the only tag", () => {
+    const feature = "Feature: F\n  @TEST_CALC-1 \t# keep @TEST_CALC-2  \n  Scenario: A\n    Given x\n";
+    expect(computeUnlinkEdit(lines(feature), 3, "CALC-2", JIRA_GRAMMAR)).toEqual({ kind: "unchanged" });
+    expect(computeUnlinkEdit(lines(feature), 3, "CALC-1", JIRA_GRAMMAR)).toEqual({
+      kind: "replaceLine", line: 1, text: "  # keep @TEST_CALC-2  ",
+    });
+  });
+
+  it("keeps the inline comment separator when unlinking an adjoining tag", () => {
+    const feature = "Feature: F\n@smoke@TEST_CALC-1 # keep @TEST_CALC-1\nScenario: A\n  Given x\n";
+    expect(computeUnlinkEdit(lines(feature), 3, "CALC-1", JIRA_GRAMMAR)).toEqual({
+      kind: "replaceLine", line: 1, text: "@smoke # keep @TEST_CALC-1",
+    });
   });
 
   it("deletes a lone CRLF tag line without leaving a doubled carriage return", () => {

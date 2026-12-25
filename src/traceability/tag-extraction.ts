@@ -34,10 +34,6 @@ export function keyForPrefix(
   return keyShape.test(key) ? canonicalizeKey(key) : undefined;
 }
 
-function pushUnique(keys: string[], key: string): void {
-  if (!keys.includes(key)) {keys.push(key);}
-}
-
 // Tags carrying the test prefix whose key body fails the grammar's `keyShape`, a broken `@TEST_`
 // tag, not the absence of one. `extractKeys` drops these silently (the scenario lands in untraced);
 // the model carries them so preflight can tell "no tag" from "invalid key".
@@ -63,18 +59,18 @@ export function extractKeys(
   grammar: KeyExtractionGrammar
 ): ExtractedKeys {
   const keyShape = stateless(grammar.keyShape);
-  const testKeys: string[] = [];
-  const reqKeys: string[] = [];
+  const testKeys = new Set<string>();
+  const reqKeys = new Set<string>();
   for (const tag of tags) {
     const testKey = keyForPrefix(tag, grammar.testPrefix, keyShape, grammar.canonicalizeKey);
     if (testKey) {
-      pushUnique(testKeys, testKey);
+      testKeys.add(testKey);
       continue;
     }
     const reqKey = keyForPrefix(tag, grammar.reqPrefix, keyShape, grammar.canonicalizeKey);
     if (reqKey) {
-      pushUnique(reqKeys, reqKey);
+      reqKeys.add(reqKey);
     }
   }
-  return { testKeys, reqKeys };
+  return { testKeys: [...testKeys], reqKeys: [...reqKeys] };
 }

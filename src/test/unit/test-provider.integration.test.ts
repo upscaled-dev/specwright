@@ -386,10 +386,10 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       durationMs: 1, output: "",
     }), [
       { id: `${feature}:4`, name: "Passing scenario", source: { path: feature, line: 4 }, suites: [suite], tags: ["@smoke"] },
-      { id: `${feature}:12`, name: "Math 1+2", source: { path: feature, line: 12 }, suites: [suite], tags: ["@outline"],
-        parameterized: { groupName: "Math", groupLine: 7, blockLine: 10, blockName: "Numbers", substitutedName: "Math 1+2" } },
-      { id: `${feature}:13`, name: "Math 3+4", source: { path: feature, line: 13 }, suites: [suite], tags: ["@outline"],
-        parameterized: { groupName: "Math", groupLine: 7, blockLine: 10, blockName: "Numbers", substitutedName: "Math 3+4" } },
+      { id: `${feature}:12`, name: "Math 1+2", source: { path: feature, line: 12 }, suites: [suite], tags: ["@outline", "@TEST_SHOP-10"],
+        parameterized: { groupName: "Math", groupLine: 7, blockLine: 10, blockTags: ["@TEST_SHOP-10"], blockName: "Numbers", substitutedName: "Math 1+2" } },
+      { id: `${feature}:13`, name: "Math 3+4", source: { path: feature, line: 13 }, suites: [suite], tags: ["@outline", "@TEST_SHOP-10"],
+        parameterized: { groupName: "Math", groupLine: 7, blockLine: 10, blockTags: ["@TEST_SHOP-10"], blockName: "Numbers", substitutedName: "Math 3+4" } },
     ]);
     const { provider, controller } = buildProvider(
       async () => ({ success: true, output: "", error: "", returnCode: 0 }), gateway
@@ -407,6 +407,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(outline.description).toBe("2 example(s)");
     expect(outline.range?.start.line).toBe(6);
     expect(outline.children.size).toBe(2);
+    expect(provider.testIdToScenarioMap.get(`${feature}:12`)).toMatchObject({ examplesBlockTags: ["@TEST_SHOP-10"] });
     expect(controller.find(`${feature}:12`)?.label).toBe("Math 1+2");
     expect(controller.find(`${feature}:13`)?.label).toBe("Math 3+4");
   });

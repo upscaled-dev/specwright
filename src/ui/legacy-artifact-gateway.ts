@@ -12,7 +12,9 @@ import type {
   RunCompletion,
   RunIntent,
 } from "../core/run-contracts";
-import type { RunArtifactState } from "../traceability/contracts";
+import { scenarioSelectionRefs, separatelyOwnedBlockLines } from "../traceability/batch-selection";
+import type { RunArtifact, RunArtifactState } from "../traceability/contracts";
+import { normalizePath, refIdentity, type ScenarioRef } from "../traceability/scenario-ref";
 import type { RunArtifactStore } from "../traceability/run-artifact-store";
 import type { Logger } from "../utils/logger";
 import type { TestExecutor } from "../core/test-executor";
@@ -21,8 +23,35 @@ import {
   executionClientContextForCapture,
   type ArtifactOwnershipResolver,
   type ClientRunIntent,
+  type ExecutionClientContext,
 } from "./execution-client-context";
 import { randomUUID } from "node:crypto";
+
+function captureCoverage(intent: RunIntent, capture: ExecutionClientContext): RunArtifact["coverage"] {
+  const refs: ScenarioRef[] = [];
+  const paths = new Set<string>();
+  for (const target of intent.targets) {
+    if (target.kind === "scenario") {refs.push(target.scenario);}
+    else if (target.kind === "scenarios") {for (const scenario of target.scenarios) {refs.push(scenario);}}
+    else if (target.kind === "path") {paths.add(normalizePath(target.path));}
+    else {return undefined;}
+  }
+  const selection = scenarioSelectionRefs(capture.selection);
+  const changed = paths.size === 0 && (selection ? selection.length !== refs.length || selection.some((ref, index) => {
+    const actual = refs[index];
+    return actual === undefined || refIdentity(ref) !== refIdentity(actual);
+  }) : refs.length > 0 || capture.decisions?.some(decision => decision.outcome === "exclude"));
+  const outlineFiles = new Set<string>();
+  // In mixed Testing selections path targets are whole features.
+  for (const ref of refs) {
+    if (ref.kind !== "outline") {continue;}
+    const file = normalizePath(ref.filePath);
+    if (!paths.has(file)) {outlineFiles.add(file);}
+  }
+  const blocks = separatelyOwnedBlockLines(capture.artifactOwnership ?? [], outlineFiles);
+  const splitBlocks = blocks.size ? Object.fromEntries([...blocks].map(([file, lines]) => [file, [...lines]])) : undefined;
+  return changed || splitBlocks ? { ...(changed ? { scenarios: refs } : {}), ...(splitBlocks ? { splitBlocks } : {}) } : undefined;
+}
 
 export class LegacyArtifactGateway implements ExecutionGateway {
   private readonly captures = new Map<string, ReturnType<typeof executionClientContextForCapture>>();
@@ -132,7 +161,10 @@ export class LegacyArtifactGateway implements ExecutionGateway {
       if (capture.preflightCurrent && !capture.preflightCurrent()) {
         throw new Error("Traceability changed during preflight. Review the selection and run again.");
       }
-      handle = this.artifacts.beginBatch(capture.selection, capture.decisions ?? []);
+      const decisions = capture.decisions ?? [];
+      const coverage = captureCoverage(prepared.intent, capture);
+      handle = coverage ? this.artifacts.beginBatch(capture.selection, decisions, coverage)
+        : this.artifacts.beginBatch(capture.selection, decisions);
     }
     catch (error) { this.logLifecycle(prepared, mode, startedAt, "batch-rejected", "captured", "failed", undefined, capture); throw error; }
     let sink: { dispose(): void } | undefined;

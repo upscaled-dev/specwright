@@ -75,7 +75,7 @@ describe("Specwright native navigation views", () => {
   });
 
   it.each([
-    ["workspace", ["Overview"], ["playwrightBddRunner.openWorkspaceOverview"], ["home"]],
+    ["workspace", ["Overview", "Story Explorer", "Coverage"], ["playwrightBddRunner.openWorkspaceOverview", "playwrightBddRunner.openStoryExplorer", "playwrightBddRunner.openCoverage"], ["home", "book", "checklist"]],
     ["automation", ["Test Explorer"], ["playwrightBddRunner.openTesting"], ["beaker"]],
     ["quality", ["Test Insights", "Defects"], ["playwrightBddRunner.openTestInsights", "playwrightBddRunner.showDefects"], ["graph", "bug"]],
     ["settings", ["Specwright Settings", "Connections"], ["workbench.action.openSettings", "playwrightBddRunner.openConnections"], ["settings-gear", "plug"]],

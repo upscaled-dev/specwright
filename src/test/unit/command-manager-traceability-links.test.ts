@@ -17,10 +17,11 @@ import type { TraceabilitySubsystem } from "../../traceability/traceability-subs
 import { NO_MAPPING_PAGE_SIZE } from "../../traceability/mapping-page-size";
 import { NO_PROJECT_SCOPE, ProjectScopeStore, projectScopeStore } from "../../traceability/project-scope";
 import { BoardViewModel, scenarioDropId } from "../../traceability/board-data";
-import type { TraceabilitySnapshot } from "../../traceability/traceability-model";
+import { buildTraceabilitySnapshot, type TraceabilitySnapshot } from "../../traceability/traceability-model";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import { applyWsEdit, EditEntry } from "./helpers/workspace-edit";
 import { captureHandlers, fakeDoc, makeContext, memento } from "./helpers/command-manager-harness";
+import { connectBrowserClient, fakeScope, type StubPanel } from "./helpers/board-panel-driver";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { connected, configWith, mapCredentialStore } from "./helpers/xray-setup-driver";
 
@@ -1602,6 +1603,94 @@ describe("traceability board drag-to-link drop handler", () => {
     await drop(mgr, scenarioDropId(A), "5");
 
     expect(error.mock.calls[0]?.[0]).toBe("Could not link 5: the feature file edit was not applied");
+  });
+});
+
+describe("Coverage Board story links", () => {
+  afterEach(() => win.__resetWebviewPanels());
+
+  it("routes both story actions from each named Mapping row to the scenario's source location", async () => {
+    const filePath = "/ws/checkout.feature";
+    const source = [
+      "Feature: Checkout",
+      "",
+      "Scenario: Pay by card",
+      "  Given a cart",
+      "",
+      "@TEST_SHOP-1",
+      "Scenario: Pay by invoice",
+      "  Given a cart",
+    ].join("\n");
+    const untraced: ScenarioRef = { filePath, line: 3, name: "Pay by card", kind: "scenario" };
+    const mapped: ScenarioRef = { filePath, line: 7, name: "Pay by invoice", kind: "scenario" };
+    const linkFromBoard = vi.fn().mockResolvedValue(undefined);
+    const context = makeContext({ stories: { open: vi.fn(), linkFromBoard } });
+    const snapshot = (content: string): TraceabilitySnapshot => buildTraceabilitySnapshot(
+      [{ filePath, scenarios: context.featureParser.parseFeatureContent(content)!.scenarios }],
+      {},
+      context.traceabilityAdapter.keyGrammar
+    );
+    let current = snapshot(source);
+    const changes = new vscode.EventEmitter<void>();
+    const scope = fakeScope("SHOP");
+    const manager = CommandManager.create(context);
+    manager.setTraceabilitySubsystem({
+      traceabilityPanelActive: true,
+      connected: false,
+      getActiveAdapter: () => context.traceabilityAdapter,
+      getSnapshot: () => current,
+      tagDerivedProjectKeys: () => ["SHOP", "FIN"],
+      projectScope: () => scope,
+      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
+      onDidChangeSnapshot: changes.event,
+    } as unknown as TraceabilitySubsystem);
+    traceabilityCommands(manager).openBoard();
+    const panel = win.__webviewPanels.at(-1)!;
+    const browser = await connectBrowserClient(panel as unknown as StubPanel);
+    try {
+      const document = browser.dom.window.document;
+      function button(row: string, label: string, name: string): HTMLButtonElement {
+        const action = document.querySelector<HTMLButtonElement>(`${row} button[aria-label="${label} for ${name}"]`)!;
+        expect(action.textContent).toBe(label);
+        expect(action.disabled).toBe(false);
+        return action;
+      }
+
+      const mappedStory = button("#mapped-cards .link-row", "Link to story", mapped.name);
+      const untracedStory = button("#scenario-cards .card", "Link to story", untraced.name);
+      untracedStory.click();
+      button("#scenario-cards .card", "Link to acceptance criterion", untraced.name).click();
+      mappedStory.click();
+      button("#mapped-cards .link-row", "Link to acceptance criterion", mapped.name).click();
+      await browser.flushInbound();
+      expect(linkFromBoard.mock.calls).toEqual([
+        [untraced, "story"], [untraced, "criterion"], [mapped, "story"], [mapped, "criterion"],
+      ]);
+
+      const mappedRequest = { type: "linkStory", scenario: scenarioDropId(mapped), key: "SHOP-1", mode: "story" };
+      await receiveBoard(panel, "board", { ...mappedRequest, key: "SHOP-2" });
+      await receiveBoard(panel, "board", { ...mappedRequest, scenario: scenarioDropId(untraced) });
+      expect(linkFromBoard).toHaveBeenCalledTimes(4);
+
+      current = snapshot(`\n${source}`);
+      mappedStory.click();
+      untracedStory.click();
+      await browser.flushInbound();
+      expect(linkFromBoard).toHaveBeenCalledTimes(4);
+
+      current = snapshot(source);
+      const project = document.querySelector<HTMLSelectElement>("#scope-select")!;
+      project.value = "FIN";
+      project.dispatchEvent(new browser.dom.window.Event("change", { bubbles: true }));
+      await browser.pumpHost();
+      expect(document.querySelector("#mapped-cards .link-row")).toBeNull();
+      await receiveBoard(panel, "board", mappedRequest);
+      expect(linkFromBoard).toHaveBeenCalledTimes(4);
+    } finally {
+      browser.dom.window.close();
+      manager.dispose();
+      changes.dispose();
+    }
   });
 });
 

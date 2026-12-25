@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { tagTokens } from "../parsers/tag-regex";
 
 type BlockKind = "feature" | "rule" | "background" | "scenario" | "scenarioOutline" | "scenarioTemplate" | "example";
 
@@ -51,7 +51,7 @@ function classify(trimmed: string): { kind: BlockKind; name: string } | undefine
 
 function parseTags(trimmed: string): string[] {
   const tags: string[] = [];
-  for (const m of trimmed.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+  for (const m of tagTokens(trimmed)) {
     tags.push(m[0]);
   }
   return tags;

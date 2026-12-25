@@ -137,8 +137,8 @@ describe("buildArtifactResults", () => {
     expect(results[0]?.outcome).toBe("failed");
     expect(results[0]?.durationMs).toBe(300);
     expect(results[0]?.iterations).toEqual([
-      { name: "Pay by card", outcome: "passed", durationMs: 100, attempts: 1 },
-      { name: "Pay by card", outcome: "failed", durationMs: 200, attempts: 1,
+      { name: "Pay by card", sourceLine: 10, outcome: "passed", durationMs: 100, attempts: 1 },
+      { name: "Pay by card", sourceLine: 11, outcome: "failed", durationMs: 200, attempts: 1,
         evidenceRefs: ["failure.png"], steps: [{ status: "passed" }, { status: "failed" }] },
     ]);
   });
@@ -271,7 +271,121 @@ describe("RunArtifactStore", () => {
     }));
 
     expect(store.list()).toEqual([]);
-    expect(memento.get("specwright.runArtifacts")).toEqual([]);
+    expect(memento.get("specwright.runArtifacts", [])).toEqual([]);
+  });
+
+  it("keeps exact-fit history immutable and records an oversized drop without cloning it", () => {
+    const memento = fakeMemento();
+    const store = new RunArtifactStore(memento, logger);
+    const saved = artifact({ id: "saved", shards: [shard({ command: "" })] });
+    const overhead = Buffer.byteLength(JSON.stringify([saved]));
+    const full = { ...saved, shards: [shard({ command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace - overhead) })] };
+    store.append(full);
+    const latest = store.latest();
+    expect(latest?.id).toBe("saved");
+    const clone = vi.spyOn(globalThis, "structuredClone");
+    const update = vi.spyOn(memento, "update");
+    try {
+      store.append({ ...full, id: "too-large" });
+      expect(clone).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledOnce();
+      expect(store.latest()).toBe(latest);
+      expect(store.list()[0]).toBe(latest);
+      expect(store.coverageGapAfter()).toBe("saved");
+      const reloaded = new RunArtifactStore(memento, logger);
+      expect(reloaded.coverageGapAfter()).toBe("saved");
+      expect(reloaded.latest()).toEqual(latest);
+      expect(Buffer.byteLength(JSON.stringify(memento.get("specwright.runArtifacts")))).toBe(EXECUTION_LIMITS.artifactBytesPerWorkspace);
+    } finally {
+      clone.mockRestore();
+      update.mockRestore();
+    }
+  });
+
+  it.each(["clear", "prune"])("retires the gap boundary on %s", action => {
+    const memento = fakeMemento();
+    const store = new RunArtifactStore(memento, logger);
+    store.append(artifact({ id: "older" }));
+    store.append(artifact({ id: "oversized", shards: [shard({ command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace) })] }));
+    expect(store.coverageGapAfter()).toBe("older");
+    const update = vi.spyOn(memento, "update");
+    try {
+      store.append(artifact({ id: "fresh" }));
+      expect(update).toHaveBeenCalledOnce();
+      expect(store.coverageGapAfter()).toBe("older");
+      if (action === "clear") {store.clear();}
+      else {
+        for (let i = 1; i < 10; i++) {store.append(artifact({ id: `fresh-${i}` }));}
+      }
+      expect(store.coverageGapAfter()).toBeUndefined();
+      expect(new RunArtifactStore(memento, logger).coverageGapAfter()).toBeUndefined();
+    } finally {
+      update.mockRestore();
+    }
+  });
+
+  it.each(["corrupt", "missing"])("keeps older history hidden after reloading a %s gap anchor", kind => {
+    const saved = fakeMemento();
+    const newer = artifact({ id: "later" });
+    const anchor = { ...artifact({ id: "anchor" }), results: [null] };
+    const older = artifact({ id: "earlier" });
+    const key = "specwright.runArtifacts";
+    void saved.update(key, kind === "corrupt" ? [newer, anchor, older] : [newer, older]);
+    void saved.update(`${key}.coverageGapAfter`, "anchor");
+    const store = new RunArtifactStore(saved, logger);
+    expect(store.list().map(run => run.id)).toEqual(["later", "earlier"]);
+    expect(store.coverageGapAfter()).toBe(kind === "corrupt" ? "earlier" : "later");
+    expect(new RunArtifactStore(saved, logger).coverageGapAfter()).toBe(store.coverageGapAfter());
+  });
+
+  it("retries a rejected gap write when another oversized run is dropped at the same boundary", async () => {
+    const saved = fakeMemento();
+    const store = new RunArtifactStore(saved, logger);
+    store.append(artifact({ id: "retained" }));
+    const oversized = artifact({ id: "too-large", shards: [shard({ command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace) })] });
+    const update = vi.spyOn(saved, "update")
+      .mockRejectedValueOnce(new Error("first write failed")).mockRejectedValueOnce(new Error("retry failed"));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      store.append(oversized);
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Failed to persist run artifacts", { error: "Error: retry failed" }));
+      expect(store.coverageGapAfter()).toBe("retained");
+      expect(saved.get("specwright.runArtifacts.coverageGapAfter")).toBeUndefined();
+      store.append(oversized);
+      expect(update).toHaveBeenCalledTimes(3);
+      expect(new RunArtifactStore(saved, logger).coverageGapAfter()).toBe("retained");
+    } finally {
+      update.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it.each([
+    { action: "retain a newer run", gap: "retained", retries: 1 },
+    { action: "clear history", gap: undefined, retries: 0 },
+    { action: "replace the gap", gap: "fresh", retries: 0 },
+  ])("guards a delayed marker retry when asked to $action", async ({ action, gap, retries }) => {
+    const saved = fakeMemento();
+    const store = new RunArtifactStore(saved, logger);
+    store.append(artifact({ id: "retained" }));
+    const oversized = artifact({ id: "too-large", shards: [shard({ command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace) })] });
+    let rejectMarker!: (reason: Error) => void;
+    const update = vi.spyOn(saved, "update").mockImplementationOnce(() => new Promise<void>((_, reject) => {rejectMarker = reject;}));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      store.append(oversized);
+      if (action === "clear history") {store.clear();}
+      else {store.append(artifact({ id: "fresh" }));}
+      if (action === "replace the gap") {store.append(oversized);}
+      const writes = update.mock.calls.length;
+      rejectMarker(new Error("delayed rejection"));
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Failed to persist run artifacts", { error: "Error: delayed rejection" }));
+      expect(update).toHaveBeenCalledTimes(writes + retries);
+      expect(new RunArtifactStore(saved, logger).coverageGapAfter()).toBe(gap);
+    } finally {
+      update.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it("does not return an older artifact when an oversized sealed batch is dropped", () => {

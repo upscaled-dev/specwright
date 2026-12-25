@@ -262,9 +262,11 @@ class ArtifactResults {
 
   public build(): RunArtifactResult[] {
     return [...this.groups.values()].map((group) => {
-      const iterations: RunArtifactIteration[] | undefined = group.iterations && [...group.iterations.values()].map(({ refs, ...row }) =>
-        (refs.size ? { ...row, evidenceRefs: [...refs] } : row)
-      );
+      const iterations: RunArtifactIteration[] | undefined = group.iterations && [...group.iterations].map(([line, { refs, ...row }]) => ({
+        ...row,
+        ...(typeof line === "number" ? { sourceLine: line } : {}),
+        ...(refs.size ? { evidenceRefs: [...refs] } : {}),
+      }));
       return {
         scenario: group.scenario,
         ...(group.steps && !iterations ? { steps: group.steps } : {}),
@@ -297,6 +299,7 @@ export function buildArtifactResults(
 // artifact. A shard that failed without producing any results marks the batch partial; an explicit
 // cancel wins over that.
 export class ArtifactBuilder {
+  private readonly startedAt = Date.now();
   private readonly shards: ShardInfo[] = [];
   private readonly results = new ArtifactResults();
   private invocationFailed = false;
@@ -304,7 +307,8 @@ export class ArtifactBuilder {
   constructor(
     private readonly selection: BatchSelection,
     private readonly resolveKey?: ArtifactKeyResolver,
-    private readonly decisions: readonly PreflightDecision[] = []
+    private readonly decisions: readonly PreflightDecision[] = [],
+    private readonly coverage?: RunArtifact["coverage"],
   ) {}
 
   public addShard(capture: ShardCapture): void {
@@ -329,11 +333,13 @@ export class ArtifactBuilder {
     if (requestedState === "complete" && this.invocationFailed) {state = "partial";}
     return {
       id: randomUUID(),
+      startedAt: this.startedAt,
       createdAt: Date.now(),
       results: this.results.build(),
       shards: this.shards,
       selection: this.selection,
       preflight: [...this.decisions],
+      ...(this.coverage ? { coverage: this.coverage } : {}),
       state,
     };
   }
@@ -397,14 +403,26 @@ function validResult(value: unknown): boolean {
     optionalText(value["sourceVersion"]) && optionalText(value["evidenceRoot"]) &&
     (versions === undefined || (record(versions) && strings(Object.values(versions)))) &&
     (rows === undefined || (Array.isArray(rows) && rows.every((row: unknown) => record(row) &&
+      (row["sourceLine"] === undefined || (Number.isSafeInteger(row["sourceLine"]) && Number(row["sourceLine"]) > 0)) &&
       typeof row["name"] === "string" && validOutcome(row) && (row["evidenceRefs"] === undefined || strings(row["evidenceRefs"])))));
+}
+
+function validCoverage(value: unknown): boolean {
+  if (!record(value)) {return value === undefined;}
+  const scenarios = value["scenarios"];
+  const splitBlocks = value["splitBlocks"];
+  return (scenarios === undefined || (Array.isArray(scenarios) && scenarios.every(validScenario))) &&
+    (splitBlocks === undefined || (record(splitBlocks) && Object.values(splitBlocks).every(lines => Array.isArray(lines) &&
+      lines.every(line => Number.isSafeInteger(line) && line > 0))));
 }
 
 // A malformed persisted run must not prevent opening the other runs.
 function isValidArtifact(value: unknown): value is RunArtifact {
   if (!record(value) || !validSelection(value["selection"])) {return false;}
   const { id, createdAt, results, shards, preflight, state } = value;
-  return typeof id === "string" && Number.isFinite(createdAt) && KNOWN_STATES.includes(state as RunArtifactState) &&
+  return typeof id === "string" && validCoverage(value["coverage"]) &&
+    (value["startedAt"] === undefined || Number.isSafeInteger(value["startedAt"])) &&
+    Number.isFinite(createdAt) && KNOWN_STATES.includes(state as RunArtifactState) &&
     Array.isArray(results) && results.every(validResult) &&
     Array.isArray(shards) && shards.every((shard: unknown) => record(shard) && typeof shard["workingDir"] === "string"
       && typeof shard["command"] === "string" && Number.isInteger(shard["exitCode"]) && typeof shard["success"] === "boolean") &&
@@ -421,29 +439,31 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-function serializedBytes(artifacts: readonly RunArtifact[]): number {
-  return Buffer.byteLength(JSON.stringify(artifacts));
+function serializedArtifactBytes(artifact: RunArtifact): number {
+  return Buffer.byteLength(JSON.stringify(artifact));
 }
 
-function pruneArtifacts(artifacts: RunArtifact[], maxArtifacts: number): boolean {
-  let changed = false;
-  while (
-    artifacts.length > maxArtifacts ||
-    serializedBytes(artifacts) > EXECUTION_LIMITS.artifactBytesPerWorkspace
-  ) {
-    artifacts.pop();
-    changed = true;
+function pruneArtifacts(artifacts: RunArtifact[], maxArtifacts: number, newestBytes?: number): void {
+  let bytes = 2; // Array brackets.
+  let kept = 0;
+  for (const artifact of artifacts) {
+    if (kept === maxArtifacts) {break;}
+    bytes += kept === 0 ? newestBytes ?? serializedArtifactBytes(artifact) : 1 + serializedArtifactBytes(artifact);
+    if (bytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {break;}
+    kept++;
   }
-  return changed;
+  artifacts.length = kept;
 }
 
 // The last few sealed run artifacts, newest first, mirrored into workspaceState so they survive a
 // reload. A publish buffer, not a history feature: older artifacts drop silently past the cap.
 export class RunArtifactStore implements RunArtifactStoreContract {
   private static readonly STORAGE_KEY = "specwright.runArtifacts";
+  private static readonly COVERAGE_GAP_KEY = `${RunArtifactStore.STORAGE_KEY}.coverageGapAfter`;
   private static readonly MAX = 10;
 
   private readonly artifacts: RunArtifact[];
+  private gapAfter: string | null | undefined;
   private openBuilder: ArtifactBuilder | undefined;
   private openHandle: number | undefined;
   private nextHandle = 1;
@@ -461,10 +481,17 @@ export class RunArtifactStore implements RunArtifactStoreContract {
   ) {
     const stored = memento.get<unknown>(RunArtifactStore.STORAGE_KEY);
     const candidates = Array.isArray(stored) ? stored : [];
-    this.artifacts = candidates
-      .filter(isValidArtifact)
+    const gap = memento.get<unknown>(RunArtifactStore.COVERAGE_GAP_KEY);
+    const gapIndex = typeof gap === "string" ? candidates.findIndex(run => record(run) && run["id"] === gap) : -1;
+    let newerRuns = 0;
+    const artifacts = candidates
+      .filter((artifact, index): artifact is RunArtifact => {
+        if (!isValidArtifact(artifact)) {return false;}
+        if (index < gapIndex) {newerRuns++;}
+        return true;
+      })
       .slice(0, RunArtifactStore.MAX)
-      .map((artifact) => deepFreeze({
+      .map((artifact) => ({
         ...artifact,
         // Old runs retain their status and key for append. They cannot certify today's Gherkin or files.
         results: artifact.results.map((result) => (result.sourceVersion ? result : {
@@ -472,8 +499,13 @@ export class RunArtifactStore implements RunArtifactStoreContract {
           evidenceVersions: Object.fromEntries(result.evidenceRefs.map((ref) => [ref, "unverified"])),
         })),
       }));
-    const pruned = pruneArtifacts(this.artifacts, RunArtifactStore.MAX);
-    if (pruned || this.artifacts.length !== candidates.length) {this.save();}
+    pruneArtifacts(artifacts, RunArtifactStore.MAX);
+    this.artifacts = artifacts.map(deepFreeze);
+    if (artifacts.length !== candidates.length) {this.save(RunArtifactStore.STORAGE_KEY, this.artifacts);}
+    // A corrupt anchor still separates newer evidence from older history. An orphaned marker
+    // has no known position, so the boundary starts at the newest retained run.
+    this.gapAfter = typeof gap === "string" ? this.artifacts[newerRuns]?.id : undefined;
+    if (gap !== this.gapAfter) {this.saveGap();}
   }
 
   // Installed once at wiring time (the traceability model outlives batches and provider swaps). The
@@ -485,8 +517,8 @@ export class RunArtifactStore implements RunArtifactStoreContract {
 
   // The handle keys every shard/seal to its batch so a command-driven run firing at the shared
   // executor seam mid-batch can't inject a foreign shard into the open Test Explorer artifact.
-  public beginBatch(selection: BatchSelection, decisions: readonly PreflightDecision[] = []): number {
-    this.openBuilder = new ArtifactBuilder(selection, this.keyResolverFactory?.(), decisions);
+  public beginBatch(selection: BatchSelection, decisions: readonly PreflightDecision[] = [], coverage?: RunArtifact["coverage"]): number {
+    this.openBuilder = new ArtifactBuilder(selection, this.keyResolverFactory?.(), decisions, coverage);
     this.openHandle = this.nextHandle;
     this.nextHandle += 1;
     this.captureObserver?.begin(this.openHandle);
@@ -515,19 +547,20 @@ export class RunArtifactStore implements RunArtifactStoreContract {
   }
 
   public append(artifact: RunArtifact): void {
-    const stored = deepFreeze(structuredClone(artifact));
-    if (serializedBytes([stored]) > EXECUTION_LIMITS.artifactBytesPerWorkspace) {
+    const bytes = serializedArtifactBytes(artifact);
+    if (bytes + 2 > EXECUTION_LIMITS.artifactBytesPerWorkspace) {
       this.logger.warn("Run artifact exceeds the workspace storage budget and was not retained", {
-        artifactId: stored.id,
+        artifactId: artifact.id,
         maxBytes: EXECUTION_LIMITS.artifactBytesPerWorkspace,
       });
-      // The batch still closed; announce it so listeners refresh even though the
-      // buffer kept its previous contents.
-      this.persist();
+      const after = this.latest()?.id;
+      this.gapAfter = after ?? null;
+      if (after !== undefined) {this.saveGap();}
+      this.changeEmitter.fire();
       return;
     }
-    this.artifacts.unshift(stored);
-    pruneArtifacts(this.artifacts, RunArtifactStore.MAX);
+    this.artifacts.unshift(deepFreeze(structuredClone(artifact)));
+    pruneArtifacts(this.artifacts, RunArtifactStore.MAX, bytes);
     this.persist();
   }
 
@@ -548,6 +581,12 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     return [...this.artifacts];
   }
 
+  // Runs at and before this artifact predate a run that could not be retained. Null means a run was
+  // omitted from an empty buffer in this session.
+  public coverageGapAfter(): string | null | undefined {
+    return this.gapAfter;
+  }
+
   public latestOutcome(testKey: string): RunArtifactOutcome | undefined {
     for (const artifact of this.artifacts) {
       for (const result of artifact.results) {
@@ -557,17 +596,28 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     return undefined;
   }
 
-  // Every mutation of the buffer lands here, so this is where the change is announced. Subscribers read
-  // the in-memory list, which is already current, so the announcement does not wait on the write.
+  // Preserve the boundary as newer artifacts arrive, until the old history drops out of the buffer.
   private persist(): void {
+    this.save(RunArtifactStore.STORAGE_KEY, this.artifacts);
+    const gap = this.gapAfter;
+    if (gap !== undefined && (gap === null ? !this.artifacts.length || this.latest()?.state === "complete" :
+      !this.artifacts.some(artifact => artifact.id === gap))) {
+      this.gapAfter = undefined;
+      if (gap !== null) {this.saveGap();}
+    }
     this.changeEmitter.fire();
-    this.save();
   }
 
-  private save(): void {
-    Promise.resolve(this.memento.update(RunArtifactStore.STORAGE_KEY, this.artifacts)).catch(
+  private saveGap(): void {
+    const gap = this.gapAfter;
+    this.save(RunArtifactStore.COVERAGE_GAP_KEY, gap ?? undefined, () => this.gapAfter === gap);
+  }
+
+  private save(key: string, value: unknown, retry?: () => boolean): void {
+    Promise.resolve(this.memento.update(key, value)).catch(
       (error: unknown) => {
         this.logger.warn("Failed to persist run artifacts", { error: String(error) });
+        if (retry?.()) {this.save(key, value);}
       }
     );
   }

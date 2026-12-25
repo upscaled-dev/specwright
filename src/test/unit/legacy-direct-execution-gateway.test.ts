@@ -42,7 +42,7 @@ describe("LegacyDirectExecutionGateway lifecycle", () => {
     const parser = FeatureParser.create();
     const parsed = parser.parseFeatureContent([
       "Feature: Checkout", "Rule: Payments", "@smoke", "Scenario Outline: Pay with <method>",
-      "  Given <method>", "  Examples: cash methods", "    | method |", "    | coins |",
+      "  Given <method>", "  @TEST_SHOP-10", "  Examples: cash methods", "    | method |", "    | coins |",
     ].join("\n"));
     vi.spyOn(parser, "parseFeatureFile").mockReturnValue(parsed);
     const discoverTestFiles = vi.fn().mockResolvedValue([filePath]);
@@ -52,9 +52,9 @@ describe("LegacyDirectExecutionGateway lifecycle", () => {
       const result = await gateway.discover({ refresh: true });
       expect(discoverTestFiles).toHaveBeenCalledWith({ forceRefresh: true });
       expect(result.cases).toEqual([expect.objectContaining({
-        source: { path: filePath, line: 8 }, tags: ["@smoke"],
+        source: { path: filePath, line: 9 }, tags: ["@smoke", "@TEST_SHOP-10"],
         suites: [{ name: "Checkout", source: { path: filePath, line: 1 } }, { name: "Payments" }],
-        parameterized: { groupName: "Pay with <method>", groupLine: 4, blockLine: 6, blockName: "cash methods", substitutedName: "Pay with coins" },
+        parameterized: { groupName: "Pay with <method>", groupLine: 4, blockLine: 7, blockTags: ["@TEST_SHOP-10"], blockName: "cash methods", substitutedName: "Pay with coins" },
       })]);
     } finally {fs.rmSync(root, { recursive: true, force: true });}
   });

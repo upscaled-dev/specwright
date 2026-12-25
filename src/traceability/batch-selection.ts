@@ -2,7 +2,7 @@ import { BatchSelection } from "./contracts";
 import type { TraceabilitySnapshot } from "./traceability-model";
 import type { OutlineExampleRow } from "../types";
 import type { ArtifactCaptureTarget } from "./run-artifact-store";
-import { ScenarioRef, normalizePath, refIdentity } from "./scenario-ref";
+import { ScenarioRef, normalizePath, refIdentity, underFolder } from "./scenario-ref";
 
 // One thing to run for a resolved batch. `scenario` targets one exact scenario; `path-filter`
 // carries the source feature file or folder; the executor resolves its working dir (the owning
@@ -46,6 +46,28 @@ export function batchSelectionFromScenarios(
     : { kind: "multi-select", scenarios };
 }
 
+export function scenarioSelectionRefs(selection: BatchSelection): readonly ScenarioRef[] | undefined {
+  switch (selection.kind) {
+    case "scenario": return [selection.scenario];
+    case "multi-select": case "repository-folder": case "test-set": return selection.scenarios;
+    default: return undefined;
+  }
+}
+
+export function separatelyOwnedBlockLines(mapped: readonly ScenarioRef[], files: ReadonlySet<string>): Map<string, Set<number>> {
+  const blocks = new Map<string, Set<number>>();
+  if (!files.size) {return blocks;}
+  for (const ref of mapped) {
+    if (ref.kind !== "examplesBlock" || !Number.isSafeInteger(ref.line) || ref.line <= 0) {continue;}
+    const file = normalizePath(ref.filePath);
+    if (!files.has(file)) {continue;}
+    const lines = blocks.get(file) ?? new Set<number>();
+    lines.add(ref.line);
+    blocks.set(file, lines);
+  }
+  return blocks;
+}
+
 // Resolve the exact report rows owned by one mapped invocation. Split Examples blocks override the
 // enclosing outline, matching the ownership rule used to build the traceability snapshot.
 export function artifactCaptureTarget(
@@ -82,16 +104,12 @@ export function artifactCaptureTarget(
     return { scenario, resultLines: [scenario.line] };
   }
   const file = normalizePath(scenario.filePath);
-  const splitBlocks = new Set(
-    mapped
-      .filter((ref) => ref.kind === "examplesBlock" && normalizePath(ref.filePath) === file)
-      .map((ref) => ref.line)
-  );
+  const splitBlocks = separatelyOwnedBlockLines(mapped, new Set([file])).get(file);
   const ownedByOutline = (row: OutlineExampleRow): boolean => (
     scenario.line > 0 ? row.outlineLineNumber === scenario.line : row.outlineName === scenario.name
   );
   const resultLines = rows
-    .filter((row) => ownedByOutline(row) && !splitBlocks.has(row.examplesBlockLineNumber))
+    .filter((row) => ownedByOutline(row) && !splitBlocks?.has(row.examplesBlockLineNumber))
     .map((row) => row.lineNumber);
   if (resultLines.length === 0) {
     throw new Error(
@@ -163,12 +181,6 @@ function organizationScenarios(
 
 function pathFilterInvocation(target: string, tagExpression?: string): BatchInvocation {
   return { kind: "path-filter", target, ...(tagExpression ? { tagExpression } : {}) };
-}
-
-function underFolder(filePath: string, folderPath: string): boolean {
-  const file = normalizePath(filePath);
-  const folder = normalizePath(folderPath).replace(/\/$/, "");
-  return file.startsWith(`${folder}/`);
 }
 
 /**

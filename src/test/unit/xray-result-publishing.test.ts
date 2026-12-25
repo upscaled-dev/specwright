@@ -5,7 +5,7 @@ import * as os from "node:os";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { makeFeatureStepResolver } from "../../xray/feature-step-resolver";
 import { RunArtifactStore } from "../../traceability/run-artifact-store";
-import type { Memento } from "vscode";
+import { fakeMemento } from "./helpers/test-provider-fixture";
 import {
   createXrayResultPublishing,
   IssueSearcher,
@@ -199,7 +199,8 @@ describe("createXrayResultPublishing: reconcile filter (cross-seam)", () => {
       const filePath = path.join(root, "legacy.feature");
       const scenario = { ...ref("A"), filePath, line: 2 };
       const legacy = artifact([mapped("A", "CALC-1", { scenario, evidenceRefs: ["shot.png"] })]);
-      const memento = { get: () => [legacy] } as unknown as Memento;
+      const memento = fakeMemento();
+      await memento.update("specwright.runArtifacts", [legacy]);
       const run = new RunArtifactStore(memento, Logger.create()).latest()!;
       fs.writeFileSync(filePath, "Feature: Legacy\nScenario: A\n Given different steps\n");
       const t = spyTransport();

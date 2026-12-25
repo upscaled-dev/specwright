@@ -96,8 +96,15 @@ function rig(options: {
   readonly gateway: ExecutionGateway;
   readonly intent?: RunIntent;
   readonly apply?: () => void;
+  readonly requestToken?: vscode.CancellationToken;
+  readonly testingToken?: vscode.CancellationToken;
 }) {
   const controller = new FakeTestController();
+  const testingToken = options.testingToken;
+  if (testingToken) {
+    const createTestRun = controller.createTestRun.bind(controller);
+    vi.spyOn(controller, "createTestRun").mockImplementation((request) => Object.assign(createTestRun(request), { token: testingToken }));
+  }
   const summaries: Array<{ text: string; roots: number }> = [];
   const applied: string[] = [];
   const cancelled: string[] = [];
@@ -106,7 +113,7 @@ function rig(options: {
     await runGatewayTestRequest({
       controller: controller as unknown as vscode.TestController,
       request,
-      token: new vscode.CancellationTokenSource().token,
+      token: options.requestToken ?? new vscode.CancellationTokenSource().token,
       gateway: options.gateway,
       intent: options.intent ?? intent(),
       roots: options.roots as unknown as vscode.TestItem[],
@@ -133,7 +140,66 @@ function rig(options: {
   return { controller, run, summaries, applied, cancelled };
 }
 
+function trackedCancellation() {
+  const source = new vscode.CancellationTokenSource();
+  const subscribe = source.token.onCancellationRequested;
+  const dispose = vi.fn();
+  vi.spyOn(source.token, "onCancellationRequested").mockImplementation((listener) => {
+    const subscription = subscribe(listener);
+    return { dispose: () => {subscription.dispose(); dispose();} };
+  });
+  return { source, dispose };
+}
+
 describe("runGatewayTestRequest", () => {
+  it.each(["request", "testing"] as const)("cancels the live execution from the %s token and releases both listeners", async (origin) => {
+    const request = trackedCancellation();
+    const testing = trackedCancellation();
+    let entered!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>((resolve) => {entered = resolve;});
+    let finished!: (result: RunCompletion) => void;
+    const runner = new Promise<RunCompletion>((resolve) => {finished = resolve;});
+    const root = leaf(FILE_A, 3, "A");
+    const { run, cancelled, applied } = rig({
+      roots: [root], requestToken: request.source.token, testingToken: testing.source.token,
+      gateway: gateway((_intent, options) => {entered(options!.signal!); return runner;}),
+    });
+
+    const pending = run();
+    const signal = await started;
+    const initiallyAborted = signal.aborted;
+    (origin === "request" ? request : testing).source.cancel();
+    finished(completion({ state: signal.aborted ? "cancelled" : "complete" }));
+    const testRun = await pending;
+
+    expect(initiallyAborted).toBe(false);
+    expect(signal.aborted).toBe(true);
+    expect(cancelled).toEqual([root.id]);
+    expect(applied).toEqual([]);
+    expect(testRun?.outcome.ended).toBe(true);
+    expect(request.dispose).toHaveBeenCalledOnce();
+    expect(testing.dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each(["request", "testing"] as const)("passes an already-aborted signal when the %s token is cancelled before execution", async (origin) => {
+    const request = new vscode.CancellationTokenSource();
+    const testing = new vscode.CancellationTokenSource();
+    (origin === "request" ? request : testing).cancel();
+    const execute = vi.fn((_intent: RunIntent, options?: ExecutionOptions) => Promise.resolve(completion({
+      state: options?.signal?.aborted ? "cancelled" : "complete",
+    })));
+    const root = leaf(FILE_A, 3, "A");
+    const { run, cancelled } = rig({
+      roots: [root], requestToken: request.token, testingToken: testing.token, gateway: gateway(execute),
+    });
+
+    const testRun = await run();
+
+    expect(execute.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(cancelled).toEqual([root.id]);
+    expect(testRun?.outcome.ended).toBe(true);
+  });
+
   it("projects a stale selected source as a failure even after cancellation", async () => {
     const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-ui-stale-"));
     const filePath = path.join(rootPath, "a.feature");

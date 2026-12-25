@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { expect } from "@playwright/test";
+import { expect, type Locator } from "@playwright/test";
 import * as vscode from "vscode";
 import { uploadJiraAttachmentsWithProgress } from "../../../commands/attachment-progress";
 import { AttachmentSpool } from "../../../traceability/attachment-spool";
@@ -29,6 +29,17 @@ suite("Jira attachment progress", () => {
       const upload = {
         site: "example.invalid", credentials: { email: "fixture@example.invalid", token: "fixture" },
         issueKey: "SHOP-42", spool, logger, meta: { enabled: true, uploadLimit: content.length },
+      };
+      const inspectNotificationCenter = async (
+        text: RegExp, inspect?: (item: Locator) => Promise<void>,
+      ): Promise<void> => {
+        try {
+          await vscode.commands.executeCommand("notifications.showList");
+          const item = await ui.expectNotification(text, "center");
+          await inspect?.(item);
+        } finally {
+          await vscode.commands.executeCommand("notifications.hideList");
+        }
       };
 
       // Stop reading the real multipart stream while the workbench renders each stage.
@@ -88,24 +99,31 @@ suite("Jira attachment progress", () => {
       fs.writeFileSync(tail, "Second file");
       const batch = await spool.seal([source, tail]);
       let requests = 0;
-      let observedAbort = false;
+      const inspectCancellation = async (request: Request): Promise<void> => {
+        const reader = request.body?.getReader();
+        assert.ok(reader);
+        await reader.read();
+        await reader.read();
+        await inspectNotificationCenter(/Uploading.*1 of 2.*browser-report\.zip/, async (item) => {
+          await item.getByRole("button", { name: "Cancel" }).click();
+          await expect.poll(() => request.signal.aborted, {
+            message: "The notification's Cancel button must abort the active request",
+          }).toBe(true);
+        });
+        await reader.cancel();
+      };
+      let cancellationInspection: Promise<void> | undefined;
       const interrupted = await uploadJiraAttachmentsWithProgress({
         ...upload, files: batch,
         fetchImpl: async (url, init) => {
           requests += 1;
-          const reader = new Request(url, init).body?.getReader();
-          assert.ok(reader);
-          await reader.read();
-          await reader.read();
-          const item = await ui.expectNotification(/Uploading.*1 of 2.*browser-report\.zip/);
-          await item.getByRole("button", { name: "Cancel" }).click();
-          await expect.poll(() => init.signal?.aborted).toBe(true);
-          observedAbort = true;
-          await reader.cancel();
+          cancellationInspection = inspectCancellation(new Request(url, init));
+          await cancellationInspection;
           throw new Error("Upload cancelled");
         },
       });
-      assert.ok(observedAbort, "The notification's Cancel button must abort the active request");
+      assert.ok(cancellationInspection);
+      await cancellationInspection;
       assert.equal(requests, 1);
       assert.ok(interrupted.unknown);
       assert.deepEqual(interrupted.unknown.file, batch[0]);
@@ -119,6 +137,13 @@ suite("Jira attachment progress", () => {
       });
       const entry = ledger.find(artifactId, upload.site);
       assert.ok(entry);
+      const inspectRetry = async (request: Request): Promise<void> => {
+        const report = (await request.formData()).get("file");
+        assert.ok(report && typeof report !== "string");
+        assert.equal(report.name, "next-report.txt");
+        await inspectNotificationCenter(/Waiting for Jira.*1 of 1.*next-report\.txt.*99%/);
+      };
+      let retryInspection: Promise<void> | undefined;
       const retry = await retryPendingAttachments({
         ledger, entry,
         discard: (removed) => spool.discard(removed),
@@ -126,14 +151,14 @@ suite("Jira attachment progress", () => {
           ...upload, files: pending, reserveRetry,
           fetchImpl: async (url, init) => {
             requests += 1;
-            const report = (await new Request(url, init).formData()).get("file");
-            assert.ok(report && typeof report !== "string");
-            assert.equal(report.name, "next-report.txt");
-            await ui.expectNotification(/Waiting for Jira.*1 of 1.*next-report\.txt/);
+            retryInspection = inspectRetry(new Request(url, init));
+            await retryInspection;
             return Response.json([{ id: "43" }]);
           },
         }),
       });
+      assert.ok(retryInspection);
+      await retryInspection;
       assert.equal(requests, 2);
       assert.equal(retry.uploaded, 1, retry.notes.join(" "));
       assert.deepEqual(ledger.find(artifactId, upload.site)?.pendingAttachments, []);

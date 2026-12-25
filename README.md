@@ -49,6 +49,12 @@ With [team tracking enabled](docs/defects.md#enable-team-tracking), **Failed run
 
 Open **Tracked defects** to find issues after local run cleanup, check Jira activity, and update a status from VS Code. Use **Refresh** to see changes made in Jira.
 
+### Link scenarios to stories
+
+Open **Workspace > Story Explorer**, find a story by key and choose **Link to story** or **Link to acceptance criterion**. Select a scenario or Examples block, review the tags and choose **Save link**. The form saves the local feature file. It works without Xray.
+
+With Jira Cloud connected, load criteria from the story or its subtasks. With Xray Cloud, the Coverage Board opens the same form and reuses current coverage links. See [Story Explorer and Coverage](docs/features.md#story-explorer-and-coverage).
+
 ### Connect scenarios to Xray Cloud
 
 **Experimental.** The Traceability panel maps tagged scenarios to Xray Cloud tests, shows coverage in VS Code, and supports local-run publishing workflows. It can be evaluated with an existing Jira/Xray project, including a trial tenant when the account has the required permissions. No standalone sample project is required.

@@ -9,7 +9,7 @@ import {
   scenarioGherkinSlice,
   scenarioScope,
 } from "./gherkin-slice";
-import { TAG_TOKEN_PATTERN } from "./tag-regex";
+import { tagTokens } from "./tag-regex";
 import { substituteOutlineValues } from "./outline-values";
 
 export function isOutlineExampleRow(s: Scenario): s is OutlineExampleRow {
@@ -222,7 +222,7 @@ export class FeatureParser {
       }
 
       if (trimmed.startsWith("@")) {
-        for (const m of trimmed.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+        for (const m of tagTokens(trimmed)) {
           pendingTags.push(m[0]);
         }
         lineNumber++;
@@ -477,7 +477,7 @@ export class FeatureParser {
       if (fenced[index]) {continue;}
       const trimmed = line.trim();
       if (trimmed.startsWith("@")) {
-        for (const m of trimmed.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
+        for (const m of tagTokens(trimmed)) {
           tags.add(m[0]);
         }
       }

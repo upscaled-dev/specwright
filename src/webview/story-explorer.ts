@@ -1,0 +1,269 @@
+import type { StoryAction, StoryCriterion, StoryRow, StorySummary, StoryView } from "./story-protocol";
+import { installStoryLinkForm } from "./story-link-form";
+
+const vscode = acquireVsCodeApi();
+
+function element<T extends HTMLElement = HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+const button = (id: string): HTMLButtonElement => element(id);
+const query = element<HTMLInputElement>("query");
+const criterion = element<HTMLSelectElement>("criterion");
+const rows = element<HTMLTableSectionElement>("rows");
+const heading = element("heading");
+let current: StoryView | undefined;
+let returnFocus = "";
+let linkReturnFocus: HTMLElement | undefined;
+
+function post(action: StoryAction): void {
+  if (current) {vscode.postMessage({ ...action, revision: current.revision });}
+}
+
+const renderLinkForm = installStoryLinkForm(post);
+
+function cell(row: HTMLTableRowElement, value = ""): HTMLTableCellElement {
+  const node = row.insertCell();
+  node.textContent = value;
+  return node;
+}
+
+function appendText(parent: HTMLElement, tag: "strong" | "small" | "span", text: string): HTMLElement {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function link(parent: HTMLElement, label: string, accessibleName: string, focusKey: string, activate: () => void): HTMLButtonElement {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.className = "link-button";
+  node.textContent = label;
+  node.setAttribute("aria-label", accessibleName);
+  node.dataset["focusKey"] = focusKey;
+  node.addEventListener("click", activate);
+  parent.append(node);
+  return node;
+}
+
+function storyLink(parent: HTMLElement, key: string, targetCriterion?: StoryCriterion): void {
+  const id = targetCriterion?.id ?? "";
+  const focusKey = JSON.stringify([key, id]);
+  const label = targetCriterion ? `Open ${key}, ${criterionLabel(targetCriterion)}` : `Open story ${key}`;
+  link(parent, key, label, focusKey, () => {
+    returnFocus = focusKey;
+    post({ type: "story", key, criterion: id });
+  }).classList.add("story-key");
+}
+
+function count(total: number, singular: string, plural = `${singular}s`): string {
+  return `${total.toLocaleString("en-US")} ${total === 1 ? singular : plural}`;
+}
+
+function criterionLabel(item: StoryCriterion): string {
+  return item.label === item.id ? item.label : `${item.id} · ${item.label}`;
+}
+
+function evidence(parent: HTMLElement, status: string, className = ""): void {
+  appendText(parent, "span", status).className = `evidence ${className}`;
+}
+
+function evidenceSummary(parent: HTMLElement, total: number, passed: number, failed: number, empty: string): void {
+  if (total === 0) {
+    evidence(parent, empty, "evidence-gap");
+    return;
+  }
+  const missing = total - passed - failed;
+  if (failed > 0) {evidence(parent, `${failed} failed`, "evidence-failed");}
+  if (passed > 0) {evidence(parent, `${passed} passed`, "evidence-passed");}
+  if (missing > 0) {evidence(parent, `${missing} incomplete`, "evidence-gap");}
+}
+
+function renderStory(row: HTMLTableRowElement, story: StorySummary): void {
+  storyLink(cell(row), story.key);
+  const summary = cell(row);
+  if (story.title) {appendText(summary, "strong", story.title);}
+  appendText(summary, story.title ? "small" : "span", story.criteria > 0
+    ? `${story.criteria - story.unmapped} of ${count(story.criteria, "criterion", "criteria")} mapped`
+    : "No explicit criteria");
+  cell(row, count(story.total, "test"));
+  evidenceSummary(cell(row), story.total, story.passed, story.failed, "No linked tests");
+}
+
+function renderCriterion(row: HTMLTableRowElement, item: StoryCriterion): void {
+  storyLink(cell(row), item.key, item);
+  cell(row, criterionLabel(item));
+  cell(row, count(item.total, "test"));
+  evidenceSummary(cell(row), item.total, item.passed, item.failed, "Mapping gap");
+}
+
+const rowEvidenceStyle: Record<StoryRow["status"], string> = {
+  Passed: "evidence-passed",
+  Failed: "evidence-failed",
+  "No result": "evidence-gap",
+  "Not runnable": "evidence-gap",
+};
+
+function renderTest(row: HTMLTableRowElement, test: StoryRow, busy: boolean): void {
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.checked = test.selected;
+  check.disabled = busy || test.status === "Not runnable";
+  check.dataset["focusKey"] = `select-${test.id}`;
+  check.setAttribute("aria-label", `Select ${test.name} at ${test.source}`);
+  check.addEventListener("change", () => post({ type: "select", id: test.id, selected: check.checked }));
+  cell(row).append(check);
+  const testCell = cell(row);
+  appendText(testCell, "strong", test.name);
+  link(testCell, test.source, `Open source ${test.source}`, `source-${test.id}`, () => {
+    post({ type: "source", id: test.id });
+  }).classList.add("source-button");
+  if (test.tags.length) {appendText(testCell, "small", test.tags.join(" · "));}
+  cell(row, test.criteria.join(", ") || "Story link only");
+  evidence(cell(row), test.status, rowEvidenceStyle[test.status]);
+  const failure = cell(row);
+  if (test.failure) {
+    link(failure, test.failure, `Open failure for ${test.name} at ${test.source} (${test.failure})`, `failure-${test.id}`, () => {
+      post({ type: "failure", id: test.id });
+    });
+  }
+}
+
+function renderTable<T>(columns: string[], items: T[], renderRow: (row: HTMLTableRowElement, item: T) => void): void {
+  element("columns").replaceChildren(...columns.map((label) => {
+    const header = document.createElement("th");
+    header.scope = "col";
+    header.textContent = label;
+    return header;
+  }));
+  rows.replaceChildren();
+  for (const item of items) {renderRow(rows.insertRow(), item);}
+}
+
+function showText(id: string, value: string): void {
+  const node = element(id);
+  node.hidden = !value;
+  if (node.textContent !== value) {node.textContent = value;}
+}
+
+function focusRow(key: string): boolean {
+  const control = Array.from(rows.querySelectorAll<HTMLElement>("[data-focus-key]")).find(
+    (node) => node.dataset["focusKey"] === key,
+  );
+  control?.focus();
+  return document.activeElement === control;
+}
+
+function renderDetail(view: Extract<StoryView, { view: "detail" }>): void {
+  heading.textContent = view.story.title ? `${view.story.key} · ${view.story.title}` : view.story.key;
+  const criteria = view.criteria.map((item) => new Option(
+    `${criterionLabel(item)}${item.total === 0 ? " (mapping gap)" : ""}`, item.id,
+  ));
+  criterion.replaceChildren(new Option("All tests", ""), ...criteria);
+  criterion.value = view.criterion;
+  criterion.disabled = view.busy;
+  element("criterion-field").hidden = criteria.length === 0;
+  const selectedCriterion = view.criteria.find((item) => item.id === view.criterion);
+  const criterionNote = criteria.length === 0 ? "No explicit acceptance criteria for this story."
+    : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion." : "";
+  showText("criterion-note", criterionNote);
+  showText("selected", `${view.selected.toLocaleString("en-US")} selected`);
+  button("clear").disabled = view.busy || view.selected === 0;
+  button("run").disabled = view.busy || view.selected === 0;
+  renderTable(["Select", "Test and source", "Criteria", "Evidence", "Failure"], view.rows,
+    (row, test) => renderTest(row, test, view.busy));
+}
+
+function render(view: StoryView): void {
+  const previous = current;
+  const changedView = previous?.view !== view.view;
+  const active = document.activeElement;
+  const focusKey = active instanceof HTMLElement ? active.dataset["focusKey"] : undefined;
+  current = view;
+  element("story-browser").hidden = view.form !== undefined;
+  button("refresh").hidden = view.form !== undefined;
+  renderLinkForm(view);
+  if (view.form) {
+    if (!previous?.form && active instanceof HTMLElement) {linkReturnFocus = active;}
+    button("xray").hidden = true;
+    return;
+  }
+  const detail = view.view === "detail";
+  element("results").hidden = false;
+  element("view-switch").hidden = detail;
+  element("selection").hidden = !detail;
+  element("criterion-field").hidden = true;
+  button("back").hidden = !detail;
+  button("refresh").disabled = view.busy;
+  button("xray").hidden = !view.xray;
+  button("jira").hidden = !(detail && view.jira);
+  button("jira").disabled = view.busy;
+  for (const id of ["linkStory", "linkCriterion"]) {
+    button(id).hidden = !detail;
+    button(id).disabled = view.busy;
+  }
+  showText("notice", view.notice);
+  showText("jira-notice", detail ? view.jiraNotice : "");
+  if (!detail) {showText("criterion-note", "");}
+  query.placeholder = detail ? "Test name or source"
+    : view.view === "coverage" ? "Story key or criterion" : "Story key or test name, e.g. SHOP-142";
+  if (changedView || active !== query || query.value === previous?.query) {query.value = view.query;}
+  for (const section of ["stories", "coverage"] as const) {
+    button(section).setAttribute("aria-current", view.view === section ? "page" : "false");
+  }
+  let empty: string;
+  switch (view.view) {
+    case "stories":
+      heading.textContent = "Story Explorer";
+      showText("summary", "Find related tests by story key or test name.");
+      renderTable(["Story", "Details", "Tests", "Evidence"], view.stories, renderStory);
+      empty = view.query ? "No stories match this search." : "No stories are linked to workspace tests. Search for a story key to open it.";
+      break;
+    case "coverage":
+      heading.textContent = "Coverage";
+      showText("summary", "Explicit mappings provide criterion evidence. A story tag alone cannot confirm coverage.");
+      renderTable(["Story", "Acceptance criterion", "Tests", "Evidence"], view.criteria, renderCriterion);
+      empty = view.query ? "No explicit criteria match this search." : "No explicit acceptance criteria found.";
+      break;
+    case "detail":
+      button("back").textContent = view.origin === "coverage" ? "Back to coverage" : "Back to stories";
+      showText("summary", "Only explicit mappings count toward criterion coverage. No result means test evidence is missing.");
+      renderDetail(view);
+      empty = view.query ? "No tests match this search." : "No tests are mapped here.";
+      break;
+  }
+  const totalPages = Math.max(1, Math.ceil(view.total / view.pageSize));
+  const start = (view.page - 1) * view.pageSize + 1;
+  const end = Math.min(view.page * view.pageSize, view.total);
+  showText("range", view.total ? `${start}–${end} of ${view.total} · Page ${view.page} of ${totalPages}` : "0 results");
+  showText("empty", rows.rows.length ? "" : empty);
+  element("table-scroll").hidden = rows.rows.length === 0;
+  button("previous").disabled = view.page <= 1;
+  button("next").disabled = view.page >= totalPages;
+  if (changedView || previous?.page !== view.page || previous?.query !== view.query) {element("table-scroll").scrollTop = 0;}
+  if (previous?.form) {
+    if (linkReturnFocus && linkReturnFocus !== document.body && !linkReturnFocus.closest("[hidden]")) {
+      linkReturnFocus.focus();
+    }
+    if (document.activeElement !== linkReturnFocus || linkReturnFocus === document.body) {heading.focus();}
+    linkReturnFocus = undefined;
+  } else if (previous && changedView) {
+    if (detail || previous.view !== "detail" || !focusRow(returnFocus)) {heading.focus();}
+  } else if (focusKey && !focusRow(focusKey)) {
+    element("table-scroll").focus();
+  }
+}
+
+for (const type of ["refresh", "stories", "coverage", "back", "clear", "run", "jira", "xray", "linkStory", "linkCriterion"] as const) {
+  button(type).addEventListener("click", () => post({ type }));
+}
+query.addEventListener("input", () => post({ type: "search", query: query.value }));
+criterion.addEventListener("change", () => post({ type: "filter", criterion: criterion.value }));
+button("previous").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page - 1 });}});
+button("next").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page + 1 });}});
+window.addEventListener("message", (event: MessageEvent<StoryView>) => {
+  const view = event.data;
+  if (view?.view === "stories" || view?.view === "coverage" || view?.view === "detail") {render(view);}
+});
+vscode.postMessage({ type: "ready" });

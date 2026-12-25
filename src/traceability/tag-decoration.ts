@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { KeyGrammar } from "./contracts";
 import { extractKeys } from "./tag-extraction";
-import { TAG_TOKEN_PATTERN } from "../parsers/tag-regex";
+import { tagTokens } from "../parsers/tag-regex";
 
 // Contributed in package.json with a faint, theme-aware teal default so the wash adapts to the
 // active color theme rather than being a hardcoded literal.
@@ -31,7 +31,7 @@ export function tagKeyLines(text: string, grammar: KeyGrammar): number[] {
     if (!line.trimStart().startsWith("@")) {
       continue;
     }
-    const tokens = [...line.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))].map((m) => m[0]);
+    const tokens = [...tagTokens(line)].map((m) => m[0]);
     const { testKeys, reqKeys } = extractKeys(tokens, grammar);
     if (testKeys.length > 0 || reqKeys.length > 0) {
       out.push(i);

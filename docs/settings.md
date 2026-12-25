@@ -2,7 +2,7 @@
 
 All settings use the `playwrightBddRunner.*` prefix. Open VS Code Settings with `Cmd+,` on macOS or `Ctrl+,` on Windows and Linux, then search for **Specwright**. You can also add settings to `.vscode/settings.json`.
 
-The current namespace remains the compatibility surface while a portable settings schema is still pending. There is no alternate namespace or migration to apply. VS Code groups these settings under Execution, Authoring, Compatibility, Defects and Xray.
+The current namespace remains the compatibility surface while a portable settings schema is still pending. There is no alternate namespace or migration to apply. VS Code groups these settings under Execution, Authoring, Compatibility, Defects, Test Insights, Story Explorer and Xray.
 
 Use the defaults first. Most projects only need a change when they use a different package manager, a monorepo, non-standard step directories, or a custom `playwright-bdd` output directory.
 
@@ -67,6 +67,15 @@ You can prepare reports, create Jira bugs and link existing issues without confi
 | `defects.projects` | `[]` | Up to 12 Jira project keys to search for this suite. The first key fills **Project** unless `xray.defaultProjectKey` is in the list. |
 
 The Defects project list is independent of `xray.syncProjectKeys`. Use **Connect Jira Cloud** in Defects to enter credentials.
+
+## Story Explorer
+
+Use the [linking form](features.md#link-from-the-form) with or without Xray. These settings control **Load Jira details**.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `stories.criteriaField` | `description` | Jira field with labelled criteria such as `AC-CARD: Authorize a card`. Use a text field ID such as `customfield_12345` to read a different field. |
+| `stories.criterionType` | `Acceptance Criterion` | Exact Jira subtask type to offer in the criterion list. |
 
 ## Xray
 

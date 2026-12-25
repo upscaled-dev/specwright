@@ -15,6 +15,7 @@ export function installBoard(): void {
   type MappingSection = "untraced" | "available" | "mapped";
   type CollapsibleSection = "available" | "mapped";
   type MappingAction = Extract<BoardClientMessage, { type: "createTestSet" | "addToTestSet" | "createTestPlan" | "addToTestPlan" }>["type"];
+  type RowAction = Extract<BoardClientMessage, { type: "pushText" | "unlink" | "linkStory" }>;
   interface MappingElements {
     readonly name: MappingSection;
     readonly count: HTMLElement;
@@ -319,33 +320,41 @@ export function installBoard(): void {
       const stories = storyLinks(card.reqKeys, `scenario:${card.dropId}`);
       if (stories) { el.appendChild(stories); }
       if (card.pills.length > 0) { el.appendChild(pillsEl(card.pills)); }
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
+      appendStoryActions(actions, card.name, card.dropId);
+      el.appendChild(actions);
       if (keyboardTests[0]) {el.appendChild(keyboardLink('Link to selected test', card.dropId, keyboardTests[0], `scenario:${card.dropId}`));}
       wireCardDrag(el, 'scenario', card.dropId, true);
       container.appendChild(el);
     }
   }
 
-  // One of a link row's two buttons. The host owns every decision behind them; this only posts the
-  // row's {scenario, key} under the given message type.
-  function rowAction(label: string, title: string, type: "pushText" | "unlink", link: BoardTestLink, key: string): HTMLButtonElement {
+  function rowAction(label: string, name: string, message: RowAction, title = label): HTMLButtonElement {
+    const { type, scenario, key } = message;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pill-button';
     btn.textContent = label;
     btn.title = title;
-    btn.setAttribute('aria-label', `${label  } scenario ${  link.name}`);
-    btn.dataset["focusKey"] = `${type}:${link.unlinkId}:${key}`;
-    btn.dataset["focusFallback"] = `test:${key}`;
+    btn.setAttribute('aria-label', type === 'linkStory' ? `${label} for ${name}` : `${label} scenario ${name}`);
+    const action = type === 'linkStory' ? `${type}:${message.mode}` : type;
+    btn.dataset["focusKey"] = `${action}:${scenario}:${key ?? ""}`;
+    btn.dataset["focusFallback"] = key === undefined ? `scenario:${scenario}` : `test:${key}`;
     btn.addEventListener('click', () => {
-      window.__spec.post('board', { type, scenario: link.unlinkId, key });
+      window.__spec.post('board', message);
     });
     return btn;
   }
 
-  // A linked scenario on a mapped test card: its name, its location, and the two buttons that act on
-  // just this link. The unlink id is the scenario's drop id, the host's only handle back to the tag. The
-  // buttons share one nowrap group, so a long name pushes them onto their own line rather than being
-  // squeezed to a couple of characters.
+  function appendStoryActions(actions: HTMLElement, name: string, scenario: string, key?: string): void {
+    const row = key === undefined ? { scenario } : { scenario, key };
+    actions.append(
+      rowAction('Link to story', name, { type: 'linkStory', mode: 'story', ...row }),
+      rowAction('Link to acceptance criterion', name, { type: 'linkStory', mode: 'criterion', ...row })
+    );
+  }
+
   function linkRow(link: BoardTestLink, key: string): HTMLDivElement {
     const row = document.createElement('div');
     row.className = 'link-row';
@@ -356,8 +365,12 @@ export function installBoard(): void {
     row.appendChild(name);
     const actions = document.createElement('div');
     actions.className = 'row-actions';
-    actions.appendChild(rowAction('Push', 'Sends the local text of this scenario to the test.', 'pushText', link, key));
-    actions.appendChild(rowAction('Unlink', 'Removes only this test link.', 'unlink', link, key));
+    const target = { scenario: link.unlinkId, key };
+    actions.append(
+      rowAction('Push', link.name, { type: 'pushText', ...target }, 'Sends the local text of this scenario to the test.'),
+      rowAction('Unlink', link.name, { type: 'unlink', ...target }, 'Removes only this test link.')
+    );
+    appendStoryActions(actions, link.name, link.unlinkId, key);
     row.appendChild(actions);
     return row;
   }

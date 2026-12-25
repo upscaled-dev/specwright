@@ -2,7 +2,7 @@ import { chromium, expect, type Locator } from "@playwright/test";
 
 interface ProgressUi {
   expectStatus(text: string): Promise<void>;
-  expectNotification(text: string | RegExp): Promise<Locator>;
+  expectNotification(text: string | RegExp, surface?: "toast" | "center"): Promise<Locator>;
   dispose(): Promise<void>;
 }
 
@@ -29,8 +29,9 @@ export async function connectProgressUi(): Promise<ProgressUi | undefined> {
       await expect(item).toBeVisible({ timeout: 10_000 });
       await expect(item).toHaveText(`Specwright: ${text}`, { timeout: 10_000 });
     },
-    expectNotification: async (text) => {
-      const message = page.locator(".notifications-toasts .notification-list-item")
+    expectNotification: async (text, surface = "toast") => {
+      const container = surface === "center" ? ".notifications-center" : ".notifications-toasts";
+      const message = page.locator(`${container} .notification-list-item`)
         .filter({ hasText: text });
       await expect(message).toBeVisible({ timeout: 10_000 });
       return message;

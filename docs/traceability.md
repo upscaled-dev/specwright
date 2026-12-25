@@ -4,6 +4,8 @@
 
 Traceability starts with tags in your `.feature` files. Specwright uses them to show mapped and untraced scenarios, sync Xray metadata, run your tests locally, and optionally publish their results. It does not run tests in Jira or Xray; tests always run through your local Playwright setup.
 
+To compare acceptance criteria with individual examples, open [Story Explorer and Coverage](features.md#story-explorer-and-coverage). These views also work with Jira alone and with local tags.
+
 To report a failed scenario or update a Jira bug without Xray, use [Defects and Jira Cloud](defects.md). Defects and Traceability can use the same saved Jira credentials for a site. Disconnecting from Xray also removes those Jira credentials.
 
 Use the bug icon in the Traceability toolbar to open Defects. It remains available before connecting to Xray.
@@ -142,6 +144,12 @@ In Mapping, select **Open story** on a scenario or test card to open that story 
 ![Coverage Board Matrix tab](../images/matrix-xray.png)
 
 ![Coverage Board Executions tab](../images/executions-xray.png)
+
+### Link a story or acceptance criterion
+
+In **Mapping**, choose **Link to story** or **Link to acceptance criterion** on an untraced scenario or a mapped scenario row. This opens the [Story Explorer form](features.md#link-from-the-form) with the scenario in scope. Choose a story or enter its Jira key. Review the target and missing tags before choosing **Save link**.
+
+Specwright reuses current Xray coverage for a uniquely mapped test. If a link is missing, the form can add the configured requirement tag for a story or criterion subtask. Text criteria use a Specwright `@AC_` tag. These edits are local. A story link alone cannot verify an individual criterion.
 
 ### Link an existing test
 

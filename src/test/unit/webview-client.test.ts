@@ -114,6 +114,7 @@ async function bridgeBoardSurface(
     applyDrop: () => Promise.resolve(),
     applyUnlink: () => Promise.resolve(),
     pushText: () => undefined,
+    linkStory: () => undefined,
     runSync: () => Promise.resolve(),
     syncProjects: () => scope?.projects ?? ["CALC"],
     selectSyncProjects: () => undefined,
@@ -684,9 +685,9 @@ Scenario: No story
     expect(client.dom.window.document.activeElement?.id).toBe("tab-executions");
 
     client.send("board", boardRender(true));
-    const keyboardLink = [...client.dom.window.document.querySelectorAll<HTMLButtonElement>("#pane-mapping .pill-button")]
-      .find((button) => button.textContent?.startsWith("Link"));
-    keyboardLink?.click();
+    const linkSelector = '#scenario-cards [data-focus-key="link:scenario-1:CALC-1"]';
+    const keyboardLink = client.dom.window.document.querySelector<HTMLButtonElement>(linkSelector)!;
+    keyboardLink.click();
     expect(clientBodies(client, "board")).toContainEqual({ type: "drop", scenario: "scenario-1", key: "CALC-1" });
 
     const scenario = client.dom.window.document.querySelector<HTMLInputElement>('[data-focus-key="scenario:scenario-1"]')!;
@@ -694,7 +695,7 @@ Scenario: No story
     client.send("board", boardRender(true));
     expect(client.dom.window.document.activeElement?.getAttribute("data-focus-key")).toBe("scenario:scenario-1");
 
-    const linkBeforeRemoval = client.dom.window.document.querySelector<HTMLButtonElement>('[data-focus-fallback="scenario:scenario-1"]')!;
+    const linkBeforeRemoval = client.dom.window.document.querySelector<HTMLButtonElement>(linkSelector)!;
     linkBeforeRemoval.focus();
     client.send("board", boardRender(false));
     expect(client.dom.window.document.activeElement?.getAttribute("data-focus-key")).toBe("scenario:scenario-1");

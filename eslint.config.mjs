@@ -47,6 +47,7 @@ export default [
   {
     files: [
       "src/test/unit/board-panel.test.ts",
+      "src/test/unit/story-explorer-client.test.ts",
       "src/test/unit/test-insights-client.test.ts",
       "src/test/unit/defects-client.test.ts",
       "src/test/unit/webview-client.test.ts",

@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
+import { opensScenario } from "../parsers/gherkin-slice";
 import { KeyGrammar } from "./contracts";
-import { computeLinkEdit, computeUnlinkEdit } from "./link-scenario";
+import { appendTags, computeLinkEdit, computeUnlinkEdit, type LinkEdit } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 
@@ -14,10 +15,12 @@ async function writeTagEdit<Written extends string>(
   scenario: ScenarioRef,
   written: Written,
   build: (doc: vscode.TextDocument, uri: vscode.Uri) => vscode.WorkspaceEdit | undefined,
-  workspaceTrust: WorkspaceTrust
+  workspaceTrust: WorkspaceTrust,
+  beforeSave?: () => boolean
 ): Promise<TagWrite<Written>> {
   const uri = vscode.Uri.file(scenario.filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
+  const version = doc.version;
   const wsEdit = build(doc, uri);
   if (!wsEdit) {
     return "unchanged";
@@ -26,11 +29,15 @@ async function writeTagEdit<Written extends string>(
   if (!(await vscode.workspace.applyEdit(wsEdit))) {
     return "rejected";
   }
+  // An undo can leave a clean buffer without the reviewed edit.
+  if (beforeSave && doc.version !== version + 1) {return "rejected";}
   // save() also answers false for a document that is no longer dirty (autosave, or an external save
   // between the edit and here), which is a written file rather than a refusal.
   if (!doc.isDirty) {
     return written;
   }
+  // Never save a concurrent user edit as part of a reviewed form submission.
+  if (beforeSave && !beforeSave()) {return "rejected";}
   workspaceTrust.require();
   return (await doc.save()) ? written : "rejected";
 }
@@ -42,8 +49,32 @@ export function applyTagInsert(
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust
 ): Promise<TagWrite<"inserted">> {
+  return insertTags(scenario, workspaceTrust, doc =>
+    computeLinkEdit(doc.getText().split("\n"), scenario.line, key, grammar));
+}
+
+// A story may cover several requirements. Add the reviewed tags together without remapping any.
+export function addStoryTags(
+  scenario: ScenarioRef, tags: readonly string[], workspaceTrust: WorkspaceTrust, current: () => boolean
+): Promise<TagWrite<"inserted">> {
+  return insertTags(scenario, workspaceTrust, doc => {
+    if (doc.isDirty || doc.isClosed || !current()) {throw new Error("Stale scenario");}
+    const lines = doc.getText().split("\n");
+    const line = lines[scenario.line - 1]?.trim();
+    const matches = scenario.kind === "examplesBlock"
+      ? line?.startsWith("Examples:") && line.slice("Examples:".length).trim() === (scenario.examplesBlockName ?? "")
+      : opensScenario(line, scenario.name);
+    if (!matches) {throw new Error("Feature declaration changed");}
+    return appendTags(lines, scenario.line, tags.join(" "));
+  }, current);
+}
+
+function insertTags(
+  scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (doc: vscode.TextDocument) => LinkEdit,
+  beforeSave?: () => boolean
+): Promise<TagWrite<"inserted">> {
   return writeTagEdit(scenario, "inserted", (doc, uri) => {
-    const edit = computeLinkEdit(doc.getText().split("\n"), scenario.line, key, grammar);
+    const edit = plan(doc);
     if (edit.kind === "unchanged") {
       return undefined;
     }
@@ -58,7 +89,7 @@ export function applyTagInsert(
       wsEdit.replace(uri, new vscode.Range(edit.line, 0, edit.line, lineLength), edit.text);
     }
     return wsEdit;
-  }, workspaceTrust);
+  }, workspaceTrust, beforeSave);
 }
 
 // The removal twin of applyTagInsert: drops the `@TEST_<key>` tag from the scenario's tag lines as
