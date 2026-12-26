@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearCachedGraph, graphPath, inspectSnapshot, saveSnapshot, serializeGraph } from "../../framework-map/storage";
+import { clearCachedGraph, graphJson, graphPath, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../../framework-map/storage";
 import { mapAction, type MapGraph } from "../../webview/framework-map-protocol";
 
 const graph = (title: string): MapGraph => ({
@@ -16,9 +16,29 @@ const graph = (title: string): MapGraph => ({
 const current = serializeGraph(graph("Pay by card"));
 const old = serializeGraph(graph("Pay"));
 
+it("allows only forward graph edges at the handler level", () => {
+  const full = graph("Pay");
+  const [, step] = full.nodes;
+  const types = ["Step definition", "Handler", "Method", "API request"] as const;
+  const [definition, handler, method, request] = types;
+  for (const type of types) {full.nodes.push({ id: type, type, title: type, file: "pay.ts", line: 1 });}
+  full.edges.push({ from: step!.id, to: definition }, { from: definition, to: handler },
+    { from: handler, to: method }, { from: method, to: request }, { from: handler, to: request },
+    { from: definition, to: method }, { from: definition, to: request });
+  expect(JSON.parse(serializeGraph(full))).toEqual(full);
+
+  for (const edge of [
+    { from: step!.id, to: handler }, { from: handler, to: definition }, { from: handler, to: handler },
+    { from: method, to: handler }, { from: request, to: handler },
+  ]) {
+    expect(() => serializeGraph({ ...full, edges: [...full.edges, edge] })).toThrow("Invalid framework map.");
+  }
+});
+
 describe("Framework Map repository storage", () => {
   let root: string;
   let file: string;
+  const signal = new AbortController().signal;
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-map-"));
     file = path.join(root, graphPath);
@@ -73,7 +93,6 @@ describe("Framework Map repository storage", () => {
     await saveSnapshot(root, old, { status: "absent" }, false);
     const alias = path.join(root, "alias");
     await fs.symlink(root, alias, "junction");
-    const signal = new AbortController().signal;
     await expect(clearCachedGraph(alias, signal)).rejects.toThrow();
     await expect(clearCachedGraph(root, AbortSignal.abort())).rejects.toThrow();
     expect(await fs.readFile(file, "utf8")).toBe(old);
@@ -107,10 +126,60 @@ describe("Framework Map repository storage", () => {
   });
 
   it("does not accept paths or file payloads in panel actions", () => {
-    for (const input of [{ type: "save", replace: true, path: "/tmp/elsewhere" }, { type: "save", replace: 1 },
+    for (const input of [{ type: "delete" }, { type: "select", id: 1 }, { type: "save", replace: true, path: "/tmp/elsewhere" }, { type: "save", replace: 1 },
       { type: "source", id: "outside" }, { type: "export", format: "svg", contents: "payload" },
+      { type: "export", format: "evidence", query: "unchecked" }, { type: "export", format: "evidence", results: [] },
+      { type: "search", filter: "evidence", query: "a".repeat(257), page: 0 },
       { type: "root", index: -1 }, { type: "search", query: "", page: Infinity, filter: "nodes" }]) {
       expect(mapAction(input)).toBe(false);
+    }
+  });
+
+  it("reads canonical snapshots across line endings and refuses nonfiles, corrupt bytes, and oversized files", async () => {
+    const absent = path.join(root, "absent");
+    await expect(inspectSnapshot(absent, current)).resolves.toEqual({ status: "absent" });
+    await clearCachedGraph(absent, signal);
+    await fs.mkdir(path.dirname(file));
+    await clearCachedGraph(root, signal);
+    expect(await fs.readdir(path.dirname(file))).toEqual([]);
+    await fs.mkdir(file);
+    await expect(inspectSnapshot(root, current)).resolves.toEqual({ status: "protected" });
+    await expect(clearCachedGraph(root, signal)).rejects.toThrow("Unsafe local cache");
+    await fs.rmdir(file);
+    await fs.writeFile(file, current.replaceAll("\n", "\r\n"));
+    await expect(inspectSnapshot(file, current)).resolves.toEqual({ status: "protected" });
+    await expect(inspectSnapshot(root, current)).resolves.toMatchObject({ status: "current" });
+    await fs.writeFile(file, Buffer.from([0xff]));
+    await expect(inspectSnapshot(root, current)).resolves.toEqual({ status: "protected" });
+    await fs.truncate(file, maxGraphBytes + 1);
+    await expect(inspectSnapshot(root, current)).resolves.toEqual({ status: "protected" });
+    expect(() => graphJson({ title: "x".repeat(maxGraphBytes) })).toThrow("snapshot size limit");
+  });
+
+  it("protects snapshots with invalid sources, graph ordering, or graph identity even if their JSON can be read", async () => {
+    const baseline = graph("Pay by card");
+    const [scenario, step] = baseline.nodes;
+    const [edge] = baseline.edges;
+    const alternatives = [
+      { ...baseline, nodes: null },
+      { ...baseline, edges: {} },
+      { ...baseline, nodes: [scenario, { ...step, id: scenario!.id }] },
+      { ...baseline, nodes: [scenario, { ...step, file: "C:\\outside\\checkout.feature" }] },
+      { ...baseline, nodes: [scenario, { ...step, line: 2.5 }] },
+      { ...baseline, nodes: [scenario, { ...step, title: "\u0001" }] },
+      { ...baseline, edges: [{ ...edge, to: 12 }] },
+      { ...baseline, edges: [{ from: step!.id, to: scenario!.id }] },
+      { ...baseline, edges: [edge, edge] },
+      { ...baseline, edges: [] },
+    ];
+    await fs.mkdir(path.dirname(file));
+    for (const invalid of alternatives) {
+      const json = graphJson(invalid);
+      await fs.writeFile(file, json);
+      const snapshot = await inspectSnapshot(root, current);
+      expect(snapshot).toEqual({ status: "protected" });
+      await expect(saveSnapshot(root, current, snapshot, true, signal)).rejects.toThrow("protected");
+      expect(await fs.readFile(file, "utf8")).toBe(json);
     }
   });
 });

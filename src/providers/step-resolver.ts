@@ -124,16 +124,18 @@ function watchTargets(
   });
 }
 
-interface FileDefs {
+interface FileDefs<T> {
   file: string;
-  defs: ParsedStepDef[];
+  defs: T[];
 }
 
 function comparableRelPath(file: string): string {
   return toWorkspaceRelative(file).replaceAll("\\", "/").toLowerCase();
 }
 
-function signatureOf(defs: ParsedStepDef[]): string {
+type StepPattern = Pick<ParsedStepDef, "line" | "isRegex" | "pattern">;
+
+function signatureOf({ defs }: FileDefs<StepPattern>): string {
   return defs
     .map((d) => `${d.line}\0${d.isRegex ? "r" : "s"}\0${d.pattern}`)
     .join("\n");
@@ -149,11 +151,14 @@ function signatureOf(defs: ParsedStepDef[]): string {
  * the original's workspace-relative path. Only the nested duplicate is dropped;
  * two files that merely share patterns (a genuine runtime ambiguity) are both kept.
  */
-export function dropStructuralCopies(entries: FileDefs[]): FileDefs[] {
-  const bySignature = new Map<string, FileDefs[]>();
+export function dropStructuralCopies<T extends StepPattern>(
+  entries: FileDefs<T>[],
+  signature: (entry: FileDefs<T>) => string = signatureOf,
+): FileDefs<T>[] {
+  const bySignature = new Map<string, FileDefs<T>[]>();
   for (const entry of entries) {
     if (entry.defs.length === 0) {continue;}
-    const sig = signatureOf(entry.defs);
+    const sig = signature(entry);
     const group = bySignature.get(sig);
     if (group) {group.push(entry);} else {bySignature.set(sig, [entry]);}
   }
@@ -168,7 +173,7 @@ export function dropStructuralCopies(entries: FileDefs[]): FileDefs[] {
 }
 
 /** Within a same-signature group, files whose relative path nests another's are copies. */
-function findNestedCopies(group: FileDefs[]): string[] {
+function findNestedCopies(group: readonly { file: string }[]): string[] {
   const rels = group.map((g) => ({ file: g.file, rel: comparableRelPath(g.file) }));
   return rels
     .filter((candidate) =>

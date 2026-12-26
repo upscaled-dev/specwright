@@ -1,0 +1,228 @@
+# Offline impact analysis
+
+Use this standalone TypeScript library or local command to review regression candidates. See the [source comparison rules](changes.md). The CLI does not run tests or contact Jira, a model or a hosted search service.
+
+## Replay the example
+
+From the repository root with the project dependencies installed, run the following commands.
+
+```sh
+npm exec --offline -- esbuild src/impact-analysis/cli.ts --bundle --platform=node --outfile=out/impact.cjs
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json
+npm test -- src/impact-analysis
+```
+
+The [request](example/request.json) changes the body of `Checkout.submit`. Visa and Amex appear as mapped callers. The refund example appears separately because the glossary links “reimbursement” to “refund”. The typo “paymnts” finds “payments”. Biometric authentication has no match. [The checkout test](checkout.test.ts) rebuilds the [sample map](example/graph.json) from Gherkin and TypeScript and checks every line of the Visa path.
+
+## Search an offline Jira project
+
+Build the CLI as above. Use a project file that you are authorized to read. The following commands retrieve a specific rule and then search for wording.
+
+```sh
+node out/impact.cjs --search src/impact-analysis/example/project.json "SHOP-142 AC1"
+node out/impact.cjs --search src/impact-analysis/example/project.json "receipt" 1
+```
+
+The first result identifies the payout rule in the [sample project](example/project.json). Source positions count UTF-16 code units, starting at zero and excluding the end. To recover the passage, use `description.slice(start, end)`. For Jira rich text, offsets refer to the text rendered by the Story Explorer paragraph reader. Unsupported content stops the import. An unnumbered passage or a repeated criterion number stays searchable as context without an exact criterion link.
+
+Use a key alone to browse its criteria. Use `id:10001` for a permanent issue ID. A criterion such as `AC 01` resolves to `AC-1`. The `exact` flags identify direct matches. The `matches` list names the fields and terms that led to a wording match. MiniSearch weights the criterion at 5, summary at 4, labels and components at 2, and other description text at 1. These trial weights can suggest a passage for review. Only explicit links and reviewed tests can establish coverage.
+
+A version 1 export declares the Jira Cloud site, project key, UTC capture time and completeness. Supply exactly one source.
+
+- `issues` holds records with a permanent numeric ID as a string, issue key, summary and description. A null description is empty. A missing field stops the import. Optional fields are `updated`, `components` and `labels`. An empty `updated` means the source did not supply an issue revision.
+- `pages` holds captured Jira search responses in order. Include `isLast: true` on the final page and the returned `nextPageToken` on each nonfinal page. Record the token used to request each subsequent page as `requestToken`. Keep the file private. Only the selected fields are indexed.
+- `csv` holds CSV text with the same column names as an issue record. Separate multiple labels or components with a vertical bar. For a complete CSV file directly, use `--search FILE QUERY --csv SITE PROJECT CAPTURED_AT [PAGE]`. Supply the capture time in UTC with milliseconds. Selecting this mode declares that the export is complete.
+
+The CLI opens one file per run. It never signs in, retains an index or replaces a prior export. The input and output limits are each 16 MiB. The index accepts up to 10,000 issues, 50,000 criteria, one million terms and 100,000 distinct tokens. Pages contain up to 50 results. Multi-term queries that would score over 100,000 field matches ask you to narrow your search. No result is a claim about permissions, scope outside the export or the latest state of Jira.
+
+The [project session](project-session.ts) is a separate in-memory library for an authorized Jira connection. Inspect the scope before calling `refresh`. Supply the Jira profile time zone, such as `Australia/Melbourne`. Issue revisions must fall between the inclusive start date and exclusive end date in that zone. Interrupted refreshes leave the last complete snapshot marked stale. Dispose the session before switching accounts or scopes. In VS Code, [Search Jira Project](../../docs/features.md#search-a-jira-project) keeps the index in a dedicated worker for the life of the panel. The host sends only validated issues to that worker. Library callers should await both `refresh()` and `search(query)`. No persistent index is created.
+
+## Compare two versions of a requirement
+
+Use two complete exports from the same project in chronological order. This command compares the first payout criterion in the [original](example/project.json) and [revised](example/project-after.json) exports.
+
+```sh
+node out/impact.cjs --compare src/impact-analysis/example/project.json src/impact-analysis/example/project-after.json SHOP-142 AC1
+```
+
+“Above USD 5,000” excludes USD 5,000.00. “At least USD 5,000” includes it. The result shows the exact phrases and an amount whose applicability changed. Add each span's `start` and `end` to that side's `wordingStart` for positions in the description.
+
+For two rules in the [same export](example/conflict.json), run the following command.
+
+```sh
+node out/impact.cjs --check src/impact-analysis/example/conflict.json SHOP-142 AC1 AC2
+```
+
+These rules require and forbid the same review at USD 5,000.01. A change across revisions appears as a change in the wording or obligation. The conflict finding is reserved for rules in one snapshot.
+
+The [comparison](rule-comparison.ts) recognizes a single actor, modal verb, action and supported condition. It checks exact cents for USD, EUR, GBP, CAD and AUD. Separate questions flag vague timing such as “respond quickly”, unresolved references and exemptions. A changed scope or uncertain identity needs confirmation. The tool does not interpret arbitrary prose or a full Gherkin scenario. Review the original passages before deciding which tests to change.
+
+## Review defect history
+
+Start with the [reviewed defect export](example/history.json). The last two arguments select a tracked case and its exact example.
+
+```sh
+node out/impact.cjs --history src/impact-analysis/example/history.json retry visa
+node out/impact.cjs --history src/impact-analysis/example/history.json retry amex --query "Visa payment"
+node out/impact.cjs --history src/impact-analysis/example/history.json
+```
+
+The Visa example has one confirmed bug. SHOP-211 and its duplicate SHOP-212 belong to the same group. The two failed attempts and the passing verification show their own revision, project and environment. A single run ID can have multiple attempts or projects. A passing run leaves the supplied resolution intact. The Amex example has no confirmed association. A wording clue can suggest an issue for inspection. It cannot establish recurrence or create a link.
+
+The version 1 file covers one Jira site, project and tracked suite at a UTC capture time. Use only records approved for that scope and retention period. The CLI keeps no history after it exits. Remove private drafts, attachment content, logs and secrets from the source file before use. The [importer](defect-input.ts) selects reviewed fields and rejects exports, reports or runs marked private, restricted or draft.
+
+- Each row needs a permanent numeric ID as text, issue key, title and classification. Use `confirmed`, `flaky`, `infrastructure` or `untriaged`. Include `duplicateOf` only for a confirmed link to another permanent ID in the same export. Use UTC timestamps for `reopened`.
+- Use [team tracking](../../docs/defects.md#enable-team-tracking) labels in `caseLabels`. Jira records both a parent label and an example label for an outline. When both are present, only the exact example is a reproducer. A run must name an exact linked identity. Optional fields retain the trigger, expected and actual results, versions, resolution, criterion tags, fixes and reviewed run details. Omission means the evidence was unavailable.
+- Counts refer to the selected groups. The questions under `missingReproducers` cover the whole export, including SHOP-213. The optional `--query` searches titles and reported behavior across the export. If the wording index reaches its limit, `wordingLimited` is true and exact associations remain available.
+
+This workflow reads prepared evidence. It does not perform a rerun, infer a regression from a later failure or change Jira status.
+
+## Run a blind pilot
+
+Generate one form per graph and change. The form lists every scenario and example by file, line and ID. It includes the changed source paths, even for silent changes, and the source warning rule IDs. Keep the exact engine build, graph and request with the form. Use the same Git revisions and cutoff in both commands when you supply them.
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \
+  --pilot > checkout-pilot.json
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \
+  --pilot checkout-pilot.json
+```
+
+Between the commands, review the full population independently. Set each case's `relevant` to `true`, `false`, or `null` when you cannot tell or have yet to review it. Record eligible defects in `missingTests` or, with `--as-of`, in [`laterDefects`](#grade-defects-reported-after-a-cutoff). You can also record `reviewDurationMs` and add `warningJudgments` rows with `rule`, `file` and `actionable` using the [warning review rules](#review-warning-quality). Include silent changes when you judge that a warning was warranted.
+
+Preserve every case, its order and identity, the review scope, and the fingerprint fields. `snapshot` binds the graph and change inputs. `predictionFingerprint` also binds the selection order, comparison windows and warning outputs from the engine that prepared the form. The command rejects a form that no longer matches. A form and report each have a 16 MiB limit, and embedded review duration and warning judgments use the same 4 MiB observation limit as benchmarks.
+
+The second command reveals the benchmark, including the method comparisons, missed cases, unreviewed suggestions and false warnings. Replay timing includes pilot form validation and fingerprinting. Notifications remain disabled.
+
+## Measure a historical change
+
+Use the same graph and request for both commands. The first prints a blank review form as JSON. The second scores the [completed example](example/labels.json).
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json --replay
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json --replay src/impact-analysis/example/labels.json
+```
+
+1. Rebuild the full graph at the revision under review. Use only the requirements, known defects, glossary and links available when the change was made. Keep later failures and fixes out of the request. With Git, put `--git BASE HEAD` before `--replay` both times.
+2. Save the blank form locally. Keep its `snapshot` fingerprint intact. It binds the graph, change inputs and any Git revisions, excluding page settings. Keep JSON field order and record the engine version separately. The fingerprint detects mismatched inputs. The evaluator cannot verify when those inputs became available.
+3. Review the full suite independently, including cases the engine missed. Put scenario or example IDs from the graph into `relevant` or `irrelevant`. Omit uncertain cases. Put unique defect IDs that lacked an existing regression test into `missingTests`. Keep each list within 50,000 entries and the file within 16 MiB. A defect ID may use up to 100 ASCII letters, digits, underscores, dots, colons or hyphens.
+4. Run again with the completed form. Compare explicit links alone, all mapped callers including links, the first ten additional suggestions, and their combined shortlist. Each group reports precision among reviewed results and recall among all labelled relevant cases. An undefined ratio is `null`. Unreviewed rows remain separate. Each group has a `missed` count and a `missedIds` list of the relevant cases outside that group, in the order supplied in `relevant`. The top-level `missedIds` repeats `shortlist.missedIds` for existing consumers. Replay results are independent of display paging. Defects without tests never enter those ratios.
+
+In this example the payment change has two relevant callers. The refund suggestion adds one irrelevant case, dropping precision from 1 to 2/3 without improving recall. A synthetic defect without a test is counted separately. Inspect warnings before drawing conclusions from incomplete maps.
+
+### Compare methods
+
+The labelled report's `comparison` uses one snapshot and the same labels for every method. Each method scores its own first ten and lists their IDs and outcomes in rank order. `missed` counts all relevant cases outside that window. `missedIds` shows up to ten of those IDs in label order. Use the label file and `results` to find all remaining misses. Links, changed paths and score ties follow graph order. Each text method adds reciprocal rank contributions across criteria before choosing its first ten.
+
+| Method | Evidence used |
+| --- | --- |
+| `links` | Explicit criterion links. |
+| `changedPaths` | Caller paths from source changes or supplied changed node IDs. |
+| `titles` | Direct BM25 hits on scenario and example titles, using the production title index statistics. |
+| `bm25` | Direct query terms matched across graph node titles, propagated to scenarios and examples along caller paths. |
+| `glossary` | Glossary expansions only, propagated along caller paths. |
+| `trigram` | Typo corrections only, propagated along caller paths. |
+| `graph` | PageRank from the production direct, glossary and typo seeds. |
+| `withoutOrder` | The fused text ranking with the step-order bonus omitted. |
+| `combined` | The fused text ranking including the step-order bonus. |
+
+Each text method also reports `additional`, its first ten after excluding all mapped tests. `additional.found` counts relevant suggestions beyond those mapped tests. `additional.results` identifies the relevant, irrelevant and unreviewed cases. Compare `withoutOrder` and `combined` to see which cases the bonus moves into or out of either window. The main report's `mapped` and `shortlist` still include every mapped caller.
+
+A request with only code changes has empty text windows. A title index limit warning means the text methods were unavailable. A typo budget warning means the named criterion contributes no typo evidence. Methods with available inputs can also return empty windows when they find no match. In the checkout example, `changedPaths`, `bm25` and `trigram` each find Visa and Amex. `titles` misses both because their titles omit the query terms. Only the irrelevant refund appears in `glossary.additional`.
+
+### Grade defects reported after a cutoff
+
+Put `--as-of` before `--replay` or `--benchmark`. Use UTC with milliseconds, in the form `YYYY-MM-DDTHH:mm:ss.sssZ`. With Git, place `--git BASE HEAD` first. Both commits must have a stored committer timestamp at or before the cutoff.
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \
+  --as-of 2026-12-01T12:00:00.000Z --replay
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \
+  --as-of 2026-12-01T12:00:00.000Z --replay src/impact-analysis/example/later-defect-labels.json
+```
+
+Generate the blank form at the cutoff before reviewing later defects. Its fingerprint includes the cutoff, the graph and change inputs, both Git revisions when supplied, and the ordered IDs of all mapped tests and the first ten additional suggestions. The fingerprint excludes display paging and labels. Keep the snapshot and `asOf` fields intact when completing the form.
+
+In a dated form, use `laterDefects` in place of `missingTests`. For each defect supply a unique `id`, its canonical UTC `reportedAt` strictly after the cutoff, and `reproducers` with distinct scenario or example IDs from the original graph. Use `[]` if you confirmed there was no historical reproducer and `null` if reproducer coverage is unknown. Each defect ID follows the same character and length limits as an undated missing-test ID. The limits are 50,000 defect records and 50,000 total reproducer references. A reproducer also labelled irrelevant causes an error. Defect descriptions and other extra fields are rejected.
+
+The report's `laterDefects.results` lists each defect once with a `status`. A defect is `mapped` if any historical reproducer was mapped. Otherwise it is `suggested` if one reached the first ten additional suggestions, or `missed` if all known reproducers fell outside the shortlist. The remaining statuses are `missing-test` for a confirmed gap and `unknown` for unavailable information. Aggregate counts show those same outcomes. Case precision and recall still use the separately supplied `relevant` and `irrelevant` lists. In the checkout example, Visa covers one later defect, one lacked a historical test, and one has unknown coverage. [Completed dated form](example/later-defect-labels.json)
+
+Verify from your own records that the graph, requirements, glossary, and links reflect what was available at the cutoff. Git dates are stored committer metadata. The evaluator uses the supplied dates and inputs offline. Later defects enter the grading step after selection is frozen.
+
+### Benchmark a labelled replay
+
+Use `--benchmark labels.json` in place of `--replay labels.json` to add measurements to the same report. With Git, put `--git BASE HEAD` before `--benchmark` and use labels from that Git snapshot. Run each measurement in a fresh Node process. The following commands save three runs of the checkout example in the current directory.
+
+```sh
+for trial in 1 2 3; do
+  node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \
+    --benchmark src/impact-analysis/example/labels.json > "checkout-benchmark-$trial.json"
+done
+```
+
+- `benchmark.nodes`, `edges` and `cases` count graph nodes, edges and scenario or example rows. `nodeVersion`, `platform` and `arch` describe the Node process.
+- `replayMs` measures elapsed milliseconds with `performance.now()` from the start of replay through construction of its report. This includes graph and request validation, source comparison, ranking, fingerprinting, label validation and scoring. Input reads and JSON parsing, Git object reads, optional observation validation, report serialization and stdout are outside the interval.
+- `peakRssKiB` is the Node process's peak resident memory in KiB from startup through the end of replay. It includes input loading and other memory used by that Node process. Child Git processes, report serialization and stdout are outside the sample.
+- `unresolvedChangedFiles` counts each source file with at least one source comparison warning once, including a file whose change was partly mapped. The report's `unresolved` still counts missing or ambiguous step definitions across the graph.
+
+Append an optional observations JSON file after the label path. Supply the replay `snapshot` and at least one of `reviewDurationMs`, `falseChangeWarnings` and `warningReview`. Record the human review duration as a finite nonnegative number of milliseconds. The legacy `falseChangeWarnings` list accepts unique, exact source warning messages that a reviewer judged false. The benchmark reports its size as `falseChangeWarningCount`. Omitted duration and legacy warning counts appear as `null`. A recorded duration of `0` or an empty legacy warning list appears as numeric zero. The file is limited to 4 MiB. A stale snapshot, an unknown field, an invalid value or a warning outside the source comparison causes an error.
+
+### Review warning quality
+
+`benchmark.warningQuality` lists the source-comparison rules and identifies emitted warnings by rule and file. It always reports `notifications: "disabled"`. No thresholds are set until supplied in the observation file. The same format works for dated and undated replay, including Git input.
+
+Add `warningReview.judgments` with one row per reviewed rule and changed file. Each row contains `rule`, `file` and `actionable`. Use `true` when the change warranted a warning, `false` when it did not, and `null` when you could not tell. Review silent changes too. A `true` judgment without an emitted warning becomes a miss and the file appears in `missedFiles`. `unknownFiles` includes every explicitly unknown judgment, including silent changes. Leave a pair out if it has not been reviewed. Use paths whose source contents differ between the before and after versions. Identical source pairs and Git changes that only flip the executable bit are outside the review scope. Supply either a per-rule review or the legacy `falseChangeWarnings` list.
+
+Per-rule `actionable`, `falseWarnings`, `unknown` and `unreviewed` count emitted warnings. `actionableFraction` is actionable divided by actionable plus false warnings. It is `null` until at least one emitted warning is judged actionable or false. A count of zero describes only the evidence supplied. Missing judgments cannot establish a false-positive rate or rule out misses.
+
+To record criteria for a rule, add one row under `warningReview.thresholds` with its `rule`, a `minActionableFraction` between zero and one, and a nonnegative integer `maxMissed`. `thresholds` is `null` when omitted. `meetsObservedThresholds` is false when misses already exceed the maximum. Otherwise it compares the measured fraction to the minimum, or remains `null` when the fraction or criteria are unavailable. These criteria describe the reviewed sample and cannot enable notifications.
+
+| Rule | Source comparison warning |
+| --- | --- |
+| `file-removed` | A file was removed. |
+| `unsupported-file` | The changed file type is unsupported. |
+| `parse-before`, `parse-after` | Source failed to parse before or after the edit. |
+| `code-removed` | A code region was removed. |
+| `registration-tags-changed` | Step registration tags changed. |
+| `ambiguous-node`, `unmapped-source` | A change had ambiguous or missing graph attribution. |
+| `comparison-failed` | Source structure comparison failed. |
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/warning-request.json \
+  --benchmark src/impact-analysis/example/warning-labels.json src/impact-analysis/example/warning-observations.json
+```
+
+The synthetic review records one actionable and one false `unsupported-file` warning, so its fraction is 0.5. The `parse-before` rule meets its recorded criteria. The `unmapped-source` rule misses a labelled change in `checkout.ts`. All notifications remain disabled. [Example warning observations](example/warning-observations.json)
+
+## Analyze your own change
+
+1. Export **Full JSON** from a refreshed [Framework Map](../../docs/framework-map.md) for the revision under review. Use a single folder. The graph must describe the after revision. Version 1 has no revision fingerprint, so verify this before relying on any result.
+2. Prepare a JSON request. Supply one or more of `requirements`, `changedNodeIds` and `changes`. A requirement has a unique ID, text and optional `linked` array of explicit scenario or example IDs from this graph. Use separate records for individual criteria. A story link alone cannot establish a criterion link. Use `changedNodeIds` for known methods, API calls or other graph nodes. Source pairs use the exact relative paths in the map.
+3. Run `node out/impact.cjs graph.json request.json`. Read the JSON on stdout. Invalid inputs fail with a nonzero exit code. Inspect warnings before interpreting an empty result. Adjust the one-based `page` and `pageSize` fields to review the whole set. The default is 50 per page and the maximum is 100.
+4. For two local commits, run `node out/impact.cjs graph.json request.json --git BASE HEAD` from the trusted repository containing the commits. Substitute full lowercase commit IDs. Use `{}` for a code-only request. Omit `changes` in Git mode. Git needs support for `--no-lazy-fetch`. The adapter reads local objects with no checkout, rename detection, remote fetch, external diff or text conversion. Paths are relative to the repository root. A renamed file appears as a removal and an addition. Compare smaller revisions or use explicit source pairs if the diff includes unsupported files. The report records the two requested revisions. Identical trees produce an empty source comparison, equivalent to supplying `"changes": []` explicitly.
+5. To use the engine directly, import `analyzeImpact(graph, request)` from [index.ts](index.ts). It is synchronous, in memory and independent of Git and VS Code. Run it outside the editor event loop. No editor command or UI is installed.
+
+## Reading the report
+
+- `mapped` counts the union of explicit links and proven paths in the supplied graph. Each row records its explicit criterion IDs and one shortest `changePath` when available. `changed` lists all seeds. A path through a [statically imported step handler](changes.md#source-changes) includes the step registration and the handler's original declaration. It ends at the changed node, which can be the handler, a mapped method it calls or a request identified by node ID. Paths describe static relationships and cannot establish runtime behavior.
+- Text evidence includes the criterion ID, matching graph terms, ranked signals and a representative path for each. The strongest matching seed wins within a signal, then the shorter path. A suggestion can coincide with a mapped caller. Only explicit links produce the `linked` criterion status. Review both `unlinked` and `no-match` for possible gaps.
+- For simple English requirements such as “I must verify identity before I release funds”, look for `stepOrder` in the criterion evidence. It shows both Gherkin steps in source order. “Release funds after verify identity” gives the same order. A tester still needs to check what those steps actually assert.
+- The engine orders mapped cases first, then sorts each group by descending fusion score. Ordering groups scores within a relative tolerance of `1e-12` of the highest score in each tie group. The evidence retains raw scores. Ties retain the original graph order. A zero score is normal for a code-only match. Scores do not estimate failure probability. Repeated runs need the same graph, input and engine version.
+- `unresolved` counts missing and ambiguous steps across the entire graph. Traversal skips ambiguous step-to-definition edges. A zero result cannot establish safety to omit a test. Investigate deletions, dynamic code and missing mappings manually.
+
+## How the ranking works
+
+[Term retrieval](terms.ts) uses Framework Map's [BM25 implementation](../framework-map/search.ts) with Unicode and camel-case tokens. It removes a short list of English function words. The optional glossary contains disjoint groups of equivalent single words. For absent terms of 5 to 64 characters outside the glossary, the engine chooses the closest vocabulary word with a Dice coefficient of at least 0.60 over space-padded character trigrams. Ties use lexical order. The request allows 20 million estimated trigram checks across criteria in input order. A warning identifies each criterion whose fuzzy comparison was skipped. BM25 and glossary matching continue. Trigram evidence weights BM25 by the best matching similarity.
+
+[Graph ranking](rank.ts) distributes these seed weights across reverse edges with damping 0.85. The graph validator guarantees strictly ordered node types. One pass from API requests to scenarios therefore sums every finite reverse walk. Normalizing that sum gives personalized PageRank with dangling mass returned to the seed distribution. A shared helper divides its weight among its callers. Every caller remains eligible.
+
+[Step order](order.ts) adds a signal for one explicit `before` or `after` between two distinct actions. Each action must match exactly one complete step label in that scenario's file. The steps can have other steps between them. Matching drops the Gherkin keyword and the words “I”, “the”, “must” and “should”, folds case and uses the supplied glossary. It accepts plain words, double quotes and a final period. Quoted values must match exactly. A connector inside a quoted value cannot establish order. It skips common negations, conditionals and compound actions. Titles, typo correction and code hits cannot supply an ordered pair. See the [workflow tests](workflow.test.ts) for examples and limits.
+
+For each requirement, rank scenarios separately by the strongest BM25, synonym and trigram evidence and by graph score. Ties share rank. Each matching step pair earns one more first-place contribution. Sum `1 / (60 + rank)` over the available lists and requirements. Graph rank uses the same seeds and supplies no independent proof. The constants are starting values for evaluation. Test negation, process order and domain vocabulary against historical changes before using rankings for selection.
+
+## Review boundaries
+
+- [Input validation](input.ts) limits a request to eight requirements of up to 2,048 characters and 100 tokens each, up to 100 glossary groups of two to eight words, and up to 1,000 explicit IDs per list. The CLI accepts requests up to 8 MiB. It uses the Framework Map limits of 16 MiB for the serialized graph, 50,000 nodes and 100,000 edges. If the title index fills up, the engine retains explicit links and code paths. Text counts become `null` and criteria without links show `unavailable`. Code-only analysis works without that index.
+- [Git input](git.ts) accepts regular UTF-8 text files and a maximum of 50 changed paths. Binary files, links, submodules and unavailable objects stop the comparison. The [command](cli.ts) emits a single report up to 16 MiB. Method comparisons and warning reviews can push a previously valid labelled replay over the cap and cause an error. For an oversized paged analysis, reduce the page size or narrow the inputs. For an oversized replay, narrow the inputs and complete a new label form for the smaller snapshot. No report files are written automatically.
+- Reports contain plaintext graph labels, IDs, relative paths and matched terms. They omit the submitted source bodies and raw requirement text. Inspect both inputs and outputs for private data before sharing. Keep real source files local.
+- For independent review, start with [exhaustive small graphs](paths.test.ts), [the tests for ranking and invalid inputs](rank.test.ts), [source comparison](changes.test.ts) and [the local Git replay](cli.test.ts). Check the shared [parser](../framework-map/calls.ts), [graph validator](../framework-map/storage.ts) and [retrieval index](../framework-map/retrieval.ts) in this working tree. The stand-alone folder uses those shared sources during bundling.

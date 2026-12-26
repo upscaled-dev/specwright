@@ -1,0 +1,212 @@
+import { expect, it } from "vitest";
+import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
+import { analyzeImpact } from "./index";
+import { impactGraph, ranks } from "./rank";
+
+function node(id: string, title: string, type: MapNode["type"] = "Scenario"): MapNode {
+  return { id, title, type, file: "sample.ts", line: 1 };
+}
+
+function graph(): MapGraph {
+  return {
+    schemaVersion: 1, scope: "full",
+    nodes: [
+      node("visa", "Card order"), node("amex", "Card order"), node("audit", "View statements"),
+      node("a", "When I confirm", "Step"), node("b", "When I confirm", "Step"),
+      node("def", "When I confirm", "Step definition"), node("method", "Checkout.authorizePayment", "Method"),
+      node("api", "POST /payments", "API request"),
+    ],
+    edges: [["visa", "a"], ["amex", "b"], ["a", "def"], ["b", "def"], ["def", "method"], ["method", "api"]]
+      .map(([from, to]) => ({ from: from!, to: to! })),
+  };
+}
+
+it("returns the stationary PageRank mass for shared callers and fuses tied ranks equally", () => {
+  const result = analyzeImpact(graph(), { requirements: [{ id: "AC-1", text: "payments" }] });
+  const damping = 0.85;
+  const sum = 1 + damping + damping ** 2 + damping ** 3 + damping ** 4;
+  expect(result.results.map((row) => row.scenario.id)).toEqual(["visa", "amex"]);
+  for (const row of result.results) {
+    expect(row.score).toBeCloseTo(2 / 61, 12);
+    expect(row.evidence[0]?.pageRank).toBeCloseTo(damping ** 4 / (2 * sum), 12);
+    expect(row.evidence[0]?.signals[0]?.path.map((n) => n.id)).toEqual([
+      row.scenario.id, row.scenario.id === "visa" ? "a" : "b", "def", "method", "api",
+    ]);
+  }
+});
+
+it("reweights a stronger shared seed when a lower ranked seed is specific to a single test", () => {
+  const data = graph();
+  const analysis = impactGraph(data);
+  const ranked = analysis.rank({
+    bm25: [{ node: data.nodes[7]!, terms: ["payments"], score: 2 }, { node: data.nodes[2]!, terms: ["statements"], score: 1 }],
+    synonym: [], trigram: [],
+  });
+  expect(ranked.explain(data.nodes[2]!).graphRank).toBe(1);
+  expect(ranked.explain(data.nodes[0]!).graphRank).toBe(2);
+  expect(ranked.explain(data.nodes[2]!).score).toBeCloseTo(1 / 63 + 1 / 61, 12);
+});
+
+it("does not promote uncertain step edges or reverse direction through a sibling", () => {
+  const data = graph();
+  data.nodes.push(node("other", "Another definition", "Step definition"), node("missing", "Unknown", "Step"));
+  data.edges.push({ from: "b", to: "other" }, { from: "audit", to: "missing" });
+  const report = analyzeImpact(data, { changedNodeIds: ["api"], requirements: [{ id: "AC", text: "payments" }] });
+  expect(report.results.map((row) => row.scenario.id)).toEqual(["visa"]);
+  expect(report.unresolved).toEqual({ ambiguous: 1, missing: 1 });
+  expect(report.warnings).toHaveLength(2);
+  expect(analyzeImpact(graph(), { changedNodeIds: ["a"] }).total).toBe(1);
+});
+
+it("keeps explicit links ahead of suggestions and exact vocabulary distinct from typo repair", () => {
+  const data = graph();
+  const request = { requirements: [
+    { id: "AC-1", text: "unavailable", linked: ["audit", "audit"] },
+    { id: "AC-2", text: "authorize payment" },
+  ] };
+  const report = analyzeImpact(data, request);
+  expect(report.results[0]).toMatchObject({ scenario: { id: "audit" }, mapped: true, linked: ["AC-1"], score: 0 });
+  expect(report.requirements).toEqual([
+    { id: "AC-1", textMatches: 0, linked: 1, status: "linked" },
+    { id: "AC-2", textMatches: 2, linked: 0, status: "unlinked" },
+  ]);
+  expect(report.results[1]?.evidence[0]?.signals.map((s) => s.method)).toEqual(["bm25"]);
+  expect(JSON.stringify(report)).not.toContain("unavailable");
+  expect(JSON.stringify(analyzeImpact(data, request))).toBe(JSON.stringify(report));
+});
+
+it("uses an explicit glossary, supports Unicode and never guesses from control words alone", () => {
+  const data = graph();
+  data.nodes.push(node("drink", "Café"));
+  const run = (text: string, synonyms?: string[][]) => analyzeImpact(data, {
+    requirements: [{ id: "AC-1", text }], ...synonyms && { synonyms },
+  });
+  expect(run("When I then the").total).toBe(0);
+  expect(run("Kaffee").total).toBe(0);
+  expect(run("Kaffee", [["Café", "kaffee"]]).results[0]?.scenario.id).toBe("drink");
+  expect(run("paymnts").results[0]?.evidence[0]?.signals[0]).toMatchObject({ method: "trigram", terms: ["payments"] });
+});
+
+it("rejects malformed or out-of-scope input before returning a misleading empty result", () => {
+  const data = graph();
+  for (const bad of [
+    {}, { changedNodeIds: ["unknown"] }, { changedNodeIds: ["api"], pageSize: 101 },
+    { requirements: [{ id: "AC-1", text: "pay", linked: ["api"] }] },
+    { requirements: [{ id: "AC-1", text: "pay" }, { id: "AC-1", text: "debit" }] },
+    { requirements: [{ id: "AC-1", text: "X".repeat(2049) }] },
+    { changedNodeIds: ["api"], synonyms: [["bank", "lender"], ["BANK", "branch"]] },
+    { changes: [{ file: "../outside", before: "", after: "" }] },
+    { changes: [{ file: "a.ts", before: null, after: "a".repeat(524289) }] },
+  ]) {expect(() => analyzeImpact(data, bad)).toThrow();}
+  data.edges.push({ from: "api", to: "def" });
+  expect(() => analyzeImpact(data, { changedNodeIds: ["api"] })).toThrow(/Invalid framework map/);
+});
+
+it("bounds fuzzy comparisons and still ranks known terms", () => {
+  const data = graph();
+  const terms = Array.from({ length: 14000 }, (_, i) => `reference${i}`);
+  while (terms.length) {
+    data.nodes.push(node(`extra-${terms.length}`, terms.splice(-200).join(" ")));
+  }
+  const missing = Array.from({ length: 80 }, (_, i) => `unfamiliarvocabulary${i}`).join(" ");
+  const report = analyzeImpact(data, { requirements: [{ id: "AC", text: `payments ${missing}` }] });
+  expect(report.warnings).toEqual([expect.stringContaining("Skipped typo matching for AC")]);
+  expect(report.results.map((row) => row.scenario.id)).toEqual(["visa", "amex"]);
+});
+
+it("preserves code paths and explicit links when text analysis exceeds the shared index limit", () => {
+  const data = graph();
+  for (let i = 0; i < 501; i++) {data.nodes.push(node(String(i), "z ".repeat(1000)));}
+  const report = analyzeImpact(data, {
+    changedNodeIds: ["method"],
+    requirements: [{ id: "A", text: "confirm", linked: ["audit"] }, { id: "B", text: "charge" }],
+  });
+  expect(report.requirements).toEqual([
+    { id: "A", linked: 1, textMatches: null, status: "linked" },
+    { id: "B", linked: 0, textMatches: null, status: "unavailable" },
+  ]);
+  expect(report.mapped).toBe(3);
+  expect(report.warnings).toEqual([expect.stringContaining("index limit")]);
+});
+
+it("combines independent channels without awarding rank to absent signals", () => {
+  const result = analyzeImpact(graph(), {
+    requirements: [{ id: "AC", text: "payments records" }],
+    synonyms: [["records", "statements"]],
+  });
+  expect(result.total).toBe(3);
+  expect(result.results.find(({ scenario }) => scenario.id === "audit")?.evidence[0]?.signals.map((s) => s.method))
+    .toEqual(["synonym"]);
+  const visa = result.results.find(({ scenario }) => scenario.id === "visa")!;
+  expect(visa.evidence[0]?.signals.map((s) => s.method)).toEqual(["bm25"]);
+  expect(visa.score).toBeCloseTo(1 / 61 + 1 / (60 + visa.evidence[0]!.graphRank!), 12);
+});
+
+it("chooses the closest typo correction and breaks equal similarity ties by term", () => {
+  const data: MapGraph = {
+    schemaVersion: 1, scope: "full", edges: [],
+    nodes: [node("1", "paymentzz"), node("2", "paymentz"), node("3", "paymentx")],
+  };
+  const request = { requirements: [{ id: "AC", text: "paymentq" }] };
+  expect(analyzeImpact(data, request).results.map(({ scenario }) => scenario.id)).toEqual(["3"]);
+  data.nodes.reverse();
+  expect(analyzeImpact(data, request).results.map(({ scenario }) => scenario.id)).toEqual(["3"]);
+});
+
+it("keeps analytically equal BM25 and graph scores tied in source order", () => {
+  // Average length 6. The length penalty divided by term frequency is 0.6 for all three.
+  const nodes = [
+    node("short", "invoice x"),
+    node("medium", "invoice invoice x x x x"),
+    node("long", "invoice invoice invoice x x x x x x x"),
+  ];
+  const report = analyzeImpact({ schemaVersion: 1, scope: "full", nodes, edges: [] }, {
+    requirements: [{ id: "AC", text: "invoice" }],
+  });
+  expect(report.results.map((row) => row.scenario.id)).toEqual(["short", "medium", "long"]);
+  for (const row of report.results) {
+    expect(row.evidence[0]).toMatchObject({ graphRank: 1, signals: [{ method: "bm25", rank: 1 }] });
+    expect(row.score).toBeCloseTo(2 / 61, 12);
+  }
+});
+
+it("keeps reversed process order as a suggestion and requires an explicit criterion link", () => {
+  const data: MapGraph = {
+    schemaVersion: 1, scope: "full", edges: [],
+    nodes: [
+      node("reversed", "Withdrawal before identity verification"),
+      node("intended", "Identity verification before withdrawal"),
+    ],
+  };
+  const text = "Identity verification before withdrawal";
+  const unlinked = analyzeImpact(data, { requirements: [{ id: "AC", text }] });
+  expect(unlinked.requirements[0]).toEqual({ id: "AC", status: "unlinked", linked: 0, textMatches: 2 });
+  expect(unlinked.results[0]?.score).toBe(unlinked.results[1]?.score);
+  const linked = analyzeImpact(data, { requirements: [{ id: "AC", text, linked: ["intended"] }] });
+  expect(linked.results.map(({ scenario, mapped }) => [scenario.id, mapped])).toEqual([
+    ["intended", true], ["reversed", false],
+  ]);
+});
+
+it("keeps equal scores together even when their last bits straddle a rounding boundary", () => {
+  // At mean length 45, the adjusted length penalty per occurrence is equal for the first two.
+  const nodes = [43, 72, ...Array<number>(8).fill(42), 44].map((length, i) => {
+    const count = i === 0 ? 2 : i === 1 ? 3 : 1;
+    return node(String(i), "invoice ".repeat(count) + "x ".repeat(length - count));
+  });
+  const result = analyzeImpact({ schemaVersion: 1, scope: "full", nodes, edges: [] }, {
+    requirements: [{ id: "AC", text: "invoice" }],
+  });
+  expect(result.results.slice(0, 2).map(({ scenario }) => scenario.id)).toEqual(["0", "1"]);
+  for (const row of result.results.slice(0, 2)) {
+    expect(row.evidence[0]).toMatchObject({ graphRank: 1, signals: [{ rank: 1 }] });
+  }
+  expect(result.results[2]?.evidence[0]?.signals[0]?.rank).toBe(3);
+});
+
+it("prevents a chain of near ties from collapsing distinct ranks at different scales", () => {
+  for (const scale of [1, 1e-16]) {
+    const scores = new Map([1, 1 - 8e-13, 1 - 16e-13, 0].map((value, i) => [node(String(i), "Pay"), value * scale]));
+    expect([...ranks(scores).values()]).toEqual([1, 1, 3, 4]);
+  }
+});

@@ -71,11 +71,17 @@ export class StoryPanel implements vscode.Disposable {
 
   constructor(private readonly deps: Dependencies) {}
 
-  public async open(view: "stories" | "coverage"): Promise<void> {
+  public open(view: "stories" | "coverage"): Promise<void> {
+    return this.show(view, "preserve");
+  }
+
+  private async show(view: "stories" | "coverage", navigation: "preserve" | "reset"): Promise<void> {
     if (this.saving) {this.panel?.reveal(); return;}
     if (this.form) {this.cancelLink();}
     this.closeReview();
-    this.browser.navigate({ type: view });
+    const current = this.browser.view;
+    const origin = current?.view === "detail" ? current.origin : current?.view;
+    if (navigation === "reset" || !this.panel || view !== origin) {this.browser.navigate({ type: view });}
     if (this.panel) {
       this.panel.reveal();
       this.rebuild(false);
@@ -308,7 +314,7 @@ export class StoryPanel implements vscode.Disposable {
         this.review = { id: action.id, key, criterion, name: row.name, source: target.source, text };
       } else {
         this.review = undefined;
-        this.notice = "Could not show the full saved scenario for review.";
+        this.notice = "Could not show the full saved scenario for review. Select the scenario source path to inspect the saved feature.";
       }
       this.render();
       return;
@@ -357,7 +363,7 @@ export class StoryPanel implements vscode.Disposable {
 
   public async linkFromBoard(ref: ScenarioRef, mode: "story" | "criterion"): Promise<void> {
     if (!this.deps.traceability.traceabilityPanelActive || this.saving || this.running || this.request) {return;}
-    await this.open("stories");
+    await this.show("stories", "reset");
     if (this.panel) {this.beginLink(mode, ref);}
   }
 

@@ -195,6 +195,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.diagnoseWorkspace", title: "Diagnose Workspace", category: CATEGORY, handler: () => this.onboardingCommands.diagnoseWorkspace() },
         { command: "playwrightBddRunner.openTesting", title: "Open Testing", category: CATEGORY, handler: () => this.onboardingCommands.openTesting() },
         { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: (item) => this.context.defects?.open(item) },
+        { command: "playwrightBddRunner.openJiraProjectSearch", title: "Search Jira Project", category: CATEGORY, handler: () => this.context.projectSearch?.open() },
         { command: "playwrightBddRunner.openStoryExplorer", title: "Open Story Explorer", category: CATEGORY, handler: () => this.context.stories?.open("stories") },
         { command: "playwrightBddRunner.openCoverage", title: "Open Coverage", category: CATEGORY, handler: () => this.context.stories?.open("coverage") },
         { command: "playwrightBddRunner.openFrameworkMap", title: "Open Framework Map", category: CATEGORY, handler: () => this.context.frameworkMap?.open() },

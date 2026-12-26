@@ -30,7 +30,7 @@ export function caseLabel(scope: DefectTrackingScope, identity: DefectCase): str
   return [`sw1.${scope.suite}`, identity.id, identity.example].filter(Boolean).join(".");
 }
 
-export function matchesDefectCase(issue: TrackedDefect, identity: DefectCase): boolean {
+export function matchesDefectCase(issue: Pick<TrackedDefect, "cases">, identity: DefectCase): boolean {
   return issue.cases.some(({ id, example }) => id === identity.id && example === identity.example);
 }
 

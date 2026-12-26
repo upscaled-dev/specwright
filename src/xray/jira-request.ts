@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import type { Logger } from "../utils/logger";
 import { maskValues, scrubJwtLike } from "../utils/text";
 import type { XrayJiraCredentials } from "./xray-credential-store";
@@ -41,9 +42,9 @@ export function jiraSecrets(credentials: XrayJiraCredentials): string[] {
   return [basicAuthValue(credentials), credentials.token, credentials.email];
 }
 
-async function readBody(response: Response, signal: AbortSignal): Promise<string> {
+async function readBody(response: Response, signal: AbortSignal) {
   const reader = response.body?.getReader();
-  if (!reader) {return "";}
+  if (!reader) {return { text: "", bytes: 0, validUtf8: true };}
   const cancel = (): void => {reader.cancel().catch(() => undefined);};
   signal.addEventListener("abort", cancel, { once: true });
   try {
@@ -52,7 +53,10 @@ async function readBody(response: Response, signal: AbortSignal): Promise<string
     for (;;) {
       const { value, done } = await reader.read();
       signal.throwIfAborted();
-      if (done) {return Buffer.concat(chunks).toString("utf8");}
+      if (done) {
+        const buffer = Buffer.concat(chunks);
+        return { text: buffer.toString("utf8"), bytes: total, validUtf8: isUtf8(buffer) };
+      }
       total += value.byteLength;
       if (total > RESPONSE_LIMIT) {
         cancel();
@@ -71,13 +75,15 @@ interface JiraResponse {
   readonly ok: boolean;
   readonly data: unknown;
   readonly refusal: string;
+  readonly bytes: number;
+  readonly validUtf8: boolean;
 }
 
 // Parsing stays inside the operation so a missing write receipt still means an unknown outcome.
 export async function requestJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined },
+  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined; skipAccessDeniedBody?: boolean },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   const { site, credentials, fetchImpl = fetch } = deps;
@@ -91,7 +97,7 @@ export async function requestJira<T>(
   try {
     return await runRemoteOperation(async () => {
       let response: Response;
-      let text: string;
+      let body: Awaited<ReturnType<typeof readBody>>;
       try {
         response = await fetchImpl(url.href, {
           method: options.method ?? "GET",
@@ -104,13 +110,19 @@ export async function requestJira<T>(
           redirect: "error",
           signal,
         });
-        if (signal.aborted || response.status >= 500 || response.status === 408 || (!writing && response.status === 429)) {
+        // Protected snapshots must be cleared on the status, even if the refusal body never arrives.
+        if (options.skipAccessDeniedBody && (response.status === 401 || response.status === 403)) {
           response.body?.cancel().catch(() => undefined);
-          signal.throwIfAborted();
-          throw new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")));
+          body = { text: "", bytes: 0, validUtf8: true };
+        } else {
+          if (signal.aborted || response.status >= 500 || response.status === 408 || (!writing && response.status === 429)) {
+            response.body?.cancel().catch(() => undefined);
+            signal.throwIfAborted();
+            throw new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")));
+          }
+          // A terminal refusal remains authoritative even when its diagnostic body is unreadable.
+          body = response.ok ? await readBody(response, signal) : await readBody(response, signal).catch(() => ({ text: "", bytes: 0, validUtf8: true }));
         }
-        // A terminal refusal remains authoritative even when its diagnostic body is unreadable.
-        text = response.ok ? await readBody(response, signal) : await readBody(response, signal).catch(() => "");
       } catch (error) {
         if (!writing) {
           signal.throwIfAborted();
@@ -118,10 +130,11 @@ export async function requestJira<T>(
         }
         throw error instanceof RetryableRemoteError ? error : new RetryableRemoteError(JIRA_UNREACHABLE);
       }
+      const { text, bytes, validUtf8 } = body;
       const refusal = response.ok ? "" : scrubJwtLike(maskValues(text, jiraSecrets(credentials)));
       let data: unknown;
       try {data = JSON.parse(response.ok ? text : refusal) as unknown;} catch {data = undefined;}
-      return parse({ ok: response.ok, status: response.status, data, refusal });
+      return parse({ ok: response.ok, status: response.status, data, refusal, bytes, validUtf8 });
     }, {
       identity: operationIdentity(options.operation), logger: deps.logger, signal,
       sleep: deps.sleep ?? abortableRemoteSleep, random: deps.random ?? Math.random,
@@ -137,7 +150,7 @@ export async function requestJira<T>(
 export async function readJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object },
+  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object; skipAccessDeniedBody?: boolean },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   try {

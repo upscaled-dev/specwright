@@ -1,0 +1,15 @@
+{
+  "requirements": [
+    { "id": "SHOP-142.1", "text": "Receipt after paymnts" },
+    { "id": "SHOP-142.2", "text": "Reimbursement" },
+    { "id": "SHOP-142.3", "text": "Biometric authentication" }
+  ],
+  "synonyms": [["reimbursement", "refund"]],
+  "changes": [
+    {
+      "file": "checkout.ts",
+      "before": "export class Checkout {\n  submit() { return this.request.post('/old'); }\n  refund() { return this.request.post('/refund'); }\n}",
+      "after": "export class Checkout {\n  submit() { return this.request.post('/payments'); }\n  refund() { return this.request.post('/refund'); }\n}"
+    }
+  ]
+}

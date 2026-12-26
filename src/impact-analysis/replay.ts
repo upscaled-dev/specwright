@@ -1,0 +1,460 @@
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { isScenario } from "../framework-map/browser";
+import type { MapGraph } from "../webview/framework-map-protocol";
+import { exact, record } from "../webview/protocol-validation";
+import { sourceWarningRules } from "./changes";
+import { rankImpact, type ImpactRequest } from "./index";
+import { maxObservationBytes, utcTimestamp } from "./input";
+
+const replayLimit = 10;
+const maxReviewIds = 50000;
+const defectId = /^[\w.:-]{1,100}$/;
+type ReplayRevision = { base: string; head: string };
+
+function uniqueIds(value: unknown, allowed: (id: string) => boolean): Set<string> {
+  if (!Array.isArray(value) || value.length > maxReviewIds) {throw new Error("Expected unique labels for this snapshot.");}
+  const ids = new Set<string>();
+  for (const id of value) {
+    if (typeof id !== "string" || !allowed(id)) {throw new Error("Expected unique labels for this snapshot.");}
+    if (ids.has(id)) {throw new Error("Duplicate review label.");}
+    ids.add(id);
+  }
+  return ids;
+}
+
+export function replayCutoff(asOf: string): number {
+  const timestamp = utcTimestamp(asOf);
+  if (timestamp === undefined) {throw new Error("Expected --as-of in UTC as YYYY-MM-DDTHH:mm:ss.sssZ.");}
+  return timestamp;
+}
+
+function gradeLaterDefects(
+  value: unknown, cutoff: number, allowed: (id: string) => boolean, mappedIds: string[], suggestionIds: string[],
+) {
+  if (!Array.isArray(value) || value.length > maxReviewIds) {throw new Error("Expected a size-limited laterDefects array.");}
+  const defectIds = new Set<string>();
+  const mapped = new Set(mappedIds);
+  const suggestions = new Set(suggestionIds);
+  const counts = { mapped: 0, suggested: 0, missed: 0, "missing-test": 0, unknown: 0 };
+  const results: { id: string; status: "mapped" | "suggested" | "missed" | "missing-test" | "unknown" }[] = [];
+  let remaining = maxReviewIds;
+
+  function statusFor(reproducers: unknown) {
+    if (reproducers === null) {return "unknown";}
+    if (!Array.isArray(reproducers) || reproducers.length > remaining) {
+      throw new Error("Expected a size-limited array or null for defect reproducers.");
+    }
+    remaining -= reproducers.length;
+    const existing = uniqueIds(reproducers, allowed);
+    if (!existing.size) {return "missing-test";}
+    let suggested = false;
+    for (const test of existing) {
+      if (mapped.has(test)) {return "mapped";}
+      if (suggestions.has(test)) {suggested = true;}
+    }
+    return suggested ? "suggested" : "missed";
+  }
+
+  for (const defect of value) {
+    if (!record(defect) || !exact(defect, ["id", "reportedAt", "reproducers"])) {
+      throw new Error("Expected a later defect with id, reportedAt and reproducers.");
+    }
+    const { id, reportedAt, reproducers } = defect;
+    if (typeof id !== "string" || !defectId.test(id) || defectIds.has(id)) {throw new Error("Expected unique later defect IDs.");}
+    defectIds.add(id);
+    const timestamp = utcTimestamp(reportedAt);
+    if (timestamp === undefined || timestamp <= cutoff) {
+      throw new Error("Expected a canonical UTC defect report time after the replay cutoff.");
+    }
+    const status = statusFor(reproducers);
+    counts[status]++;
+    results.push({ id, status });
+  }
+  const { "missing-test": missingTest, unknown, ...tested } = counts;
+  return { total: results.length, ...tested, missingTest, unknown, results };
+}
+
+function prepareReplay(graph: MapGraph, request: ImpactRequest, revision?: ReplayRevision, asOf?: string) {
+  const timeframe = asOf === undefined ? undefined : { asOf, cutoff: replayCutoff(asOf) };
+  const ranking = rankImpact(graph, request);
+  const { requirements, changes, changedNodeIds, synonyms } = request;
+  const mapped = ranking.candidates.filter(row => row.mapped);
+  const ids = (rows: typeof ranking.candidates) => rows.map(({ node }) => node.id);
+  const suggestions = ranking.candidates.filter(row => !row.mapped).slice(0, replayLimit);
+  const linkedIds = ids(mapped.filter(row => row.linked.length));
+  const mappedIds = ids(mapped);
+  const suggestionIds = ids(suggestions);
+  const dated = timeframe ? [timeframe.asOf, mappedIds, suggestionIds] : [];
+  const snapshot = createHash("sha256").update(JSON.stringify([
+    graph, requirements, changes, changedNodeIds, synonyms, revision, ...dated,
+  ])).digest("hex");
+  let methods: ReturnType<typeof ranking.comparison> | undefined;
+  return {
+    graph, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds,
+    comparisons: () => methods ??= ranking.comparison(replayLimit),
+  };
+}
+
+/** Rank once, before consulting later outcomes. Keep every mapped caller regardless of the display page. */
+function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unknown) {
+  const { graph, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
+  const { warnings, unresolved, sourceWarnings, warningEvidence, unresolvedChangedFiles } = ranking;
+  if (labels === undefined) {
+    const laterDefects = timeframe ? [] : undefined;
+    return { snapshot, relevant: [], irrelevant: [], missingTests: [], laterDefects };
+  }
+  const keys = timeframe ? ["snapshot", "asOf", "relevant", "irrelevant", "laterDefects"]
+    : ["snapshot", "relevant", "irrelevant", "missingTests"];
+  if (!record(labels) || !exact(labels, keys) || labels["snapshot"] !== snapshot || labels["asOf"] !== timeframe?.asOf) {
+    throw new Error("Expected review labels for the same graph and change.");
+  }
+  const cases = new Set(graph.nodes.filter(isScenario).map(node => node.id));
+  const relevant = uniqueIds(labels["relevant"], id => cases.has(id));
+  const irrelevant = uniqueIds(labels["irrelevant"], id => cases.has(id) && !relevant.has(id));
+  const laterDefects = timeframe
+    ? gradeLaterDefects(labels["laterDefects"], timeframe.cutoff, id => cases.has(id) && !irrelevant.has(id),
+      mappedIds, suggestionIds)
+    : undefined;
+  const missingTests = timeframe ? 0 : uniqueIds(labels["missingTests"], id => defectId.test(id)).size;
+
+  function outcome(id: string) {
+    return relevant.has(id) ? "relevant" : irrelevant.has(id) ? "irrelevant" : "unreviewed";
+  }
+
+  function counts(ids: string[]) {
+    let found = 0;
+    let unwanted = 0;
+    for (const id of ids) {
+      const label = outcome(id);
+      if (label === "relevant") {found++;}
+      if (label === "irrelevant") {unwanted++;}
+    }
+    return { found, irrelevant: unwanted, unreviewed: ids.length - found - unwanted };
+  }
+
+  function measure(ids: string[], maxMisses = relevant.size) {
+    const totals = counts(ids);
+    const reviewed = totals.found + totals.irrelevant;
+    const missed = relevant.size - totals.found;
+    const present = new Set(ids);
+    const missedIds: string[] = [];
+    const limit = Math.min(missed, maxMisses);
+    for (const id of relevant) {
+      if (missedIds.length === limit) {break;}
+      if (!present.has(id)) {missedIds.push(id);}
+    }
+    return {
+      total: ids.length, ...totals, precision: reviewed ? totals.found / reviewed : null,
+      recall: relevant.size ? totals.found / relevant.size : null,
+      missed, missedIds,
+    };
+  }
+
+  const results = (ids: string[]) => ids.map((id) => ({ id, outcome: outcome(id) }));
+  const compare = (ids: string[]) => ({ ...measure(ids, replayLimit), results: results(ids) });
+  const compareText = ({ ids, additional }: { ids: string[]; additional: string[] }) => ({
+    ...compare(ids), additional: { ...counts(additional), results: results(additional) },
+  });
+
+  const shortlist = measure([...mappedIds, ...suggestionIds]);
+  const methods = comparisons();
+  return {
+    snapshot, revision, warnings, unresolved, missingTests,
+    links: measure(linkedIds),
+    mapped: measure(mappedIds), suggestions: measure(suggestionIds), shortlist,
+    missedIds: shortlist.missedIds,
+    comparison: {
+      links: compare(methods.links),
+      changedPaths: compare(methods.changedPaths),
+      titles: compareText(methods.titles),
+      bm25: compareText(methods.bm25),
+      glossary: compareText(methods.glossary),
+      trigram: compareText(methods.trigram),
+      graph: compareText(methods.graph),
+      withoutOrder: compareText(methods.withoutOrder),
+      combined: compareText(methods.combined),
+    },
+    laterDefects,
+    metrics: { sourceWarnings, warningEvidence, unresolvedChangedFiles, caseCount: cases.size },
+  };
+}
+
+function publicReport<Replay extends ReturnType<typeof evaluateReplay>>(replay: Replay) {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
+  const { metrics, laterDefects, ...report } = replay;
+  return report;
+}
+
+function datedReport<Report extends { snapshot: string; missingTests: unknown }, Defects>(
+  report: Report, asOf: string, laterDefects: Defects | undefined,
+) {
+  if (laterDefects === undefined) {throw new Error("Expected a dated replay.");}
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Dated replay reports later defects instead.
+  const { snapshot, missingTests, ...results } = report;
+  return { snapshot, asOf, ...results, laterDefects };
+}
+
+export function replayImpact(graph: MapGraph, request: ImpactRequest, labels?: unknown, revision?: ReplayRevision) {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
+  const { metrics, laterDefects, ...report } = evaluateReplay(prepareReplay(graph, request, revision), labels);
+  return report;
+}
+
+export function datedReplayImpact(
+  graph: MapGraph, request: ImpactRequest, asOf: string, labels?: unknown, revision?: ReplayRevision,
+) {
+  const replay = evaluateReplay(prepareReplay(graph, request, revision, asOf), labels);
+  return datedReport(publicReport(replay), asOf, replay.laterDefects);
+}
+
+type SourceEvidence = ReturnType<typeof rankImpact>["warningEvidence"];
+type WarningThresholds = { minActionableFraction: number; maxMissed: number };
+
+function warningOutcome(actionable: boolean | null | undefined) {
+  switch (actionable) {
+    case true: return "actionable";
+    case false: return "false";
+    case null: return "unknown";
+    default: return "unreviewed";
+  }
+}
+
+function observedThresholdsMet(thresholds: WarningThresholds | null, fraction: number | null, missed: number) {
+  if (!thresholds) {return null;}
+  if (missed > thresholds.maxMissed) {return false;}
+  return fraction === null ? null : fraction >= thresholds.minActionableFraction;
+}
+
+function warningQuality(value: unknown, { emitted: sourceWarnings, changedFiles }: SourceEvidence) {
+  const rules = sourceWarningRules.map(rule => ({
+    rule, files: new Set<string>(), judgments: new Map<string, boolean | null>(), thresholds: null as WarningThresholds | null,
+  }));
+  const byRule = new Map<string, (typeof rules)[number]>(rules.map(row => [row.rule, row]));
+  for (const { rule, file } of sourceWarnings) {
+    byRule.get(rule)?.files.add(file);
+  }
+  if (value !== undefined) {
+    if (!record(value) || Object.keys(value).some(key => key !== "judgments" && key !== "thresholds")
+      || (value["judgments"] === undefined && value["thresholds"] === undefined)) {
+      throw new Error("Expected warning review judgments or thresholds with known fields.");
+    }
+    const judgments = value["judgments"] === undefined ? [] : value["judgments"];
+    if (!Array.isArray(judgments) || judgments.length > changedFiles.size * rules.length) {
+      throw new Error("Expected warning judgments within the changed source scope.");
+    }
+    for (const entry of judgments) {
+      if (!record(entry) || !exact(entry, ["rule", "file", "actionable"])) {
+        throw new Error("Expected a warning judgment with rule, file and actionable.");
+      }
+      const { rule, file, actionable } = entry;
+      const row = typeof rule === "string" ? byRule.get(rule) : undefined;
+      if (!row || typeof file !== "string" || !changedFiles.has(file) || row.judgments.has(file)
+        || (actionable !== null && typeof actionable !== "boolean")) {
+        throw new Error("Expected a unique warning judgment for a known rule and changed source file.");
+      }
+      row.judgments.set(file, actionable);
+    }
+    const thresholds = value["thresholds"] === undefined ? [] : value["thresholds"];
+    if (!Array.isArray(thresholds) || thresholds.length > rules.length) {
+      throw new Error("Expected thresholds within the source warning rule set.");
+    }
+    for (const entry of thresholds) {
+      if (!record(entry) || !exact(entry, ["rule", "minActionableFraction", "maxMissed"])) {
+        throw new Error("Expected warning thresholds with rule, minActionableFraction and maxMissed.");
+      }
+      const { rule, minActionableFraction, maxMissed } = entry;
+      const row = typeof rule === "string" ? byRule.get(rule) : undefined;
+      if (!row || row.thresholds || typeof minActionableFraction !== "number" || !Number.isFinite(minActionableFraction)
+        || minActionableFraction < 0 || minActionableFraction > 1
+        || typeof maxMissed !== "number" || !Number.isSafeInteger(maxMissed) || maxMissed < 0) {
+        throw new Error("Expected unique thresholds for a known source warning rule with a fraction from zero to one and a nonnegative integer.");
+      }
+      row.thresholds = { minActionableFraction, maxMissed };
+    }
+  }
+  return {
+    notifications: "disabled" as const,
+    rules: rules.map(({ rule, files, judgments, thresholds }) => {
+      const result = { actionable: 0, false: 0, unreviewed: 0, unknown: 0 };
+      const emitted = [...files].sort().map(file => {
+        const outcome = warningOutcome(judgments.get(file));
+        result[outcome]++;
+        return { file, outcome };
+      });
+      const missedFiles: string[] = [];
+      const unknownFiles: string[] = [];
+      for (const [file, actionable] of judgments) {
+        if (actionable === null) {unknownFiles.push(file);}
+        if (actionable === true && !files.has(file)) {missedFiles.push(file);}
+      }
+      const { actionable, false: falseWarnings, unreviewed, unknown } = result;
+      const reviewed = actionable + falseWarnings;
+      const actionableFraction = reviewed ? actionable / reviewed : null;
+      const missed = missedFiles.length;
+      return {
+        rule, thresholds, meetsObservedThresholds: observedThresholdsMet(thresholds, actionableFraction, missed),
+        actionable, falseWarnings, unreviewed, unknown, missed, actionableFraction,
+        emitted, missedFiles: missedFiles.sort(), unknownFiles: unknownFiles.sort(),
+      };
+    }),
+  };
+}
+
+function reviewObservations(value: unknown, snapshot: string, sourceWarnings: readonly string[], source: SourceEvidence) {
+  if (value === undefined) {
+    return { reviewDurationMs: null, falseChangeWarningCount: null, warningQuality: warningQuality(undefined, source) };
+  }
+  if (!record(value) || value["snapshot"] !== snapshot
+    || Object.keys(value).some((key) => !["snapshot", "reviewDurationMs", "falseChangeWarnings", "warningReview"].includes(key))) {
+    throw new Error("Expected benchmark observations for the same snapshot with known fields.");
+  }
+  const duration = value["reviewDurationMs"];
+  const warnings = value["falseChangeWarnings"];
+  const review = value["warningReview"];
+  if (duration === undefined && warnings === undefined && review === undefined) {
+    throw new Error("Expected at least one benchmark observation.");
+  }
+  if (warnings !== undefined && review !== undefined) {
+    throw new Error("Choose either legacy false change warnings or a per-rule warning review.");
+  }
+  if (duration !== undefined && (typeof duration !== "number" || !Number.isFinite(duration) || duration < 0)) {
+    throw new Error("Expected a finite nonnegative review duration in milliseconds.");
+  }
+  const warningMessages = new Set(sourceWarnings);
+  if (warnings !== undefined && (!Array.isArray(warnings) || warnings.length > sourceWarnings.length
+    || !warnings.every((warning) => typeof warning === "string" && warningMessages.has(warning))
+    || new Set(warnings).size !== warnings.length)) {
+    throw new Error("Expected unique false change warnings from the source comparison.");
+  }
+  return {
+    reviewDurationMs: duration ?? null, falseChangeWarningCount: warnings?.length ?? null,
+    warningQuality: warningQuality(review, source),
+  };
+}
+
+function finishBenchmark(graph: MapGraph, replay: ReturnType<typeof evaluateReplay>, start: number, observations?: unknown) {
+  const replayMs = performance.now() - start;
+  const peakRssKiB = process.resourceUsage().maxRSS;
+  if (!replay.metrics) {throw new Error("Expected review labels for the benchmark.");}
+  const { metrics } = replay;
+  return {
+    replay,
+    benchmark: {
+      nodes: graph.nodes.length, edges: graph.edges.length, cases: metrics.caseCount,
+      nodeVersion: process.version, platform: process.platform, arch: process.arch, replayMs, peakRssKiB,
+      unresolvedChangedFiles: metrics.unresolvedChangedFiles,
+      ...reviewObservations(observations, replay.snapshot, metrics.sourceWarnings, metrics.warningEvidence),
+    },
+  };
+}
+
+function measureBenchmark(
+  graph: MapGraph, request: ImpactRequest, labels: unknown, revision?: ReplayRevision, observations?: unknown, asOf?: string,
+) {
+  const start = performance.now();
+  const replay = evaluateReplay(prepareReplay(graph, request, revision, asOf), labels);
+  return finishBenchmark(graph, replay, start, observations);
+}
+
+export function benchmarkImpact(
+  graph: MapGraph, request: ImpactRequest, labels: unknown, revision?: ReplayRevision, observations?: unknown,
+) {
+  const { replay, benchmark } = measureBenchmark(graph, request, labels, revision, observations);
+  return { ...publicReport(replay), benchmark };
+}
+
+export function datedBenchmarkImpact(
+  graph: MapGraph, request: ImpactRequest, asOf: string, labels: unknown, revision?: ReplayRevision, observations?: unknown,
+) {
+  const { replay, benchmark } = measureBenchmark(graph, request, labels, revision, observations, asOf);
+  return { ...datedReport(publicReport(replay), asOf, replay.laterDefects), benchmark };
+}
+
+function pilotTemplate(prepared: ReturnType<typeof prepareReplay>) {
+  const { graph, timeframe, revision, snapshot, ranking, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
+  const { warningEvidence, warnings, unresolved } = ranking;
+  const prediction = createHash("sha256");
+  for (const part of [
+    snapshot, linkedIds, mappedIds, suggestionIds, comparisons(),
+    warningEvidence.emitted.map(({ rule, file }) => [rule, file]), warnings, unresolved,
+  ]) {
+    prediction.update(JSON.stringify(part)).update("\n");
+  }
+  const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const cases = graph.nodes.filter(isScenario)
+    .sort((a, b) => compareText(a.file, b.file) || a.line - b.line || compareText(a.id, b.id))
+    .map(({ id, type, title, file, line }) => ({ id, type, title, file, line, relevant: null }));
+  return {
+    snapshot, predictionFingerprint: prediction.digest("hex"),
+    ...(revision && { revision }), ...(timeframe && { asOf: timeframe.asOf }),
+    cases, changedFiles: [...warningEvidence.changedFiles].sort(), warningRules: [...sourceWarningRules],
+    reviewDurationMs: null, warningJudgments: [],
+    ...(timeframe ? { laterDefects: [] } : { missingTests: [] }),
+  };
+}
+
+function sameStrings(actual: unknown, expected: readonly string[]) {
+  return Array.isArray(actual) && actual.length === expected.length && expected.every((item, i) => actual[i] === item);
+}
+
+function sameRevision(actual: unknown, expected: ReplayRevision | undefined) {
+  if (!expected) {return actual === undefined;}
+  return record(actual) && exact(actual, ["base", "head"]) && actual["base"] === expected.base && actual["head"] === expected.head;
+}
+
+function pilotReview(form: unknown, template: ReturnType<typeof pilotTemplate>) {
+  if (!record(form) || !exact(form, Object.keys(template))
+    || form["snapshot"] !== template.snapshot || form["predictionFingerprint"] !== template.predictionFingerprint
+    || form["asOf"] !== template.asOf || !sameRevision(form["revision"], template.revision)
+    || !sameStrings(form["changedFiles"], template.changedFiles) || !sameStrings(form["warningRules"], template.warningRules)) {
+    throw new Error("Expected a pilot form for the same graph, change and predictions.");
+  }
+  const cases = form["cases"];
+  if (!Array.isArray(cases) || cases.length !== template.cases.length) {throw new Error("Expected the original pilot cases.");}
+  const relevant: string[] = [];
+  const irrelevant: string[] = [];
+  const identity = ["id", "type", "title", "file", "line"] as const;
+  const keys = [...identity, "relevant"];
+  for (const [i, expected] of template.cases.entries()) {
+    const row: unknown = cases[i];
+    if (!record(row) || !exact(row, keys) || identity.some(key => row[key] !== expected[key])) {
+      throw new Error("Expected the original pilot cases in order.");
+    }
+    if (row["relevant"] === true) {relevant.push(expected.id);}
+    else if (row["relevant"] === false) {irrelevant.push(expected.id);}
+    else if (row["relevant"] !== null) {throw new Error("Expected true, false or null for pilot case relevance.");}
+  }
+  const duration = form["reviewDurationMs"];
+  const judgments = form["warningJudgments"];
+  if ((duration !== null && typeof duration !== "number") || !Array.isArray(judgments)) {
+    throw new Error("Expected a pilot review duration or null and an array of warning judgments.");
+  }
+  const snapshot = template.snapshot;
+  const labels = {
+    snapshot, relevant, irrelevant,
+    ...(template.asOf === undefined ? { missingTests: form["missingTests"] }
+      : { asOf: template.asOf, laterDefects: form["laterDefects"] }),
+  };
+  const observations = duration === null && !judgments.length ? undefined : {
+    snapshot, ...(duration !== null && { reviewDurationMs: duration }),
+    ...(judgments.length && { warningReview: { judgments } }),
+  };
+  if (observations && Buffer.byteLength(JSON.stringify(observations)) > maxObservationBytes) {
+    throw new Error("Pilot observations exceed the benchmark input size limit.");
+  }
+  return { labels, observations };
+}
+
+export function pilotImpact(
+  graph: MapGraph, request: ImpactRequest, form?: unknown, revision?: ReplayRevision, asOf?: string,
+) {
+  const start = performance.now();
+  const prepared = prepareReplay(graph, request, revision, asOf);
+  const template = pilotTemplate(prepared);
+  if (form === undefined) {return template;}
+  const { labels, observations } = pilotReview(form, template);
+  const { replay, benchmark } = finishBenchmark(graph, evaluateReplay(prepared, labels), start, observations);
+  const report = publicReport(replay);
+  return { ...(asOf === undefined ? report : datedReport(report, asOf, replay.laterDefects)), benchmark };
+}

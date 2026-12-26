@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { lstat, realpath } from "node:fs/promises";
 import * as vscode from "vscode";
 import type { ExtensionConfig } from "../core/extension-config";
 import { captureDefectFile, readDefectFile, type DefectFile } from "../defects/defect-evidence";
@@ -7,14 +8,30 @@ import { extractStepDefsFromSource } from "../providers/step-definition-provider
 import { dropStructuralCopies, findStepFilesInFolder, isStepSourceFile } from "../providers/step-resolver";
 import type { Scenario } from "../types";
 import { buildExcludeGlob, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
+import { PLAYWRIGHT_CONFIG_NAMES } from "../utils/working-dir";
 import { frameworkSourceInspector } from "./calls";
+import { pathTags } from "./matching";
 import { portablePath, serializeGraph } from "./storage";
-import { graphInWorker } from "./worker-client";
+import { graphInWorker, matchingDefinitionSize } from "./worker-client";
 
 const maxFiles = 3000;
 const maxFileBytes = 2 * 1024 * 1024;
 const maxTotalBytes = 32 * 1024 * 1024;
 const maxFeatureExpansion = 16 * 1024 * 1024;
+
+async function missingSource(root: string, file: string): Promise<boolean> {
+  const parent = path.dirname(file);
+  try {
+    const resolvedRoot = await realpath(root);
+    const resolvedParent = await realpath(parent);
+    if (path.relative(path.join(resolvedRoot, path.relative(root, parent)), resolvedParent) !== "") {return false;}
+    await lstat(file);
+    return false;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+}
 
 export async function scanFramework(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser, signal: AbortSignal) {
   signal.throwIfAborted();
@@ -23,23 +40,27 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
   const settings = vscode.workspace.getConfiguration("playwrightBddRunner", folder.uri);
   const sources = new Map<string, { ref: DefectFile; text: string }>();
   let bytes = 0;
-  const read = async (file: string, required = false): Promise<string | undefined> => {
+  const read = async (file: string, required = false): Promise<string | null | undefined> => {
     signal.throwIfAborted();
     const known = sources.get(file);
     if (known) {return known.text;}
-    if (!portablePath(file) || isUnderExcludedDir(`/${file}`, excluded)) {return undefined;}
+    if (!portablePath(file) || isUnderExcludedDir(`/${file}`, excluded)) {return null;}
     const absolute = path.join(root, file);
     const owner = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(absolute));
-    if (owner?.uri.fsPath !== root) {return undefined;}
+    if (owner?.uri.fsPath !== root) {return null;}
     const ref = await captureDefectFile(absolute, root);
-    if (!ref) {return undefined;}
+    if (!ref) {
+      const missing = await missingSource(root, absolute);
+      signal.throwIfAborted();
+      return missing ? undefined : null;
+    }
     if (sources.size >= maxFiles || bytes + ref.size > maxTotalBytes || ref.size > maxFileBytes) {
       if (required) {throw new Error("Framework Map exceeds the source file or size limit.");}
-      return undefined;
+      return null;
     }
     const data = await readDefectFile(ref, maxFileBytes, signal).catch(() => undefined);
     signal.throwIfAborted();
-    if (!data) {return undefined;}
+    if (!data) {return null;}
     bytes += ref.size;
     const text = data.toString("utf8");
     sources.set(file, { ref, text });
@@ -62,14 +83,14 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
     const relative = (file: string) => path.relative(root, file).split(path.sep).join("/");
     const required = async (file: string) => {
       const text = await read(file, true);
-      if (text === undefined) {throw new Error("Cannot read a source file safely.");}
+      if (typeof text !== "string") {throw new Error("Cannot read a source file safely.");}
       return text;
     };
     const scenarios: Scenario[] = [];
     const expansionBudget = { remaining: maxFeatureExpansion };
     for (const { fsPath } of files) {
       const parsed = parser.parseFeatureContent(await required(relative(fsPath)), {
-        captureStepLocations: true, deferExampleSubstitution: true, expansionBudget,
+        captureStepLocations: true, deferExampleSubstitution: true, playwrightBddTags: true, expansionBudget,
       });
       if (expansionBudget.remaining < 0) {throw new Error("Framework Map exceeds the feature expansion limit.");}
       if (!parsed) {throw new Error("A feature file could not be parsed.");}
@@ -79,15 +100,22 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
         if (scenarios.length > 50000) {throw new Error("Framework Map exceeds the scenario limit.");}
       }
     }
-    const code = frameworkSourceInspector((file) => (isStepSourceFile(file) ? read(file) : Promise.resolve(undefined)));
+    const code = frameworkSourceInspector(async (file) => (isStepSourceFile(file) ? read(file) : undefined));
     const perFile = [];
     for (const file of steps) {
       const local = relative(file);
       const defs = extractStepDefsFromSource(await required(local));
-      perFile.push({ file, defs: await code.registrations(local, defs) });
+      const registrations = await code.registrations(local, defs);
+      perFile.push({ file, defs: registrations.map((def) => ({ ...def, filePath: file })) });
     }
-    const definitions = dropStructuralCopies(perFile).flatMap(({ file, defs }) => defs.map((def) => ({ ...def, filePath: file })));
-    const graph = await graphInWorker({ root, scenarios, definitions }, signal);
+    // A single createBdd option can be repeated by every registration in the file.
+    matchingDefinitionSize(perFile.flatMap(({ defs }) => defs));
+    const uniqueFiles = dropStructuralCopies(perFile, ({ file, defs }) =>
+      JSON.stringify([pathTags(relative(file)), defs.map(({ line, keyword, pattern, isRegex, flags, tags, defaultTags }) =>
+        [line, keyword, pattern, isRegex, flags, tags, defaultTags])]));
+    const definitions = uniqueFiles.flatMap(({ defs }) => defs);
+    const matchKeywords = await code.matchKeywords(PLAYWRIGHT_CONFIG_NAMES);
+    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords }, signal);
     await code.addCalls(graph);
     signal.throwIfAborted();
     return { root, graph, sources, json: serializeGraph(graph) };

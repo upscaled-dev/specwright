@@ -622,6 +622,12 @@
     ],
     "commands": [
       {
+        "command": "playwrightBddRunner.openJiraProjectSearch",
+        "title": "Search Jira Project",
+        "category": "Specwright",
+        "icon": "$(search)"
+      },
+      {
         "command": "playwrightBddRunner.openStoryExplorer",
         "title": "Open Story Explorer",
         "category": "Specwright",
@@ -1587,8 +1593,11 @@
   },
   "dependencies": {
     "@babel/parser": "7.29.9",
+    "@cucumber/cucumber-expressions": "19.0.0",
+    "@cucumber/tag-expressions": "9.1.0",
     "@vscode/codicons": "^0.0.46-24",
-    "marked": "^18.1.0"
+    "marked": "^18.1.0",
+    "minisearch": "7.3.0"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.2.3",

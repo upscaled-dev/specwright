@@ -1,0 +1,70 @@
+import { localCriterionId } from "../stories/criterion-id";
+import { contextSpans, criterionWording, type ProjectIssue, type readProject } from "./project-input";
+import { compareRules, exceptionIn } from "./rule-comparison";
+
+type Snapshot = ReturnType<typeof readProject>;
+
+// An unchanged exemption can still exclude the amount that changed.
+function restriction(text: string) {
+  return !!exceptionIn(text) || /[\d<>≤≥=]|\b(?:exclude\w*|waiv\w*|skip\w*|override\w*|ignore\w*|never|not|no|if|when|without|below|above|under|over|minimum|maximum)\b/i.test(text);
+}
+
+function source(snapshot: Snapshot, issue: ProjectIssue | undefined, id: string, paired?: string) {
+  if (!issue) {return { scope: snapshot.scope };}
+  const { key, id: issueId, updated, summary, description, criteria } = issue;
+  const context = contextSpans(description, criteria).map(({ start, end }) => description.slice(start, end));
+  const criterion = criteria.find(item => item.id === id);
+  const companion = criteria.filter(item => item.id !== id && item.id !== paired).map(item => criterionWording(item.text));
+  const qualification = [summary, ...context, ...companion].find(restriction);
+  const wording = criterion && criterionWording(criterion.text);
+  const wordingStart = criterion && wording !== undefined ? criterion.end - wording.length : undefined;
+  return { scope: snapshot.scope, key, issueId, updated, summary, context, qualification, criterion, wordingStart, wording };
+}
+
+export function checkProjectRules(snapshot: Snapshot, key: string, first: string, second: string) {
+  const id = localCriterionId(second);
+  if (!id || id === localCriterionId(first)) {throw new Error("Choose two distinct criteria.");}
+  return compare(snapshot, snapshot, key, first, id);
+}
+
+export function compareProjectRules(before: Snapshot, after: Snapshot, key: string, criterion: string) {
+  if (before.scope.site !== after.scope.site || before.scope.project !== after.scope.project) {
+    throw new Error("Compare snapshots of the same Jira site and project.");
+  }
+  if (Date.parse(before.scope.capturedAt) >= Date.parse(after.scope.capturedAt)) {
+    throw new Error("The second capture must be later than the first.");
+  }
+  return compare(before, after, key, criterion);
+}
+
+function compare(before: Snapshot, after: Snapshot, key: string, criterion: string, paired?: string) {
+  const id = localCriterionId(criterion);
+  const original = before.issues.find(item => item.key === key);
+  if (!original || !id) {throw new Error("Choose a known original issue and a valid criterion ID.");}
+  const current = after.issues.find(item => item.id === original.id);
+  const left = source(before, original, id, paired);
+  const right = source(after, current, paired ?? id, id);
+  const confirm = (question: string) => ({ status: "confirmation-required", question, before: left, after: right });
+  if (key !== current?.key || !left.wording || !right.wording
+    || original.criteria.length !== current.criteria.length
+    || original.criteria.some((item, i) => current.criteria[i]?.id !== item.id)) {
+    return confirm("Confirm the issue and criterion identities, including any rename, split or merge.");
+  }
+  if (original.summary !== current.summary || JSON.stringify(left.context) !== JSON.stringify(right.context)
+    || original.criteria.some((item, i) => item.id !== id && item.text !== current.criteria[i]?.text)) {
+    return confirm("Confirm the scope of the changed context or companion criteria.");
+  }
+  if (left.qualification || right.qualification) {
+    return confirm("Does the surrounding restriction or exemption apply to this rule?");
+  }
+  if ((original.updated && Date.parse(original.updated) > Date.parse(before.scope.capturedAt))
+    || (current.updated && Date.parse(current.updated) > Date.parse(after.scope.capturedAt))
+    || (!paired && original.updated && current.updated && (Date.parse(original.updated) > Date.parse(current.updated)
+      || (Date.parse(original.updated) === Date.parse(current.updated) && left.wording !== right.wording)))) {
+    return confirm("Check the source revisions against the capture times.");
+  }
+  const comparison = compareRules(left.wording, right.wording);
+  // A reversal across revisions is a change. Only simultaneous rules can conflict.
+  if (!paired) {delete comparison.evidence.conflict;}
+  return { status: "compared", mode: paired ? "same-snapshot" : "revisions", before: left, after: right, comparison };
+}

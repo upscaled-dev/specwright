@@ -1,24 +1,26 @@
 import { posix } from "node:path";
+import type { ParserOptions } from "@babel/parser";
 import type * as t from "@babel/types";
 import type { ParsedStepDef } from "../providers/step-definition-provider";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./graph";
-import { portablePath } from "./storage";
+import { bind, bindDeclaration, bodyWrites, classWrites, handlerBindings, importedClassBinding, inCurrentBody, newReceiver,
+  type Bindings, type InlineHandler, type SourceBindings } from "./bindings";
+import { handlerNode, importedHandlerResolver, namedImport, namedStepHandlers, syntax, type HandlerSpan } from "./handlers";
+import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import type { StepRegistration } from "./matching";
+import { maxPortablePathLength, portablePath } from "./storage";
 
-type Handler = t.ArrowFunctionExpression | t.FunctionExpression;
-type Binding =
-  | { kind: "class"; declaration: t.ClassDeclaration }
-  | { kind: "instance"; initializer: t.NewExpression }
-  | { kind: "import"; source: string; name: string }
-  | { kind: "request" }
-  | null;
-type Bindings = Map<string, Binding>;
-
-interface ModuleSource {
-  bindings: Bindings;
+interface ModuleSource extends SourceBindings {
   exports: Map<string, string>;
-  handlers: Map<number, Handler | null>;
-  registrations: Map<number, Pick<ParsedStepDef, "keyword" | "pattern" | "isRegex">[]>;
+  handlers: Map<number, InlineHandler | null>;
+  namedHandlers: Pick<ReturnType<typeof namedStepHandlers>, "imports" | "exports">;
+  registrations: Map<number, RegistrationCall[]>;
+  matchKeywords: boolean;
+}
+
+interface RegistrationCall {
+  rawPattern: string;
+  definition: StepRegistration;
 }
 
 const SCRIPT_SUFFIXES = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
@@ -27,108 +29,101 @@ const REGISTRATIONS = new Set(["Given", "When", "Then", "Step"]);
 const REQUEST_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const MAX_CODE_READS = 12_000;
 const MAX_PARSED_CHARACTERS = 8 * 1024 * 1024;
+const parserOptions: ParserOptions = { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false };
 
-function syntaxNode(value: unknown): value is t.Node {
-  return value !== null && typeof value === "object" && "type" in value && typeof value.type === "string";
-}
-
-function* syntax(root: t.Node, descend: (node: t.Node) => boolean): Iterable<t.Node> {
-  const pending = [root];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!node) {break;}
-    yield node;
-    if (!descend(node)) {continue;}
-    for (const value of Object.values(node)) {
-      if (Array.isArray(value)) {
-        for (const child of value) {
-          if (syntaxNode(child)) {pending.push(child);}
-        }
-      } else if (syntaxNode(value)) {
-        pending.push(value);
-      }
-    }
-  }
-}
-
-function inCurrentBody(node: t.Node): boolean {
-  switch (node.type) {
-    case "FunctionDeclaration": case "FunctionExpression": case "ArrowFunctionExpression":
-    case "ClassDeclaration": case "ClassExpression": case "ObjectMethod": case "WithStatement":
-      return false;
-    default: return true;
-  }
-}
-
-function bind(bindings: Bindings, name: string, binding: Binding): void {
-  bindings.set(name, bindings.has(name) ? null : binding);
-}
-
-function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false): void {
-  switch (pattern.type) {
-    case "Identifier": bind(bindings, pattern.name, null); break;
-    case "AssignmentPattern": blockPattern(bindings, pattern.left); break;
-    case "RestElement": blockPattern(bindings, pattern.argument); break;
-    case "ArrayPattern":
-      for (const item of pattern.elements) {
-        if (item) {blockPattern(bindings, item);}
-      }
-      break;
-    case "ObjectPattern":
-      for (const prop of pattern.properties) {
-        if (fixtures && prop.type === "ObjectProperty" && !prop.computed && prop.key.type === "Identifier"
-          && prop.key.name === "request" && prop.value.type === "Identifier") {
-          bind(bindings, prop.value.name, { kind: "request" });
-        } else {
-          blockPattern(bindings, prop.type === "RestElement" ? prop.argument : prop.value);
-        }
-      }
-      break;
-  }
-}
-
-function bindDeclaration(bindings: Bindings, statement: t.Node): void {
-  if (statement.type === "ClassDeclaration" && statement.id) {
-    bind(bindings, statement.id.name, { kind: "class", declaration: statement });
-  } else if (statement.type === "FunctionDeclaration" && statement.id) {
-    bind(bindings, statement.id.name, null);
-  } else if (statement.type === "VariableDeclaration") {
-    for (const { id, init } of statement.declarations) {
-      if (statement.kind === "const" && id.type === "Identifier" && init?.type === "NewExpression") {
-        bind(bindings, id.name, { kind: "instance", initializer: init });
-      } else {
-        blockPattern(bindings, id);
-      }
-    }
-  }
-}
-
-function registration(call: t.CallExpression, source: string): Pick<ParsedStepDef, "keyword" | "pattern" | "isRegex"> | undefined {
-  if (call.callee.type !== "Identifier" || !REGISTRATIONS.has(call.callee.name)) {return undefined;}
-  const [first, second] = call.arguments;
-  if (!second || second.type === "NullLiteral" || (second.type === "Identifier" && second.name === "undefined")) {return undefined;}
-  const keyword = call.callee.name as ParsedStepDef["keyword"];
-  if (first?.type === "RegExpLiteral") {return { keyword, pattern: first.pattern, isRegex: true };}
-  if ((first?.type === "StringLiteral" || (first?.type === "TemplateLiteral" && !first.expressions.length))
-    && typeof first.start === "number" && typeof first.end === "number") {
-    return { keyword, pattern: source.slice(first.start + 1, first.end - 1), isRegex: false };
+function staticProperty(object: t.ObjectExpression, name: string): t.Node | null | undefined {
+  for (let index = object.properties.length - 1; index >= 0; index--) {
+    const property = object.properties[index];
+    if (!property || property.type === "SpreadElement" || property.computed) {return null;}
+    const key = property.key.type === "Identifier" ? property.key.name
+      : property.key.type === "StringLiteral" ? property.key.value : undefined;
+    if (key === name) {return property.type === "ObjectProperty" ? property.value : null;}
   }
   return undefined;
 }
 
-function inspectModule(program: t.Program, source: string): ModuleSource {
+function literalString(node: t.Node | null | undefined): string | undefined {
+  if (node?.type === "StringLiteral") {return node.value;}
+  if (node?.type === "TemplateLiteral" && !node.expressions.length) {return node.quasis[0]?.value.cooked ?? undefined;}
+  return undefined;
+}
+
+function bddCallName(call: t.CallExpression, bindings: Bindings): string | undefined {
+  const binding = call.callee.type === "Identifier" ? bindings.get(call.callee.name) : undefined;
+  return binding?.kind === "import" && binding.source === "playwright-bdd" ? binding.name : undefined;
+}
+
+function bindBddFactories(program: t.Program, bindings: Bindings): void {
+  const destructuring = program.body.flatMap((statement) => {
+    const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+    if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") {return [];}
+    return declaration.declarations.flatMap(({ id, init }) =>
+      (id.type === "ObjectPattern" && init?.type === "CallExpression" ? [{ pattern: id, call: init }] : []));
+  });
+  for (const { pattern, call } of destructuring) {
+    const [source] = call.arguments;
+    if (call.callee.type !== "Identifier" || call.callee.name !== "require" || bindings.has("require")
+      || call.arguments.length !== 1 || source?.type !== "StringLiteral" || source.value !== "playwright-bdd") {continue;}
+    for (const property of pattern.properties) {
+      if (property.type === "ObjectProperty" && !property.computed && property.key.type === "Identifier"
+        && property.value.type === "Identifier") {
+        bindings.set(property.value.name, { kind: "import", source: source.value, name: property.key.name });
+      }
+    }
+  }
+  for (const { pattern, call } of destructuring) {
+    if (bddCallName(call, bindings) !== "createBdd") {continue;}
+    const [test, options] = call.arguments;
+    const tagValue = test?.type === "SpreadElement" ? null
+      : options?.type === "ObjectExpression" ? staticProperty(options, "tags")
+        : options === undefined || options.type === "NullLiteral" ? undefined : null;
+    const defaultTags = tagValue === undefined ? undefined : literalString(tagValue) ?? null;
+    for (const property of pattern.properties) {
+      if (property.type === "ObjectProperty" && !property.computed && property.key.type === "Identifier"
+        && REGISTRATIONS.has(property.key.name) && property.value.type === "Identifier") {
+        bindings.set(property.value.name, { kind: "step", keyword: property.key.name, defaultTags });
+      }
+    }
+  }
+}
+
+function registration(call: t.CallExpression, source: string, bindings: Bindings): RegistrationCall | undefined {
+  if (call.callee.type !== "Identifier" || !REGISTRATIONS.has(call.callee.name)) {return undefined;}
+  const [first, second, third] = call.arguments;
+  const line = call.callee.loc?.start.line;
+  const handler = third ?? second;
+  if (line === undefined || call.arguments.length > 3 || !handler || handler.type === "SpreadElement"
+    || handler.type === "NullLiteral" || (handler.type === "Identifier" && handler.name === "undefined")) {return undefined;}
+  const keyword = call.callee.name as StepRegistration["keyword"];
+  const binding = bindings.get(keyword);
+  if (binding?.kind === "step" && binding.keyword !== keyword) {return undefined;}
+  const defaultTags = binding?.kind === "step" ? binding.defaultTags : undefined;
+  if (defaultTags === null) {return undefined;}
+  const option = third ? (second?.type === "ObjectExpression" ? staticProperty(second, "tags") : null) : undefined;
+  const tags = literalString(option);
+  if (option !== undefined && tags === undefined) {return undefined;}
+  const fields = { keyword, line: line - 1, ...(tags === undefined ? {} : { tags }), ...(defaultTags ? { defaultTags } : {}) };
+  if (first?.type === "RegExpLiteral") {
+    return { rawPattern: first.pattern, definition: { ...fields, pattern: first.pattern, isRegex: true, flags: first.flags } };
+  }
+  const pattern = literalString(first);
+  if (pattern !== undefined && typeof first?.start === "number" && typeof first.end === "number") {
+    return { rawPattern: source.slice(first.start + 1, first.end - 1), definition: { ...fields, pattern, isRegex: false } };
+  }
+  return undefined;
+}
+
+function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers"> {
   const bindings: Bindings = new Map();
   const exports = new Map<string, string>();
-  const handlers = new Map<number, Handler | null>();
+  const handlers: ModuleSource["handlers"] = new Map();
   const registrations: ModuleSource["registrations"] = new Map();
+  const keywordOptions: boolean[] = [];
   for (const statement of program.body) {
     if (statement.type === "ImportDeclaration") {
       for (const specifier of statement.specifiers) {
-        const imported = specifier.type === "ImportSpecifier" && specifier.importKind !== "type"
-          && statement.importKind !== "type" ? specifier.imported : undefined;
-        bind(bindings, specifier.local.name, imported?.type === "Identifier" ? {
-          kind: "import", source: statement.source.value, name: imported.name,
-        } : null);
+        const imported = namedImport(statement, specifier);
+        bind(bindings, specifier.local.name, imported ? { kind: "import", ...imported } : null);
       }
     } else if (statement.type === "ExportNamedDeclaration" && !statement.source && statement.exportKind !== "type") {
       const declaration = statement.declaration;
@@ -147,8 +142,15 @@ function inspectModule(program: t.Program, source: string): ModuleSource {
       bindDeclaration(bindings, statement);
     }
   }
+  bindBddFactories(program, bindings);
   for (const node of syntax(program, (item) => item.type !== "BlockStatement" && inCurrentBody(item))) {
-    if (node.type !== "CallExpression" || !registration(node, source)) {continue;}
+    if (node.type !== "CallExpression") {continue;}
+    if (bddCallName(node, bindings) === "defineBddConfig") {
+      const option = node.arguments[0];
+      const value = option?.type === "ObjectExpression" ? staticProperty(option, "matchKeywords") : undefined;
+      keywordOptions.push(value?.type === "BooleanLiteral" && value.value);
+    }
+    if (!registration(node, source, bindings)) {continue;}
     const line = node.callee.loc?.start.line;
     const handler = node.arguments.at(-1);
     if (line !== undefined) {
@@ -158,34 +160,23 @@ function inspectModule(program: t.Program, source: string): ModuleSource {
   }
   for (const node of syntax(program, () => true)) {
     if (node.type !== "CallExpression") {continue;}
-    const found = registration(node, source);
+    const found = registration(node, source, bindings);
     const line = node.callee.loc?.start.line;
     if (!found || line === undefined) {continue;}
     const atLine = registrations.get(line);
     if (atLine) {atLine.push(found);}
     else {registrations.set(line, [found]);}
+    definitions.set(node, found.definition);
   }
-  return { bindings, exports, handlers, registrations };
+  return { bindings, writes: bodyWrites(program), exports, handlers, registrations,
+    matchKeywords: keywordOptions.length > 0 && keywordOptions.every(Boolean) };
 }
 
-function handlerBindings(handler: Handler): Bindings {
-  const bindings: Bindings = new Map();
-  for (const [index, param] of handler.params.entries()) {blockPattern(bindings, param, index === 0);}
-  if (handler.type === "FunctionExpression" && handler.id) {bind(bindings, handler.id.name, null);}
-  const direct = new Set<t.Node>(handler.body.type === "BlockStatement" ? handler.body.body : []);
-  // Nested block bindings can shadow a direct receiver. Leave that name unresolved.
-  for (const node of syntax(handler.body, inCurrentBody)) {
-    if (direct.has(node)) {
-      bindDeclaration(bindings, node);
-    } else if (node.type === "VariableDeclaration") {
-      for (const declaration of node.declarations) {blockPattern(bindings, declaration.id);}
-    } else if ((node.type === "ClassDeclaration" || node.type === "FunctionDeclaration") && node.id) {
-      bind(bindings, node.id.name, null);
-    } else if (node.type === "CatchClause" && node.param) {
-      blockPattern(bindings, node.param);
-    }
-  }
-  return bindings;
+function moduleNamedHandlers(program: t.Program, definitions: ReadonlyMap<t.Node, StepRegistration>, { bindings, writes }: SourceBindings) {
+  return namedStepHandlers(program, definitions, ({ callee }) => {
+    if (callee.type !== "Identifier" || (bindings.has(callee.name) && bindings.get(callee.name)?.kind !== "step")) {return false;}
+    return !writes.hasName(callee.name);
+  });
 }
 
 function callSites(body: t.Node): t.CallExpression[] {
@@ -204,13 +195,16 @@ function member(call: t.CallExpression): { object: t.Expression; name: string } 
   return undefined;
 }
 
-function requestTitle(call: t.CallExpression, local: Bindings | undefined): string | undefined {
+function requestNode(file: string, call: t.CallExpression, local?: SourceBindings, classScope?: SourceBindings["writes"]): MapNode | undefined {
   const target = member(call);
-  if (!target || !REQUEST_METHODS.has(target.name)) {return undefined;}
+  const loc = call.loc?.start;
+  if (!loc || !target || !REQUEST_METHODS.has(target.name)) {return undefined;}
   const object = target.object;
-  const fixture = object.type === "Identifier" && local?.get(object.name)?.kind === "request";
+  const fixture = object.type === "Identifier" && local?.bindings.get(object.name)?.kind === "request"
+    && !local.writes.hasMember(object.name, target.name);
   const property = !local && object.type === "MemberExpression" && !object.computed && object.object.type === "ThisExpression"
-    && object.property.type === "Identifier" && object.property.name === "request";
+    && object.property.type === "Identifier" && object.property.name === "request"
+    && !classScope?.hasMember("this", "request") && !classScope?.hasMember("this.request", target.name);
   if (!fixture && !property) {return undefined;}
   const argument = call.arguments[0];
   const input = argument?.type === "StringLiteral" ? argument.value
@@ -228,23 +222,11 @@ function requestTitle(call: t.CallExpression, local: Bindings | undefined): stri
       }
       return /^[A-Za-z\d_.~-]*$/.test(part) ? part : "[redacted]";
     }).join("/");
-    return frameworkMapLabel(`${target.name.toUpperCase()} ${route}`);
+    const title = frameworkMapLabel(`${target.name.toUpperCase()} ${route}`);
+    return { type: "API request", id: `request:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
   } catch {
     return undefined;
   }
-}
-
-function newReceiver(object: t.Expression, local: Bindings, module: Bindings, call: t.CallExpression): Binding {
-  if (object.type === "NewExpression" && object.callee.type === "Identifier") {
-    return (local.has(object.callee.name) ? local : module).get(object.callee.name) ?? null;
-  }
-  if (object.type !== "Identifier") {return null;}
-  const fromLocal = local.has(object.name);
-  const binding = (fromLocal ? local : module).get(object.name);
-  if (binding?.kind !== "instance" || binding.initializer.callee.type !== "Identifier"
-    || (fromLocal && (binding.initializer.start ?? 0) > (call.start ?? 0))) {return null;}
-  const name = binding.initializer.callee.name;
-  return (fromLocal && local.has(name) ? local : module).get(name) ?? null;
 }
 
 function indexMethods(declaration: t.ClassDeclaration): Map<string, t.ClassMethod | undefined> {
@@ -260,17 +242,94 @@ function indexMethods(declaration: t.ClassDeclaration): Map<string, t.ClassMetho
   return methods;
 }
 
-export function frameworkSourceInspector(read: (file: string) => Promise<string | undefined>) {
+function methodNode(file: string, className: string | undefined, name: string, method: t.ClassMethod): MapNode | undefined {
+  const loc = method.key.loc?.start;
+  if (!loc) {return undefined;}
+  const title = frameworkMapLabel(`${className}.${name}`);
+  return { type: "Method", id: `method:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
+}
+
+function parseProgram(text: string, parse: typeof import("@babel/parser").parse): t.Program {
+  return parse(text, parserOptions).program;
+}
+
+export function frameworkSourceRegions(
+  file: string,
+  text: string,
+  parse: typeof import("@babel/parser").parse,
+  exportedHandlerFilter?: ((site: MapNode) => boolean) | ReadonlySet<string>,
+) {
+  const program = parseProgram(text, parse);
+  const definitions = new Map<t.Node, StepRegistration>();
+  const module = inspectModule(program, text, definitions);
+  const { declarations, uses, exportedDeclarations } = moduleNamedHandlers(program, definitions, module);
+  const methods = sourceMethods(file, module.bindings);
+  // Nested registrations are part of the enclosing region's syntax.
+  const methodNodes = new Set<t.Node>(methods.map(({ method }) => method));
+  const handlerNodes = new Set<t.Node>();
+  for (const handler of uses.values()) {handlerNodes.add(handler.declaration);}
+  const exportedHandlers = [];
+  if (exportedHandlerFilter) {
+    const current = typeof exportedHandlerFilter === "function";
+    const candidates = current ? exportedDeclarations : Array.from(exportedHandlerFilter, (name) => declarations.get(name));
+    for (const handler of candidates) {
+      if (!handler) {continue;}
+      const site = handlerNode(file, handler);
+      if (current && !exportedHandlerFilter(site)) {continue;}
+      const declaration = handler.declaration;
+      const body = declaration.type === "FunctionDeclaration" ? declaration : declaration.init;
+      const methods = body && (body.type === "FunctionDeclaration" || body.type === "FunctionExpression"
+        || body.type === "ArrowFunctionExpression") ? sourceMethods(file, handlerBindings(body)) : [];
+      exportedHandlers.push({ handler, site, methods });
+      handlerNodes.add(handler.declaration);
+    }
+  }
+  const steps = [];
+  for (const node of syntax(program, (item) => !methodNodes.has(item) && !handlerNodes.has(item) && !definitions.has(item))) {
+    if (node.type !== "CallExpression") {continue;}
+    const definition = definitions.get(node);
+    const handler = node.arguments.at(-1);
+    const namedHandler = uses.get(node);
+    if (definition && (namedHandler || handler?.type === "ArrowFunctionExpression" || handler?.type === "FunctionExpression")) {
+      steps.push({ call: node, definition, namedHandler, uniqueAtLine: module.registrations.get(definition.line + 1)?.length === 1 });
+    }
+  }
+  return { program, methods, steps, declarations, exportedHandlers };
+}
+
+function sourceMethods(file: string, bindings: Bindings) {
+  const methods = [];
+  for (const binding of bindings.values()) {
+    if (binding?.kind !== "class" || !binding.declaration.id) {continue;}
+    const className = binding.declaration.id.name;
+    for (const [name, method] of indexMethods(binding.declaration)) {
+      if (!method) {continue;}
+      const site = methodNode(file, className, name, method);
+      if (site) {methods.push({ name, className, method, site });}
+    }
+  }
+  return methods;
+}
+
+// Undefined marks an absent candidate. Null marks a candidate that cannot be inspected safely.
+type ReadSource = (file: string) => Promise<string | null | undefined>;
+
+export function frameworkSourceInspector(read: ReadSource) {
   let parser: Promise<typeof import("@babel/parser")> | undefined;
   const modules = new Map<string, ModuleSource | undefined>();
-  const sources = new Map<string, string | undefined>();
+  const sources = new Map<string, string | null | undefined>();
   const resolutions = new Map<string, string | undefined>();
   let parsedCharacters = 0;
+  const reserveParse = (length: number): boolean => {
+    if (parsedCharacters + length > MAX_PARSED_CHARACTERS) {return false;}
+    parsedCharacters += length;
+    return true;
+  };
 
-  const sourceFor = async (file: string): Promise<string | undefined> => {
-    if (!portablePath(file)) {return undefined;}
+  const sourceFor = async (file: string): ReturnType<ReadSource> => {
+    if (!portablePath(file)) {return null;}
     if (sources.has(file)) {return sources.get(file);}
-    if (sources.size >= MAX_CODE_READS) {return undefined;}
+    if (sources.size >= MAX_CODE_READS) {return null;}
     const text = await read(file);
     sources.set(file, text);
     return text;
@@ -279,16 +338,18 @@ export function frameworkSourceInspector(read: (file: string) => Promise<string 
     if (modules.has(file)) {return modules.get(file);}
     const text = await sourceFor(file);
     let result: ModuleSource | undefined;
-    if (text !== undefined) {
-      if (parsedCharacters + text.length > MAX_PARSED_CHARACTERS) {
+    if (typeof text === "string") {
+      if (!reserveParse(text.length)) {
         if (required) {throw new Error("Framework Map exceeds the code inspection limit.");}
         return undefined;
       }
-      parsedCharacters += text.length;
       const { parse } = await (parser ??= import("@babel/parser"));
       try {
-        const { program } = parse(text, { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false });
-        result = inspectModule(program, text);
+        const program = parseProgram(text, parse);
+        const definitions = new Map<t.Node, StepRegistration>();
+        const module = inspectModule(program, text, definitions);
+        const { imports, exports } = moduleNamedHandlers(program, definitions, module);
+        result = { ...module, namedHandlers: { imports, exports } };
       } catch {
         // An unparseable module supplies no verified registrations or call sites.
       }
@@ -296,8 +357,22 @@ export function frameworkSourceInspector(read: (file: string) => Promise<string 
     modules.set(file, result);
     return result;
   };
+  const loadHandler = async (file: string, { start, end, line, column }: HandlerSpan): Promise<InlineHandler | undefined> => {
+    const text = sources.get(file);
+    if (typeof text !== "string" || !reserveParse(end - start)) {return undefined;}
+    const { parseExpression } = await (parser ??= import("@babel/parser"));
+    try {
+      const handler = parseExpression(text.slice(start, end), {
+        ...parserOptions, sourceType: "module", startIndex: start, startLine: line, startColumn: column,
+      });
+      if (handler.type === "FunctionExpression" || handler.type === "ArrowFunctionExpression") {return handler;}
+    } catch {
+      // The declaration is still mapped when its call sites cannot be inspected on their own.
+    }
+    return undefined;
+  };
   const resolveFile = async (source: string, from: string): Promise<string | undefined> => {
-    if (!/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
+    if (source.length > maxPortablePathLength || !/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
     const base = posix.join(posix.dirname(from), source).replace(/\/$/, "");
     if (base !== "." && !portablePath(base)) {return undefined;}
     if (resolutions.has(base)) {return resolutions.get(base);}
@@ -308,26 +383,39 @@ export function frameworkSourceInspector(read: (file: string) => Promise<string 
     if (sources.size + possible.filter((file) => !sources.has(file)).length > MAX_CODE_READS) {return undefined;}
     let resolved: string | undefined;
     for (const file of possible) {
-      if (await sourceFor(file) === undefined) {continue;}
-      if (resolved) {resolved = undefined; break;}
+      const text = await sourceFor(file);
+      if (text === undefined) {continue;}
+      if (text === null || resolved) {resolved = undefined; break;}
       resolved = file;
     }
     resolutions.set(base, resolved);
     return resolved;
   };
   return {
-    async registrations(file: string, definitions: readonly ParsedStepDef[]): Promise<ParsedStepDef[]> {
+    async registrations(file: string, definitions: readonly ParsedStepDef[]): Promise<StepRegistration[]> {
       if (!definitions.length) {return [];}
       const module = await load(file, true);
       if (!module) {throw new Error("Framework Map could not parse a step definition file.");}
-      return definitions.filter((def) => module.registrations.get(def.line + 1)?.some((found) =>
-        found.keyword === def.keyword && found.pattern === def.pattern && found.isRegex === def.isRegex));
+      return definitions.flatMap((def) => {
+        const found = module.registrations.get(def.line + 1)?.filter(({ rawPattern, definition }) =>
+          definition.keyword === def.keyword && rawPattern === def.pattern && definition.isRegex === def.isRegex);
+        return found?.length === 1 && found[0] ? [found[0].definition] : [];
+      });
     },
-    addCalls: (graph: MapGraph) => enrichGraph(graph, load, resolveFile),
+    async matchKeywords(files: readonly string[]): Promise<boolean> {
+      for (const file of files) {
+        if (await sourceFor(file) === undefined) {continue;}
+        const config = await load(file, true);
+        if (!config) {throw new Error("Framework Map could not read the root Playwright config.");}
+        return config.matchKeywords;
+      }
+      return false;
+    },
+    addCalls: (graph: MapGraph) => enrichGraph(graph, load, resolveFile, loadHandler),
   };
 }
 
-export function addFrameworkCalls(graph: MapGraph, read: (file: string) => Promise<string | undefined>): Promise<void> {
+export function addFrameworkCalls(graph: MapGraph, read: ReadSource): Promise<void> {
   return frameworkSourceInspector(read).addCalls(graph);
 }
 
@@ -335,12 +423,15 @@ async function enrichGraph(
   graph: MapGraph,
   load: (file: string) => Promise<ModuleSource | undefined>,
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
+  loadHandler: (file: string, span: HandlerSpan) => Promise<InlineHandler | undefined>,
 ): Promise<void> {
   const definitions = graph.nodes.filter((node) => node.type === "Step definition");
   if (!definitions.length) {return;}
-  const methodIndexes = new WeakMap<t.ClassDeclaration, Map<string, t.ClassMethod | undefined>>();
+  const resolveHandler = importedHandlerResolver(async (file) => (await load(file))?.namedHandlers.exports, resolveFile);
+  const classes = new WeakMap<t.ClassDeclaration, { methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites> }>();
   const ids = new Set(graph.nodes.map((node) => node.id));
   const links = new Set(graph.edges.map((link) => `${link.from}\0${link.to}`));
+  const inspectedHandlers = new Set<string>();
   const inspectedMethods = new Set<string>();
   const append = (from: MapNode, node: MapNode): void => {
     const link = `${from.id}\0${node.id}`;
@@ -351,49 +442,62 @@ async function enrichGraph(
     links.add(link);
     graph.edges.push({ from: from.id, to: node.id });
   };
-  const addRequest = (from: MapNode, call: t.CallExpression, local?: Bindings): void => {
-    const title = requestTitle(call, local);
-    const loc = call.loc?.start;
-    if (!title || !loc) {return;}
-    append(from, { type: "API request", id: `request:${from.file}:${loc.line}:${loc.column}`, file: from.file, title, line: loc.line });
-  };
-
-  for (const definition of definitions) {
-    const module = await load(definition.file);
-    const handler = module?.handlers.get(definition.line);
-    if (!module || !handler || module.registrations.get(definition.line)?.length !== 1) {continue;}
-    const local = handlerBindings(handler);
+  const addBodyCalls = async (from: MapNode, handler: InlineHandler, module: SourceBindings): Promise<void> => {
+    const local = { bindings: handlerBindings(handler), writes: bodyWrites(handler.body) };
     for (const call of callSites(handler.body)) {
-      addRequest(definition, call, local);
+      const request = requestNode(from.file, call, local);
+      if (request) {append(from, request);}
       const target = member(call);
       if (!target) {continue;}
-      let binding = newReceiver(target.object, local, module.bindings, call);
-      let file = definition.file;
+      let binding = newReceiver(target.object, target.name, local, module, call);
+      let file = from.file;
       if (binding?.kind === "import") {
         const importedFile = await resolveFile(binding.source, file);
         if (!importedFile) {continue;}
         const imported = await load(importedFile);
         const name = imported?.exports.get(binding.name);
-        binding = name ? imported?.bindings.get(name) ?? null : null;
+        binding = imported && name ? importedClassBinding(imported, name, target.name) : null;
         file = importedFile;
       }
       if (binding?.kind !== "class") {continue;}
       const { declaration } = binding;
-      let methods = methodIndexes.get(declaration);
-      if (!methods) {
-        methods = indexMethods(declaration);
-        methodIndexes.set(declaration, methods);
+      let info = classes.get(declaration);
+      if (!info) {
+        info = { methods: indexMethods(declaration), writes: classWrites(declaration) };
+        classes.set(declaration, info);
       }
-      const method = methods.get(target.name);
-      const loc = method?.key.loc?.start;
-      if (!method || !loc) {continue;}
-      const title = frameworkMapLabel(`${declaration.id?.name}.${target.name}`);
-      const node: MapNode = { type: "Method", id: `method:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
-      append(definition, node);
-      if (!inspectedMethods.has(node.id)) {
-        inspectedMethods.add(node.id);
-        for (const request of callSites(method.body)) {addRequest(node, request);}
+      if (info.writes.hasMember("this", target.name)) {continue;}
+      const method = info.methods.get(target.name);
+      const node = method && methodNode(file, declaration.id?.name, target.name, method);
+      if (!method || !node) {continue;}
+      append(from, node);
+      if (inspectedMethods.has(node.id)) {continue;}
+      inspectedMethods.add(node.id);
+      for (const call of callSites(method.body)) {
+        const request = requestNode(node.file, call, undefined, info.writes);
+        if (request) {append(node, request);}
       }
     }
+  };
+
+  for (const definition of definitions) {
+    const module = await load(definition.file);
+    if (module?.registrations.get(definition.line)?.length !== 1) {continue;}
+    const imported = module.namedHandlers.imports.get(definition.line);
+    if (imported) {
+      const found = await resolveHandler(imported, definition.file);
+      if (!found) {continue;}
+      const { node, span } = found;
+      append(definition, node);
+      if (!inspectedHandlers.has(node.id)) {
+        inspectedHandlers.add(node.id);
+        const owner = await load(node.file);
+        const handler = owner && await loadHandler(node.file, span);
+        if (owner && handler) {await addBodyCalls(node, handler, owner);}
+      }
+      continue;
+    }
+    const handler = module.handlers.get(definition.line);
+    if (handler) {await addBodyCalls(definition, handler, module);}
   }
 }

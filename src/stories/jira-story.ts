@@ -42,7 +42,7 @@ interface Line {
 const stepLine = new RegExp(String.raw`^(?:${STEP_KEYWORDS})[ \t]+\S`, "i");
 
 // Jira paragraphs can split a single identifier across formatted text nodes.
-function* lines(value: unknown, depth = 0, indent = "", supported = true): Generator<Line> {
+export function* jiraLines(value: unknown, depth = 0, indent = "", supported = true): Generator<Line> {
   if (depth === 0 && typeof value === "string") {
     for (const text of value.split(/\r?\n/)) {yield { text, complete: true };}
     return;
@@ -85,7 +85,7 @@ function* lines(value: unknown, depth = 0, indent = "", supported = true): Gener
   }
   if (type === "bulletList" || type === "orderedList") {
     for (const child of content) {
-      yield* lines(child, depth + 1, indent + (type === "bulletList" ? "- " : "1. "),
+      yield* jiraLines(child, depth + 1, indent + (type === "bulletList" ? "- " : "1. "),
         supported && record(child) && child["type"] === "listItem");
     }
     return;
@@ -93,7 +93,7 @@ function* lines(value: unknown, depth = 0, indent = "", supported = true): Gener
   const known = type === "doc" && depth === 0 || type === "listItem" || type === "blockquote";
   if (!known) {yield { text: "", complete: false };}
   for (const child of content) {
-    yield* lines(child, depth + 1, type === "blockquote" ? `${indent}> ` : indent, supported && known);
+    yield* jiraLines(child, depth + 1, type === "blockquote" ? `${indent}> ` : indent, supported && known);
   }
 }
 
@@ -151,7 +151,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
           criterion.complete && section && text.length <= MAX_REVIEW_TEXT
           ? { text, ...(section.length ? { scope: section } : {}) } : undefined);
       };
-      for (const line of value === null ? [] : lines(readable ? value : undefined)) {
+      for (const line of value === null ? [] : jiraLines(readable ? value : undefined)) {
         const match = criterionDefinition(line.text);
         const text = (line.indent ?? "") + (match?.label ?? line.text);
         const level = line.heading;

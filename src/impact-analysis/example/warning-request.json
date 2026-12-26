@@ -1,0 +1,13 @@
+{
+  "changes": [
+    {
+      "file": "checkout.ts",
+      "before": "export class Checkout {\n  submit() { return this.request.post('/old'); }\n  refund() { return this.request.post('/refund'); }\n}",
+      "after": "export class Checkout {\n  submit() { return this.request.post('/payments'); }\n  refund() { return this.request.post('/refund'); }\n}"
+    },
+    { "file": "broken.ts", "before": "{", "after": "[" },
+    { "file": "settings.json", "before": "{}", "after": "[1]" },
+    { "file": "other-settings.json", "before": "{}", "after": "[1]" },
+    { "file": "deleted.ts", "before": "start();", "after": null }
+  ]
+}

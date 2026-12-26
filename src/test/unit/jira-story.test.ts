@@ -3,6 +3,7 @@ import { fetchStory, MAX_REVIEW_TEXT } from "../../stories/jira-story";
 import { CriterionReviews } from "../../stories/criterion-evidence";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
+import jiraSpw46 from "./fixtures/jira-spw-46.json";
 
 const key = "SHOP-142";
 const site = "tenant.atlassian.net";
@@ -57,6 +58,21 @@ ${id}: Approve\nAC-AC1: Legacy named criterion\nAC-APPROVE: Permit\nAC2 is discu
   expect(story.revision?.criteria.get("AC-1")?.text).toBe("Approve");
 });
 
+it("reads hyphen-delimited numbers without interpreting undelimited text or named IDs as numbers", async () => {
+  const notes = ["AC1-ordinary prose", "AC-LEGACY - ordinary prose"];
+  const story = await read({ description: [...notes,
+    "AC1- Approve a valid card", "AC2 - Send a receipt", "AC-AC1: Keep the named check",
+  ].join("\n") });
+  expect([...story.criteria]).toEqual([
+    ["AC-1", { displayId: "AC1", label: "Approve a valid card" }],
+    ["AC-2", { displayId: "AC2", label: "Send a receipt" }],
+    ["AC-AC1", { label: "Keep the named check" }],
+  ]);
+  expect(story.revision?.context).toContain(notes.join("\n"));
+  expect(story.revision?.criteria.get("AC-1")?.text).toBe("Approve a valid card");
+  expect(story.revision?.criteria.get("AC-2")?.text).toBe("Send a receipt");
+});
+
 it("keeps large and zero-only criterion codes exact", async () => {
   const large = "9007199254740993123456789";
   const story = await read({ description: `AC000: Zero\nAC-0${large}: Large` });
@@ -103,6 +119,35 @@ it("reviews numbered criteria whose steps are in a Jira code block", async () =>
   expect(story.criteria.get("AC-1")).toEqual({ displayId: "AC1", label: "Given a funded account" });
   expect(story.revision?.criteria.get("AC-1")?.text).toBe(steps);
   expect(story.revision?.criteria.get("AC-REFUND")?.text).toBe("Offer a refund");
+});
+
+it("keeps all five published Jira Gherkin criteria complete and reviewable", async () => {
+  const { response } = jiraSpw46;
+  const story = await fetchStory({
+    ...connection, fetchImpl: async () => Response.json(response),
+  }, response.key, "description", "Criterion");
+  const [, ...definitionBlocks] = response.fields.description.content;
+  expect(definitionBlocks).toHaveLength(10);
+  const expected = Array.from({ length: 5 }, (_, index) => {
+    const displayId = `AC${index + 1}`;
+    const heading = definitionBlocks[index * 2]!;
+    const block = definitionBlocks[index * 2 + 1]!;
+    const title = heading.content[0]!.text;
+    const steps = block.content[0]!.text;
+    expect(heading.type).toBe("paragraph");
+    expect(title.startsWith(`${displayId}- `)).toBe(true);
+    expect(block).toMatchObject({ type: "codeBlock", attrs: { language: "gherkin" } });
+    const lines = steps.split("\n");
+    expect(lines[0]).toMatch(/^Given \S/);
+    const when = lines.findIndex(line => /^When \S/.test(line));
+    const then = lines.findIndex(line => /^Then \S/.test(line));
+    expect(when).toBeGreaterThan(0);
+    expect(then).toBeGreaterThan(when);
+    expect(lines.every(line => /^(Given|When|Then|And|But) \S/.test(line))).toBe(true);
+    return { id: `AC-${index + 1}`, displayId, label: title.slice(displayId.length + 2), steps };
+  });
+  expect([...story.criteria]).toEqual(expected.map(({ id, displayId, label }) => [id, { displayId, label }]));
+  expect([...story.revision!.criteria]).toEqual(expected.map(({ id, label, steps }) => [id, { text: `${label}\n${steps}` }]));
 });
 
 it("ignores duplicate IDs across Jira paragraphs and code blocks", async () => {

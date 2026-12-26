@@ -1,0 +1,18 @@
+{
+  "snapshot": "180dffc370e34ec79bf6572e3c70dac2c2366665a25d3ba0d047d81a91f5dbc3",
+  "warningReview": {
+    "judgments": [
+      { "rule": "unsupported-file", "file": "settings.json", "actionable": true },
+      { "rule": "unsupported-file", "file": "other-settings.json", "actionable": false },
+      { "rule": "parse-before", "file": "broken.ts", "actionable": true },
+      { "rule": "parse-after", "file": "broken.ts", "actionable": null },
+      { "rule": "parse-after", "file": "checkout.ts", "actionable": null },
+      { "rule": "unmapped-source", "file": "checkout.ts", "actionable": true }
+    ],
+    "thresholds": [
+      { "rule": "unsupported-file", "minActionableFraction": 0.75, "maxMissed": 0 },
+      { "rule": "parse-before", "minActionableFraction": 1, "maxMissed": 0 },
+      { "rule": "unmapped-source", "minActionableFraction": 0, "maxMissed": 0 }
+    ]
+  }
+}

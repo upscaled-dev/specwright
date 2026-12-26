@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { renderWorkspaceHeader, workspaceWebviewStyles } from "../ui/workspace-webview";
 import { contentSecurityPolicy, createNonce, escapeHtml } from "../utils/webview";
+import { maxEvidenceDepth } from "./retrieval";
 
 export function mapDocument(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const nonce = createNonce();
@@ -93,12 +94,17 @@ ${renderWorkspaceHeader("Specwright", "Automation / Framework Map", '<select id=
 </main>
 <footer class="muted"><span id="counts"></span><span>Offline · Source relationships</span></footer>
 <dialog id="picker" aria-labelledby="picker-title">
-  <h2 id="picker-title"></h2><input type="search" id="query" aria-label="Search by name or file and line" placeholder="Search by name or file:line" maxlength="256" autocomplete="off" spellcheck="false" autofocus>
+  <h2 id="picker-title"></h2><input type="search" id="query" aria-label="Search by name or file and line" placeholder="Search titles or enter file:line" maxlength="256" autocomplete="off" spellcheck="false" autofocus>
+  <div id="evidence-options" hidden>
+    <label><input id="evidence" type="checkbox"> Include callers and dependencies</label>
+    <p id="evidence-info" class="muted" hidden>Up to 8 text matches and ${maxEvidenceDepth} links in either direction. JSON includes labels, paths and line numbers. Review before sharing.</p>
+  </div>
+  <p id="search-summary" class="muted" role="status" hidden></p>
   <div id="results"></div><div class="row" id="pager">
     <button id="first">First</button><button id="prev">Previous</button><span id="page" role="status"></span>
     <button id="next">Next</button><button id="last">Last</button>
   </div>
-  <div class="actions"><button id="picker-close">Close</button></div>
+  <div class="actions"><button id="export-evidence" class="workspace-action--primary" hidden>Export evidence…</button><button id="picker-close">Close</button></div>
 </dialog>
 <dialog id="export-form" aria-labelledby="export-title">
   <h2 id="export-title">Export graph</h2>

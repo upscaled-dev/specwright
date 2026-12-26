@@ -140,9 +140,12 @@ export class FrameworkMapPanel implements vscode.Disposable {
         if (this.panel !== panel) {return;}
         this.snapshot = snapshot;
         this.render("Save could not be verified. Check for external changes and refresh before retrying.");
+      } else if (action.type === "export") {
+        this.render("Could not export. Choose a new file in a writable folder. Existing files are preserved.");
       } else {
         const reason = action.type === "cache" ? "Could not update the local cache. Check workspace storage for a .graph.lock file and retry after other writers finish."
           : error instanceof Error && (error.message.startsWith("Framework Map exceeds")
+            || error.message === "Framework Map could not read the root Playwright config."
             || error.message === "Framework Map could not parse a step definition file.") ? error.message
           : "Could not finish this action. Check workspace access, file sizes and feature syntax, then refresh.";
         this.render(reason);
@@ -238,11 +241,13 @@ export class FrameworkMapPanel implements vscode.Disposable {
         break;
       }
       case "export": {
+        const evidence = action.format === "evidence" ? browser.evidence : undefined;
+        if (action.format === "evidence" && !evidence?.results.length) {return;}
         const slice = browser.slice();
         if (!slice) {return;}
         const svg = action.format === "svg";
         const ext = svg ? "svg" : "json";
-        const name = `framework-map-${action.format === "full" ? "full" : "view"}.${ext}`;
+        const name = `framework-map-${evidence ? "evidence" : action.format === "full" ? "full" : "view"}.${ext}`;
         const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.joinPath(folder.uri, name),
           filters: { [ext.toUpperCase()]: [ext] }, title: "Export framework map to a new file" });
         if (!uri) {return;}
@@ -252,7 +257,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
           this.render("Refresh if needed and choose a new export file outside .specwright.");
           return;
         }
-        const data = svg ? diagramSvg(slice, false) : action.format === "full" ? scan.json : graphJson(slice.view);
+        const data = svg ? diagramSvg(slice, false) : action.format === "full" ? scan.json : graphJson(evidence ?? slice.view);
         await fs.writeFile(uri.fsPath, data, { flag: "wx", mode: 0o600 });
         this.render(`Exported ${path.basename(uri.fsPath)}.`);
         break;
@@ -297,7 +302,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const selected = slice?.selected;
     const source = selected && !this.saved && !this.stale ? scan?.sources.get(selected.file) : undefined;
     const snippet = source && selected ? sourceSnippet(source.text, selected.line,
-      selected.type === "Step definition" || selected.type === "Method" ? 5 : 1) : "";
+      selected.type === "Step definition" || selected.type === "Handler" || selected.type === "Method" ? 5 : 1) : "";
     const roots = folders();
     this.send({
       type: "view", roots: roots.map((root) => root.name), index: roots.findIndex((root) => root.uri.fsPath === folder?.uri.fsPath),

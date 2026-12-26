@@ -1,37 +1,52 @@
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
-import type { ParsedStepDefWithFile } from "../providers/step-resolver";
 import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { Scenario } from "../types";
 import type { MapGraph } from "../webview/framework-map-protocol";
+import type { FrameworkStepDefinition } from "./matching";
 
 export interface GraphJob {
   root: string;
   scenarios: readonly Scenario[];
-  definitions: readonly ParsedStepDefWithFile[];
+  definitions: readonly FrameworkStepDefinition[];
+  matchKeywords?: boolean;
 }
 
 export type GraphResult = { graph: MapGraph } | { error: string };
 
+const MAX_MATCHING_INPUT = 16 * 1024 * 1024;
+
+export function matchingDefinitionSize(definitions: readonly FrameworkStepDefinition[]): number {
+  if (definitions.length > 50_000) {throw new Error("Framework Map exceeds the step definition limit.");}
+  let size = 0;
+  for (const { filePath, pattern, flags, tags, defaultTags } of definitions) {
+    size += filePath.length + pattern.length + (flags?.length ?? 0) + (tags?.length ?? 0) + (defaultTags?.length ?? 0);
+    if (size > MAX_MATCHING_INPUT) {throw new Error("Framework Map exceeds the matching input limit.");}
+  }
+  return size;
+}
+
 // Structured clone shares arrays, but repeats each primitive string. In particular, never
 // send the whole outline (including its Examples table) once per row.
 export function matchingInput(job: GraphJob): GraphJob {
-  let remaining = 16 * 1024 * 1024;
+  let remaining = MAX_MATCHING_INPUT - matchingDefinitionSize(job.definitions);
   const backgrounds = new Set<string[]>();
   const charge = (length: number) => {
     remaining -= length;
     if (remaining < 0) {throw new Error("Framework Map exceeds the matching input limit.");}
   };
-  if (job.definitions.length > 50_000) {throw new Error("Framework Map exceeds the step definition limit.");}
-  for (const definition of job.definitions) {charge(definition.filePath.length);}
   const scenarios = job.scenarios.map((scenario): Scenario => {
-    const { name, filePath, line, lineNumber, range, steps, stepLines, backgroundSteps, backgroundStepLines } = scenario;
+    const { name, filePath, line, lineNumber, range, steps, stepLines, tags, backgroundSteps, backgroundStepLines } = scenario;
     charge(filePath.length);
+    if (tags) {
+      charge(tags.length * 8);
+      for (const tag of tags) {charge(tag.length);}
+    }
     if (backgroundSteps && !backgrounds.has(backgroundSteps)) {
       backgrounds.add(backgroundSteps);
       for (const step of backgroundSteps) {charge(step.length);}
     }
-    const fields = { name, filePath, line, lineNumber, range, steps, stepLines, backgroundSteps, backgroundStepLines };
+    const fields = { name, filePath, line, lineNumber, range, steps, stepLines, tags, backgroundSteps, backgroundStepLines };
     if (!scenario.isScenarioOutline) {return { ...fields, isScenarioOutline: false };}
     const { outlineLineNumber, outlineName } = scenario;
     const outline = { ...fields, isScenarioOutline: true as const, outlineLineNumber, outlineName };

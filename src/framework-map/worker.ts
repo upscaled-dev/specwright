@@ -1,14 +1,13 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { findStepMatches } from "../providers/match-step-definitions";
 import { buildFrameworkGraph } from "./graph";
 import { serializeGraph } from "./storage";
 import type { GraphJob, GraphResult } from "./worker-client";
 
 if (parentPort) {
-  const { root, scenarios, definitions } = workerData as GraphJob;
+  const { root, scenarios, definitions, matchKeywords } = workerData as GraphJob;
   let result: GraphResult;
   try {
-    const graph = buildFrameworkGraph(root, scenarios, definitions, { findStepMatches });
+    const graph = buildFrameworkGraph(root, scenarios, definitions, { matchKeywords });
     serializeGraph(graph);
     result = { graph };
   } catch (error) {

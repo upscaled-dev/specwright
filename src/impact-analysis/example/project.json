@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "site": "example.atlassian.net",
+  "project": "SHOP",
+  "capturedAt": "2026-12-01T12:00:00.000Z",
+  "complete": true,
+  "issues": [
+    {
+      "id": "10001",
+      "key": "SHOP-142",
+      "updated": "2026-11-24T12:00:00.000Z",
+      "summary": "Review a payout",
+      "description": "Domestic transfers only.\nAC1- The bank must review payouts above USD 5,000.\nAC2- The bank must issue a receipt after approval.",
+      "labels": ["payments"],
+      "components": ["Settlement"]
+    },
+    {
+      "id": "10002",
+      "key": "SHOP-143",
+      "summary": "Return an order",
+      "description": "AC1- The shop must refund a returned order.\nAC2- The shop must send the original receipt."
+    },
+    {
+      "id": "10003",
+      "key": "SHOP-144",
+      "summary": "Check the payout dashboard",
+      "description": "Show the weekly review backlog."
+    }
+  ]
+}

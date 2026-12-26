@@ -2,12 +2,23 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { fileVersion } from "../traceability/file-version";
-import { MAP_TYPES, type MapGraph, type SnapshotStatus } from "../webview/framework-map-protocol";
+import { MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
 
 export const graphPath = ".specwright/graph.json";
 const stagingPath = ".specwright/.graph.lock";
 export const maxGraphBytes = 16 * 1024 * 1024;
+export const maxPortablePathLength = 2048;
+
+const allowedTargets: Record<MapNode["type"], readonly MapNode["type"][]> = {
+  Scenario: ["Step"],
+  Example: ["Step"],
+  Step: ["Step definition"],
+  "Step definition": ["Handler", "Method", "API request"],
+  Handler: ["Method", "API request"],
+  Method: ["API request"],
+  "API request": [],
+};
 
 export interface Snapshot {
   status: SnapshotStatus;
@@ -22,7 +33,7 @@ export function graphJson(value: object): string {
 }
 
 export function portablePath(file: string): boolean {
-  return file.length > 0 && file.length <= 2048 && !/[\\:\x00-\x1f]/.test(file)
+  return file.length > 0 && file.length <= maxPortablePathLength && !/[\\:\x00-\x1f]/.test(file)
     && file.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
@@ -32,18 +43,18 @@ function validGraph(value: unknown): value is MapGraph {
   const nodes = value["nodes"];
   const edges = value["edges"];
   if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > 50000 || edges.length > 100000) {return false;}
-  const levels = new Map<string, number>();
+  const types = new Map<string, MapNode["type"]>();
   for (const node of nodes) {
     if (!record(node) || !exact(node, ["id", "type", "title", "file", "line"])) {return false;}
     const id = node["id"];
     const title = node["title"];
     const file = node["file"];
     const line = node["line"];
-    const level = MAP_TYPES.findIndex((kind) => kind === node["type"]);
-    if (level < 0 || typeof id !== "string" || !id || id.length > 4096 || levels.has(id)
+    const type = MAP_TYPES.find((kind) => kind === node["type"]);
+    if (!type || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
       || typeof file !== "string" || !portablePath(file) || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
       || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)) {return false;}
-    levels.set(id, Math.max(level, 1));
+    types.set(id, type);
   }
   const seen = new Set<string>();
   const targets = new Set<string>();
@@ -52,15 +63,15 @@ function validGraph(value: unknown): value is MapGraph {
     const from = edge["from"];
     const to = edge["to"];
     if (typeof from !== "string" || typeof to !== "string") {return false;}
-    const start = levels.get(from);
-    const end = levels.get(to);
-    if (!start || !end || (end !== start + 1 && !(start === 3 && end === 5))) {return false;}
+    const start = types.get(from);
+    const end = types.get(to);
+    if (!start || !end || !allowedTargets[start].includes(end)) {return false;}
     const pair = JSON.stringify([from, to]);
     if (seen.has(pair)) {return false;}
     seen.add(pair);
     targets.add(to);
   }
-  return [...levels].every(([id, level]) => level === 1 || targets.has(id));
+  return [...types].every(([id, type]) => type === "Scenario" || type === "Example" || targets.has(id));
 }
 
 export function serializeGraph(graph: MapGraph): string {

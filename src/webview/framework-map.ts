@@ -14,6 +14,8 @@ const exportsDialog = element<HTMLDialogElement>("export-form");
 const root = element<HTMLSelectElement>("root");
 const query = input("query");
 const results = element("results");
+const evidence = input("evidence");
+const exportEvidence = button("export-evidence");
 const replace = input("replace");
 const cache = input("cache");
 const number = (count: number) => count.toLocaleString("en-US");
@@ -52,19 +54,39 @@ function browse(value: Filter): void {
   element("picker-title").textContent = value === "scenarios" ? "Choose a scenario or example"
     : value === "usage" ? "Scenarios using this node" : value === "steps" ? "Scenario steps"
       : value === "related" ? "Connections" : "Find a node";
+  element("evidence-options").hidden = value !== "nodes";
+  evidence.checked = false;
+  element("evidence-info").hidden = exportEvidence.hidden = element("search-summary").hidden = true;
   query.value = "";
   results.replaceChildren();
   picker.showModal();
   search(0);
 }
+evidence.onchange = () => {
+  filter = evidence.checked ? "evidence" : "nodes";
+  element("evidence-info").hidden = exportEvidence.hidden = !evidence.checked;
+  exportEvidence.disabled = true;
+  results.replaceChildren();
+  search(0);
+};
+exportEvidence.onclick = () => {
+  picker.close();
+  send({ type: "export", format: "evidence" });
+};
 query.oninput = () => {
+  exportEvidence.disabled = true;
+  element("search-summary").hidden = true;
   results.replaceChildren();
   window.clearTimeout(searchTimer);
   searchTimer = window.setTimeout(() => search(0), 100);
 };
 picker.onkeydown = (event) => {
   const first = results.querySelector("button");
-  if (event.target === query && event.key === "Enter" && !event.isComposing) {first?.click();}
+  if (event.target === query && event.key === "Enter" && !event.isComposing) {
+    // Closing the dialog restores focus to its launcher. Do not activate it again.
+    event.preventDefault();
+    first?.click();
+  }
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     const focus = document.activeElement;
     if (focus !== query && !results.contains(focus)) {return;}
@@ -166,6 +188,7 @@ function availability(): void {
   button("storage-open").disabled = busy || !view || view.index < 0;
   button("save").disabled = busy || blocked || !(view?.snapshot === "absent" || (view?.snapshot === "different" && replace.checked));
   button("source").disabled = button("export").disabled = button("export-save").disabled = blocked;
+  if (blocked) {exportEvidence.disabled = true;}
   cache.disabled = !view?.cached && blocked;
 }
 
@@ -250,15 +273,20 @@ window.addEventListener("message", (event: MessageEvent<MapMessage>) => {
     availability();
   } else if (message.type === "notice") {
     element("notice").textContent = message.text;
-  } else if (message.type === "results" && picker.open) {
+  } else if (message.type === "results" && picker.open && message.query === query.value && message.filter === filter) {
     page = message.page;
     pages = message.pages;
-    results.replaceChildren(...message.rows.map((node) => nodeButton(node, `${node.type} · ${location(node)}`)));
-    if (!message.total) {results.textContent = "No matches.";}
+    element("search-summary").textContent = message.summary;
+    element("search-summary").hidden = !message.summary;
+    exportEvidence.disabled = !message.total || !view || view.stale || view.saved;
+    results.replaceChildren(...message.rows.map((node) => nodeButton(node,
+      [node.type, location(node), node.reason].filter(Boolean).join(" · "))));
+    if (!message.total) {results.textContent = filter === "evidence" && !query.value.trim() ? "Enter a search to find evidence." : "No matches.";}
     results.scrollTop = 0;
     button("first").disabled = button("prev").disabled = page === 0;
     button("next").disabled = button("last").disabled = page + 1 >= pages;
-    element("page").textContent = `${number(message.total)} matches · Page ${page + 1} of ${pages}`;
+    const label = filter === "evidence" ? "results" : "matches";
+    element("page").textContent = `${number(message.total)} ${label} · Page ${page + 1} of ${pages}`;
   }
 });
 send({ type: "ready" });

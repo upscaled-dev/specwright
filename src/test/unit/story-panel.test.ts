@@ -25,7 +25,8 @@ import { invocationsAfterExclusions } from "../../traceability/preflight-flow";
 import { runnableRuns } from "../../traceability/publish-flow";
 import { Logger } from "../../utils/logger";
 import { JIRA_SITE_KEY } from "../../defects/jira-connection-setup";
-import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import jiraSpw46 from "./fixtures/jira-spw-46.json";
+import { captureHandlers, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { applyWsEdit, type EditEntry } from "./helpers/workspace-edit";
 import { FakeTestController } from "./helpers/fake-test-controller";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
@@ -63,7 +64,7 @@ const splitFeature = `Feature: Payments
 
 const windowStub = vscode.window as unknown as {
   __resetWebviewPanels(): void;
-  __webviewPanels: Array<{ webview: { __posted: StoryView[] }; __receive(value: unknown): Promise<void> }>;
+  __webviewPanels: Array<{ __revealCount: number; webview: { __posted: StoryView[] }; __receive(value: unknown): Promise<void> }>;
 };
 const artifacts: RunArtifact[] = [];
 const directories: string[] = [];
@@ -191,6 +192,48 @@ function scopedRunGateway(h: Awaited<ReturnType<typeof open>>, store: RunArtifac
   }).executionGateway;
 }
 
+async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
+  const bundle = await browserClientCode("story-explorer");
+  const webview = { asWebviewUri: (resource: vscode.Uri) => resource } as vscode.Webview;
+  const dom = new JSDOM(renderStoryDocument(webview, h.shared.extensionUri!), { runScripts: "outside-only" });
+  const posted: unknown[] = [];
+  Object.defineProperty(dom.window, "acquireVsCodeApi", {
+    value: () => ({ postMessage: (message: unknown) => posted.push(message) }),
+  });
+  dom.window.eval(bundle);
+  const { document } = dom.window;
+  const find = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+  const show = (): void => {
+    dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: h.view() }));
+  };
+  const act = async (input: () => void): Promise<void> => {
+    const before = posted.length;
+    input();
+    expect(posted).toHaveLength(before + 1);
+    await h.host.__receive(posted.at(-1));
+    show();
+  };
+  const click = (selector: string) => act(() => find(selector).click());
+  const select = (selector: string, value: string) => act(() => {
+    const dropdown = find<HTMLSelectElement>(selector);
+    dropdown.value = value;
+    dropdown.dispatchEvent(new dom.window.Event("change"));
+  });
+  const search = (value: string) => act(() => {
+    const query = find<HTMLInputElement>("#query");
+    query.value = value;
+    query.dispatchEvent(new dom.window.Event("input"));
+  });
+  const ready = async (): Promise<void> => {
+    expect(posted[0]).toEqual({ type: "ready" });
+    const before = h.host.webview.__posted.length;
+    await h.host.__receive(posted[0]);
+    expect(h.host.webview.__posted).toHaveLength(before + 1);
+    show();
+  };
+  return { click, select, search, ready, find, show, close: () => dom.window.close() };
+}
+
 describe("Story Explorer", () => {
   it("keeps a numbered Jira criterion and its review linked through spelling changes", async () => {
     const key = "SPW-41";
@@ -204,10 +247,10 @@ describe("Story Explorer", () => {
   Scenario: Record the legacy check
     Given a prior payment
 ` });
-    let spelling = "AC1";
+    let marker = "AC1-";
     const steps = "Given a valid card\nAnd a funded account\nWhen I pay\nThen approve the payment\nBut omit the card number";
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key, fields: {
-      summary: "Cards", description: `${spelling}:\n${steps}\nAC-AC1: Legacy check`,
+      summary: "Cards", description: `${marker} ${steps}\nAC-AC1: Legacy check`,
     } })));
     await h.story(key);
     await h.send({ type: "jira" });
@@ -220,10 +263,20 @@ describe("Story Explorer", () => {
     }
     await h.story(key, "AC-1");
     expect(h.detail().rows).toMatchObject([{ name: "Approve a valid card", criteria: ["AC1"], coverage: "Review needed" }]);
-    await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
-    expect(h.detail().review).toMatchObject({ criterion: "AC-1", text: { criterion: steps, gherkin: expect.stringContaining("Then the payment is approved") } });
-    await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
-    spelling = "AC 01";
+    const { click, close, find, show } = await mountStoryPanel(h);
+    try {
+      show();
+      expect(find("#rows").textContent).toMatch(/Approve a valid card.*AC1.*Review needed/);
+      await click('[aria-label^="Review criterion link for Approve a valid card"]');
+      const review = find("#review-text").textContent;
+      expect(review).toContain(steps);
+      expect(review).toContain("Then the payment is approved");
+      await click("#review-save");
+      expect(find("#rows").textContent).toMatch(/Approve a valid card.*AC1.*Rerun needed/);
+    } finally {
+      close();
+    }
+    marker = "AC 01:";
     await h.send({ type: "jira" });
     expect(h.detail()).toMatchObject({ criterion: "AC-1", rows: [{ criteria: ["AC 01"], coverage: "Rerun needed" }] });
     await h.send({ type: "filter", criterion: "AC-AC1" });
@@ -254,30 +307,12 @@ describe("Story Explorer", () => {
       h.change.fire();
     };
     record();
-    const webview = { asWebviewUri: (resource: vscode.Uri) => resource } as vscode.Webview;
-    const dom = new JSDOM(renderStoryDocument(webview, h.shared.extensionUri!), { runScripts: "outside-only" });
-    const posted: unknown[] = [];
-    Object.defineProperty(dom.window, "acquireVsCodeApi", {
-      value: () => ({ postMessage: (message: unknown) => posted.push(message) }),
-    });
-    const { document } = dom.window;
-    const find = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
-    const show = (): void => {
-      dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: h.view() }));
-    };
-    const click = async (selector: string): Promise<void> => {
-      const before = posted.length;
-      find(selector).click();
-      expect(posted).toHaveLength(before + 1);
-      await h.host.__receive(posted.at(-1));
-      show();
-    };
+    const { click, close, find, show } = await mountStoryPanel(h);
     const approve = async (): Promise<void> => {
       await click('[aria-label^="Review criterion link for Regular payout"]');
       await click("#review-save");
     };
     try {
-      dom.window.eval(await browserClientCode("story-explorer"));
       await h.send({ type: "coverage" });
       show();
       expect(find("#rows").textContent).toMatch(/APEX-142.*Local test results.*1 passed/);
@@ -341,7 +376,7 @@ describe("Story Explorer", () => {
       await click("#back");
       expect(find("#rows").textContent).toMatch(/must not allow a payout.*1 current pass/);
     } finally {
-      dom.window.close();
+      close();
     }
   });
 
@@ -580,9 +615,41 @@ describe("Story Explorer", () => {
     await h.send({ type: "filter", criterion: "AC-CARD" });
     await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
     expect(h.detail().review).toBeUndefined();
-    expect(h.detail().notice).toBe("Could not show the full saved scenario for review.");
+    expect(h.detail().notice).toBe(
+      "Could not show the full saved scenario for review. Select the scenario source path to inspect the saved feature.",
+    );
     await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
     expect(h.detail().rows[0]?.coverage).toBe("Review needed");
+  });
+
+  it("guides an oversized preview to the saved source while review stays pending", async () => {
+    const h = await open({ content: feature + "#".repeat(512 * 1024), sparseProvider: true });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-CARD: Only authorize eligible cards",
+    } })));
+    const { click, close, find, show } = await mountStoryPanel(h);
+    try {
+      await h.story();
+      show();
+      await click("#jira");
+      await h.send({ type: "filter", criterion: "AC-CARD" });
+      show();
+      await click('[aria-label^="Review criterion link for Authorize Visa"]');
+      const row = "#rows tr:first-child";
+      expect(find(row).textContent).toMatch(/Authorize Visa.*Review needed/);
+      expect(find("#criterion-review").hidden).toBe(true);
+      expect(find("#notice").hidden).toBe(false);
+      expect(find("#notice").textContent).toContain("Select the scenario source path to inspect the saved feature.");
+      const source = vi.spyOn(vscode.window, "showTextDocument");
+      await click(`${row} .source-button`);
+      expect(h.cases[0]!.range.start.line).toBe(6);
+      expect(source).toHaveBeenCalledExactlyOnceWith(h.items[0]!.uri, {
+        selection: h.cases[0]!.range, preview: false,
+      });
+      expect(find(row).textContent).toMatch(/Authorize Visa.*Review needed/);
+    } finally {
+      close();
+    }
   });
 
   it("runs the selected leaf, keeps its exact source and ignores obsolete or forged messages", async () => {
@@ -938,6 +1005,123 @@ describe("Story Explorer", () => {
     expect(h.detail().rows[0]?.status).toBe("No result");
   });
 
+  it.each([
+    ["stories", "Story Explorer", "openStoryExplorer", "openCoverage", "Coverage"],
+    ["coverage", "Coverage", "openCoverage", "openStoryExplorer", "Story Explorer"],
+  ] as const)("restores %s context through the same command after following an exact failure", async (
+    origin, listHeading, openCommand, otherCommand, otherHeading,
+  ) => {
+    const { key, fields } = jiraSpw46.response;
+    const cases = Array.from({ length: 51 }, (_, index) => `      | ${index + 1} |`).join("\n");
+    const h = await open({ content: `Feature: Jira criteria
+  @REQ_${key} @AC_${key}_1
+  Scenario Outline: Read card <number>
+    Given a Jira story with numbered criteria
+    Examples:
+      | number |
+${cases}
+  @REQ_${key} @AC_${key}_1
+  Scenario: Check a different story
+    Given a different Jira story
+` });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(jiraSpw46.response)));
+    const name = "Read card 51";
+    const sourceLine = 57;
+    const first = h.cases.find(item => item.lineNumber === 7)!;
+    const last = h.cases.find(item => item.lineNumber === sourceLine)!;
+    const builder = new ArtifactBuilder({ kind: "suite" });
+    builder.addShard({
+      workingDir: path.dirname(h.file), command: "run", success: false, exitCode: 1,
+      fileVersions: new Map([[normalizePath(h.file), h.version]]),
+      details: [first, last].map(item => ({
+        featurePath: h.file, lineNumber: item.lineNumber, scenarioName: item.name,
+        outlineName: "Read card <number>", status: "failed",
+      })),
+    });
+    const run = { ...builder.seal("complete"), startedAt: Date.now() + 1000 };
+    artifacts.push(run);
+    h.defects.push({
+      id: run.id, name: "Card checks", count: 2, omitted: 0, pinned: false, status: "failed", createdAt: run.startedAt,
+      failures: ([[7, "other-card", "SPW-45"], [sourceLine, "selected-card", "SPW-44"]] as const).map(([line, id, report]) => ({
+        id, name: "Card check", sourceRoot: path.dirname(h.file), source: path.basename(h.file),
+        sourceLine: line, outcome: "failed", attempt: 0, evidence: [], steps: [], error: "Wrong criterion text",
+        report: { kind: "linked", key: report, site: "fixture.atlassian.net" },
+      })),
+    });
+    h.change.fire();
+    const openDefects = vi.fn();
+    const handlers = captureHandlers({ ...h.shared, stories: h.panel, defects: { open: openDefects } });
+    const execute = vi.spyOn(vscode.commands, "executeCommand").mockImplementation(
+      ((command: string, ...args: unknown[]) => handlers.get(command)!(...args)) as typeof vscode.commands.executeCommand,
+    );
+    const invoke = (command: string) => vscode.commands.executeCommand(`playwrightBddRunner.${command}`);
+    const failureButton = `[aria-label^="Open failure for ${name}"]`;
+    const checkbox = `#rows input[aria-label^="Select ${name}"]`;
+    const assertFailure = ({ find }: Awaited<ReturnType<typeof mountStoryPanel>>) => {
+      expect(find("#heading").textContent).toBe(`${key} · ${fields.summary}`);
+      expect(find<HTMLSelectElement>("#criterion").selectedOptions[0]?.text).toBe("AC1 · Read numbered criteria and their complete review text");
+      expect(find<HTMLInputElement>("#query").value).toBe("Read card");
+      expect(find("#range").textContent).toContain("Page 2 of 2");
+      expect(find("#rows tr strong").textContent).toBe(name);
+      expect(find<HTMLInputElement>(checkbox).checked).toBe(true);
+      expect(find("#selected").textContent).toBe("1 selected");
+      expect(find(failureButton).textContent).toBe("SPW-44");
+    };
+
+    await invoke(openCommand);
+    const before = await mountStoryPanel(h);
+    try {
+      await before.ready();
+      await before.search(key);
+      expect(before.find("#heading").textContent).toBe(listHeading);
+      await before.click(".story-key");
+      await before.click("#jira");
+      await before.select("#criterion", "AC-1");
+      await before.search("Read card");
+      await before.click("#next");
+      await before.click(checkbox);
+      assertFailure(before);
+      await before.click(failureButton);
+      const target = { runId: run.id, failureId: "selected-card" };
+      expect(execute).toHaveBeenCalledWith("playwrightBddRunner.showDefects", target);
+      expect(openDefects).toHaveBeenCalledExactlyOnceWith(target);
+    } finally {
+      before.close();
+    }
+
+    const reveals = h.host.__revealCount;
+    await invoke(openCommand);
+    expect(windowStub.__webviewPanels.at(-1)).toBe(h.host);
+    expect(h.host.__revealCount).toBe(reveals + 1);
+    const after = await mountStoryPanel(h);
+    try {
+      await after.ready();
+      assertFailure(after);
+      expect(after.find(".source-button").textContent).toBe(`${h.file}:${sourceLine}`);
+      const showSource = vi.spyOn(vscode.window, "showTextDocument");
+      await after.click(".source-button");
+      expect(showSource).toHaveBeenCalledExactlyOnceWith(h.items[50]!.uri, {
+        selection: new vscode.Range(56, 0, 56, 0), preview: false,
+      });
+
+      await after.click("#back");
+      expect(after.find("#heading").textContent).toBe(listHeading);
+      expect(after.find<HTMLInputElement>("#query").value).toBe(key);
+      await invoke(openCommand);
+      after.show();
+      expect(after.find<HTMLInputElement>("#query").value).toBe(key);
+      await after.click(`#${origin}`);
+      expect(after.find<HTMLInputElement>("#query").value).toBe("");
+      await after.click(".story-key");
+      await invoke(otherCommand);
+      after.show();
+      expect(after.find("#heading").textContent).toBe(otherHeading);
+      expect(after.find<HTMLInputElement>("#query").value).toBe("");
+    } finally {
+      after.close();
+    }
+  });
+
   it("never treats a text ID as a matching Jira subtask key when the text field is missing", async () => {
     const h = await open();
     const scenario = { ...h.cases[0]!, tags: ["@REQ_SHOP-142", "@AC_SHOP-142_123", "@AC_SHOP-142_0123"] };
@@ -1219,6 +1403,85 @@ describe("story linking form", () => {
   const scope = (id: number) => ({ type: "linkScope", id } as const);
   const save = (preview: number) => ({ type: "linkSave", preview } as const);
 
+  it("loads all five captured Jira criteria and credits only the linked, reviewed scenario", async () => {
+    const { key, fields } = jiraSpw46.response;
+    const [, ...definitionBlocks] = fields.description.content;
+    const titles = definitionBlocks.filter(block => block.type === "paragraph")
+      .map(block => block.content[0]!.text.replace(/^AC\d+- /, ""));
+    const steps = definitionBlocks[1]!.content[0]!.text;
+    const content = `Feature: Jira criteria
+  @REQ_SPW-46
+  Scenario: Read the numbered criteria
+    Given a Jira story with numbered criteria
+  @REQ_SPW-46
+  Scenario: Read a different story
+    Given a different Jira story
+`;
+    const h = await open({ content });
+    const { doc } = editor(content);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(jiraSpw46.response)));
+    const { click, select, find, show, close } = await mountStoryPanel(h);
+    try {
+      await h.story(key);
+      show();
+      await click("#jira");
+      expect(find("#heading").textContent).toBe(`${key} · ${fields.summary}`);
+      expect(Array.from(find<HTMLSelectElement>("#criterion").options, option => [option.value, option.text])).toEqual([
+        ["", "All tests"],
+        ...titles.map((title, index) => [`AC-${index + 1}`, `AC${index + 1} · ${title} (mapping gap)`]),
+      ]);
+
+      await click("#linkCriterion");
+      await select("#link-scope", "0");
+      expect(find("#link-target").textContent).toContain("Read the numbered criteria");
+      await click('#link-criteria input[value="AC-1"]');
+      expect(find("#link-preview").textContent).toBe("@AC_SPW-46_1");
+      await click("#link-save");
+      expect(doc.getText()).toBe(content.replace("@REQ_SPW-46\n", "@REQ_SPW-46 @AC_SPW-46_1\n"));
+      expect(h.refreshExternalRunSource).toHaveBeenCalledWith(h.file);
+      fs.writeFileSync(h.file, doc.getText());
+      const linked = { ...h.shared.featureParser.parseFeatureContent(doc.getText())!.scenarios[0]!, filePath: h.file };
+      h.versions.set(h.file, sourceFileVersion(h.file)!);
+      h.cases[0] = linked;
+      h.testIdToScenarioMap.set(h.items[0]!.id, linked);
+      h.discovery.fire();
+      await vi.waitFor(() => expect(h.view().busy).toBe(false));
+      show();
+
+      await select("#criterion", "AC-1");
+      expect(find("#rows").textContent).toMatch(/Read the numbered criteria.*Review needed/);
+      await click('[aria-label^="Review criterion link for Read the numbered criteria"]');
+      const [, criterion, savedScenario] = find("#review-text").querySelectorAll("pre");
+      expect(criterion?.textContent).toBe(`${titles[0]}\n${steps}`);
+      expect(savedScenario?.textContent).toContain("Scenario: Read the numbered criteria\n    Given a Jira story with numbered criteria");
+      await click("#review-save");
+      expect(find("#rows").textContent).toContain("Rerun needed");
+
+      h.runHandler.mockImplementationOnce(() => {
+        artifacts.push(passedScenarios(h, [linked], { kind: "scenario", scenario: scenarioRefFromScenario(linked) }));
+        h.change.fire();
+      });
+      await click('#rows input[type="checkbox"]');
+      await click("#run");
+      expect(h.runHandler.mock.calls[0]?.[0].include).toEqual([h.items[0]]);
+      expect(find("#rows").textContent).toMatch(/Read the numbered criteria.*Passed.*Current/);
+      const source = vi.spyOn(vscode.window, "showTextDocument");
+      await click("#rows .source-button");
+      expect(source).toHaveBeenCalledExactlyOnceWith(h.items[0]!.uri, {
+        selection: new vscode.Range(2, 0, 2, 0), preview: false,
+      });
+      await click("#back");
+      await click("#coverage");
+      const coverage = Array.from(find("#rows").querySelectorAll("tr"), row => row.textContent);
+      expect(coverage).toEqual([
+        expect.stringContaining("1 current pass"),
+        ...Array.from({ length: 4 }, () => expect.stringContaining("Mapping gap")),
+      ]);
+    } finally {
+      close();
+    }
+  });
+
   it("shows the Jira spelling and saves a canonical tag without duplicating an older alias", async () => {
     const content = `Feature: Cards
   @REQ_SPW-41 @AC_SPW-41_01
@@ -1406,6 +1669,8 @@ describe("story linking form", () => {
   it("keeps one save in flight and recovers when discovery fails after a successful edit", async () => {
     const h = await open({ xray: true });
     const { apply, doc } = editor();
+    await h.story();
+    expect(h.detail()).toMatchObject({ story: { key: "SHOP-142", total: 2 } });
     await h.panel.linkFromBoard({ filePath: h.file, line: 10, kind: "scenario", name: "Receipt" }, "story");
     const form = (await h.send(keyField("SHOP-900"))).form!;
     let release!: () => void;
@@ -1422,7 +1687,7 @@ describe("story linking form", () => {
     await saving;
     expect(apply).toHaveBeenCalledOnce();
     expect(h.view().notice).toContain("refresh discovery");
-    expect(h.view().query).toBe("SHOP-900");
+    expect(h.view()).toMatchObject({ view: "stories", query: "SHOP-900", stories: [{ key: "SHOP-900" }] });
   });
 
   it("cancels a pending Jira read and falls back to local IDs after connection failure", async () => {

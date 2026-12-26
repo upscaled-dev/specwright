@@ -51,11 +51,14 @@ describe("Playwright CLI bootstrap control channel", () => {
       if (testCase.throws) { throw new Error("IPC closed"); }
       callback();
     });
+    // The imported bootstrap must not unref the test worker's own IPC channel.
+    const unref = process.channel && vi.spyOn(process.channel, "unref").mockImplementation(() => undefined);
     Object.defineProperty(process, "connected", { configurable: true, value: testCase.connected });
     Object.defineProperty(process, "send", { configurable: true, value: send });
 
     await import("../../core/playwright-cli-bootstrap");
     expect(process.argv).toEqual([process.execPath, "node:path", "test", "--workers=1"]);
+    if (unref) { expect(unref).toHaveBeenCalledOnce(); }
     expect(messageListener).toBeTypeOf("function");
     expect(() => messageListener!(testCase.message)).not.toThrow();
     expect(interrupt).toHaveBeenCalledTimes(testCase.interrupted ? 1 : 0);

@@ -271,7 +271,9 @@ test("production SBOM includes bundled dependencies and their runtime dependenci
   assert.equal(packageJson.dependencies["@vscode/codicons"], "^0.0.46-24");
   assertRequiredSbomComponents(sbom);
   assert.deepEqual(sbom.components.map(({ name }) => name).sort(), [
-    "@babel/helper-string-parser", "@babel/helper-validator-identifier", "@babel/parser", "@babel/types", "@vscode/codicons", "marked",
+    "@babel/helper-string-parser", "@babel/helper-validator-identifier", "@babel/parser", "@babel/types",
+    "@cucumber/cucumber-expressions", "@cucumber/tag-expressions", "@vscode/codicons", "marked", "minisearch",
+    "regexp-match-indices", "regexp-tree",
   ]);
   const root = sbom.metadata.component["bom-ref"];
   const runtimeRefs = sbom.components.map((component) => component["bom-ref"]).sort();
@@ -297,6 +299,16 @@ test("packaged Codicons retain their license and inventory records", () => {
   for (const file of ["dist/codicon.css", "dist/codicon.ttf", "THIRD_PARTY_LICENSES.md", "LICENSE"]) {
     assert.ok(inventory.includes(file), `package inventory is missing ${file}`);
   }
+});
+
+test("packaged Jira search retains the worker, panel and MiniSearch license", () => {
+  const inventory = JSON.parse(readFileSync(resolve(REPO_ROOT, "scripts", "package-contents.json"), "utf8"));
+  for (const file of ["dist/project-search.js", "dist/project-search-worker.js"]) {
+    assert.ok(inventory.includes(file), `package inventory is missing ${file}`);
+  }
+  const license = readFileSync(resolve(REPO_ROOT, "node_modules", "minisearch", "LICENSE.txt"), "utf8").trim();
+  const notices = readFileSync(resolve(REPO_ROOT, "THIRD_PARTY_LICENSES.md"), "utf8");
+  assert.ok(notices.replaceAll(/\s+/gu, " ").includes(license.replaceAll(/\s+/gu, " ")));
 });
 
 test("packaged Marked retains its copyright and license notices", () => {
@@ -402,7 +414,7 @@ test("verifyReleaseArtifact rejects an SBOM missing shipped components", () => {
     writeFileSync(artifact, "tested");
     const digest = sha256(artifact);
     writeFileSync(`${artifact}.sha256`, `${digest}  specwright.vsix\n`);
-    for (const name of ["@babel/parser", "@vscode/codicons", "marked"]) {
+    for (const name of ["@babel/parser", "@cucumber/cucumber-expressions", "@cucumber/tag-expressions", "@vscode/codicons", "marked", "minisearch"]) {
       const withoutComponent = {
         ...releaseSbom(),
         components: releaseSbom().components.filter((component) => component.name !== name),

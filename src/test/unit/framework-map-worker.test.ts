@@ -4,10 +4,12 @@ import * as path from "node:path";
 import { serialize } from "node:v8";
 import { build } from "esbuild";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { frameworkSourceInspector } from "../../framework-map/calls";
 import { sourceSnippet } from "../../framework-map/scan";
-import { graphInWorker, matchingInput } from "../../framework-map/worker-client";
+import { graphInWorker, matchingDefinitionSize, matchingInput } from "../../framework-map/worker-client";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
+import { PLAYWRIGHT_CONFIG_NAMES } from "../../utils/working-dir";
 
 let temporary: string;
 let worker: string;
@@ -32,7 +34,9 @@ describe("framework-map matching worker", () => {
       "Feature: Checkout", "Scenario: Pay", "  Given I have 2 items",
     ].join("\n"), { captureStepLocations: true })!;
     const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "checkout.feature") }));
-    const definitions = extractStepDefsFromSource("Given('I have {int} items', handler);")
+    const source = "Given('I have {int} items', handler);";
+    const code = frameworkSourceInspector(async () => source);
+    const definitions = (await code.registrations("checkout.steps.ts", extractStepDefsFromSource(source)))
       .map((definition) => ({ ...definition, filePath: path.join(root, "checkout.steps.ts") }));
     const graph = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
     expect(graph.nodes.map(({ type, title, file, line }) => [type, title, file, line])).toEqual([
@@ -44,6 +48,157 @@ describe("framework-map matching worker", () => {
       { from: graph.nodes[0]!.id, to: graph.nodes[1]!.id },
       { from: graph.nodes[1]!.id, to: graph.nodes[2]!.id },
     ]);
+  });
+
+  it.each([
+    ["playwright.config.ts", "import { defineBddConfig as bdd } from 'playwright-bdd';", "export default { testDir };"],
+    ["playwright.config.cjs", "const { defineBddConfig: bdd } = require('playwright-bdd');", "module.exports = { testDir };"],
+  ])("matches tagged scenarios, keywords and literal patterns with %s", async (config, imports, exports) => {
+    const root = temporary;
+    const feature = FeatureParser.create().parseFeatureContent([
+      "@checkout",
+      "Feature: Checkout",
+      "  @web",
+      "  Rule: Web",
+      "    Scenario: Browser checkout",
+      "      Given I check out",
+      "      And I can't sign in",
+      "      But I pay now",
+      "      And I pay later",
+      "      And I request a refund",
+      "  Rule: Other channels",
+      "    Scenario Outline: Checkout using <channel>",
+      "      Given I check out",
+      "      @mobile",
+      "      Examples: Mobile",
+      "        | channel |",
+      "        | app     |",
+      "      Examples: Default",
+      "        | channel |",
+      "        | store   |",
+    ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true, playwrightBddTags: true })!;
+    const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "checkout.feature") }));
+    const source = [
+      "import { createBdd } from 'playwright-bdd';",
+      "const { Given, When, Then } = createBdd();",
+      "Given('I check out', { tags: '@web and @checkout' }, () => {});",
+      "Given('I check out', { tags: '@mobile' }, () => {});",
+      "Given('I check out', () => {});",
+      "When('I check out', { tags: '@web' }, () => {});",
+      String.raw`Given('I can\'t sign in', () => {});`,
+      "Then(\"I can't sign in\", () => {});",
+      "Given(/pay now/, () => {});",
+      "Given('I pay {dynamicType}', () => {});",
+      "Given('I pay now', { tags: process.env.TAGS }, () => {});",
+      "Given(/pay later/d, () => {});",
+      "Given(/refund/v, () => {});",
+    ].join("\n");
+    const stepsFile = "checkout.steps.ts";
+    const files = new Map([
+      [stepsFile, source],
+      [config, [
+        imports,
+        "const testDir = bdd({ features: '*.feature', steps: '*.steps.ts', matchKeywords: true });",
+        exports,
+      ].join("\n")],
+    ]);
+    const code = frameworkSourceInspector(async (file) => files.get(file));
+    const definitions = (await code.registrations(stepsFile, extractStepDefsFromSource(source)))
+      .map((definition) => ({ ...definition, filePath: path.join(root, stepsFile) }));
+    const matchKeywords = await code.matchKeywords(PLAYWRIGHT_CONFIG_NAMES);
+    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords }, new AbortController().signal, worker);
+    const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+    const targets = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
+    const scenariosAndDefinitions = graph.nodes
+      .filter(({ type }) => type === "Scenario" || type === "Example")
+      .map(({ id, title }) => [
+        title,
+        targets(id).map((step) => [step.title, targets(step.id).map(({ file, line }) => [file, line])]),
+      ]);
+    expect(scenariosAndDefinitions).toEqual([
+      ["Browser checkout", [
+        ["Given I check out", [[stepsFile, 3]]],
+        ["And I can't sign in", [[stepsFile, 7]]],
+        ["But I pay now", [[stepsFile, 9]]],
+        ["And I pay later", [[stepsFile, 12]]],
+        ["And I request a refund", [[stepsFile, 13]]],
+      ]],
+      ["Checkout using app", [["Given I check out", [[stepsFile, 4]]]]],
+      ["Checkout using store", [["Given I check out", [[stepsFile, 5]]]]],
+    ]);
+  });
+
+  it("combines factory defaults, registration options, path scopes and complete Gherkin tags", async () => {
+    const root = temporary;
+    const feature = FeatureParser.create().parseFeatureContent([
+      "Feature: Checkout",
+      "@web @store @日本",
+      "Scenario: Web cart",
+      "  Given I open a cart",
+      "  Given I read its total",
+      "  Given I confirm the balance",
+      "@mobile @store @日本 @total(due)",
+      "Scenario: Mobile cart",
+      "  Given I open a cart",
+      "  Given I read its total",
+      "@web @store @total(due) # @日本",
+      "Scenario: Web total",
+      "  Given I open a cart",
+      "  Given I read its total",
+      "@web @日本 @total(due)",
+      "Scenario: Other store",
+      "  Given I read its total",
+      "@web @store",
+      "Scenario: No total scope",
+      "  Given I open a cart",
+      "  Given I read its total",
+    ].join("\n"), { captureStepLocations: true, playwrightBddTags: true })!;
+    const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "checkout.feature") }));
+    const files = new Map([
+      ["steps/@store/checkout.steps.ts", [
+        "import { createBdd as register, test } from 'playwright-bdd';",
+        "const { Given } = register(test, { tags: '@web' });",
+        "Given('I open a cart', () => {});",
+        String.raw`Given('I read its total', { tags: '@total\\(due\\) or @日本' }, () => {});`,
+      ].join("\n")],
+      ["steps/credit.steps.cjs", [
+        "const { createBdd, test } = require('playwright-bdd');",
+        "const { Given } = createBdd(test, { tags: process.env.BDD_TAGS });",
+        "Given('I confirm the balance', () => {});",
+      ].join("\n")],
+    ]);
+    const code = frameworkSourceInspector(async (file) => files.get(file));
+    const definitions = [];
+    for (const [file, source] of files) {
+      const registrations = await code.registrations(file, extractStepDefsFromSource(source));
+      definitions.push(...registrations.map((definition) => ({ ...definition, filePath: path.join(root, file) })));
+    }
+    const graph = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
+    const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+    const outgoing = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
+    const byScenario = graph.nodes.filter(({ type }) => type === "Scenario").map(({ id, title }) =>
+      [title, outgoing(id).map((step) => outgoing(step.id).map(({ file, line }) => [file, line]))]);
+    expect(byScenario).toEqual([
+      ["Web cart", [[["steps/@store/checkout.steps.ts", 3]], [["steps/@store/checkout.steps.ts", 4]], []]],
+      ["Mobile cart", [[], []]],
+      ["Web total", [[["steps/@store/checkout.steps.ts", 3]], [["steps/@store/checkout.steps.ts", 4]]]],
+      ["Other store", [[]]],
+      ["No total scope", [[["steps/@store/checkout.steps.ts", 3]], []]],
+    ]);
+  });
+
+  it("charges repeated factory defaults and inherited tag arrays before cloning the matching job", () => {
+    const source = "Given('cart', () => {});";
+    const [step] = extractStepDefsFromSource(source);
+    const definition = {
+      line: step!.line, pattern: step!.pattern, keyword: "Given" as const, isRegex: false,
+      filePath: path.join(temporary, "cart.steps.ts"), defaultTags: "@web" + " ".repeat(100_000),
+    };
+    expect(() => matchingDefinitionSize(Array.from({ length: 200 }, () => definition))).toThrow("matching input limit");
+    const parsed = FeatureParser.create().parseFeatureContent("Feature: Checkout\nScenario: Pay\n  Given a cart")!;
+    const manyTags = Array.from({ length: 2000 }, () => "@web");
+    const scenarios = Array.from({ length: 1000 }, () => ({ ...parsed.scenarios[0]!, tags: manyTags }));
+    expect(() => matchingInput({ root: temporary, scenarios, definitions: [] })).toThrow("matching input limit");
   });
 
   it("keeps a 5,000-row outline linear across the worker boundary", () => {
@@ -74,4 +229,30 @@ it("reads a bounded snippet late in a large source", () => {
   const text = `${"\n".repeat(200_000)}${"a".repeat(350)}\r\nsecond\nthird`;
   expect(sourceSnippet(text, 200_001, 5)).toBe(`${"a".repeat(300)}\nsecond\nthird`);
   expect(sourceSnippet(text, 200_004, 5)).toBe("");
+});
+
+it("sends shared background steps once and keeps an outline without populated examples distinct from a row", () => {
+  const parsed = FeatureParser.create().parseFeatureContent([
+    "Feature: Checkout", "Background:", "  Given a tenant", "Scenario: Buy", "  When I pay",
+    "Scenario Outline: Pay with <card>", "  When I pay with <card>", "Examples:", "  | card |",
+  ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true })!;
+  const [regular, outline] = parsed.scenarios;
+  expect(outline).toBeDefined();
+  const backgroundSteps = regular!.backgroundSteps!;
+  const job = matchingInput({ root: temporary, definitions: [], scenarios: [
+    { ...regular!, backgroundSteps }, { ...outline!, backgroundSteps },
+  ] });
+  expect(job.scenarios[0]?.backgroundSteps).toEqual(["Given a tenant"]);
+  expect(job.scenarios[1]).toMatchObject({ isScenarioOutline: true, outlineName: "Pay with <card>" });
+  expect(job.scenarios[1]).not.toHaveProperty("exampleValues");
+  expect(job.scenarios[1]?.backgroundSteps).toBe(job.scenarios[0]?.backgroundSteps);
+});
+
+it("rejects an oversized registration count and treats an early worker exit as a failed map", async () => {
+  const definition = { filePath: path.join(temporary, "steps.ts"), line: 0, keyword: "Given" as const, pattern: "a cart", isRegex: false };
+  expect(() => matchingDefinitionSize(Array.from({ length: 50_001 }, () => definition))).toThrow("step definition limit");
+  const emptyWorker = path.join(temporary, "empty-worker.cjs");
+  await fs.writeFile(emptyWorker, '"use strict";');
+  await expect(graphInWorker({ root: temporary, scenarios: [], definitions: [] }, new AbortController().signal, emptyWorker))
+    .rejects.toThrow("worker exited before returning a result");
 });

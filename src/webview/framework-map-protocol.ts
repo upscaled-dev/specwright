@@ -1,6 +1,6 @@
 import { exact, record } from "./protocol-validation";
 
-export const MAP_TYPES = ["Scenario", "Example", "Step", "Step definition", "Method", "API request"] as const;
+export const MAP_TYPES = ["Scenario", "Example", "Step", "Step definition", "Handler", "Method", "API request"] as const;
 export interface MapNode {
   id: string;
   type: typeof MAP_TYPES[number];
@@ -18,11 +18,11 @@ export interface MapGraph {
 export type MapAction =
   | { type: "ready" | "refresh" | "check" | "saved" | "live" | "usage" | "flow" | "source" }
   | { type: "select"; id: string }
-  | { type: "search"; query: string; page: number; filter: "scenarios" | "nodes" | "usage" | "steps" | "related" }
+  | { type: "search"; query: string; page: number; filter: "scenarios" | "nodes" | "usage" | "steps" | "related" | "evidence" }
   | { type: "root"; index: number }
   | { type: "save"; replace: boolean }
   | { type: "cache"; enabled: boolean }
-  | { type: "export"; format: "svg" | "view" | "full" };
+  | { type: "export"; format: "svg" | "view" | "full" | "evidence" };
 
 export function mapAction(input: unknown): input is MapAction {
   if (!record(input)) {return false;}
@@ -34,12 +34,12 @@ export function mapAction(input: unknown): input is MapAction {
     case "search": return exact(input, ["type", "query", "page", "filter"]) && index(input["page"])
       && typeof input["query"] === "string" && input["query"].length <= 256
       && (input["filter"] === "scenarios" || input["filter"] === "nodes" || input["filter"] === "usage"
-        || input["filter"] === "steps" || input["filter"] === "related");
+        || input["filter"] === "steps" || input["filter"] === "related" || input["filter"] === "evidence");
     case "root": return exact(input, ["type", "index"]) && index(input["index"]);
     case "save": return exact(input, ["type", "replace"]) && typeof input["replace"] === "boolean";
     case "cache": return exact(input, ["type", "enabled"]) && typeof input["enabled"] === "boolean";
     case "export": return exact(input, ["type", "format"])
-      && (input["format"] === "svg" || input["format"] === "view" || input["format"] === "full");
+      && (input["format"] === "svg" || input["format"] === "view" || input["format"] === "full" || input["format"] === "evidence");
     default: return false;
   }
 }
@@ -48,7 +48,8 @@ export type SnapshotStatus = "absent" | "current" | "different" | "protected" | 
 export type MapMessage =
   | { type: "busy"; busy: boolean }
   | { type: "notice"; text: string }
-  | { type: "results"; rows: MapNode[]; page: number; pages: number; total: number }
+  | { type: "results"; query: string; filter: Extract<MapAction, { type: "search" }>["filter"];
+      rows: (MapNode & { reason?: string })[]; summary: string; page: number; pages: number; total: number }
   | { type: "view"; roots: string[]; index: number; notice: string; snapshot: SnapshotStatus; cached: boolean;
       saved: boolean; total: number; nodes: number; edges: number; stale: boolean;
       diagram?: { svg: string; heading: string; summary: string; selected: MapNode; usage: boolean;

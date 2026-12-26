@@ -1,0 +1,28 @@
+{
+  "snapshot": "cf0421307057b5e45758345286e6aed03b373d99af7f2586d4572799fd079dcb",
+  "asOf": "2026-12-01T12:00:00.000Z",
+  "relevant": [
+    "scenario:checkout.feature:7",
+    "scenario:checkout.feature:8"
+  ],
+  "irrelevant": [
+    "scenario:checkout.feature:9"
+  ],
+  "laterDefects": [
+    {
+      "id": "SHOP-301",
+      "reportedAt": "2026-12-02T12:00:00.000Z",
+      "reproducers": ["scenario:checkout.feature:7"]
+    },
+    {
+      "id": "SHOP-305",
+      "reportedAt": "2026-12-03T12:00:00.000Z",
+      "reproducers": []
+    },
+    {
+      "id": "SHOP-309",
+      "reportedAt": "2026-12-04T12:00:00.000Z",
+      "reproducers": null
+    }
+  ]
+}

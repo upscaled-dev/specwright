@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "site": "example.atlassian.net",
+  "project": "SHOP",
+  "capturedAt": "2026-12-02T12:00:00.000Z",
+  "complete": true,
+  "issues": [
+    {
+      "id": "10001",
+      "key": "SHOP-142",
+      "summary": "Review a payout",
+      "description": "AC1- The bank must review payouts above USD 5,000.\nAC2- The bank must not review payouts at least USD 5,000."
+    }
+  ]
+}

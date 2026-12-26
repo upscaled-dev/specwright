@@ -91,6 +91,16 @@ Choose **Workspace > Overview** in the Specwright sidebar or run **Specwright: O
 
 Select the named failure to open its saved evidence in **Defects**. The most recent local failure can come from an earlier run. Opening Overview does not run tests or contact Jira or Xray.
 
+## Search a Jira project
+
+Run **Specwright: Search Jira Project** in a trusted workspace. The panel uses the Jira Cloud account saved in **Specwright: Open Connections**. Check the site, masked account and fields before downloading. Opening the panel makes no Jira request.
+
+1. Enter the project key, such as `SHOP`, and the date range for the last issue update. The first date is included. The end date is excluded.
+2. Match the time zone to your Jira profile. Choose **Download**. The read-only search uses issue summaries, descriptions, labels, components and update times.
+3. Search the downloaded snapshot for an issue such as `SHOP-142`, a criterion such as `SHOP-142 AC1`, or words from a requirement. The panel distinguishes exact matches from text matches and shows the source wording. Pages contain up to 50 results. A wording match does not establish test coverage.
+
+**Refresh downloaded scope** checks the same project and dates again. If the refresh fails or you cancel it, the last complete snapshot stays searchable and shows **Stale**. If you download a different scope with the same account, the previous snapshot keeps its original project and date range until the replacement succeeds. If the search worker stops, the panel clears the results. Choose **Refresh downloaded scope** to rebuild the index. Closing the panel, changing the saved connection or losing access clears the in-memory index. No project file is saved. To search a file you already have, use the [offline search command](../src/impact-analysis/README.md#search-an-offline-jira-project).
+
 ## Story Explorer and Coverage
 
 Choose **Workspace > Story Explorer** or **Workspace > Coverage** in the Specwright sidebar. Both views also open from Overview. Search for a story key such as `SHOP-142` or a test name. An exact key opens a story even when no local test references it.
@@ -115,17 +125,20 @@ Scenario: Authorize a card
   Given I pay with "Visa"
 ```
 
-Start each Jira text criterion on its own line with a unique ID followed by a colon. A named ID uses `AC-` followed by up to 48 letters, digits or underscores, for example `AC-CARD: Authorize a valid card`. For a multiline criterion, place the ID and colon on their own line before the steps. Jira code blocks can contain the steps or the full criterion.
+Start each Jira text criterion in a normal paragraph with a unique ID and short title, such as `AC1- Authorize a valid card`. On the next line, put the Given, When and Then steps in a Jira code block. Use Given for the starting situation, When for the action and Then for the expected result. Use And for related checks. A space before the hyphen is allowed. Existing numbered criteria can also use a colon. Named IDs use `AC-` followed by up to 48 letters, digits or underscores and a colon, as in `AC-CARD: Authorize a valid card`.
 
-```text
-AC1:
+````text
+AC1- Authorize a valid card
+
+```gherkin
 Given a customer has a valid card
 When they pay for their order
 Then the payment is approved
 And the order is confirmed
 ```
+````
 
-For story `SHOP-142`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Criteria without an explicit ID are skipped.
+For story `SHOP-142`, `AC1-`, `AC1 -`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Criteria without an explicit ID are skipped.
 
 - **Local only** shows explicit mappings from discovered tests. Coverage cannot identify criteria that have never been tagged until you load their definitions.
 - **Jira Cloud** uses the saved Jira connection when you choose **Load Jira details**. Specwright reads the issue summary, subtasks and description. To read a custom text field instead, set `playwrightBddRunner.stories.criteriaField` to its ID, such as `customfield_12345`. If your criteria are Jira subtasks, set `playwrightBddRunner.stories.criterionType` to the exact type name (default `Acceptance Criterion`). Tag the test with the child key, such as `@REQ_SHOP-143`, then load the parent to see the mapping.
@@ -135,11 +148,13 @@ Opening the views uses local data. Loading Jira details is read-only and keeps u
 
 **Coverage** distinguishes a mapping gap from a mapped test with incomplete evidence. Open a criterion to see its tests. Choose individual examples and select **Run selected**. Selections persist across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
 
+To return from Defects, reopen the view you came from using **Workspace > Story Explorer** or **Workspace > Coverage**. While the panel stays open, you return to the same story, criterion, search and page. Your selection stays in place while discovery, mappings and the Jira connection remain current. **Back** returns to the list. Opening the other view switches to its list.
+
 After you load Jira details, Coverage reports current evidence for each criterion separately from the latest test result. Open the criterion and choose **Review link** beside the scenario or example you checked. The preview shows the Jira criterion, its parent story context and the saved scenario. Choose **Confirm review**, then select the same test and choose **Run selected**. Coverage counts a result after a complete matching run starts later than the review.
 
 Reload Jira details to check for requirement changes. A changed criterion, its parent context and section headings, or a saved feature change can require a new review. A previous result can still appear for a named scenario at the same source line. An outline example's history applies only to the saved feature version that ran. Criteria without loaded Jira details show local test results.
 
-Coverage requires a complete review preview. When the parent uses both headings and text criteria, Coverage keeps the subtask mappings and shows **Baseline unknown** for them. The story context, criterion and saved scenario each have an 8,000-character limit. The feature file has a 512 KiB and 8,000-line limit. Story Explorer remembers up to 500 reviews in the open panel. Closing the panel or changing the Jira connection or story settings clears them.
+Coverage requires a complete review preview. When the parent uses both headings and text criteria, Coverage keeps the subtask mappings and shows **Baseline unknown** for them. The story context, criterion and saved scenario each have an 8,000-character limit. The feature file has a 512 KiB and 8,000-line limit. If Coverage cannot show the complete preview, select the scenario source path to inspect the saved feature. Story Explorer remembers up to 500 reviews in the open panel. Closing the panel or changing the Jira connection or story settings clears them.
 
 Results come from retained local runs and must match the saved feature version, scenario and example line. **No result** includes missing, skipped, cancelled, partial and outdated evidence. A cancelled or partial run with a known scope leaves results outside that scope available. After editing a feature, save and rerun the relevant examples. A local run does not publish results to Xray.
 

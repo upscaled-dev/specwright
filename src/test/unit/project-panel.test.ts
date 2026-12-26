@@ -1,0 +1,485 @@
+import { JSDOM } from "jsdom";
+import { afterEach, expect, it, vi } from "vitest";
+import * as vscode from "vscode";
+import { JIRA_SITE_KEY } from "../../defects/jira-connection-setup";
+import fixture from "../../impact-analysis/example/project.json";
+import { ProjectSearch } from "../../impact-analysis/project-search";
+import type { BuildIndex } from "../../impact-analysis/project-session";
+import { ProjectPanel } from "../../stories/project-panel";
+import type { ProjectSearchView } from "../../webview/project-search-protocol";
+import { XrayCredentialStore } from "../../xray/xray-credential-store";
+import { jiraBasicAuthHeader } from "../../xray/jira-request";
+import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
+import { makeContext, memento } from "./helpers/command-manager-harness";
+
+interface Host {
+  __revealCount: number;
+  __receive(message: unknown): Promise<void>;
+  webview: { html: string; __posted: unknown[]; postMessage(message: unknown): Promise<boolean> };
+}
+
+const windowStub = vscode.window as unknown as { __webviewPanels: Host[]; __resetWebviewPanels(): void };
+const email = "reader@example.invalid";
+const token = "private-jira-token";
+const updated = "2026-11-24T12:00:00.000Z";
+const rows = fixture.issues.map(({ id, key, ...fields }) => ({ id, key, fields: { ...fields, updated } }));
+const all = { issues: rows, isLast: true };
+const inline: BuildIndex = async issues => {
+  const index = new ProjectSearch(issues);
+  return { search: async (query, page) => index.search(query, page), dispose() {} };
+};
+const documents: JSDOM[] = [];
+
+afterEach(() => {
+  windowStub.__resetWebviewPanels();
+  for (const dom of documents.splice(0)) {dom.window.close();}
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function open(options: {
+  saved?: boolean;
+  site?: string;
+  buildIndex?: BuildIndex;
+  beforeOpen?: (store: XrayCredentialStore, shared: ReturnType<typeof makeContext>) => void;
+} = {}) {
+  const bundle = await browserClientCode("project-search");
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  vi.stubGlobal("fetch", fetch);
+  const shared = makeContext();
+  const secrets = new Map<string, string>();
+  const store = new XrayCredentialStore({
+    keys: async () => [...secrets.keys()],
+    get: async key => secrets.get(key),
+    store: async (key, value) => {secrets.set(key, value);},
+    delete: async key => {secrets.delete(key);},
+    onDidChange: () => ({ dispose() {} }),
+  }, shared.workspaceTrust);
+  if (options.saved ?? true) {await store.setJiraCredentials(fixture.site, email, token);}
+  const workspaceState = memento();
+  if (options.site !== "") {await workspaceState.update(JIRA_SITE_KEY, options.site ?? fixture.site);}
+  options.beforeOpen?.(store, shared);
+  const panel = new ProjectPanel({
+    context: { extensionUri: shared.extensionUri, workspaceState } as vscode.ExtensionContext,
+    shared, credentials: store, buildIndex: options.buildIndex ?? inline,
+  });
+  panel.open();
+  const host = windowStub.__webviewPanels.at(-1)!;
+  let dom: JSDOM | undefined;
+  const post = host.webview.postMessage;
+  vi.spyOn(host.webview, "postMessage").mockImplementation(message => {
+    if (dom) {dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: message }));}
+    return post(message);
+  });
+  let pending: Promise<void>;
+  const outgoing: unknown[] = [];
+  async function mount() {
+    dom?.window.close();
+    dom = new JSDOM(host.webview.html, { runScripts: "outside-only" });
+    documents.push(dom);
+    Object.defineProperty(dom.window, "acquireVsCodeApi", {
+      value: () => ({ postMessage: (message: unknown) => {
+        outgoing.push(message);
+        pending = host.__receive(message);
+      } }),
+    });
+    dom.window.eval(bundle);
+    await pending;
+    const document = dom.window.document;
+    const find = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+    const text = (selector: string) => find(selector).textContent;
+    const click = (selector: string): Promise<void> => {
+      const sent = outgoing.length;
+      find<HTMLButtonElement>(selector).click();
+      expect(outgoing).toHaveLength(sent + 1);
+      return pending;
+    };
+    const value = (selector: string, input: string) => {find<HTMLInputElement>(selector).value = input;};
+    const scope = (project = fixture.project) => {
+      value("#project", project);
+      value("#from", "2026-11-24");
+      value("#until", "2026-11-25");
+      value("#timezone", "UTC");
+    };
+    const search = (query: string) => {value("#query", query); return click("#search");};
+    return { find, text, click, value, scope, search };
+  }
+  const send = (action: object) => {
+    const { instance, revision } = host.webview.__posted.at(-1) as ProjectSearchView;
+    return host.__receive({ instance, revision, ...action });
+  };
+  return { panel, host, fetch, store, trust: shared.workspaceTrust, mount, outgoing, send, view: await mount() };
+}
+
+function holdResponse() {
+  let respond!: (response: Response) => void;
+  const response = new Promise<Response>(resolve => {respond = resolve;});
+  return { response, respond };
+}
+
+it("loads an explicitly selected Jira scope and renders exact and text matches with their original wording", async () => {
+  const { view, fetch, panel, host, mount } = await open();
+  await vi.waitFor(() => expect(view.text("#account")).toBe("r•••@e•••"));
+  expect(view.text("#site")).toBe(fixture.site);
+  expect(view.text("#fields")).toBe("summary, description, updated, labels, components");
+  expect(view.find<HTMLInputElement>("#timezone").value).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  expect(view.text("#timezone-note")).toContain("match your Jira profile");
+  expect(view.find<HTMLInputElement>("#project").required).toBe(true);
+  panel.open();
+  expect(windowStub.__webviewPanels).toHaveLength(1);
+  expect(host.__revealCount).toBe(1);
+  expect(fetch).not.toHaveBeenCalled();
+
+  fetch.mockResolvedValueOnce(Response.json({ issues: rows.slice(0, 1), nextPageToken: "later" }));
+  fetch.mockResolvedValueOnce(Response.json({ issues: rows.slice(1), isLast: true }));
+  view.scope();
+  await view.click("#download");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [index, [url, init]] of fetch.mock.calls.entries()) {
+    expect(url).toBe(`https://${fixture.site}/rest/api/3/search/jql`);
+    expect(init).toMatchObject({ method: "POST", redirect: "error" });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      jql: 'project = "SHOP" AND updated >= "2026-11-24" AND updated < "2026-11-25" ORDER BY key ASC',
+      fields: ["summary", "description", "updated", "labels", "components"], maxResults: 25,
+      ...(index === 1 && { nextPageToken: "later" }),
+    });
+  }
+  expect(view.text("#snapshot")).toContain("SHOP · 2026-11-24 to 2026-11-25 (exclusive), UTC · 3 issues, 4 criteria · Complete · Captured");
+  expect(view.find<HTMLTimeElement>("#snapshot time").dateTime).toMatch(/^\d{4}-\d\d-\d\dT/);
+  await view.search("SHOP-143 AC2 receipt");
+  expect(view.text(".project-result:first-child h3")).toBe("SHOP-143 · Return an order");
+  expect(view.text(".project-result:first-child .workspace-status")).toContain("Exact criterion match");
+  expect(view.text(".project-result:first-child pre")).toBe("AC2- The shop must send the original receipt.");
+  expect(view.text(".project-result:nth-child(2) .workspace-status")).toContain("Text match");
+  expect(view.text(".project-result:nth-child(2) pre")).toBe("AC2- The bank must issue a receipt after approval.");
+  await view.search("SHOP-142");
+  expect(view.text(".project-result:first-child .workspace-status")).toContain("Exact issue match");
+  expect(view.text(".project-result:first-child pre")).toContain("above USD 5,000");
+  await view.search("weekly review backlog");
+  expect(view.text("#results")).toContain("Show the weekly review backlog.");
+  expect(view.find("#results").querySelector("a")).toBeNull();
+  const reopened = await mount();
+  expect(reopened.find<HTMLInputElement>("#query").value).toBe("weekly review backlog");
+  expect(reopened.text("#results")).toContain("Show the weekly review backlog.");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify(host.webview.__posted)).not.toContain(email);
+  expect(JSON.stringify(host.webview.__posted)).not.toContain(token);
+});
+
+it("pages stable local matches without requesting additional Jira pages", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  const issues = Array.from({ length: 51 }, (_, index) => ({
+    id: String(20000 + index), key: `SHOP-${200 + index}`,
+    fields: { summary: "Check a shared payout", description: null, updated },
+  }));
+  fetch.mockResolvedValueOnce(Response.json({ issues: issues.slice(0, 25), nextPageToken: "second" }));
+  fetch.mockResolvedValueOnce(Response.json({ issues: issues.slice(25, 50), nextPageToken: "third" }));
+  fetch.mockResolvedValueOnce(Response.json({ issues: issues.slice(50), isLast: true }));
+  view.scope();
+  await view.click("#download");
+  await view.search("shared payout");
+  expect(view.text("#result-count")).toBe("51 matches");
+  expect(view.text("#page")).toBe("Page 1 of 2");
+  expect(view.text(".project-result:first-child h3")).toContain("SHOP-200");
+  expect(view.text(".project-result:last-child h3")).toContain("SHOP-249");
+  await view.click("#next");
+  expect(view.text("#page")).toBe("Page 2 of 2");
+  expect(view.text(".project-result:first-child h3")).toContain("SHOP-250");
+  expect(view.find<HTMLButtonElement>("#next").disabled).toBe(true);
+  await view.click("#previous");
+  expect(view.text(".project-result:first-child h3")).toContain("SHOP-200");
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("clears earlier matches when a search is rejected and keeps the input available to edit", async () => {
+  const { view, fetch, host } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  const tooBroad = Array.from({ length: 101 }, (_, index) => `term${index}`).join(" ");
+  for (const [query, error] of [[email, "without Jira credentials"], [tooBroad, "Narrow your search"]] as const) {
+    await view.search("SHOP-143 AC2");
+    expect(view.text("#results")).toContain("original receipt");
+    expect(view.text("#result-count")).toBe("1 match");
+    const earlierMessages = host.webview.__posted.length;
+    await view.search(query);
+    expect(view.text("#notice")).toContain(error);
+    expect(view.text("#results")).toBe("");
+    expect(view.text("#result-count")).toBe("");
+    expect(view.find<HTMLInputElement>("#query").value).toBe(query);
+    expect(JSON.stringify(host.webview.__posted.slice(earlierMessages))).not.toContain(query);
+  }
+  await view.search("receipt");
+  expect(view.text("#notice")).toBe("");
+  expect(view.text("#result-count")).toBe("2 matches");
+});
+
+it("refreshes the downloaded scope independently of an edited draft", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  await view.search("SHOP-143 AC2");
+  const capture = view.find<HTMLTimeElement>("#snapshot time").dateTime;
+  const end = holdResponse();
+  fetch.mockResolvedValueOnce(Response.json({ issues: rows.slice(0, 1), nextPageToken: "pending" }));
+  fetch.mockReturnValueOnce(end.response);
+  view.value("#project", "OTHER");
+  const refresh = view.click("#refresh");
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).jql).toContain('project = "SHOP"');
+  expect(view.text("#snapshot")).toContain("Refreshing");
+  expect(view.text("#results")).toContain("original receipt");
+  await view.click("#cancel");
+  end.respond(Response.json({ issues: [], isLast: true }));
+  await refresh;
+  expect(view.text("#snapshot")).toContain("3 issues, 4 criteria · Stale");
+  expect(view.find<HTMLTimeElement>("#snapshot time").dateTime).toBe(capture);
+  expect(view.text("#notice")).toContain("Jira download cancelled");
+  expect(view.text("#results")).toContain("original receipt");
+});
+
+it("retains the old scope when a replacement stops and switches only after a different project completes", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  await view.search("SHOP-143 AC2");
+  const capture = view.find<HTMLTimeElement>("#snapshot time").dateTime;
+
+  view.value("#from", "2026-11-23");
+  const end = holdResponse();
+  fetch.mockResolvedValueOnce(Response.json({
+    issues: [{ id: "10009", key: "SHOP-199", fields: { summary: "Partial replacement", description: null, updated } }],
+    nextPageToken: "pending",
+  }));
+  fetch.mockReturnValueOnce(end.response);
+  const cancelled = view.click("#download");
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).jql).toContain('updated >= "2026-11-23"');
+  expect(view.text("#notice")).toContain("Downloading a new Jira scope");
+  expect(view.text("#snapshot")).toContain("SHOP · 2026-11-24 to 2026-11-25 (exclusive), UTC · 3 issues, 4 criteria · Complete");
+  expect(view.text("#results")).toContain("original receipt");
+  await view.click("#cancel");
+  end.respond(Response.json({ issues: [], isLast: true }));
+  await cancelled;
+  expect(view.text("#snapshot")).toContain("SHOP · 2026-11-24 to 2026-11-25 (exclusive), UTC · 3 issues, 4 criteria · Stale");
+  expect(view.find<HTMLTimeElement>("#snapshot time").dateTime).toBe(capture);
+  expect(view.text("#notice")).toContain("Jira download cancelled. Showing the last complete snapshot.");
+  await view.search("SHOP-199");
+  expect(view.text("#result-count")).toBe("No matching issues or criteria.");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#results")).toContain("original receipt");
+
+  fetch.mockResolvedValueOnce(new Response(null, { status: 400 }));
+  await view.click("#download");
+  expect(view.text("#notice")).toContain("Jira download failed. Showing the last complete snapshot.");
+  expect(view.text("#results")).toContain("original receipt");
+
+  view.scope("OTHER");
+  const replacement = holdResponse();
+  fetch.mockReturnValueOnce(replacement.response);
+  const download = view.click("#download");
+  expect(view.text("#snapshot")).toContain("SHOP · 2026-11-24 to 2026-11-25 (exclusive)");
+  expect(view.text("#results")).toContain("original receipt");
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).jql).toContain('project = "OTHER"');
+  replacement.respond(Response.json({ isLast: true, issues: [{
+    id: "10010", key: "OTHER-10", fields: { summary: "Review replacement records", description: "AC1- Show the new project.", updated },
+  }] }));
+  await download;
+  expect(view.text("#snapshot")).toContain("OTHER · 2026-11-24 to 2026-11-25 (exclusive), UTC · 1 issue, 1 criterion · Complete");
+  expect(view.text("#results")).toBe("");
+  await view.search("OTHER-10");
+  expect(view.text("#results")).toContain("AC1- Show the new project.");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#result-count")).toBe("No matching issues or criteria.");
+
+  fetch.mockResolvedValueOnce(Response.json({ issues: [], isLast: true }));
+  await view.click("#download");
+  expect(view.text("#snapshot")).toContain("0 issues, 0 criteria · Complete");
+  expect(view.text("#result-count")).toBe("No issues in the selected scope.");
+});
+
+it("drops the old page on account rotation and ignores old browser actions and a late Jira response", async () => {
+  const { view, fetch, host, store, mount, outgoing } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#results")).toContain("original receipt");
+
+  const previousDocument = host.webview.html;
+  const end = holdResponse();
+  fetch.mockReturnValueOnce(end.response);
+  view.value("#project", "OTHER");
+  const download = view.click("#download");
+  const oldDownload = outgoing.at(-1);
+  await store.setJiraCredentials(fixture.site, "alternate@example.invalid", "alternate-jira-token");
+  expect(host.webview.html).not.toBe(previousDocument);
+  const nextView = await mount();
+  await vi.waitFor(() => expect(nextView.text("#account")).toBe("a•••@e•••"));
+  expect(nextView.find("#snapshot-panel").hidden).toBe(true);
+  expect(nextView.text("#results")).toBe("");
+  expect(fetch.mock.calls.at(-1)?.[1]?.signal?.aborted).toBe(true);
+  await host.__receive(oldDownload);
+  end.respond(Response.json(all));
+  await download;
+  expect(nextView.text("#results")).toBe("");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: [{
+    id: "10004", key: "SHOP-145", fields: { summary: "Review alternate payouts", description: "AC1- Show alternate records.", updated },
+  }] }));
+  nextView.scope();
+  await nextView.click("#download");
+  expect(new Headers(fetch.mock.calls.at(-1)?.[1]?.headers).get("Authorization")).toBe(jiraBasicAuthHeader({
+    email: "alternate@example.invalid", token: "alternate-jira-token",
+  }));
+  expect(nextView.text("#snapshot")).toContain("1 issue, 1 criterion · Complete");
+  await nextView.search("SHOP-145");
+  expect(nextView.text(".project-result:first-child h3")).toBe("SHOP-145 · Review alternate payouts");
+  expect(nextView.text("#results")).not.toContain("original receipt");
+  expect(JSON.stringify(host.webview.__posted)).not.toMatch(/@example\.invalid|private-jira-token|alternate-jira-token/);
+});
+
+it.each([401, 403, "trust"] as const)("removes old snapshot data on Jira %s", async reason => {
+  const { view, fetch, host, mount, trust } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#results")).toContain("original receipt");
+  const previousDocument = host.webview.html;
+  if (reason === "trust") {await trust.dispose();}
+  else {
+    fetch.mockResolvedValueOnce(new Response(null, { status: reason }));
+    if (reason === 403) {view.value("#from", "2026-11-23");}
+    await view.click(reason === 403 ? "#download" : "#refresh");
+  }
+  expect(host.webview.html).not.toBe(previousDocument);
+  const reset = await mount();
+  expect(reset.find("#snapshot-panel").hidden).toBe(true);
+  expect(reset.text("#results")).toBe("");
+  expect(reset.text("#notice")).toContain(reason === "trust" ? "Trust this workspace" : "Jira refused access");
+});
+
+it("clears results when the idle search index is lost and refreshes the saved scope", async () => {
+  const lost = new AbortController();
+  let builds = 0;
+  const { view, fetch, host, send } = await open({
+    buildIndex: async (issues, signal) => {
+      const index = await inline(issues, signal);
+      return ++builds === 1 ? { ...index, signal: lost.signal } : index;
+    },
+  });
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  fetch.mockResolvedValueOnce(Response.json(all));
+  view.scope();
+  await view.click("#download");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#results")).toContain("original receipt");
+  lost.abort(new Error("private worker details"));
+  expect(view.text("#snapshot")).toBe("");
+  expect(view.text("#results")).toBe("");
+  expect(view.text("#notice")).toContain("search index for SHOP (2026-11-24 to 2026-11-25, exclusive, UTC) is unavailable");
+  expect(JSON.stringify(host.webview.__posted)).not.toContain("private worker details");
+  await send({ type: "search", query: "receipt" });
+  expect(view.text("#notice")).toContain("Refresh the downloaded scope");
+  expect(view.find<HTMLButtonElement>("#refresh").hidden).toBe(false);
+  view.value("#project", "OTHER");
+  fetch.mockResolvedValueOnce(Response.json(all));
+  await view.click("#refresh");
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).jql).toContain('project = "SHOP"');
+  expect(view.text("#snapshot")).toContain("3 issues, 4 criteria · Complete");
+  await view.search("SHOP-143 AC2");
+  expect(view.text("#results")).toContain("original receipt");
+});
+
+it("shows a missing saved account in the scope form without querying Jira", async () => {
+  const { view, fetch, send } = await open({ saved: false });
+  await vi.waitFor(() => expect(view.text("#account")).toBe("No saved Jira account"));
+  expect(view.find<HTMLButtonElement>("#download").disabled).toBe(true);
+  expect(view.text("#notice")).toBe("Set up Jira Cloud in Connections.");
+  await send({ type: "download", project: "SHOP", from: "2026-11-24", until: "2026-11-25", timeZone: "UTC" });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("updates the scope form when Jira is configured and reports a secure storage failure without remote reads", async () => {
+  const changes = new vscode.EventEmitter<vscode.ConfigurationChangeEvent>();
+  vi.spyOn(vscode.workspace, "onDidChangeConfiguration").mockImplementation(changes.event);
+  let site = "";
+  const { view, host, fetch, mount } = await open({
+    site: "",
+    beforeOpen(store, shared) {
+      vi.spyOn(shared.config, "xraySiteUrl", "get").mockImplementation(() => site);
+      vi.spyOn(store, "getJiraCredentials").mockRejectedValueOnce(new Error("private storage details"));
+    },
+  });
+  expect(view.text("#site")).toBe("No saved Jira site");
+  expect(view.text("#notice")).toBe("Set up Jira Cloud in Connections.");
+  const previousDocument = host.webview.html;
+  changes.fire({ affectsConfiguration: setting => setting === "playwrightBddRunner.other" });
+  expect(host.webview.html).toBe(previousDocument);
+
+  site = fixture.site;
+  const jiraChanges = { affectsConfiguration: (setting: string) => setting === "playwrightBddRunner.xray.siteUrl" };
+  changes.fire(jiraChanges);
+  const unavailable = await mount();
+  expect(unavailable.text("#site")).toBe(fixture.site);
+  expect(unavailable.text("#notice")).toContain("Could not read the saved Jira connection");
+  expect(unavailable.find<HTMLButtonElement>("#download").disabled).toBe(true);
+  expect(JSON.stringify(host.webview.__posted)).not.toContain("private storage details");
+  changes.fire(jiraChanges);
+  const recovered = await mount();
+  await vi.waitFor(() => expect(recovered.text("#account")).toBe("r•••@e•••"));
+  expect(recovered.find<HTMLButtonElement>("#download").disabled).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("keeps Jira reads behind workspace trust and a valid scope action", async () => {
+  const grants = new vscode.EventEmitter<void>();
+  vi.spyOn(vscode.workspace, "onDidGrantWorkspaceTrust").mockImplementation(grants.event);
+  let trusted = false;
+  const { view, panel, fetch, host, mount, send } = await open({
+    beforeOpen(_store, shared) {
+      vi.spyOn(shared.workspaceTrust, "available", "get").mockImplementation(() => trusted);
+    },
+  });
+  const download = { type: "download", project: "SHOP", from: "2026-11-24", until: "2026-11-25", timeZone: "UTC" };
+  expect(view.text("#notice")).toContain("Trust this workspace");
+  await send(download);
+  expect(fetch).not.toHaveBeenCalled();
+
+  trusted = true;
+  grants.fire();
+  const ready = await mount();
+  await vi.waitFor(() => expect(ready.text("#account")).toBe("r•••@e•••"));
+  await host.__receive(null);
+  await send({ type: "download", project: "SHOP" });
+  await send({ ...download, unexpected: "field" });
+  await send({ type: "unrecognized" });
+  expect(fetch).not.toHaveBeenCalled();
+  ready.scope();
+  ready.value("#until", "2026-11-24");
+  await ready.click("#download");
+  expect(ready.text("#notice")).toContain("a valid date range");
+  expect(fetch).not.toHaveBeenCalled();
+
+  ready.scope();
+  fetch.mockResolvedValueOnce(Response.json(all));
+  await ready.click("#download");
+  await ready.search("unfindableword");
+  expect(ready.text("#result-count")).toBe("No matching issues or criteria.");
+  await ready.search("SHOP-143 AC2");
+  expect(ready.text("#results")).toContain("original receipt");
+  trusted = false;
+  panel.open();
+  const blocked = await mount();
+  expect(blocked.text("#notice")).toContain("Trust this workspace");
+  expect(blocked.text("#results")).toBe("");
+});

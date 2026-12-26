@@ -1,0 +1,131 @@
+{
+  "source": "SPW-46 saved Jira HTML, captured 2026-12-26 after publishing the numbered Gherkin criteria. Paragraph and code-block text, including line breaks, is preserved in Jira document format for offline replay. This is a normalized capture, not a raw REST response.",
+  "response": {
+    "id": "10097",
+    "key": "SPW-46",
+    "fields": {
+      "summary": "Load numbered Jira criteria and review the test for each one",
+      "description": {
+        "type": "doc",
+        "version": 1,
+        "content": [
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Open a Jira story in Story Explorer and check that its numbered criteria can be selected, linked and reviewed. Use the older spellings and named IDs mentioned below as separate compatibility examples."
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "AC1- Read numbered criteria and their complete review text"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "gherkin"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Given a Jira story contains AC1 through AC5 and a compatibility story contains older number spellings alongside named IDs\nAnd the tester has linked the criterion under review to a saved test\nWhen the tester loads the stories in Story Explorer and opens each criterion's review in turn\nThen the numbered story shows AC1 through AC5 as distinct choices\nAnd each review shows the criterion's original Jira spelling and full wording beside the saved test\nAnd the review includes all Given, When and Then steps where present"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "AC2- Map different spellings to the same tag"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "gherkin"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Given a compatibility story defines criterion 1 using one spelling at a time\nWhen the tester loads it as AC1, AC 1, AC01, AC-1 or AC-01 followed by a colon, or as AC1- or AC1 -\nThen each spelling resolves to the same numeric tag, @AC_SPW-46_1 for SPW-46\nAnd an existing @AC_SPW-46_01 tag still maps to it without adding a second tag or counting the test twice"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "AC3- Recheck coverage when only spelling or meaning changes"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "gherkin"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Given the tester has reviewed and passed a test for a numbered criterion\nWhen the tester loads a revision that changes only the spelling of its ID\nThen the reviewed result stays current\nWhen the tester loads a revision that changes the expected outcome\nThen the result requires another review and a matching completed run"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "AC4- Flag duplicate numbers without blocking other criteria"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "gherkin"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Given two criteria in a Jira story use the same number and the story contains another criterion with a different number\nWhen the tester loads Jira details\nThen Story Explorer warns about the duplicate and withholds coverage for both definitions\nAnd the unrelated criterion stays available"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "AC5- Keep named IDs separate and read Gherkin in Jira text"
+              }
+            ]
+          },
+          {
+            "type": "codeBlock",
+            "attrs": {
+              "language": "gherkin"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "Given a compatibility story uses named AC-AC1 and numeric AC1 and contains steps in Jira paragraphs and code blocks plus prose with no ID\nWhen Story Explorer loads the story\nThen the named and numbered criteria remain distinct\nAnd their reviews show the Given, When, Then, And and But steps from both formats\nAnd ordinary prose without an ID does not become a criterion"
+              }
+            ]
+          }
+        ]
+      },
+      "subtasks": []
+    }
+  }
+}

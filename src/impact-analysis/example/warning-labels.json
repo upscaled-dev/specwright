@@ -1,0 +1,11 @@
+{
+  "snapshot": "180dffc370e34ec79bf6572e3c70dac2c2366665a25d3ba0d047d81a91f5dbc3",
+  "relevant": [
+    "scenario:checkout.feature:7",
+    "scenario:checkout.feature:8"
+  ],
+  "irrelevant": [
+    "scenario:checkout.feature:9"
+  ],
+  "missingTests": []
+}

@@ -1,6 +1,8 @@
 const CODE = "[A-Z0-9_]{1,48}";
-const EXPLICIT_ID = String.raw`AC(?:-${CODE}|[ \t]?[0-9]{1,48})`;
+const NUMBERED_ID = String.raw`AC[ \t]?[0-9]{1,48}`;
+const EXPLICIT_ID = `(?:AC-${CODE}|${NUMBERED_ID})`;
 const definition = new RegExp(`^\\s*(${EXPLICIT_ID})\\s*:\\s*(.*)$`, "i");
+const numberedDefinition = new RegExp(`^\\s*(${NUMBERED_ID})[ \\t]*-(?=[ \\t]|$)\\s*(.*)$`, "i");
 const explicitId = new RegExp(`^${EXPLICIT_ID}$`, "i");
 const bareId = new RegExp(`^${CODE}$`, "i");
 const tagPattern = new RegExp(`^@?AC_(.+-\\d+)_(${CODE})$`, "i");
@@ -14,7 +16,7 @@ function definitionId(id: string): string {
 }
 
 export function criterionDefinition(line: string) {
-  const [, displayId, label] = definition.exec(line) ?? [];
+  const [, displayId, label] = definition.exec(line) ?? numberedDefinition.exec(line) ?? [];
   return displayId && label !== undefined ? { id: definitionId(displayId), displayId, label } : undefined;
 }
 

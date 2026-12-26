@@ -6,9 +6,23 @@ Open **Specwright > Automation > Framework Map** in a trusted local workspace. I
 
 1. Choose the scenario button and search by title or by a location such as `checkout.feature:10`. The picker shows 25 results per page. Each Scenario Outline row has its own source line.
 2. Choose **Gherkin → Code** to start with the first step. The inspector lists background and scenario steps in order. Choose a step to see its definition, or select its card to inspect the Gherkin. Missing and ambiguous steps are labelled. When several definitions match, inspect the candidates before choosing one.
-3. Follow a method or API request and select its file and line in the inspector to open the source beside the map. Use **Find a node** to search across the graph.
-4. Select **Used by** on a definition, method or request to see the paths leading to it. The preview includes up to three scenarios. **Browse all usages** opens the complete paged list. Choose a scenario to follow its flow.
+3. Follow a handler, method or API request and select its file and line in the inspector to open the source beside the map. Use **Find a node** to search across the graph.
+4. Select **Used by** on a definition, handler, method or request to see the paths leading to it. The preview includes up to three scenarios. **Browse all usages** opens the complete paged list. Choose a scenario to follow its flow.
 5. Save edits in the editor and select **Refresh** to rebuild the map. Source navigation and writes are disabled while the map is out of date.
+
+## Search and collect evidence
+
+In **Find a node**, search for a method, API path, or words from a scenario. Exact titles come first. For example, searching for `Row Value 5000` prioritizes the named example, even if another example is on line 5000. Use `checkout.feature:10` to specify a line. Include the relative directory when several files share a name.
+
+The map builds a BM25 index of titles in memory on the first search. Rare terms carry more weight and shorter titles get a boost. For example, `submit order` can find `Cart.submitOrder`. The map also checks literal fragments, file names and node types. If the index reaches its size limit, a notice explains that literal search is still available. Refreshing the graph discards the index.
+
+To investigate a change, enter an API path such as `POST /payments` and check **Include callers and dependencies**. An exact title limits the starting points to that title. Otherwise the search can include partial term matches. Follow **Uses** back to the scenarios or **Used by** toward the implementation. Choose a result to inspect its source.
+
+The evidence view starts with up to eight matches and follows up to five links in each direction, enough to connect an API request to a scenario through an imported handler. It keeps up to five new nodes per direction at each distance. It skips ambiguous step-to-definition links and flags missing or ambiguous definitions. A notice identifies a shortened result. Use **Browse all usages** for the full list of possible callers.
+
+Choose **Export evidence…** on a live map to save all pages of this selection to a new JSON file. This works offline. Specwright leaves the choice of any downstream reasoning tool to you. Review labels and paths for private data before sharing, and treat repository text as untrusted input.
+
+The file uses `schemaVersion` 1 and `scope` of `evidence`. Each result includes a node with its relative source location, match reason and score. A connected result also includes its distance and the full sequence of node IDs in `path`, from the starting match to that result. The score halves at each link. Scores help order results and do not estimate the probability of impact. The package includes directed edges, unresolved step counts and flags for truncation, ambiguous links and index limits. The query and source previews stay out of the file.
 
 ## Save or share a graph
 
@@ -27,6 +41,8 @@ Use **Check again** before replacing a different graph. Replacement requires con
 
 ## What the map can show
 
-The map uses the folder's [feature pattern and step paths](settings.md), including step exclusions. It checks JavaScript and TypeScript registrations against source syntax. It can follow inline step handlers to directly constructed classes, local or relative imports, and literal request calls. Named callbacks can match a definition without providing a further call path. Dynamic routes, indirect calls, runtime fixtures and package aliases may have no link. A graph describes possible source relationships. Use [test results](test-insights.md) to check what actually ran.
+The map uses the folder's [feature pattern and step paths](settings.md), including step exclusions. It checks JavaScript and TypeScript registrations against source syntax. A top-level registration can link to a named function or function-valued `const` from a static relative import. Named import and re-export aliases resolve to the original declaration, shown as a **Handler** between the step definition and its calls. Both inline and imported handlers can link to methods on directly constructed classes and literal API requests. A method can also link to its own literal API requests. Dynamic routes, indirect calls, runtime fixtures and package aliases may have no link. A graph describes possible source relationships. Use [test results](test-insights.md) to check what actually ran.
+
+Step matching runs in a local worker using Cucumber expressions and tag expressions. Literal tags on a step definition or its local `createBdd` factory can restrict matching to scenarios with the relevant feature, rule, scenario, Examples or path tags. The map reads a literal `matchKeywords: true` in a directly imported or destructured CommonJS `defineBddConfig` call in the root Playwright config. In that mode, `And` and `But` inherit the preceding keyword. An unreadable root config stops the scan. Dynamic settings, multiple configurations, custom parameter types and stateful regular expressions can give incomplete results. Check the runner before excluding a test from a regression run.
 
 A diagram shows up to 100 nodes and reports the visible count. Use the inspector's paged lists or search to reach omitted nodes. A scan allows up to 3,000 files, 2 MiB per file, 32 MiB of source, 50,000 nodes, 100,000 edges and 16 MiB of JSON. Matching has a 10-second limit and a budget of five million step and definition comparisons. Large expansions can reach a memory limit sooner. Optional call inspection can skip oversized or unreadable imports. Narrow the folder's feature pattern or step paths if the scan exceeds a limit.

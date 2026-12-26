@@ -4,9 +4,8 @@ import { expect, it } from "vitest";
 import * as vscode from "vscode";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
-import { StepResolver } from "../../providers/step-resolver";
 import { MapBrowser, diagramSvg } from "../../framework-map/browser";
-import { addFrameworkCalls } from "../../framework-map/calls";
+import { frameworkSourceInspector } from "../../framework-map/calls";
 import { buildFrameworkGraph } from "../../framework-map/graph";
 import { mapDocument } from "../../framework-map/document";
 import { serializeGraph } from "../../framework-map/storage";
@@ -21,10 +20,12 @@ async function checkout() {
     ...Array.from({ length: 4998 }, (_, i) => `      | Test ${i + 3} |`),
   ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true })!;
   const source = "When('I pay with {string}', async ({request}) => { await request.post('/payments?token=private'); });";
+  const code = frameworkSourceInspector(async () => source);
+  const definitions = await code.registrations("pay.steps.ts", extractStepDefsFromSource(source));
   const graph = buildFrameworkGraph(root,
     parsed.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") })),
-    extractStepDefsFromSource(source).map((def) => ({ ...def, filePath: path.join(root, "pay.steps.ts") })), new StepResolver());
-  await addFrameworkCalls(graph, async () => source);
+    definitions.map((def) => ({ ...def, filePath: path.join(root, "pay.steps.ts") })));
+  await code.addCalls(graph);
   return new MapBrowser(graph);
 }
 
@@ -99,7 +100,61 @@ it("renders real checkout rows in the built client, scopes the reverse preview a
   document.querySelector<HTMLInputElement>("input[value=full]")!.click();
   control("export-save").click();
   expect(actions.at(-1)).toEqual({ type: "export", format: "full" });
+  control("find").click();
+  const query = document.querySelector<HTMLInputElement>("#query")!;
+  query.value = "POST /payments";
+  control("evidence").click();
+  expect(control("results").querySelector("span")?.textContent).toBe("POST /payments");
+  expect(control("results").textContent).toContain("Uses POST /payments");
+  expect(control("results").textContent).toContain("Pay with Visa");
+  expect(control("search-summary").textContent).toContain("selection");
+  expect(control("results").querySelector("img")).toBeNull();
+  expect(control("export-evidence").disabled).toBe(false);
+  control("export-evidence").click();
+  expect(actions.at(-1)).toEqual({ type: "export", format: "evidence" });
+  expect(browser.evidence?.results.find((result) => result.node.title === "Pay with Visa")?.node.line).toBe(6);
+  control("example").click();
+  query.value = "Pay with Test 4999";
+  const previous = browser.search({ type: "search", query: query.value, filter: "scenarios", page: 0 });
+  query.value = "Pay with Test 5000";
+  send(browser.search({ type: "search", query: query.value, filter: "scenarios", page: 0 }));
+  send(previous);
+  expect(control("results").querySelector("span")?.textContent).toBe("Pay with Test 5000");
+  const enter = new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  query.dispatchEvent(enter);
+  expect(enter.defaultPrevented).toBe(true);
+  expect(document.querySelector<HTMLDialogElement>("#picker")?.open).toBe(false);
+  expect(browser.selected?.line).toBe(5005);
   expect(serializeGraph(browser.graph) === json).toBe(true);
+  dom.window.close();
+});
+
+it.each([true, false])("routes a direct request clear of the method card when interactive is %s", (interactive) => {
+  const nodes: MapNode[] = [
+    { id: "scenario", type: "Scenario", title: "Ship a parcel", file: "orders.feature", line: 2 },
+    { id: "step", type: "Step", title: "When I ship", file: "orders.feature", line: 3 },
+    { id: "definition", type: "Step definition", title: "When I ship", file: "steps.ts", line: 2 },
+    { id: "handler", type: "Handler", title: "ship", file: "actions.ts", line: 1 },
+    { id: "method", type: "Method", title: "Delivery.submit", file: "delivery.ts", line: 2 },
+    { id: "request", type: "API request", title: "POST /shipments", file: "delivery.ts", line: 3 },
+    { id: "status", type: "API request", title: "GET /status", file: "actions.ts", line: 4 },
+  ];
+  const edges = [["scenario", "step"], ["step", "definition"], ["definition", "handler"],
+    ["handler", "method"], ["method", "request"], ["handler", "status"]].map(([from, to]) => ({ from: from!, to: to! }));
+  const browser = new MapBrowser({ schemaVersion: 1, scope: "full", nodes, edges });
+  const dom = new JSDOM(diagramSvg(browser.slice()!, interactive));
+  const document = dom.window.document;
+  const method = [...document.querySelectorAll("g > title")].find(({ textContent }) => textContent?.startsWith("Delivery.submit"))!.parentElement!;
+  const [left, top] = method.getAttribute("transform")!.match(/\d+/g)!.map(Number);
+  const card = method.querySelector("rect")!;
+  const paths = [...document.querySelectorAll("g[marker-end] > path")].map((path) => path.getAttribute("d")!);
+  const skips = paths.filter((path) => path.includes(" H"));
+  expect(paths).toHaveLength(6);
+  expect(skips).toHaveLength(1);
+  const [, laneStart, laneY, laneEnd] = skips[0]!.match(/(\d+) (\d+) H(\d+) C/)!.map(Number);
+  expect(laneStart).toBeLessThan(left!);
+  expect(laneEnd).toBeGreaterThan(left! + Number(card.getAttribute("width")));
+  expect(laneY! < top! || laneY! > top! + Number(card.getAttribute("height"))).toBe(true);
   dom.window.close();
 });
 
@@ -139,16 +194,18 @@ it("keeps ambiguous fan-out paged and the selected path visible beyond both prev
   expect(usage.view.edges.some((edge) => edge.to === usage.view.anchorId)).toBe(true);
 });
 
-it("separates a password from an escaped backslash in the preceding Examples cell", () => {
+it("separates a password from an escaped backslash in the preceding Examples cell", async () => {
   const root = path.resolve("checkout");
   const feature = FeatureParser.create().parseFeatureContent([
     "Feature: Checkout", "Scenario Outline: Name <path>", "  Given x <path>", "Examples:",
     "|path|password|", "|A\\\\|fake-private-value|",
   ].join("\n"), { captureStepLocations: true, deferExampleSubstitution: true })!;
+  const source = "Given(/^x .+$/, () => {});";
+  const code = frameworkSourceInspector(async () => source);
+  const definitions = await code.registrations("pay.ts", extractStepDefsFromSource(source));
   const graph = buildFrameworkGraph(root,
     feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") })),
-    extractStepDefsFromSource("Given(/^x .+$/, () => {});").map((def) => ({ ...def, filePath: path.join(root, "pay.ts") })),
-    new StepResolver());
+    definitions.map((def) => ({ ...def, filePath: path.join(root, "pay.ts") })));
   expect(graph.nodes.map((node) => node.title)).toEqual(["Name A\\", "Given x A\\", "Given step definition"]);
   expect(serializeGraph(graph)).not.toContain("fake-private-value");
 });

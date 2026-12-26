@@ -1,14 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-const PLAYWRIGHT_CONFIG_NAMES = [
+export const PLAYWRIGHT_CONFIG_NAMES = [
   "playwright.config.ts",
   "playwright.config.js",
   "playwright.config.mts",
   "playwright.config.mjs",
   "playwright.config.cts",
   "playwright.config.cjs",
-];
+] as const;
 
 interface FolderLike {
   uri: { fsPath: string };

@@ -1,0 +1,221 @@
+import { expect, it, vi } from "vitest";
+import { Logger } from "../utils/logger";
+import { ProjectSearch } from "./project-search";
+import { ProjectSession, type BuildIndex } from "./project-session";
+import project from "./example/project.json";
+
+function pending<T = Response>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => {resolve = done;});
+  return { promise, resolve };
+}
+
+const inline: BuildIndex = async issues => {
+  const index = new ProjectSearch(issues);
+  return { search: async (query, page) => index.search(query, page), dispose() {} };
+};
+
+const selection = { project: "SHOP", timeZone: "UTC", from: "2026-01-01", until: "2026-12-31" };
+const connection = { site: project.site, credentials: { email: "user@example.invalid", token: "private-value" }, logger: Logger.create() };
+const rows = project.issues.map(({ id, key, ...fields }) => ({ id, key, fields: { updated: "2026-11-24T12:00:00.000Z", ...fields } }));
+const first = { isLast: false, nextPageToken: "second", issues: rows.slice(0, 1) };
+const last = { isLast: true, issues: rows.slice(1) };
+const all = { isLast: true, issues: rows };
+
+it("reads only the requested project and dates, retains a complete search on interruption and drops obsolete terms on replacement", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(last));
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  expect(session.scope).toMatchObject({ ...selection, site: project.site, fields: ["summary", "description", "updated", "labels", "components"] });
+  expect(fetchImpl).not.toHaveBeenCalled();
+  await session.refresh();
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+  for (const [i, [url, options]] of fetchImpl.mock.calls.entries()) {
+    expect(url).toBe("https://example.atlassian.net/rest/api/3/search/jql");
+    expect(JSON.parse(String(options?.body))).toEqual({
+      jql: 'project = "SHOP" AND updated >= "2026-01-01" AND updated < "2026-12-31" ORDER BY key ASC',
+      fields: session.scope.fields, maxResults: 25, ...(i === 1 && { nextPageToken: "second" }),
+    });
+  }
+  const report = await session.search("SHOP-143 AC2");
+  expect(report.results[0]).toMatchObject({ criterion: { text: expect.stringContaining("original receipt") } });
+  expect(report.scope).toMatchObject({ issues: 3, stale: false, refreshing: false });
+  expect(JSON.stringify(report)).not.toMatch(/user@example|private-value|second/);
+  fetchImpl.mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(first));
+  await expect(session.refresh()).rejects.toThrow(/continuation/);
+  expect(await session.search("SHOP-143 AC2")).toMatchObject({ scope: { stale: true, capturedAt: report.scope.capturedAt }, total: 1 });
+  fetchImpl.mockResolvedValueOnce(Response.json({ isLast: true, issues: [rows[0]] }));
+  await session.refresh();
+  expect(await session.search("refund")).toMatchObject({ total: 0, scope: { stale: false, issues: 1 } });
+});
+
+it("handles cancellations and permission loss without exposing partial or previous account results", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(all));
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  await session.refresh();
+  const request = pending();
+  fetchImpl.mockReturnValueOnce(request.promise);
+  const cancel = new AbortController();
+  const refresh = session.refresh(cancel.signal);
+  expect((await session.search("receipt")).scope.refreshing).toBe(true);
+  await expect(session.refresh()).rejects.toThrow(/already/);
+  cancel.abort();
+  request.resolve(Response.json(last));
+  await expect(refresh).rejects.toThrow();
+  expect((await session.search("SHOP-142")).scope.stale).toBe(true);
+  fetchImpl.mockResolvedValueOnce(new Response(null, { status: 403 }));
+  await expect(session.refresh()).rejects.toThrow(/download failed/);
+  await expect(session.search("receipt")).rejects.toThrow(/No complete/);
+  await expect(session.refresh()).rejects.toThrow();
+
+  const old = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  fetchImpl.mockResolvedValueOnce(Response.json(all));
+  await old.refresh();
+  const late = pending();
+  fetchImpl.mockReturnValueOnce(late.promise);
+  const switching = old.refresh();
+  old.dispose();
+  await expect(old.search("receipt")).rejects.toThrow(/No complete/);
+  late.resolve(Response.json(all));
+  await expect(switching).rejects.toThrow();
+  await expect(old.search("receipt")).rejects.toThrow(/No complete/);
+});
+
+it("rejects invalid scope and oversized or incomplete reads before publishing an index", async () => {
+  for (const patch of [{ project: 'SHOP" OR 1' }, { from: "2026-02-29" }, { until: "tomorrow" }, { until: selection.from }]) {
+    expect(() => new ProjectSession(connection, { ...selection, ...patch })).toThrow();
+  }
+  const fetchImpl = vi.fn<typeof fetch>();
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  for (const page of [null, { isLast: true, issues: Array(26).fill(rows[0]) }, { ...first, nextPageToken: "x".repeat(4097) }]) {
+    fetchImpl.mockResolvedValueOnce(Response.json(page));
+    await expect(session.refresh()).rejects.toThrow(/Jira/);
+    await expect(session.search("receipt")).rejects.toThrow();
+  }
+});
+
+it("uses the Jira profile's calendar, accepts a continuation without isLast and stops on the first invalid row", async () => {
+  const fetchImpl = vi.fn<typeof fetch>();
+  const session = new ProjectSession({ ...connection, fetchImpl }, { ...selection, timeZone: "Australia/Melbourne" }, inline);
+  const row = rows[0]!;
+  const page = (updated: unknown) => Response.json({ nextPageToken: "second", issues: [{ ...row, fields: { ...row.fields, updated } }] });
+  fetchImpl.mockResolvedValueOnce(page("2025-12-31T13:00:00.000+0000")).mockResolvedValueOnce(Response.json(last));
+  await session.refresh();
+  expect((await session.search("SHOP-142")).scope.issues).toBe(3);
+  for (const updated of [undefined, "2026-12-30T13:00:00Z", "2001-01-01T12:00:00Z",
+    "user@example.invalid 2026-12-22 00:00:00Z", "2026-02-30T00:00:00Z"]) {
+    fetchImpl.mockClear().mockResolvedValueOnce(page(updated));
+    await expect(session.refresh()).rejects.toThrow(/revision/);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect((await session.search("SHOP-142")).scope.stale).toBe(true);
+  }
+});
+
+it("rejects corrupt or private text, counts actual bytes and clears the account on disconnect", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(all));
+  const account = new AbortController();
+  const session = new ProjectSession({ ...connection, fetchImpl, signal: account.signal }, selection, inline);
+  await session.refresh();
+  await expect(session.refresh(AbortSignal.abort())).rejects.toThrow();
+  expect((await session.search("SHOP-142")).scope.stale).toBe(true);
+  const bytes = Buffer.from(JSON.stringify(all));
+  bytes[bytes.indexOf("payout")] = 255;
+  fetchImpl.mockResolvedValueOnce(new Response(bytes));
+  await expect(session.refresh()).rejects.toThrow(/download/);
+  const description = { type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "private-" }, { type: "text", text: "value" },
+  ] }] };
+  const row = rows[0]!;
+  fetchImpl.mockResolvedValueOnce(Response.json({ ...all, issues: [{ ...row, fields: { ...row.fields, description } }] }));
+  await expect(session.refresh()).rejects.toThrow(/private connection/);
+  let page = 0;
+  fetchImpl.mockImplementation(async () => new Response(JSON.stringify({ issues: [], nextPageToken: String(++page) }).padEnd(250_000)));
+  await expect(session.refresh()).rejects.toThrow(/limit/);
+  expect(page).toBe(68);
+  expect((await session.search("SHOP-142")).scope).toMatchObject({ stale: true, issues: 3 });
+  expect(JSON.stringify(session)).not.toMatch(/private-value|user@example/);
+  account.abort();
+  await expect(session.search("SHOP-142")).rejects.toThrow(/No complete/);
+  expect(JSON.stringify(session)).not.toMatch(/private-value|user@example/);
+});
+
+it("does not publish late worker results after replacement or cancellation during a rebuild", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(all));
+  const ready = pending<void>();
+  const release = pending<void>();
+  const query = pending<void>();
+  const disposal = vi.fn();
+  let generation = 0;
+  const build: BuildIndex = async (issues, signal) => {
+    const index = await inline(issues, signal);
+    const id = ++generation;
+    if (id === 2) {
+      ready.resolve();
+      await release.promise;
+    }
+    return {
+      dispose: () => disposal(id),
+      search: async (text, page) => {
+        if (id === 1) {await query.promise;}
+        return index.search(text, page);
+      },
+    };
+  };
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, build);
+  expect(session.snapshot).toBeUndefined();
+  await session.refresh();
+  const first = session.snapshot;
+  const cancel = new AbortController();
+  const refresh = session.refresh(cancel.signal);
+  await ready.promise;
+  cancel.abort();
+  release.resolve();
+  await expect(refresh).rejects.toThrow(/interrupted/);
+  expect(disposal.mock.calls).toEqual([[2]]);
+  expect(session.snapshot).toMatchObject({ capturedAt: first?.capturedAt, stale: true });
+  const late = session.search("SHOP-142");
+  await session.refresh();
+  query.resolve();
+  await expect(late).rejects.toThrow(/changed/);
+  expect(disposal.mock.calls).toEqual([[2], [1]]);
+  expect((await session.search("SHOP-142 AC2")).total).toBe(1);
+  expect(session.closed).toBe(false);
+  session.dispose();
+  expect(session.closed).toBe(true);
+  expect(disposal.mock.calls).toEqual([[2], [1], [3]]);
+});
+
+it.each([401, 403])("drops the previous snapshot on HTTP %s without waiting for a refusal body", async status => {
+  const cancel = vi.fn();
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(all))
+    .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status }));
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  await session.refresh();
+  expect(session.snapshot?.issues).toBe(3);
+  await expect(session.refresh()).rejects.toThrow(/download failed/);
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(session.closed).toBe(true);
+  expect(session.snapshot).toBeUndefined();
+});
+
+it("invalidates only the lost worker's snapshot and can rebuild the original scope", async () => {
+  const workers: AbortController[] = [];
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => Response.json(all));
+  const lost = vi.fn();
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, async (issues, signal) => {
+    const controller = new AbortController();
+    workers.push(controller);
+    return { ...await inline(issues, signal), signal: controller.signal, dispose: () => controller.abort() };
+  }, lost);
+  await session.refresh();
+  await session.refresh();
+  expect(workers[0]?.signal.aborted).toBe(true);
+  expect(lost).not.toHaveBeenCalled();
+  workers[1]?.abort();
+  expect(lost).toHaveBeenCalledTimes(1);
+  expect(session.snapshot).toBeUndefined();
+  expect(session.closed).toBe(false);
+  await session.refresh();
+  expect((await session.search("SHOP-142 AC1")).results[0]?.criterion?.id).toBe("AC-1");
+  session.dispose();
+  expect(lost).toHaveBeenCalledTimes(1);
+});

@@ -11,7 +11,7 @@ import {
   scenarioGherkinSlice,
   scenarioScope,
 } from "./gherkin-slice";
-import { tagTokens } from "./tag-regex";
+import { tagLineContent, tagTokens } from "./tag-regex";
 import { substituteOutlineValues } from "./outline-values";
 import { isOutlineExampleRow } from "./scenario-display";
 
@@ -20,6 +20,7 @@ export { isOutlineExampleRow, scenarioDisplayName } from "./scenario-display";
 interface FeatureParseOptions {
   readonly deferExampleSubstitution?: true;
   readonly captureStepLocations?: true;
+  readonly playwrightBddTags?: true;
   readonly expansionBudget?: { remaining: number };
 }
 
@@ -179,6 +180,7 @@ export class FeatureParser {
 
     let pendingTags: string[] = [];
     let featureTags: string[] = [];
+    let ruleTags: string[] = [];
     let docStringDelimiter: string | undefined;
     let currentScenario: ScenarioDraft | null = null;
     let currentOutline: OutlineCollect | null = null;
@@ -234,7 +236,8 @@ export class FeatureParser {
       }
 
       if (trimmed.startsWith("@")) {
-        for (const m of tagTokens(trimmed)) {
+        const tokens = options?.playwrightBddTags ? tagLineContent(trimmed).matchAll(/@[^@\s]+/g) : tagTokens(trimmed);
+        for (const m of tokens) {
           pendingTags.push(m[0]);
         }
         lineNumber++;
@@ -253,7 +256,9 @@ export class FeatureParser {
         ruleBackgroundSteps = [];
         ruleBackgroundLines.length = 0;
         backgroundTarget = null;
-        if (pendingTags.length > 0) {
+        if (options?.playwrightBddTags) {
+          ruleTags = consumeTags();
+        } else if (pendingTags.length > 0) {
           this.logger.warn(
             `Tags ${pendingTags.join(" ")} above 'Rule:' on line ${lineNumber} were dropped; rule-level tags don't auto-propagate to child scenarios. Apply them on the scenario or examples block where you want them to take effect.`
           );
@@ -291,7 +296,7 @@ export class FeatureParser {
         }
 
         const scenarioTags = consumeTags();
-        chargeExpansion(name.length, 16 + featureTags.length + scenarioTags.length
+        chargeExpansion(name.length, 16 + featureTags.length + ruleTags.length + scenarioTags.length
           + (featureBackgroundSteps.length + ruleBackgroundSteps.length) * (captureStepLocations ? 2 : 1));
         const scenario: ScenarioDraft = {
           name: name || (isOutline ? "Unnamed Scenario Outline" : "Unnamed Scenario"),
@@ -303,7 +308,7 @@ export class FeatureParser {
           // Captured here because the raw lines are only in hand at parse time, and this text (not a
           // reconstruction from `steps`) is what the drift badge and the push both compare.
           gherkin: scenarioGherkinSlice(lines, lineNumber),
-          tags: [...featureTags, ...scenarioTags],
+          tags: [...featureTags, ...ruleTags, ...scenarioTags],
           ...(scenarioTags.length ? { scenarioTags } : {}),
           filePath: "",
           isScenarioOutline: isOutline,

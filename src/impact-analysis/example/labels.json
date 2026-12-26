@@ -1,0 +1,13 @@
+{
+  "snapshot": "8858139c44a73af5c0b313c893b9d217fb8a0d51e38351ee0fa295e42c9716a1",
+  "relevant": [
+    "scenario:checkout.feature:7",
+    "scenario:checkout.feature:8"
+  ],
+  "irrelevant": [
+    "scenario:checkout.feature:9"
+  ],
+  "missingTests": [
+    "SHOP-305"
+  ]
+}

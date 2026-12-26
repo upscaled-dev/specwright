@@ -1,0 +1,362 @@
+import { createHash } from "node:crypto";
+import * as path from "node:path";
+import { expect, expectTypeOf, it, vi } from "vitest";
+import type { MapGraph } from "../webview/framework-map-protocol";
+import { run } from "./cli";
+import sample from "./example/graph.json";
+import labels from "./example/labels.json";
+import datedLabels from "./example/later-defect-labels.json";
+import request from "./example/request.json";
+import * as ranking from "./index";
+import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayImpact } from "./replay";
+
+const graph = sample as MapGraph;
+const input = ["graph", "request"].map(name => path.join(__dirname, "example", name + ".json"));
+const cutoff = "2026-12-01T12:00:00.000Z";
+const reportedAt = "2026-12-01T12:00:00.001Z";
+
+it("validates immutable pilot metadata, case order, and editable judgments", () => {
+  const form = JSON.parse(run([...input, "--pilot"]));
+  const score = (value: unknown) => pilotImpact(graph, request, value);
+  const reorderedKeys = {
+    ...Object.fromEntries(Object.entries(form).reverse()),
+    cases: form.cases.map((row: object) => Object.fromEntries(Object.entries(row).reverse())),
+  };
+  expect(score(reorderedKeys)).toMatchObject({
+    snapshot: form.snapshot, benchmark: { reviewDurationMs: null, warningQuality: { notifications: "disabled" } },
+    shortlist: { unreviewed: 3, precision: null },
+  });
+  for (const invalid of [
+    null, { ...form, snapshot: "old" }, { ...form, predictionFingerprint: "old" }, { ...form, warnings: [] },
+    { ...form, changedFiles: [] }, { ...form, changedFiles: ["different.ts"] }, { ...form, warningRules: null },
+    { ...form, warningRules: [...form.warningRules].reverse() }, { ...form, revision: { base: "a", head: "b" } },
+  ]) {
+    expect(() => score(invalid)).toThrow(/same graph, change and predictions/);
+  }
+  const first = form.cases[0];
+  const rest = form.cases.slice(1);
+  for (const cases of [null, rest, [...form.cases, first]]) {
+    expect(() => score({ ...form, cases })).toThrow(/original pilot cases/);
+  }
+  for (const cases of [
+    [...form.cases].reverse(), [...rest, rest[0]], [null, ...rest],
+    ...[
+      { id: "new" }, { type: "Step" }, { title: "Edited" }, { file: "different.feature" }, { line: 177 }, { score: 1 },
+    ].map(change => [{ ...first, ...change }, ...rest]),
+  ]) {
+    expect(() => score({ ...form, cases })).toThrow(/original pilot cases in order/);
+  }
+  expect(() => score({ ...form, cases: [{ ...first, relevant: "yes" }, ...rest] })).toThrow(/pilot case relevance/);
+  expect(() => score({ ...form, reviewDurationMs: "0" })).toThrow(/pilot review duration/);
+  expect(() => score({ ...form, reviewDurationMs: -1 })).toThrow(/finite nonnegative review duration/);
+  expect(() => score({ ...form, warningJudgments: null })).toThrow(/array of warning judgments/);
+  const judgment = { rule: "unmapped-source", file: "checkout.ts", actionable: true };
+  expect(() => score({ ...form, warningJudgments: [judgment, judgment] })).toThrow(/unique warning judgment/);
+  expect(() => score({ ...form, warningJudgments: [{ ...judgment, file: "different.ts" }] })).toThrow(/changed source file/);
+  expect(() => score({ ...form, missingTests: ["A", "A"] })).toThrow(/Duplicate review label/);
+
+  const revision = { base: "a", head: "b" };
+  const dated = pilotImpact(graph, request, undefined, revision, cutoff);
+  expect(pilotImpact(graph, request, { ...dated, revision: { head: "b", base: "a" } }, revision, cutoff)).toMatchObject({
+    revision, asOf: cutoff, laterDefects: { total: 0 },
+  });
+  for (const altered of [null, { base: "c", head: "b" }, { base: "a", head: "c" }, { base: "a", head: "b", extra: "x" }]) {
+    expect(() => pilotImpact(graph, request, { ...dated, revision: altered }, revision, cutoff)).toThrow(/same graph, change/);
+  }
+  expect(() => pilotImpact(graph, request, dated, revision, reportedAt)).toThrow(/same graph, change/);
+  expect(() => pilotImpact(graph, request, dated, { base: "c", head: "b" }, cutoff)).toThrow(/same graph, change/);
+  for (const args of [["--pilot", ""], ["--pilot", "form.json", "extra"], ["--as-of", cutoff, "--pilot", ""]]) {
+    expect(() => run([...input, ...args])).toThrow(/Usage/);
+  }
+});
+
+it.each(["comparison", "warning"] as const)("rejects changed %s predictions on the same inputs after one ranking", (drift) => {
+  const original = ranking.rankImpact;
+  const form = JSON.parse(run([...input, "--pilot"]));
+  let changed = false;
+  const compared = vi.fn();
+  const ranked = vi.spyOn(ranking, "rankImpact").mockImplementation((...args) => {
+    const result = original(...args);
+    const warningEvidence = changed && drift === "warning"
+      ? { ...result.warningEvidence,
+        emitted: [{ rule: "unmapped-source" as const, file: "checkout.ts", message: "Unmapped change" }],
+      } : result.warningEvidence;
+    return {
+      ...result,
+      warningEvidence,
+      comparison(limit: number) {
+        compared();
+        const methods = result.comparison(limit);
+        if (changed && drift === "comparison") {
+          return { ...methods, changedPaths: [...methods.changedPaths].reverse() };
+        }
+        return methods;
+      },
+    };
+  });
+  try {
+    expect(pilotImpact(graph, request, form)).toMatchObject({ snapshot: form.snapshot, mapped: { total: 2 } });
+    expect(ranked).toHaveBeenCalledTimes(1);
+    expect(compared).toHaveBeenCalledTimes(1);
+    changed = true;
+    ranked.mockClear();
+    compared.mockClear();
+    expect(() => pilotImpact(graph, request, form)).toThrow(/same graph, change and predictions/);
+    expect(ranked).toHaveBeenCalledTimes(1);
+    expect(compared).toHaveBeenCalledTimes(1);
+  } finally {
+    ranked.mockRestore();
+  }
+});
+
+it("retains legacy report types and exposes dated outcomes to TypeScript callers", () => {
+  const ordinary = replayImpact(graph, request);
+  const measured = benchmarkImpact(graph, request, labels);
+  expectTypeOf(ordinary.missingTests).toEqualTypeOf<number | never[]>();
+  expectTypeOf(measured.missingTests).toEqualTypeOf<number>();
+  expectTypeOf(measured.shortlist.total).toEqualTypeOf<number>();
+
+  expectTypeOf<Parameters<typeof replayImpact>["length"]>().toEqualTypeOf<2 | 3 | 4>();
+  expectTypeOf<Parameters<typeof benchmarkImpact>["length"]>().toEqualTypeOf<3 | 4 | 5>();
+  expectTypeOf<Extract<ReturnType<typeof replayImpact>, { shortlist: object }>["missingTests"]>().toEqualTypeOf<number>();
+  expectTypeOf<ReturnType<typeof benchmarkImpact>["missingTests"]>().toEqualTypeOf<number>();
+  const linkCount = (report: ReturnType<typeof replayImpact>) =>
+    report.shortlist ? report.comparison.links.total : report.relevant.length;
+  expect(linkCount(ordinary)).toBe(0);
+  expect(linkCount(replayImpact(graph, request, labels))).toBe(0);
+
+  const dated = datedReplayImpact(graph, request, cutoff);
+  const datedMeasurement = datedBenchmarkImpact(graph, request, cutoff, datedLabels);
+  expectTypeOf(dated.asOf).toEqualTypeOf<string>();
+  expectTypeOf(datedMeasurement.asOf).toEqualTypeOf<string>();
+  expectTypeOf(datedMeasurement.laterDefects.mapped).toEqualTypeOf<number>();
+  expectTypeOf(datedMeasurement.shortlist.total).toEqualTypeOf<number>();
+  expectTypeOf<Extract<keyof typeof datedMeasurement, "missingTests">>().toBeNever();
+});
+
+it("scores the checkout callers separately from the unrelated refund suggestion and a missing regression test", () => {
+  const args = [...input, "--replay"];
+  expect(JSON.parse(run(args))).toEqual({ snapshot: labels.snapshot, relevant: [], irrelevant: [], missingTests: [] });
+  const report = JSON.parse(run([...args, path.join(__dirname, "example/labels.json")]));
+  const payments = labels.relevant.map((id) => ({ id, outcome: "relevant" }));
+  const refund = labels.irrelevant.map((id) => ({ id, outcome: "irrelevant" }));
+  expect(report).toMatchObject({
+    links: { total: 0, precision: null, recall: 0 },
+    mapped: { found: 2, precision: 1, recall: 1 },
+    suggestions: { total: 1, irrelevant: 1, precision: 0 },
+    shortlist: { total: 3, found: 2, unreviewed: 0, precision: 2 / 3, recall: 1 },
+    missedIds: [], missingTests: 1, warnings: [],
+    comparison: {
+      links: { results: [], missedIds: labels.relevant },
+      changedPaths: { results: payments, missedIds: [] },
+      titles: { results: [], missedIds: labels.relevant },
+      bm25: { results: payments, additional: { found: 0, results: [] } },
+      glossary: {
+        results: refund, missedIds: labels.relevant, additional: { found: 0, irrelevant: 1, results: refund },
+      },
+      trigram: { results: payments, additional: { found: 0, results: [] } },
+      graph: { results: [...payments, ...refund] },
+      withoutOrder: { results: [...payments, ...refund] },
+      combined: { results: [...payments, ...refund], additional: { results: refund } },
+    },
+  });
+  expect(() => run([...args, "", "extra"])).toThrow(/Usage/);
+  expect(() => run([...args, ""])).toThrow(/Usage/);
+});
+
+function payoutFixture() {
+  const data: MapGraph = {
+    ...graph,
+    nodes: Array.from({ length: 124 }, (_, i) => ({
+      id: String(i), title: i === 123 ? "Unrelated" : "Payout", file: "test.feature", line: i + 1, type: "Example",
+    })), edges: [],
+  };
+  const linked = data.nodes.slice(0, 111).map(node => node.id);
+  const query = { requirements: [{ id: "A", text: "Payout", linked }], changedNodeIds: ["111"], pageSize: 1 };
+  return { data, query };
+}
+
+it("scores all mapped rows plus ten suggestions once even when the UI shows only one row", () => {
+  const { data, query } = payoutFixture();
+  const { snapshot } = replayImpact(data, query);
+  const review = { snapshot, relevant: ["123", "121", "110", "122", "111"], irrelevant: ["112"], missingTests: [] };
+  const report = replayImpact(data, { ...query, page: 4 }, review);
+  const firstTen = data.nodes.slice(0, 10).map(({ id }) => ({ id, outcome: "unreviewed" }));
+  const nextTen = data.nodes.slice(112, 122).map(({ id }) => ({
+    id, outcome: id === "112" ? "irrelevant" : id === "121" ? "relevant" : "unreviewed",
+  }));
+  expect(report).toMatchObject({
+    links: { total: 111, found: 1, unreviewed: 110, missed: 4, missedIds: ["123", "121", "122", "111"] },
+    mapped: { total: 112, found: 2, missed: 3, missedIds: ["123", "121", "122"] },
+    suggestions: {
+      total: 10, found: 1, irrelevant: 1, unreviewed: 8, precision: 0.5, missed: 4, missedIds: ["123", "110", "122", "111"],
+    },
+    shortlist: { total: 122, precision: 3 / 4, recall: 3 / 5, missed: 2, missedIds: ["123", "122"] },
+    missedIds: ["123", "122"],
+    comparison: {
+      links: { results: firstTen },
+      changedPaths: { results: [{ id: "111", outcome: "relevant" }] },
+      titles: {
+        results: firstTen, missedIds: review.relevant,
+        additional: { found: 1, irrelevant: 1, unreviewed: 8, results: nextTen },
+      },
+      bm25: { results: firstTen, additional: { results: nextTen } },
+      combined: { results: firstTen, additional: { results: nextTen } },
+    },
+  });
+  expect(replayImpact(data, query, review)).toEqual(report);
+  const unlabelled = { snapshot, relevant: [], irrelevant: [], missingTests: [] };
+  expect(replayImpact(data, query, unlabelled)).toMatchObject({
+    links: { precision: null, recall: null, missed: 0, missedIds: [] },
+    mapped: { precision: null, recall: null, missed: 0, missedIds: [] },
+    suggestions: { precision: null, recall: null, missed: 0, missedIds: [] },
+    shortlist: { total: 122, precision: null, recall: null, unreviewed: 122, missed: 0, missedIds: [] },
+    missedIds: [],
+  });
+});
+
+it("freezes the ordered historical selection and grades each later defect separately from test relevance", () => {
+  const { data, query } = payoutFixture();
+  const template = datedReplayImpact(data, query, cutoff);
+  const ids = data.nodes.map(({ id }) => id);
+  const snapshot = createHash("sha256").update(JSON.stringify([
+    data, query.requirements, null, query.changedNodeIds, null, null, cutoff, ids.slice(0, 112), ids.slice(112, 122),
+  ])).digest("hex");
+  expect(template).toEqual({ snapshot, asOf: cutoff, relevant: [], irrelevant: [], laterDefects: [] });
+  const laterDefects = [
+    { id: "SPW-201", reportedAt, reproducers: ["121", "111"] },
+    { id: "SPW-202", reportedAt, reproducers: ["121"] },
+    { id: "SPW-203", reportedAt, reproducers: ["122", "123"] },
+    { id: "SPW-204", reportedAt, reproducers: [] },
+    { id: "SPW-205", reportedAt, reproducers: null },
+  ];
+  const review = { ...template, laterDefects };
+  const { laterDefects: graded, ...performance } = datedReplayImpact(data, { ...query, page: 4 }, cutoff, review);
+  expect(graded).toEqual({
+    total: 5, mapped: 1, suggested: 1, missed: 1, missingTest: 1, unknown: 1,
+    results: [
+      { id: "SPW-201", status: "mapped" }, { id: "SPW-202", status: "suggested" }, { id: "SPW-203", status: "missed" },
+      { id: "SPW-204", status: "missing-test" }, { id: "SPW-205", status: "unknown" },
+    ],
+  });
+  expect(performance).toMatchObject({
+    snapshot, asOf: cutoff,
+    shortlist: { total: 122, found: 0, irrelevant: 0, unreviewed: 122, precision: null, recall: null },
+  });
+  expect(performance).not.toHaveProperty("missingTests");
+  const empty = datedReplayImpact(data, query, cutoff, template);
+  expect(empty).toEqual({ ...performance, laterDefects: { total: 0, mapped: 0, suggested: 0, missed: 0, missingTest: 0, unknown: 0, results: [] } });
+});
+
+it("grades the documented dated checkout example through replay and benchmark", () => {
+  const form = path.join(__dirname, "example/later-defect-labels.json");
+  const args = [...input, "--as-of", cutoff];
+  const report = JSON.parse(run([...args, "--replay", form]));
+  expect(report).toMatchObject({
+    asOf: cutoff,
+    laterDefects: {
+      total: 3, mapped: 1, suggested: 0, missed: 0, missingTest: 1, unknown: 1,
+      results: [
+        { id: "SHOP-301", status: "mapped" }, { id: "SHOP-305", status: "missing-test" }, { id: "SHOP-309", status: "unknown" },
+      ],
+    },
+    shortlist: { found: 2, irrelevant: 1 },
+  });
+  const { benchmark, ...replayed } = JSON.parse(run([...args, "--benchmark", form]));
+  expect(replayed).toEqual(report);
+  expect(benchmark).toMatchObject({ cases: 3, reviewDurationMs: null, falseChangeWarningCount: null });
+});
+
+it("rejects stale and mixed replay forms and requires canonical timestamps", () => {
+  const template = datedReplayImpact(graph, request, cutoff);
+  for (const invalid of [
+    { ...template, asOf: reportedAt }, { ...template, missingTests: [] }, { ...template, snapshot: labels.snapshot }, labels,
+  ]) {
+    expect(() => datedReplayImpact(graph, request, cutoff, invalid)).toThrow(/same graph and change/);
+  }
+  const reordered = { ...graph, nodes: [...graph.nodes].reverse() };
+  expect(() => datedReplayImpact(reordered, request, cutoff, template)).toThrow(/same graph and change/);
+  expect(() => datedReplayImpact(graph, { ...request, changes: [] }, cutoff, template)).toThrow(/same graph and change/);
+  expect(() => datedReplayImpact(graph, request, cutoff, template, { base: "a", head: "b" })).toThrow(/same graph and change/);
+  expect(() => datedReplayImpact(graph, request, reportedAt, template)).toThrow(/same graph and change/);
+  expect(() => replayImpact(graph, request, template)).toThrow(/same graph and change/);
+  for (const invalid of ["2026-12-01T12:00:00Z", "2026-12-01T12:00:00+00:00", "2026-02-30T12:00:00.000Z",
+    "2026-99-01T12:00:00.000Z"]) {
+    expect(() => run([...input, "--as-of", invalid, "--replay"])).toThrow(/Expected --as-of in UTC/);
+  }
+  for (const args of [
+    ["--as-of"], ["--as-of", "", "--replay"], ["--as-of", cutoff], ["--replay", "--as-of", cutoff],
+  ]) {
+    expect(() => run([...input, ...args])).toThrow(/Usage/);
+  }
+});
+
+it("validates later defect chronology, IDs, scope and combined reproducer limits", () => {
+  const template = datedReplayImpact(graph, request, cutoff);
+  const visa = labels.relevant[0]!;
+  const defect = { id: "SPW-201", reportedAt, reproducers: [visa] };
+  const grade = (laterDefects: unknown, irrelevant: string[] = []) =>
+    datedReplayImpact(graph, request, cutoff, { ...template, laterDefects, irrelevant });
+  for (const time of [cutoff, "2026-11-30T12:00:00.000Z", "2026-12-02T12:00:00Z"]) {
+    expect(() => grade([{ ...defect, reportedAt: time }])).toThrow(/defect report time after the replay cutoff/);
+  }
+  for (const invalid of [{ ...defect, id: "bad id" }, { ...defect, id: 1 }]) {
+    expect(() => grade([invalid])).toThrow(/unique later defect IDs/);
+  }
+  expect(() => grade([defect, defect])).toThrow(/unique later defect IDs/);
+  expect(() => grade([{ ...defect, description: "Later issue details" }])).toThrow(/id, reportedAt and reproducers/);
+  expect(() => grade([null])).toThrow(/id, reportedAt and reproducers/);
+  for (const reproducers of [["unknown case"], [graph.nodes[1]!.id], [1]]) {
+    expect(() => grade([{ ...defect, reproducers }])).toThrow(/unique labels/);
+  }
+  expect(() => grade([{ ...defect, reproducers: [visa, visa] }])).toThrow(/Duplicate review label/);
+  expect(() => grade([defect], [visa])).toThrow(/unique labels/);
+  expect(() => grade([{ ...defect, reproducers: visa }])).toThrow(/size-limited array or null/);
+  expect(() => grade(null)).toThrow(/laterDefects array/);
+  expect(() => grade(Array(50001).fill(defect))).toThrow(/laterDefects array/);
+  const overBudget = Array.from({ length: 25001 }, (_row, i) => ({
+    ...defect, id: String(i), reproducers: labels.relevant,
+  }));
+  expect(() => grade(overBudget)).toThrow(/size-limited array or null/);
+});
+
+it("adds scores across criteria while keeping a glossary hit below the fused cutoff visible", () => {
+  const titles = [...Array<string>(10).fill("Payout"), "Payout Balance", "Refund", ...Array<string>(12).fill("Other")];
+  const data: MapGraph = {
+    ...graph, edges: [], nodes: titles.map((title, i) => ({
+      id: String(i), title, file: "test.feature", line: i + 1, type: "Scenario",
+    })),
+  };
+  const requirements = ["Payout", "Balance", "Reimbursement"].map((text, i) => ({ id: String(i), text }));
+  const query = { requirements, synonyms: request.synonyms };
+  const { snapshot } = replayImpact(data, query);
+  const missed = data.nodes.slice(12).map(({ id }) => id);
+  const review = { snapshot, relevant: ["10", "11", ...missed], irrelevant: ["0"], missingTests: [] };
+  const comparison = replayImpact(data, query, review).comparison;
+  expect(comparison?.titles.results[0]).toEqual({ id: "10", outcome: "relevant" });
+  expect(comparison?.combined).toMatchObject({
+    found: 1, irrelevant: 1, unreviewed: 8, missed: 13, missedIds: ["11", ...missed.slice(0, 9)],
+  });
+  expect(comparison?.glossary).toMatchObject({
+    found: 1, missed: 13, missedIds: ["10", ...missed.slice(0, 9)],
+    results: [{ id: "11", outcome: "relevant" }],
+  });
+  const reversed = replayImpact(data, query, { ...review, relevant: ["0"], irrelevant: review.relevant }).comparison;
+  expect(reversed?.combined.results.map(({ id }) => id)).toEqual(comparison?.combined.results.map(({ id }) => id));
+});
+
+it("rejects stale IDs, different source pairs or revisions, conflicting labels and unknown outcomes", () => {
+  const replaced = structuredClone(graph);
+  replaced.nodes[0]!.title = "Unrelated example at the same line";
+  expect(() => replayImpact(replaced, request, labels)).toThrow(/same graph/);
+  expect(() => replayImpact(graph, { ...request, changes: [] }, labels)).toThrow(/same graph/);
+  expect(() => replayImpact(graph, request, labels, { base: "a", head: "b" })).toThrow(/same graph/);
+  for (const invalid of [
+    null, { ...labels, extra: true }, { ...labels, irrelevant: labels.relevant },
+    { ...labels, relevant: ["missing"] }, { ...labels, relevant: [graph.nodes[1]!.id] },
+    { ...labels, missingTests: ["private text"] }, { ...labels, missingTests: ["A", "A"] },
+    { ...labels, relevant: "bad" }, { ...labels, irrelevant: Array(50001).fill("x") },
+  ]) {
+    expect(() => replayImpact(graph, request, invalid)).toThrow();
+  }
+});

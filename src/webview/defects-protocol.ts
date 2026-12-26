@@ -24,7 +24,7 @@ export interface TrackedDefect {
   readonly cases: readonly DefectCase[];
 }
 
-export function trackedExecutionCases(issue: TrackedDefect): readonly DefectCase[] {
+export function trackedExecutionCases(issue: Pick<TrackedDefect, "cases">): readonly DefectCase[] {
   const outlines = new Set(issue.cases.filter(({ example }) => example !== undefined).map(({ id }) => id));
   return issue.cases.filter(({ id, example }) => example !== undefined || !outlines.has(id));
 }

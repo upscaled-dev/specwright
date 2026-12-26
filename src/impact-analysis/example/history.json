@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "site": "example.atlassian.net",
+  "project": "SHOP",
+  "suite": "checkout",
+  "capturedAt": "2026-12-03T12:00:00.000Z",
+  "complete": true,
+  "reports": [
+    {
+      "id": "20001",
+      "key": "SHOP-211",
+      "title": "Retry charges Visa twice",
+      "classification": "confirmed",
+      "trigger": "Retry a Visa payment after the first request times out.",
+      "expected": "The account shows one charge.",
+      "actual": "The account shows two charges.",
+      "versions": ["1.8.0"],
+      "resolution": "Unresolved",
+      "criteria": ["@AC_SHOP-201_1"],
+      "fixes": ["6aeec42"],
+      "caseLabels": ["sw1.checkout.retry", "sw1.checkout.retry.visa"],
+      "reopened": ["2026-12-02T09:00:00.000Z"],
+      "runs": [
+        {
+          "runId": "run-1",
+          "attempt": 1,
+          "identity": { "id": "retry", "example": "visa" },
+          "kind": "original",
+          "revision": "627ec73",
+          "project": "chromium",
+          "environment": "staging",
+          "outcome": "failed",
+          "failedStep": "Then the account shows one charge"
+        },
+        {
+          "runId": "run-1",
+          "attempt": 2,
+          "identity": { "id": "retry", "example": "visa" },
+          "kind": "original",
+          "revision": "627ec73",
+          "project": "chromium",
+          "environment": "staging",
+          "outcome": "failed",
+          "failedStep": "Then the account shows one charge"
+        },
+        {
+          "runId": "verify-1",
+          "identity": { "id": "retry", "example": "visa" },
+          "kind": "verification",
+          "revision": "6aeec42",
+          "project": "chromium",
+          "environment": "staging",
+          "outcome": "passed",
+          "flaky": false
+        }
+      ]
+    },
+    {
+      "id": "20001",
+      "key": "SHOP-211",
+      "title": "Retry charges Visa twice",
+      "classification": "confirmed",
+      "caseLabels": ["sw1.checkout.retry", "sw1.checkout.retry.visa"],
+      "reopened": ["2026-12-02T09:00:00.000Z"]
+    },
+    {
+      "id": "20002",
+      "key": "SHOP-212",
+      "duplicateOf": "20001",
+      "title": "Duplicate Visa payment on retry",
+      "classification": "confirmed"
+    },
+    {
+      "id": "20003",
+      "key": "SHOP-213",
+      "title": "Refund sent to an expired card",
+      "classification": "confirmed"
+    },
+    {
+      "id": "20004",
+      "key": "SHOP-214",
+      "title": "Payment sandbox unavailable",
+      "classification": "infrastructure"
+    }
+  ]
+}

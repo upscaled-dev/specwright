@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 1,
+  "scope": "full",
+  "nodes": [
+    {
+      "id": "scenario:checkout.feature:7",
+      "type": "Example",
+      "title": "Order with Visa",
+      "file": "checkout.feature",
+      "line": 7
+    },
+    {
+      "id": "step:checkout.feature:7:3",
+      "type": "Step",
+      "title": "When I pay with \"Visa\"",
+      "file": "checkout.feature",
+      "line": 3
+    },
+    {
+      "id": "definition:steps.ts:2",
+      "type": "Step definition",
+      "title": "When I pay with {string}",
+      "file": "steps.ts",
+      "line": 2
+    },
+    {
+      "id": "step:checkout.feature:7:4",
+      "type": "Step",
+      "title": "Then I see a receipt",
+      "file": "checkout.feature",
+      "line": 4
+    },
+    {
+      "id": "definition:steps.ts:3",
+      "type": "Step definition",
+      "title": "Then I see a receipt",
+      "file": "steps.ts",
+      "line": 3
+    },
+    {
+      "id": "scenario:checkout.feature:8",
+      "type": "Example",
+      "title": "Order with Amex",
+      "file": "checkout.feature",
+      "line": 8
+    },
+    {
+      "id": "step:checkout.feature:8:3",
+      "type": "Step",
+      "title": "When I pay with \"Amex\"",
+      "file": "checkout.feature",
+      "line": 3
+    },
+    {
+      "id": "step:checkout.feature:8:4",
+      "type": "Step",
+      "title": "Then I see a receipt",
+      "file": "checkout.feature",
+      "line": 4
+    },
+    {
+      "id": "scenario:checkout.feature:9",
+      "type": "Scenario",
+      "title": "Return an order",
+      "file": "checkout.feature",
+      "line": 9
+    },
+    {
+      "id": "step:checkout.feature:9:10",
+      "type": "Step",
+      "title": "When I request a refund",
+      "file": "checkout.feature",
+      "line": 10
+    },
+    {
+      "id": "definition:steps.ts:4",
+      "type": "Step definition",
+      "title": "When I request a refund",
+      "file": "steps.ts",
+      "line": 4
+    },
+    {
+      "type": "Method",
+      "id": "method:checkout.ts:2:2",
+      "file": "checkout.ts",
+      "title": "Checkout.submit",
+      "line": 2
+    },
+    {
+      "type": "API request",
+      "id": "request:checkout.ts:2:20",
+      "file": "checkout.ts",
+      "title": "POST /payments",
+      "line": 2
+    },
+    {
+      "type": "Method",
+      "id": "method:checkout.ts:3:2",
+      "file": "checkout.ts",
+      "title": "Checkout.refund",
+      "line": 3
+    },
+    {
+      "type": "API request",
+      "id": "request:checkout.ts:3:20",
+      "file": "checkout.ts",
+      "title": "POST /refund",
+      "line": 3
+    }
+  ],
+  "edges": [
+    {
+      "from": "scenario:checkout.feature:7",
+      "to": "step:checkout.feature:7:3"
+    },
+    {
+      "from": "step:checkout.feature:7:3",
+      "to": "definition:steps.ts:2"
+    },
+    {
+      "from": "scenario:checkout.feature:7",
+      "to": "step:checkout.feature:7:4"
+    },
+    {
+      "from": "step:checkout.feature:7:4",
+      "to": "definition:steps.ts:3"
+    },
+    {
+      "from": "scenario:checkout.feature:8",
+      "to": "step:checkout.feature:8:3"
+    },
+    {
+      "from": "step:checkout.feature:8:3",
+      "to": "definition:steps.ts:2"
+    },
+    {
+      "from": "scenario:checkout.feature:8",
+      "to": "step:checkout.feature:8:4"
+    },
+    {
+      "from": "step:checkout.feature:8:4",
+      "to": "definition:steps.ts:3"
+    },
+    {
+      "from": "scenario:checkout.feature:9",
+      "to": "step:checkout.feature:9:10"
+    },
+    {
+      "from": "step:checkout.feature:9:10",
+      "to": "definition:steps.ts:4"
+    },
+    {
+      "from": "definition:steps.ts:2",
+      "to": "method:checkout.ts:2:2"
+    },
+    {
+      "from": "method:checkout.ts:2:2",
+      "to": "request:checkout.ts:2:20"
+    },
+    {
+      "from": "definition:steps.ts:4",
+      "to": "method:checkout.ts:3:2"
+    },
+    {
+      "from": "method:checkout.ts:3:2",
+      "to": "request:checkout.ts:3:20"
+    }
+  ]
+}

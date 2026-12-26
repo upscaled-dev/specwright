@@ -194,6 +194,7 @@ export interface PlaywrightBddExtensionContext {
   extensionUri?: import("vscode").Uri | undefined;
   defects?: Pick<import("../defects/defects-panel").DefectsPanel, "open"> | undefined;
   testInsights?: Pick<import("../test-insights/panel").TestInsights, "open"> | undefined;
+  projectSearch?: Pick<import("../stories/project-panel").ProjectPanel, "open">;
   stories?: Pick<import("../stories/story-panel").StoryPanel, "open" | "linkFromBoard"> | undefined;
   frameworkMap?: Pick<import("../framework-map/panel").FrameworkMapPanel, "open">;
   overview?: Pick<import("../workspace-overview/workspace-overview").WorkspaceOverview, "open"> | undefined;

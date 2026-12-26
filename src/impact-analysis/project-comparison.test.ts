@@ -1,0 +1,91 @@
+import * as path from "node:path";
+import { expect, it } from "vitest";
+import { run } from "./cli";
+import initial from "./example/project.json";
+import changed from "./example/project-after.json";
+import { compareProjectRules } from "./project-comparison";
+import { readProject } from "./project-input";
+
+const before = readProject(initial);
+const after = readProject(changed);
+const issue = changed.issues[0]!;
+const compare = (patch: object) => compareProjectRules(before,
+  readProject({ ...changed, issues: [{ ...issue, ...patch }] }), "SHOP-142", "AC1");
+
+it("compares the original payout passages and identifies the exact cent whose applicability changed", () => {
+  const files = ["project.json", "project-after.json"].map(file => path.join(__dirname, "example", file));
+  const report = JSON.parse(run(["--compare", ...files, "SHOP-142", "AC 01"]));
+  expect(report).toMatchObject({ status: "compared",
+    comparison: { evidence: { boundary: { value: "5000.00", unit: "USD", beforeApplies: false, afterApplies: true } } } });
+  for (const [side, data] of [["before", initial], ["after", changed]] as const) {
+    const description = data.issues[0]!.description;
+    const { criterion, wordingStart, wording } = report[side];
+    expect(description.slice(criterion.start, criterion.end)).toBe(criterion.text);
+    expect(description.slice(wordingStart, criterion.end)).toBe(wording);
+    const { start, end, text } = report.comparison.spans[side].boundary;
+    expect(description.slice(wordingStart + start, wordingStart + end)).toBe(text);
+  }
+});
+
+it("leaves uncertain identities, changed scope and inconsistent revisions for a reviewer", () => {
+  const { description } = issue;
+  for (const patch of [{ key: "SHOP-99" }, { id: "9999" }, { summary: "Overseas" },
+    { updated: initial.issues[0]!.updated }, { updated: "2026-12-31T00:00:00Z" }, { updated: "2025-01-01T00:00:00Z" },
+    ...["Unnumbered.", description.replace("Domestic", "Foreign"), description.replace("AC1", "AC3"),
+      description.replace("AC2", "AC1"), description.replace("receipt", "memo"),
+      description + "\nAC3- Split.", description.split("\nAC2")[0]].map(description => ({ description }))]) {
+    const report = compare(patch);
+    expect(report.status).toBe("confirmation-required");
+    expect(report).not.toHaveProperty("comparison");
+  }
+  expect(compare({ updated: "" }).status).toBe("compared");
+  expect(compareProjectRules(before, after, "SHOP-143", "AC1").status).toBe("compared");
+  const future = readProject({ ...initial, capturedAt: "2025-01-01T12:00:00.000Z" });
+  expect(compareProjectRules(future, after, "SHOP-142", "AC1").status).toBe("confirmation-required");
+});
+
+it("prevents comparisons across sites, projects or reversed snapshots", () => {
+  for (const patch of [{ site: "other.atlassian.net" }, { project: "OTHER" }]) {
+    const wrong = readProject({ ...changed, ...patch, issues: [] });
+    expect(() => compareProjectRules(before, wrong, "SHOP-142", "AC1")).toThrow(/same Jira/);
+  }
+  expect(() => compareProjectRules(after, before, "SHOP-142", "AC1")).toThrow(/later/);
+  expect(() => compareProjectRules(before, after, "SHOP-987", "AC1")).toThrow(/original issue/);
+  expect(() => compareProjectRules(before, after, "SHOP-142", "!?")).toThrow(/criterion/);
+  expect(() => run(["--compare"])).toThrow(/Usage/);
+});
+
+it("shows unchanged exclusions in a summary, preamble or sibling and withholds inapplicable amounts", () => {
+  const exemption = "Payouts of exactly USD 5,000 are exempt.";
+  for (const place of ["summary", "preamble", "companion"]) {
+    const qualify = (snapshot: typeof initial) => {
+      const issue = snapshot.issues[0]!;
+      const summary = place === "summary" ? exemption : issue.summary;
+      const description = place === "preamble" ? issue.description.replace("Domestic transfers only.", exemption)
+        : place === "companion" ? issue.description + "\nAC3- " + exemption : issue.description;
+      return readProject({ ...snapshot, issues: [{ ...issue, summary, description }] });
+    };
+    const report = compareProjectRules(qualify(initial), qualify(changed), "SHOP-142", "AC1");
+    expect(report).toMatchObject({ status: "confirmation-required", before: { qualification: expect.stringContaining(exemption) } });
+    expect(report).not.toHaveProperty("comparison");
+  }
+});
+
+it("cites two conflicting criteria in one snapshot and distinguishes a historical reversal", () => {
+  const file = path.join(__dirname, "example", "conflict.json");
+  const pair = (second: string) => JSON.parse(run(["--check", file, "SHOP-142", "AC1", second]));
+  expect(pair("AC2")).toMatchObject({
+    mode: "same-snapshot", before: { criterion: { id: "AC-1" } }, after: { criterion: { id: "AC-2" } },
+    comparison: { evidence: { conflict: {
+      before: { text: "The bank must review payouts above USD 5,000." },
+      after: { text: "The bank must not review payouts at least USD 5,000." }, witness: { unit: "USD", value: "5000.01" },
+    } } },
+  });
+  expect(pair("AC3").status).toBe("confirmation-required");
+  expect(() => pair("AC 01")).toThrow(/distinct/);
+  expect(() => pair("@")).toThrow(/distinct/);
+  expect(() => run(["--check"])).toThrow(/Usage/);
+  const reversal = compare({ description: issue.description.replace("must review", "must not review") });
+  expect(reversal).toMatchObject({ status: "compared", mode: "revisions" });
+  expect(reversal).not.toHaveProperty("comparison.evidence.conflict");
+});

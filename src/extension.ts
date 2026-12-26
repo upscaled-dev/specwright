@@ -19,6 +19,7 @@ import { DefectHistory } from "./defects/defect-history";
 import { readDefectCases } from "./defects/defect-cases";
 import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
+import { ProjectPanel } from "./stories/project-panel";
 import { StoryPanel } from "./stories/story-panel";
 import { FrameworkMapPanel } from "./framework-map/panel";
 import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
@@ -476,6 +477,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
       context, shared: sharedContext, provider: testProvider, controller: testController,
       traceability: traceabilitySubsystem, defects: defectHistory, credentials: credentialStore,
     });
+    const projectSearch = new ProjectPanel({ context, shared: sharedContext, credentials: credentialStore });
+    sharedContext.projectSearch = projectSearch;
+    context.subscriptions.push(projectSearch);
     sharedContext.stories = stories;
     context.subscriptions.push(stories);
 

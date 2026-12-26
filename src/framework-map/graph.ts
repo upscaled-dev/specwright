@@ -1,38 +1,32 @@
+import { CucumberExpression, ParameterTypeRegistry } from "@cucumber/cucumber-expressions";
+import { parse as parseTags } from "@cucumber/tag-expressions";
 import * as path from "node:path";
 import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/scenario-display";
-import type { ParsedStepDefWithFile, StepResolver } from "../providers/step-resolver";
 import type { OutlineExampleRow, Scenario } from "../types";
-import { replaceBounded, scrubJwtLike, truncate } from "../utils/text";
+import { replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
+import { pathTags, type FrameworkStepDefinition, type StepRegistration } from "./matching";
+import { MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
 import { portablePath } from "./storage";
 
-const MAX_NODES = 50_000;
-const MAX_EDGES = 100_000;
 const MAX_MATCH_CHECKS = 5_000_000;
-const MAX_STEP_TEXT = 4096;
-const MAX_TITLE = 300;
 const MAX_SECRET_PATTERNS = 32;
-const REDACTED = "[redacted]";
-const SECRET_KEY = String.raw`(?:authorization|(?:client[ _-]?)?secret|(?:aws[ _-]?)?secret[ _-]?access[ _-]?key|pass(?:word|wd|phrase)|pwd|(?:(?:access|auth|bearer|id|refresh|session)[ _-]?)?token|(?:x[_-])?api[ _-]?key|private[ _-]?key|cookie)`;
-const SECRET_HEADER = new RegExp(`^${SECRET_KEY}$`, "i");
-const SECRET_ASSIGNMENT = new RegExp(
-  String.raw`(\b${SECRET_KEY}(?:(?:["'])?\s*[:=]\s*|\s+(?=["'])))(?:"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)|[^\s"'<,;&]+)`, "gi",
-);
+const MAX_DEFINITIONS = 50_000;
 
-export function frameworkMapLabel(text: string): string {
-  if (text.length > MAX_STEP_TEXT) {return "[long label]";}
-  return truncate(scrubJwtLike(text
-    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/_=.-]+/gi, "[redacted]")
-    .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:proj-|svcacct-)?|sk_(?:live|test)_|xox[baprs]-)[A-Za-z\d_-]{16,}\b/g, "[redacted]")
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*/g, "[redacted]")
-    .replace(/(\b(?:https?|wss?):\/\/)[^\s/@]+@/gi, "$1[redacted]@")
-    .replace(SECRET_ASSIGNMENT, "$1[redacted]")
-    .replace(/[\s\x00-\x1f\x7f]+/g, " ").trim()), MAX_TITLE);
-}
+const parameters = new ParameterTypeRegistry();
 
-export function ensureFrameworkGraphRoom(graph: MapGraph, nodes: number, edges: number): void {
-  if (graph.nodes.length + nodes > MAX_NODES || graph.edges.length + edges > MAX_EDGES) {
-    throw new Error("Framework Map exceeds the node or connection limit.");
+function compileRegistration(registration: StepRegistration, file: string) {
+  try {
+    const regex = registration.isRegex ? new RegExp(registration.pattern, registration.flags) : undefined;
+    // Stateful literals depend on the runner's matching sequence.
+    if (regex?.global || regex?.sticky) {return undefined;}
+    const pattern = regex ?? new CucumberExpression(registration.pattern, parameters).regexp;
+    const tags = [...new Set([...pathTags(file), registration.defaultTags, registration.tags].filter(Boolean))];
+    const tagExpression = tags.map((tag) => `(${tag})`).join(" and ");
+    return { pattern, tags: tagExpression ? parseTags(tagExpression) : undefined, tagChecks: tagExpression.length };
+  } catch {
+    // Invalid patterns and parameter types supplied by workspace code are unresolved.
+    return undefined;
   }
 }
 
@@ -46,8 +40,8 @@ function sourceOrder(a: { file: string; line: number }, b: { file: string; line:
   return a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line;
 }
 
-function definitionTitle(def: ParsedStepDefWithFile, pattern: string): string {
-  return frameworkMapLabel(def.keyword ? `${def.keyword} ${pattern}` : pattern) || "Step definition";
+function definitionTitle(def: FrameworkStepDefinition, pattern: string): string {
+  return frameworkMapLabel(`${def.keyword} ${pattern}`) || "Step definition";
 }
 
 type ExampleValues = NonNullable<OutlineExampleRow["exampleValues"]>;
@@ -102,33 +96,28 @@ function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly stri
 export function buildFrameworkGraph(
   root: string,
   scenarios: readonly Scenario[],
-  definitions: readonly ParsedStepDefWithFile[],
-  resolver: Pick<StepResolver, "findStepMatches">,
+  definitions: readonly FrameworkStepDefinition[],
+  { matchKeywords = false }: { matchKeywords?: boolean | undefined } = {},
 ): MapGraph {
   const graph: MapGraph = { schemaVersion: 1, scope: "full", nodes: [], edges: [] };
-  const byLocation = new Map<string, ParsedStepDefWithFile & { id: string; file: string }>();
+  type Candidate = FrameworkStepDefinition & { id: string; file: string; matcher: NonNullable<ReturnType<typeof compileRegistration>> };
+  const byLocation = new Map<string, Candidate>();
   for (const definition of definitions) {
     const file = workspaceFile(root, definition.filePath);
     if (!file || !Number.isSafeInteger(definition.line) || definition.line < 0) {continue;}
     const id = `definition:${file}:${definition.line + 1}`;
     if (byLocation.has(id)) {continue;}
-    if (byLocation.size === MAX_NODES) {throw new Error("Framework Map exceeds the step definition limit.");}
-    byLocation.set(id, { ...definition, id, file, regex: new RegExp(definition.regex) });
+    if (byLocation.size === MAX_DEFINITIONS) {throw new Error("Framework Map exceeds the step definition limit.");}
+    const matcher = compileRegistration(definition, file);
+    if (matcher) {byLocation.set(id, { ...definition, id, file, matcher });}
   }
   const candidates = Array.from(byLocation.values()).sort(sourceOrder);
-  const statefulCandidates = candidates.filter(({ regex }) => regex.global || regex.sticky);
-  const matchedByText = new Map<string, typeof candidates>();
+  const requiresTags = candidates.some(({ matcher }) => matcher.tags);
+  const matchedByTags = new Map<string, Map<string, Candidate[]>>();
   let checks = 0;
-  const findMatches = (stepText: string): typeof candidates => {
-    if (candidates.length === 0) {return [];}
-    const known = matchedByText.get(stepText);
-    if (known) {return known;}
-    checks += candidates.length;
+  const chargeChecks = (count: number) => {
+    checks += count;
     if (checks > MAX_MATCH_CHECKS) {throw new Error("Framework Map exceeds the step matching limit.");}
-    const matches = resolver.findStepMatches(stepText, candidates);
-    for (const { regex } of statefulCandidates) {regex.lastIndex = 0;}
-    matchedByText.set(stepText, matches);
-    return matches;
   };
 
   const seenScenarios = new Set<string>();
@@ -156,6 +145,31 @@ export function buildFrameworkGraph(
     ensureFrameworkGraphRoom(graph, 1, 0);
     graph.nodes.push({ id, type, title, file, line });
 
+    const tags = requiresTags ? [...new Set([...pathTags(file), ...(scenario.tags ?? [])])].sort() : [];
+    const tagKey = JSON.stringify(tags);
+    const cached = matchedByTags.get(tagKey);
+    const cache = cached ?? new Map<string, Candidate[]>();
+    if (!cached) {
+      matchedByTags.set(tagKey, cache);
+    }
+    const findMatches = (text: string, keyword: string): Candidate[] => {
+      if (!candidates.length) {return [];}
+      const key = `${keyword}\0${text}`;
+      const known = cache.get(key);
+      if (known) {return known;}
+      chargeChecks(candidates.length);
+      const matches = candidates.filter(({ keyword: definedKeyword, matcher }) =>
+        (!keyword || definedKeyword === "Step" || definedKeyword === keyword) && matcher.pattern.test(text));
+      const tagged = tags.length ? matches.filter(({ matcher }) => {
+        if (!matcher.tags) {return false;}
+        chargeChecks(matcher.tagChecks * tags.length);
+        return matcher.tags.evaluate(tags);
+      }) : [];
+      const selected = tags.length ? (tagged.length ? tagged : matches.filter(({ matcher }) => !matcher.tags)) : matches;
+      cache.set(key, selected);
+      return selected;
+    };
+    let effectiveKeyword = "";
     const appendSteps = (steps: readonly string[], lines: readonly number[] | undefined, substitute: boolean): void => {
       for (const [index, raw] of steps.entries()) {
         const stepLine = lines?.[index];
@@ -163,6 +177,9 @@ export function buildFrameworkGraph(
         const separator = raw.search(/[ \t]/);
         if (separator < 0) {continue;}
         const keyword = raw.slice(0, separator);
+        if (matchKeywords && keyword !== "And" && keyword !== "But") {
+          effectiveKeyword = keyword === "*" ? "" : keyword;
+        }
         const template = raw.slice(separator + 1).trim();
         if (template.length > MAX_STEP_TEXT) {throw new Error("Framework Map exceeds the step text limit.");}
         const text = substitute && projection ? projection.substitute(template) : template;
@@ -173,7 +190,7 @@ export function buildFrameworkGraph(
         graph.nodes.push({ id: stepId, type: "Step", title: frameworkMapLabel(`${keyword} ${label}`), file, line: stepLine });
         graph.edges.push({ from: id, to: stepId });
 
-        for (const match of findMatches(text)) {
+        for (const match of findMatches(text, effectiveKeyword)) {
           const known = definitionNodes.get(match.id);
           const generic = match.isRegex || (projection && projection.redact(match.pattern) !== match.pattern);
           ensureFrameworkGraphRoom(graph, known ? 0 : 1, 1);
