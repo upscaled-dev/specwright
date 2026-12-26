@@ -304,6 +304,29 @@ The synthetic review records one actionable and one false `unsupported-file` war
 4. For two local commits, run `node out/impact.cjs graph.json request.json --git BASE HEAD` from the trusted repository containing the commits. Substitute full lowercase commit IDs. With a bound export, its source revision must equal `HEAD`. Use `{}` for a code-only request. Omit `changes` in Git mode. Git needs support for `--no-lazy-fetch`. The adapter reads local objects with no checkout, rename detection, remote fetch, external diff or text conversion. Paths are relative to the repository root. A renamed file appears as a removal and an addition. Compare smaller revisions or use explicit source pairs if the diff includes unsupported files. The report records the two requested revisions. Identical trees produce an empty source comparison, equivalent to supplying `"changes": []` explicitly.
 5. To use the engine directly, import `analyzeImpact(graph, request)` from [index.ts](index.ts). It is synchronous, in memory and independent of Git and VS Code. Run it outside the editor event loop. No editor command or UI is installed.
 
+### Review static import cycles
+
+Add `--review-imports` to a normal impact analysis to compare local module cycles in the supplied source pairs. Include unchanged files as context by giving them the same `before` and `after` text. Save this example as `imports.json`.
+
+```json
+{
+  "changes": [
+    { "file": "checks/a.ts", "before": "export const ready = true;", "after": "import './b';\nexport const ready = true;" },
+    { "file": "checks/b.ts", "before": "export * from './a';", "after": "export * from './a';" }
+  ]
+}
+```
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json imports.json --review-imports
+```
+
+Look for an empty `importReview.before.components` and one component in `importReview.after.components`. Its `files` are `checks/a.ts` and `checks/b.ts`. Each `edges` entry uses zero-based indices into that component's `files` and gives the first one-based import or re-export line for that direction. The example has `from: 0, to: 1, line: 1` and `from: 1, to: 0, line: 1`. Files in a component can reach one another. A self-import forms a one-file component. File order is alphabetical and does not specify the order of imports or module execution.
+
+Each side has scope `supplied-source-pairs`. `unresolved` counts import statements by file and reason. `missing` means no candidate was supplied for that side, and `ambiguous` means multiple candidates were supplied. `unsupported` covers other specifiers or file types, `unparsed` covers a candidate that failed parsing, and `dynamic` counts `import()` expressions. `skipped` identifies supplied versions that cannot be inspected. An empty component list describes only the supplied snapshot. See the [source review rules](changes.md#static-import-review) for the forms inspected.
+
+In Git mode, run `node out/impact.cjs graph.json request.json --git BASE HEAD --review-imports` with full commit IDs. The review sees only the changed paths Git already supplies. Use explicit source pairs to include unchanged context. The import review can accompany a normal paged report. It cannot be combined with wording grouping, dated analysis, replay, benchmark, or pilot. The source limits are 50 files, 512 KiB per version and 2 MiB in total. If the review would push the report over 16 MiB, the CLI keeps the primary report and adds a warning to the report or stderr.
+
 ### Bind explicit node IDs to an export
 
 Choose a stable, non-secret ID for the repository. Use 1 to 100 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Set `REVISION` to the full lowercase commit ID of the export. Save the bound graph alongside the original export.

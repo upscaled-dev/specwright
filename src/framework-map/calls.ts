@@ -249,7 +249,7 @@ function methodNode(file: string, className: string | undefined, name: string, m
   return { type: "Method", id: `method:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
 }
 
-function parseProgram(text: string, parse: typeof import("@babel/parser").parse): t.Program {
+export function parseProgram(text: string, parse: typeof import("@babel/parser").parse): t.Program {
   return parse(text, parserOptions).program;
 }
 
@@ -314,6 +314,22 @@ function sourceMethods(file: string, bindings: Bindings) {
 // Undefined marks an absent candidate. Null marks a candidate that cannot be inspected safely.
 type ReadSource = (file: string) => Promise<string | null | undefined>;
 
+export function relativeModulePath(source: string, from: string): string | undefined {
+  if (source.length > maxPortablePathLength || !/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
+  const base = posix.join(posix.dirname(from), source).replace(/\/$/, "");
+  return base === "." || portablePath(base) ? base : undefined;
+}
+
+export function relativeModuleCandidates(base: string, directoryOnly = false): string[] {
+  const index = base === "." ? "index" : `${base}/index`;
+  if (directoryOnly || base === ".") {return SCRIPT_SUFFIXES.map((ext) => `${index}${ext}`);}
+  const suffix = posix.extname(base);
+  const typescript = TYPESCRIPT_SUFFIX.get(suffix);
+  if (typescript) {return [base, `${base.slice(0, -suffix.length)}${typescript}`];}
+  if (SCRIPT_SUFFIXES.includes(suffix)) {return [base];}
+  return SCRIPT_SUFFIXES.flatMap((ext) => [`${base}${ext}`, `${index}${ext}`]);
+}
+
 export function frameworkSourceInspector(read: ReadSource) {
   let parser: Promise<typeof import("@babel/parser")> | undefined;
   const modules = new Map<string, ModuleSource | undefined>();
@@ -372,14 +388,10 @@ export function frameworkSourceInspector(read: ReadSource) {
     return undefined;
   };
   const resolveFile = async (source: string, from: string): Promise<string | undefined> => {
-    if (source.length > maxPortablePathLength || !/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
-    const base = posix.join(posix.dirname(from), source).replace(/\/$/, "");
-    if (base !== "." && !portablePath(base)) {return undefined;}
+    const base = relativeModulePath(source, from);
+    if (base === undefined) {return undefined;}
     if (resolutions.has(base)) {return resolutions.get(base);}
-    const suffix = posix.extname(base);
-    const typescript = TYPESCRIPT_SUFFIX.get(suffix);
-    const possible = typescript ? [base, `${base.slice(0, -suffix.length)}${typescript}`] : SCRIPT_SUFFIXES.includes(suffix) ? [base]
-      : SCRIPT_SUFFIXES.flatMap((ext) => (base === "." ? [`index${ext}`] : [`${base}${ext}`, posix.join(base, `index${ext}`)]));
+    const possible = relativeModuleCandidates(base);
     if (sources.size + possible.filter((file) => !sources.has(file)).length > MAX_CODE_READS) {return undefined;}
     let resolved: string | undefined;
     for (const file of possible) {

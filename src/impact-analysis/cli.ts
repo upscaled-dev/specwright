@@ -11,7 +11,8 @@ import { checkProjectRules, compareProjectRules } from "./project-comparison";
 import { ProjectSearch } from "./project-search";
 import { gitChanges } from "./git";
 import { analyzeImpact, bindImpactGraph, reviewCallers, reviewExampleMoves, type ImpactGraph } from "./index";
-import { maxObservationBytes } from "./input";
+import { reviewImports } from "./import-review";
+import { impactRequest, maxObservationBytes } from "./input";
 import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayCutoff, replayImpact } from "./replay";
 import { wordingBudgetWarning } from "./wording-groups";
 
@@ -108,6 +109,18 @@ function impactJson(report: ReturnType<typeof analyzeImpact>) {
   return compact;
 }
 
+function importReviewJson(report: ReturnType<typeof analyzeImpact>, importReview: ReturnType<typeof reviewImports>) {
+  const added = { ...report, importReview };
+  const text = tryGraphJson(added) ?? tryGraphJson(added, 0);
+  if (text !== undefined) {return text;}
+  const warning = "Import review exceeds the report size limit.";
+  const fallback = tryGraphJson({ ...report, warnings: [...report.warnings, warning] }, 0);
+  if (fallback !== undefined) {return fallback;}
+  const compact = graphJson(report, 0);
+  process.stderr.write(`${warning}\n`);
+  return compact;
+}
+
 export function run(args: string[]) {
   const [map, input, ...options] = args;
   if (map === "--bind-graph") {
@@ -183,12 +196,13 @@ export function run(args: string[]) {
   const [, asOf] = dated ? options.splice(0, 2) : [];
   const [flag, labels, observations] = options;
   const groupWording = options.includes("--group-wording");
-  const validMode = groupWording ? !dated && flag === "--group-wording" && options.length === 1
+  const imports = options.includes("--review-imports");
+  const validMode = groupWording || imports ? !dated && (flag === "--group-wording" || flag === "--review-imports") && options.length === 1
     : !options.length || ((flag === "--replay" || flag === "--pilot") && options.length <= 2 && labels !== "")
     || (flag === "--benchmark" && labels && options.length <= 3 && observations !== "");
   if (!map || !input || (git && (!base || !head)) || (dated && (!asOf || !flag)) || !validMode) {
     throw new Error("Usage: node impact.cjs graph.json request.json [--git BASE_COMMIT HEAD_COMMIT]"
-      + " [--group-wording | [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]]");
+      + " [--review-imports | --group-wording | [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]]");
   }
   const graph = readJson(map, maxGraphBytes) as ImpactGraph;
   const request = readJson(input, 8 * 1024 * 1024);
@@ -214,7 +228,8 @@ export function run(args: string[]) {
       ? replayImpact(graph, request, review, revision)
       : datedReplayImpact(graph, request, asOf, review, revision));
   }
-  return impactJson(analyzeImpact(graph, request, revision, groupWording));
+  const report = analyzeImpact(graph, request, revision, groupWording);
+  return imports ? importReviewJson(report, reviewImports(impactRequest(request).changes)) : impactJson(report);
 }
 
 if (typeof require !== "undefined" && require.main === module) {

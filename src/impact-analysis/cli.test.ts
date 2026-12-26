@@ -212,8 +212,9 @@ it("reports a deleted caller separately from surviving and new callers in two fu
 it.each([
   "export function fulfil() { return 1; }",
   "export const fulfil = () => { return 1; };",
-])("traces the imported handler in %s to exactly its 24 callers", async (before) => {
+])("traces the imported handler in %s to exactly its 24 callers", async (declaration) => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-"));
+  const before = `${declaration}\nexport { paused } from './operations';`;
   const after = `// Fulfilment\n${before.replace("return 1", "return 2")}`;
   const stepFile = "steps.ts";
   const helperFile = "helper.ts";
@@ -224,7 +225,7 @@ it.each([
     "When('I pay for the parcel', pay);",
     "When('I view the parcel', () => {});",
   ].join("\n");
-  const operations = "export { fulfil as pay } from './helper';";
+  const operations = "export { fulfil as pay } from './helper';\nexport const paused = true;";
   try {
     const sources = new Map([[stepFile, steps], [helperFile, after], ["operations.ts", operations]]);
     const inspector = frameworkSourceInspector(async (file) => sources.get(file));
@@ -257,6 +258,24 @@ it.each([
         [`When I ${step} the parcel`, stepFile, registration],
         ["fulfil", helperFile, 2],
       ]]));
+
+    writeFileSync(input, JSON.stringify({ changes: [
+      { file: helperFile, before: declaration, after },
+      { file: "operations.ts", before: operations, after: operations },
+    ] }));
+    const cli = buildCli(cwd);
+    const review = spawnSync(process.execPath, [cli, mapFile, input, "--review-imports"], { cwd, encoding: "utf8", timeout: 10000 });
+    expect(review).toMatchObject({ status: 0, stderr: "" });
+    const { importReview, ...primary } = JSON.parse(review.stdout);
+    expect(primary).toEqual(JSON.parse(runImpact([mapFile, input])));
+    expect(primary.results).toEqual(report.results);
+    expect(importReview).toEqual({
+      before: { scope: "supplied-source-pairs", components: [], unresolved: [], skipped: [] },
+      after: { scope: "supplied-source-pairs", components: [{ files: [helperFile, "operations.ts"], edges: [
+        { from: 0, to: 1, line: 3 }, { from: 1, to: 0, line: 1 },
+      ] }], unresolved: [], skipped: [] },
+    });
+    writeFileSync(input, JSON.stringify({ changes: [{ file: helperFile, before, after }] }));
     for (const node of graph.nodes) {
       if (node.type === "Handler") {node.type = "Method";}
     }
@@ -365,7 +384,8 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
   ], { cwd, env: { ...env, GIT_AUTHOR_DATE: "2026-12-01T11:00:00Z", GIT_COMMITTER_DATE: timestamp }, input, encoding: "utf8" }).trim();
   const commit = (source: string, timestamp?: string) => {
     const blob = git(["hash-object", "-w", "--stdin"], source);
-    const tree = git(["mktree"], `100644 blob ${blob}\tcheckout.ts\n`);
+    const context = git(["hash-object", "-w", "--stdin"], "import './checkout';");
+    const tree = git(["mktree"], `100644 blob ${blob}\tcheckout.ts\n100644 blob ${context}\tcontext.ts\n`);
     return git(["commit-tree", tree, "-m", "fixture"], "", timestamp);
   };
   try {
@@ -395,6 +415,13 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     expect(result.results.map((row: { scenario: { title: string } }) => row.scenario.title))
       .toEqual(["Order with Visa", "Order with Amex"]);
     expect(report.stdout).not.toContain("/old");
+    const withImport = commit(`import './context';\n${after}`);
+    const review = run("--git", base, withImport, "--review-imports");
+    expect(review).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(review.stdout).importReview).toEqual({
+      before: { scope: "supplied-source-pairs", components: [], unresolved: [], skipped: [] },
+      after: { scope: "supplied-source-pairs", components: [], skipped: [], unresolved: [{ file: "checkout.ts", counts: { missing: 1 } }] },
+    });
     const visa = "scenario:checkout.feature:7";
     const amex = "scenario:checkout.feature:8";
     const refund = "scenario:checkout.feature:9";
@@ -890,7 +917,7 @@ it("groups two checkout examples on adjacent pages without changing their source
   }
 });
 
-it("accepts wording grouping only on the normal impact report", () => {
+it("accepts wording grouping and import review only on the normal impact report", () => {
   for (const args of [
     ["--replay", "--group-wording"], ["--group-wording", "--replay", "labels.json"],
     ["--pilot", "form.json", "--group-wording"], ["--pilot", "--group-wording"],
@@ -898,6 +925,14 @@ it("accepts wording grouping only on the normal impact report", () => {
     ["--as-of", "2026-12-01T12:00:00.000Z", "--group-wording"], ["--group-wording", "--group-wording"],
   ]) {
     expect(() => runImpact(["graph.json", "request.json", ...args])).toThrow(/Usage:.*--group-wording/);
+  }
+  for (const args of [
+    ["--review-imports", "--replay"], ["--replay", "--review-imports"],
+    ["--pilot", "--review-imports"], ["--benchmark", "labels.json", "--review-imports"],
+    ["--as-of", "2026-12-01T12:00:00.000Z", "--review-imports"],
+    ["--group-wording", "--review-imports"], ["--review-imports", "--review-imports"],
+  ]) {
+    expect(() => runImpact(["graph.json", "request.json", ...args])).toThrow(/Usage:.*--review-imports/);
   }
 });
 
@@ -922,7 +957,7 @@ it("keeps the primary page when common shingles exhaust the wording comparison b
   }
 }, 20000);
 
-it("uses the report size limit without discarding any primary wording-grouped rows", () => {
+it("uses the report size limit without discarding primary rows for either optional review", () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-wording-size-"));
   try {
     const cli = buildCli(cwd);
@@ -930,7 +965,8 @@ it("uses the report size limit without discarding any primary wording-grouped ro
     const input = path.join(cwd, "request.json");
     const title = "refund invoice" + " ".repeat(1350);
     const requirements = Array.from({ length: 8 }, (_, i) => ({ id: `AC${i}`, before: "refund", after: "refund" }));
-    writeFileSync(input, JSON.stringify({ pageSize: 100, requirements, constraints: { all: ["refund"] } }));
+    const request = { pageSize: 100, requirements, constraints: { all: ["refund"] } };
+    writeFileSync(input, JSON.stringify(request));
     function populate(padding: number) {
       const nodes = Array.from({ length: 100 }, (_, i) => ({
         id: `row${i}` + "x".repeat(Math.floor(padding / 100) + Number(i < padding % 100)),
@@ -938,7 +974,7 @@ it("uses the report size limit without discarding any primary wording-grouped ro
       }));
       writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
     }
-    const run = () => spawnSync(process.execPath, [cli, map, input, "--group-wording"], {
+    const run = (flag = "--group-wording") => spawnSync(process.execPath, [cli, map, input, flag], {
       cwd, encoding: "utf8", maxBuffer: maxGraphBytes + 1024, timeout: 10000,
     });
     populate(0);
@@ -970,6 +1006,20 @@ it("uses the report size limit without discarding any primary wording-grouped ro
     const full = run();
     expect(full).toMatchObject({ status: 0, stderr: `${warning}\n` });
     expect(full.stdout).toBe(runImpact([map, input]));
+
+    const file = `${"x".repeat(100)}/`.repeat(20) + "context.ts";
+    const text = "import './context';";
+    writeFileSync(input, JSON.stringify({ ...request, changes: [{ file, before: text, after: text }] }));
+    const importWarning = "Import review exceeds the report size limit.";
+    populate(padding - 50);
+    const imports = run("--review-imports");
+    expect(imports).toMatchObject({ status: 0, stderr: "" });
+    expect(Buffer.byteLength(imports.stdout)).toBeLessThanOrEqual(maxGraphBytes);
+    expect(JSON.parse(imports.stdout)).toEqual({ ...JSON.parse(runImpact([map, input])), warnings: [importWarning] });
+
+    populate(padding);
+    const importsFull = run("--review-imports");
+    expect(importsFull).toMatchObject({ status: 0, stderr: `${importWarning}\n`, stdout: runImpact([map, input]) });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
