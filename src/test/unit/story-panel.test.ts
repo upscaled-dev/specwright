@@ -2,12 +2,15 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { JSDOM } from "jsdom";
 import type { DefectRun } from "../../defects/defect-history";
 import { storyCatalog } from "../../stories/story-catalog";
 import { StoryPanel } from "../../stories/story-panel";
 import { StoryBrowser } from "../../stories/story-browser";
+import { renderStoryDocument } from "../../stories/story-document";
 import { isStoryAction, type StoryView, type StoryAction } from "../../webview/story-protocol";
 import { sourceFileVersion } from "../../traceability/file-version";
+import { nodeEvidenceFs } from "../../traceability/evidence-resolution";
 import { buildTraceabilitySnapshot } from "../../traceability/traceability-model";
 import { resolveBatchSelection } from "../../traceability/batch-selection";
 import type { BatchSelection, PreflightDecision, RemoteMetadataSnapshot, RunArtifact } from "../../traceability/contracts";
@@ -25,6 +28,7 @@ import { JIRA_SITE_KEY } from "../../defects/jira-connection-setup";
 import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { applyWsEdit, type EditEntry } from "./helpers/workspace-edit";
 import { FakeTestController } from "./helpers/fake-test-controller";
+import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
 vi.mock("node:fs", async importOriginal => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
@@ -73,7 +77,8 @@ afterEach(() => {
 });
 
 async function open(options: {
-  xray?: boolean; site?: string; error?: boolean; additionalFeatures?: string[]; file?: string; content?: string; runStore?: RunArtifactStore;
+  xray?: boolean; site?: string; error?: boolean; additionalFeatures?: string[]; file?: string; content?: string;
+  runStore?: RunArtifactStore; sparseProvider?: boolean;
 } = {}) {
   const content = options.content ?? feature;
   const file = options.file ?? writeTempFeature(content);
@@ -105,7 +110,10 @@ async function open(options: {
   controller.items.add(controller.createTestItem("unmapped", "Ignore"));
   const version = sourceFileVersion(file)!;
   const versions = new Map(files.map(source => [source, source === file ? version : sourceFileVersion(source)!]));
-  const testIdToScenarioMap = new Map(items.map((item, index) => [item.id, cases[index]!]));
+  const testIdToScenarioMap = new Map(items.map((item, index) => {
+    const scenario = cases[index]!;
+    return [item.id, options.sparseProvider ? { ...scenario, steps: [], gherkin: undefined } : scenario];
+  }));
   const sourceVersionFor = vi.fn((item: (typeof items)[number]) => versions.get(item.uri!.fsPath));
   const runHandler = vi.fn();
   const discovery = new vscode.EventEmitter<void>();
@@ -184,6 +192,399 @@ function scopedRunGateway(h: Awaited<ReturnType<typeof open>>, store: RunArtifac
 }
 
 describe("Story Explorer", () => {
+  it("keeps a numbered Jira criterion and its review linked through spelling changes", async () => {
+    const key = "SPW-41";
+    const h = await open({ content: `Feature: Cards
+  @REQ_SPW-41 @AC_SPW-41_01 @AC_SPW-41_1
+  Scenario: Approve a valid card
+    Given a valid card
+    When I pay
+    Then the payment is approved
+  @REQ_SPW-41 @AC_SPW-41_AC1
+  Scenario: Record the legacy check
+    Given a prior payment
+` });
+    let spelling = "AC1";
+    const steps = "Given a valid card\nAnd a funded account\nWhen I pay\nThen approve the payment\nBut omit the card number";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key, fields: {
+      summary: "Cards", description: `${spelling}:\n${steps}\nAC-AC1: Legacy check`,
+    } })));
+    await h.story(key);
+    await h.send({ type: "jira" });
+    await h.send({ type: "coverage" });
+    for (const query of ["AC1", "ac 01"]) {
+      const coverage = await h.send({ type: "search", query });
+      expect(coverage).toMatchObject({ view: "coverage", criteria: expect.arrayContaining([
+        expect.objectContaining({ id: "AC-1", displayId: "AC1", label: "Given a valid card", total: 1 }),
+      ]) });
+    }
+    await h.story(key, "AC-1");
+    expect(h.detail().rows).toMatchObject([{ name: "Approve a valid card", criteria: ["AC1"], coverage: "Review needed" }]);
+    await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+    expect(h.detail().review).toMatchObject({ criterion: "AC-1", text: { criterion: steps, gherkin: expect.stringContaining("Then the payment is approved") } });
+    await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
+    spelling = "AC 01";
+    await h.send({ type: "jira" });
+    expect(h.detail()).toMatchObject({ criterion: "AC-1", rows: [{ criteria: ["AC 01"], coverage: "Rerun needed" }] });
+    await h.send({ type: "filter", criterion: "AC-AC1" });
+    expect(h.detail().rows).toMatchObject([{ name: "Record the legacy check", criteria: ["AC-AC1"] }]);
+  });
+
+  it("keeps the APEX-142 pass as history until the revised assertion is reviewed and rerun", async () => {
+    const key = "APEX-142";
+    const criterion = "AC-APPROVE";
+    const content = `Feature: Payouts
+  @REQ_APEX-142 @AC_APEX-142_APPROVE
+  Scenario: Regular payout
+    When a teller requests a payout
+    Then access is allowed
+`;
+    const h = await open({ content, sparseProvider: true });
+    let assumption = "The teller must allow a payout";
+    let otherCriterion = "The teller may cancel";
+    let updated = "2026-12-25";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key, fields: {
+      summary: "Transfers", description: `For bank tellers\n${criterion}: ${assumption}\nExcept for merchants\nAC-CANCEL: ${otherCriterion}`,
+      updated,
+    } })));
+    let time = Date.now() + 5_000;
+    vi.spyOn(Date, "now").mockImplementation(() => time);
+    const record = (state: RunArtifact["state"] = "complete", startedAt = time): void => {
+      artifacts.unshift({ ...passedScenarios(h), state, startedAt });
+      h.change.fire();
+    };
+    record();
+    const webview = { asWebviewUri: (resource: vscode.Uri) => resource } as vscode.Webview;
+    const dom = new JSDOM(renderStoryDocument(webview, h.shared.extensionUri!), { runScripts: "outside-only" });
+    const posted: unknown[] = [];
+    Object.defineProperty(dom.window, "acquireVsCodeApi", {
+      value: () => ({ postMessage: (message: unknown) => posted.push(message) }),
+    });
+    const { document } = dom.window;
+    const find = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+    const show = (): void => {
+      dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: h.view() }));
+    };
+    const click = async (selector: string): Promise<void> => {
+      const before = posted.length;
+      find(selector).click();
+      expect(posted).toHaveLength(before + 1);
+      await h.host.__receive(posted.at(-1));
+      show();
+    };
+    const approve = async (): Promise<void> => {
+      await click('[aria-label^="Review criterion link for Regular payout"]');
+      await click("#review-save");
+    };
+    try {
+      dom.window.eval(await browserClientCode("story-explorer"));
+      await h.send({ type: "coverage" });
+      show();
+      expect(find("#rows").textContent).toMatch(/APEX-142.*Local test results.*1 passed/);
+      await click('[aria-label^="Open APEX-142"]');
+      await click("#jira");
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Review needed/);
+      time += 10;
+      await approve();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Rerun needed/);
+      time += 10;
+      record();
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Current/);
+
+      updated = "2026-12-26";
+      otherCriterion = "The teller may inspect a transaction";
+      await click("#jira");
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Current/);
+      assumption = "The teller must not allow a payout";
+      await click("#jira");
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Requirement changed/);
+      await click("#back");
+      expect(find("#rows").textContent).toMatch(/must not allow a payout.*0 current passes.*requirement changed/);
+      await click('[aria-label*="AC-APPROVE"]');
+      time += 10;
+      record();
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Requirement changed/);
+
+      const revised = content.replace("access is allowed", "access is denied");
+      fs.writeFileSync(h.file, revised);
+      h.versions.set(h.file, sourceFileVersion(h.file)!);
+      const changed = { ...h.shared.featureParser.parseFeatureContent(revised)!.scenarios[0]!, filePath: h.file };
+      h.testIdToScenarioMap.set(h.items[0]!.id, { ...changed, steps: [], gherkin: undefined });
+      h.cases[0] = changed;
+      h.discovery.fire();
+      await vi.waitFor(() => expect(h.view().busy).toBe(false));
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*No result.*Previous result passed.*Requirement changed/);
+      const source = vi.spyOn(vscode.window, "showTextDocument");
+      await click('[aria-label^="Open source"]');
+      expect(source).toHaveBeenCalledWith(h.items[0]!.uri, expect.objectContaining({ selection: changed.range }));
+      time += 10;
+      await click('[aria-label^="Review criterion link for Regular payout"]');
+      const preview = find("#review-text").textContent;
+      expect(preview).toContain("Transfers\n\nFor bank tellers");
+      expect(preview).toContain("The teller must not allow a payout\nExcept for merchants");
+      expect(preview).toContain("Then access is denied");
+      await click("#review-save");
+      record();
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Rerun needed/);
+      time += 10;
+      record("partial");
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*No result.*Previous result passed.*Rerun needed/);
+      time += 10;
+      record();
+      show();
+      expect(find("#rows").textContent).toMatch(/Regular payout.*Passed.*Current/);
+      await click("#back");
+      expect(find("#rows").textContent).toMatch(/must not allow a payout.*1 current pass/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("binds review to a visible exact Examples row and refuses stale and incomplete review messages", async () => {
+    const h = await open({ sparseProvider: true });
+    let issueId: string | undefined = "100";
+    const transport = vi.fn(async () => Response.json({ id: issueId, key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-CARD: Only authorize eligible cards",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    const reviewRevision = h.detail().reviewRevision!;
+    await h.send({ type: "reviewSave", reviewRevision, id: 0 });
+    await h.send({ type: "reviewOpen", reviewRevision, id: 2 });
+    expect(h.detail().review).toBeUndefined();
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Review needed", "Review needed"]);
+
+    await h.send({ type: "reviewOpen", reviewRevision, id: 0 });
+    expect(h.detail().review).toMatchObject({
+      name: "Authorize Visa", source: expect.stringMatching(/:7$/), text: { example: "| Visa |" },
+    });
+    const pending = h.detail();
+    await h.send({ type: "search", query: "Amex" });
+    await h.host.__receive({ type: "reviewSave", id: 0, revision: pending.revision,
+      reviewRevision: pending.reviewRevision });
+    expect(h.detail().review).toBeUndefined();
+    expect(h.detail().rows.map(row => row.name)).toEqual(["Authorize Amex"]);
+    await h.send({ type: "search", query: "" });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Review needed", "Review needed"]);
+    await h.send({ type: "reviewOpen", reviewRevision: h.detail().reviewRevision!, id: 0 });
+    await h.send({ type: "reviewSave", reviewRevision: h.detail().reviewRevision!, id: 0 });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Rerun needed", "Review needed"]);
+    recordPassedScenarios(h);
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Current", "Review needed"]);
+    issueId = undefined;
+    await h.send({ type: "jira" });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Baseline unknown", "Baseline unknown"]);
+    expect(h.detail().rows.map(row => row.status)).toEqual(["Passed", "Passed"]);
+    expect(h.detail().reviewRevision).toBeUndefined();
+    issueId = "100";
+    await h.send({ type: "jira" });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Requirement changed", "Review needed"]);
+    h.reset.fire();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Review needed", "Review needed"]);
+  });
+
+  it("leaves mixed test outcomes unattributed after two Examples rows change places", async () => {
+    const h = await open({ sparseProvider: true });
+    let criterion = "Only authorize eligible cards";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: `AC-CARD: ${criterion}`,
+    } })));
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+    await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
+    const builder = new ArtifactBuilder({ kind: "suite" });
+    builder.addShard({ workingDir: path.dirname(h.file), command: "run", success: false, exitCode: 1,
+      fileVersions: new Map([[normalizePath(h.file), h.version]]),
+      details: h.cases.slice(0, 2).map((scenario, index) => ({
+        featurePath: scenario.filePath, lineNumber: scenario.lineNumber, scenarioName: `Reporter name ${index}`,
+        outlineName: scenario.isScenarioOutline ? scenario.outlineName : undefined, status: index ? "passed" : "failed",
+      })),
+    });
+    const outcome = { ...builder.seal("complete"), startedAt: Date.now() + 1_000 };
+    artifacts.push(outcome);
+    h.change.fire();
+    expect(h.detail().rows.map(row => [row.name, row.status, row.history])).toEqual([
+      ["Authorize Visa", "Failed", "Failed"], ["Authorize Amex", "Passed", "Passed"],
+    ]);
+    expect(h.detail().rows[0]?.coverage).toBe("Current");
+    const conflicting = outcome.results[0]!;
+    const iterations = conflicting.iterations!.map(row => ({ ...row, outcome: "passed" as const }));
+    artifacts.unshift({ ...outcome, id: "conflicting", results: [...outcome.results, { ...conflicting, iterations }] });
+    h.change.fire();
+    expect(h.detail().rows[0]).toMatchObject({ name: "Authorize Visa", coverage: "Rerun needed" });
+    artifacts.shift();
+    criterion = "Decline cards with inactive accounts";
+    await h.send({ type: "jira" });
+    expect(h.detail().rows.map(row => row.coverage)).toEqual(["Requirement changed", "Review needed"]);
+
+    const swapped = feature.replace("| Visa |\n      | Amex |", "| Amex |\n      | Visa |");
+    fs.writeFileSync(h.file, swapped);
+    h.versions.set(h.file, sourceFileVersion(h.file)!);
+    const scenarios = h.shared.featureParser.parseFeatureContent(swapped)!.scenarios;
+    for (const [index, item] of h.items.entries()) {
+      h.testIdToScenarioMap.set(item.id, { ...scenarios[index]!, filePath: h.file, steps: [], gherkin: undefined });
+    }
+    await h.send({ type: "refresh" });
+    expect(h.detail().rows.map(row => [row.name, row.status, row.history, row.coverage])).toEqual([
+      ["Authorize Amex", "No result", undefined, "Review needed"], ["Authorize Visa", "No result", undefined, "Review needed"],
+    ]);
+  });
+
+  it("discards open and in-flight reviews after source or Jira connection changes", async () => {
+    const h = await open({ sparseProvider: true });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-CARD: Only authorize eligible cards",
+    } })));
+    await h.story();
+    const load = async (): Promise<void> => {
+      await h.send({ type: "jira" });
+      await h.send({ type: "filter", criterion: "AC-CARD" });
+    };
+    const openReview = () => h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+    const confirm = (preview = h.detail()) => h.host.__receive({
+      type: "reviewSave", id: 0, revision: preview.revision, reviewRevision: preview.reviewRevision,
+    });
+    await load();
+    await openReview();
+    const beforeReset = h.detail();
+    expect(beforeReset.review?.name).toBe("Authorize Visa");
+    h.reset.fire();
+    await load();
+    await confirm(beforeReset);
+    expect(h.detail().rows[0]?.coverage).toBe("Review needed");
+
+    let markRead!: () => void;
+    let release!: () => void;
+    const readReached = new Promise<void>(resolve => {markRead = resolve;});
+    const holdRead = new Promise<void>(resolve => {release = resolve;});
+    const read = nodeEvidenceFs.read;
+    vi.spyOn(nodeEvidenceFs, "read").mockImplementationOnce(async (...args) => {
+      const bytes = await read(...args);
+      markRead();
+      await holdRead;
+      return bytes;
+    });
+    const pending = openReview();
+    await readReached;
+    try {
+      h.reset.fire();
+      await load();
+      await openReview();
+      const afterReset = h.detail();
+      expect(afterReset.review?.text.example).toBe("| Visa |");
+      release();
+      await pending;
+      expect(h.detail()).toBe(afterReset);
+    } finally {
+      release();
+      await pending;
+    }
+
+    fs.writeFileSync(`${h.file}.new`, feature);
+    fs.renameSync(`${h.file}.new`, h.file);
+    await confirm();
+    expect(h.detail().review).toBeUndefined();
+    expect(h.detail().notice).toContain("Feature changed");
+    expect(h.detail().rows[0]?.coverage).toBe("Review needed");
+  });
+
+  it("keeps the reviewed Jira section when a neighboring section changes", async () => {
+    const h = await open({ content: feature.replace("@AC_SHOP-142_CARD", "@AC_SHOP-142_CARD @AC_SHOP-142_BUSINESS") });
+    let business = "Business";
+    const block = (type: string, text: string) => ({ type, attrs: { level: 2 }, content: [{ type: "text", text }] });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: { type: "doc", content: [
+        block("heading", "Retail"),
+        block("paragraph", "AC-CARD: Authorize card"),
+        block("heading", business),
+        block("paragraph", "AC-BUSINESS: Authorize card"),
+      ] },
+    } })));
+    await h.story();
+    await h.send({ type: "jira" });
+    for (const [criterion, heading] of [["AC-CARD", "Retail"], ["AC-BUSINESS", "Business"]] as const) {
+      await h.send({ type: "filter", criterion });
+      await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+      expect(h.detail().review?.text.context).toBe(`Payments\n\n## ${heading}`);
+      await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
+    }
+    recordPassedScenarios(h);
+    business = "Commercial";
+    await h.send({ type: "jira" });
+    expect(h.detail().rows[0]?.coverage).toBe("Requirement changed");
+    await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+    expect(h.detail().review?.text.context).toBe("Payments\n\n## Commercial");
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    expect(h.detail().rows[0]?.coverage).toBe("Current");
+  });
+
+  it("expires a subtask review when the parent eligibility heading content changes", async () => {
+    const h = await open();
+    let country = "UK";
+    let mixed = false;
+    const block = (type: string, text: string) => ({ type, attrs: { level: 2 }, content: [{ type: "text", text }] });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: { type: "doc", content: [
+        block("heading", "Eligibility"),
+        block("paragraph", `Only ${country} residents`),
+        ...(mixed ? [block("paragraph", "AC-OTHER: Keep payment reference")] : []),
+      ] },
+      subtasks: [{ id: "200", key: "SHOP-143", fields: { summary: "Issue receipt",
+        issuetype: { name: "Acceptance Criterion" } } }],
+    } })));
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "SHOP-143" });
+    await h.send({ type: "reviewOpen", id: 2, reviewRevision: h.detail().reviewRevision! });
+    expect(h.detail().review).toMatchObject({
+      name: "Receipt", text: { context: "Payments\n\n## Eligibility\nOnly UK residents", criterion: "Issue receipt" },
+    });
+    await h.send({ type: "reviewSave", id: 2, reviewRevision: h.detail().reviewRevision! });
+    recordPassedScenarios(h);
+    expect(h.detail().rows[0]?.coverage).toBe("Current");
+    country = "US";
+    await h.send({ type: "jira" });
+    expect(h.detail().rows[0]).toMatchObject({ name: "Receipt", status: "Passed", coverage: "Requirement changed" });
+    mixed = true;
+    await h.send({ type: "jira" });
+    expect(h.detail().rows[0]?.coverage).toBe("Baseline unknown");
+  });
+
+  it.each([
+    ["a different outline name", feature.replace("Authorize", "Decline")],
+    ["a long scenario", feature.replace('Given a "<method>"', `Given ${"a".repeat(8_001)}`)],
+    ["a large file", feature + "#".repeat(512 * 1024)],
+    ["too many lines", feature + "\n".repeat(8_000)],
+    ["invalid UTF-8", Buffer.concat([Buffer.from(feature), Buffer.from([0xff])])],
+  ])("withholds review when the saved source has %s", async (_description, source) => {
+    const file = writeTempFeature(feature);
+    directories.push(path.dirname(file));
+    fs.writeFileSync(file, source);
+    const h = await open({ file, content: feature, sparseProvider: true });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Payments", description: "AC-CARD: Only authorize eligible cards",
+    } })));
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    await h.send({ type: "reviewOpen", id: 0, reviewRevision: h.detail().reviewRevision! });
+    expect(h.detail().review).toBeUndefined();
+    expect(h.detail().notice).toBe("Could not show the full saved scenario for review.");
+    await h.send({ type: "reviewSave", id: 0, reviewRevision: h.detail().reviewRevision! });
+    expect(h.detail().rows[0]?.coverage).toBe("Review needed");
+  });
+
   it("runs the selected leaf, keeps its exact source and ignores obsolete or forged messages", async () => {
     const h = await open();
     const revision = h.view().revision;
@@ -539,12 +940,13 @@ describe("Story Explorer", () => {
 
   it("never treats a text ID as a matching Jira subtask key when the text field is missing", async () => {
     const h = await open();
-    const scenario = { ...h.cases[0]!, tags: ["@REQ_SHOP-142", "@AC_SHOP-142_123"] };
+    const scenario = { ...h.cases[0]!, tags: ["@REQ_SHOP-142", "@AC_SHOP-142_123", "@AC_SHOP-142_0123"] };
     const jira = new Map([["SHOP-142", { title: "Payment", readable: false, notice: "",
-      criteria: new Map([["AC-123", "Subtask"]]), children: new Set(["AC-123"]) }]]);
+      criteria: new Map([["AC-123", { label: "Subtask" }]]), children: new Set(["AC-123"]) }]]);
     const { stories } = storyCatalog([{ scenario, source: h.file, version: h.version }],
       h.shared.traceabilityAdapter.keyGrammar, undefined, jira, [], []);
     expect(stories.get("SHOP-142")!.criteria.get("AC-123")!.total).toBe(0);
+    expect([...stories.get("SHOP-142")!.criteria.keys()]).toEqual(["AC-123"]);
   });
 
   it("shares a bounded tag preview across thousands of story links per example", async () => {
@@ -816,6 +1218,33 @@ describe("story linking form", () => {
   const local = (value: string) => ({ type: "linkField", field: "localId", value } as const);
   const scope = (id: number) => ({ type: "linkScope", id } as const);
   const save = (preview: number) => ({ type: "linkSave", preview } as const);
+
+  it("shows the Jira spelling and saves a canonical tag without duplicating an older alias", async () => {
+    const content = `Feature: Cards
+  @REQ_SPW-41 @AC_SPW-41_01
+  Scenario: Existing approval
+    Given a card
+  @REQ_SPW-41
+  Scenario: New approval
+    Given a card
+`;
+    const h = await open({ content });
+    const { doc } = editor(content);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SPW-41", fields: {
+      summary: "Cards", description: "AC01: Approve the card",
+    } })));
+    await h.story("SPW-41");
+    await h.send({ type: "linkCriterion" });
+    await h.send({ type: "linkLoad" });
+    expect(h.view().form?.criteria).toEqual([{ id: "AC-1", displayId: "AC01", label: "Approve the card" }]);
+    await h.send(scope(0));
+    expect((await h.send({ type: "linkCheck", id: "AC-1", checked: true })).form).toMatchObject({ tags: [], hint: "This mapping already exists. No changes needed." });
+    const preview = (await h.send(scope(1))).form!;
+    expect(preview.tags).toEqual(["@AC_SPW-41_1"]);
+    await h.send(save(preview.preview));
+    expect(doc.getText()).toBe(content.replace("@REQ_SPW-41\n", "@REQ_SPW-41 @AC_SPW-41_1\n"));
+    expect(h.refreshExternalRunSource).toHaveBeenCalledWith(h.file);
+  });
 
   it("adds only the reviewed tags, keeps the prior requirement and refreshes one file", async () => {
     const h = await open();

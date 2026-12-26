@@ -53,7 +53,7 @@ Open **Tracked defects** to find issues after local run cleanup, check Jira acti
 
 Open **Workspace > Story Explorer**, find a story by key and choose **Link to story** or **Link to acceptance criterion**. Select a scenario or Examples block, review the tags and choose **Save link**. The form saves the local feature file. It works without Xray.
 
-With Jira Cloud connected, load criteria from the story or its subtasks. With Xray Cloud, the Coverage Board opens the same form and reuses current coverage links. See [Story Explorer and Coverage](docs/features.md#story-explorer-and-coverage).
+With Jira Cloud connected, load criteria from the story or its subtasks. Start each text criterion with a stable ID such as `AC1:` or `AC-APPROVE:`. You can put a Given/When/Then block on the following lines. With Xray Cloud, the Coverage Board opens the same form and reuses current coverage links. See [Story Explorer and Coverage](docs/features.md#story-explorer-and-coverage).
 
 ### Connect scenarios to Xray Cloud
 

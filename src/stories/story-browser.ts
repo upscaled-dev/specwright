@@ -1,6 +1,9 @@
 import { defectIssueKey } from "../defects/jira-defects";
-import type { StoryAction, StoryLinkForm, StoryRow, StoryView } from "../webview/story-protocol";
+import {
+  canReviewCriterion, type StoryAction, type StoryCriterionReview, type StoryLinkForm, type StoryRow, type StoryView,
+} from "../webview/story-protocol";
 import { emptyStory, type Story } from "./story-catalog";
+import { localCriterionId } from "./criterion-id";
 
 export const PAGE_SIZE = 50;
 
@@ -13,6 +16,7 @@ export class StoryBrowser {
   private index = { query: "", page: 1 };
   private detail = { query: "", page: 1 };
   private criterion = "";
+  private reviewRevision = 0;
   public key = "";
   public readonly selected = new Set<number>();
   public view: StoryView | undefined;
@@ -74,7 +78,8 @@ export class StoryBrowser {
   public render(
     stories: ReadonlyMap<string, Story>,
     state: { busy: boolean; notice: string; xray: boolean; jira: boolean; jiraNotice: string },
-    form?: StoryLinkForm
+    form?: StoryLinkForm,
+    review?: StoryCriterionReview,
   ): StoryView {
     // Keep the underlying search and paging state, but skip hidden results while editing.
     if (form) {
@@ -94,12 +99,22 @@ export class StoryBrowser {
       if (!story.criteria.has(this.criterion)) {this.criterion = "";}
       const rows = this.criterion || query ? story.rows.filter(row =>
         (!this.criterion || row.criteria.includes(this.criterion)) && (!query || matches(row, query))) : story.rows;
+      const visible = slice(rows).map(({ criterionEvidence, ...row }) => {
+        const coverage = criterionEvidence?.get(this.criterion);
+        const criteria = row.criteria.map(id => story.criteria.get(id)?.displayId ?? id);
+        return { ...row, criteria, selected: this.selected.has(row.id), ...(coverage ? { coverage } : {}) };
+      });
+      const reviewable = jira && !busy && visible.some(row => canReviewCriterion(row.coverage));
+      const activeReview = reviewable && review?.key === this.key && review.criterion === this.criterion &&
+        visible.some(row => row.id === review.id && canReviewCriterion(row.coverage));
       this.view = { ...page(rows.length), view: "detail", origin: this.list, story: story.summary, jira, jiraNotice,
         criteria: [...story.criteria.values()], criterion: this.criterion, selected: this.selected.size,
-        rows: slice(rows).map(row => ({ ...row, selected: this.selected.has(row.id) })) };
+        rows: visible, ...(reviewable ? { reviewRevision: ++this.reviewRevision } : {}),
+        ...(activeReview ? { review } : {}) };
     } else if (this.list === "coverage") {
+      const id = localCriterionId(query);
       const criteria = [...stories.values()].flatMap(s => [...s.criteria.values()]).filter(c =>
-        !query || [c.key, c.label, c.id].some(v => v.toLowerCase().includes(query)));
+        !query || c.id === id || [c.key, c.label, c.id, c.displayId ?? ""].some(v => v.toLowerCase().includes(query)));
       this.view = { ...page(criteria.length), view: "coverage", criteria: slice(criteria) };
     } else {
       const visible = [...stories.values()].filter(s => !query || s.summary.key.toLowerCase().includes(query)

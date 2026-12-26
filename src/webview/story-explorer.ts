@@ -1,4 +1,4 @@
-import type { StoryAction, StoryCriterion, StoryRow, StorySummary, StoryView } from "./story-protocol";
+import { canReviewCriterion, criterionLabel, type StoryAction, type StoryCriterion, type StoryRow, type StorySummary, type StoryView } from "./story-protocol";
 import { installStoryLinkForm } from "./story-link-form";
 
 const vscode = acquireVsCodeApi();
@@ -61,10 +61,6 @@ function count(total: number, singular: string, plural = `${singular}s`): string
   return `${total.toLocaleString("en-US")} ${total === 1 ? singular : plural}`;
 }
 
-function criterionLabel(item: StoryCriterion): string {
-  return item.label === item.id ? item.label : `${item.id} · ${item.label}`;
-}
-
 function evidence(parent: HTMLElement, status: string, className = ""): void {
   appendText(parent, "span", status).className = `evidence ${className}`;
 }
@@ -95,7 +91,18 @@ function renderCriterion(row: HTMLTableRowElement, item: StoryCriterion): void {
   storyLink(cell(row), item.key, item);
   cell(row, criterionLabel(item));
   cell(row, count(item.total, "test"));
-  evidenceSummary(cell(row), item.total, item.passed, item.failed, "Mapping gap");
+  const result = cell(row);
+  if (!item.evidence) {
+    appendText(result, "small", "Local test results");
+    evidenceSummary(result, item.total, item.passed, item.failed, "Mapping gap");
+    return;
+  }
+  if (!item.total) {evidence(result, "Mapping gap", "evidence-gap"); return;}
+  evidence(result, count(item.passed, "current pass", "current passes"), item.passed ? "evidence-passed" : "");
+  if (item.failed) {evidence(result, count(item.failed, "current failure"), "evidence-failed");}
+  for (const [state, total] of Object.entries(item.evidence)) {
+    if (state !== "Current") {evidence(result, `${total} ${state.toLowerCase()}`, "evidence-gap");}
+  }
 }
 
 const rowEvidenceStyle: Record<StoryRow["status"], string> = {
@@ -105,11 +112,17 @@ const rowEvidenceStyle: Record<StoryRow["status"], string> = {
   "Not runnable": "evidence-gap",
 };
 
-function renderTest(row: HTMLTableRowElement, test: StoryRow, busy: boolean): void {
+type DetailView = Extract<StoryView, { view: "detail" }>;
+
+function sendReview(type: "reviewOpen" | "reviewSave", view: DetailView, id: number): void {
+  if (view.reviewRevision) {vscode.postMessage({ type, id, revision: view.revision, reviewRevision: view.reviewRevision });}
+}
+
+function renderTest(row: HTMLTableRowElement, test: StoryRow, view: DetailView, jiraCriterion: boolean): void {
   const check = document.createElement("input");
   check.type = "checkbox";
   check.checked = test.selected;
-  check.disabled = busy || test.status === "Not runnable";
+  check.disabled = view.busy || test.status === "Not runnable";
   check.dataset["focusKey"] = `select-${test.id}`;
   check.setAttribute("aria-label", `Select ${test.name} at ${test.source}`);
   check.addEventListener("change", () => post({ type: "select", id: test.id, selected: check.checked }));
@@ -121,7 +134,17 @@ function renderTest(row: HTMLTableRowElement, test: StoryRow, busy: boolean): vo
   }).classList.add("source-button");
   if (test.tags.length) {appendText(testCell, "small", test.tags.join(" · "));}
   cell(row, test.criteria.join(", ") || "Story link only");
-  evidence(cell(row), test.status, rowEvidenceStyle[test.status]);
+  const result = cell(row);
+  evidence(result, test.status, rowEvidenceStyle[test.status]);
+  if (test.history && test.history !== test.status) {appendText(result, "small", `Previous result ${test.history.toLowerCase()}`);}
+  if (jiraCriterion) {
+    const coverage = cell(row);
+    if (test.coverage) {evidence(coverage, test.coverage, test.coverage === "Current" ? "" : "evidence-gap");}
+    if (view.reviewRevision && canReviewCriterion(test.coverage)) {
+      link(coverage, "Review link", `Review criterion link for ${test.name} at ${test.source}`,
+        `review-${test.id}`, () => sendReview("reviewOpen", view, test.id));
+    }
+  }
   const failure = cell(row);
   if (test.failure) {
     link(failure, test.failure, `Open failure for ${test.name} at ${test.source} (${test.failure})`, `failure-${test.id}`, () => {
@@ -155,7 +178,33 @@ function focusRow(key: string): boolean {
   return document.activeElement === control;
 }
 
-function renderDetail(view: Extract<StoryView, { view: "detail" }>): void {
+function renderReview(view: DetailView | undefined): void {
+  const form = element<HTMLFormElement>("criterion-review");
+  const review = view?.review;
+  form.hidden = !review;
+  const body = element("review-text");
+  body.replaceChildren();
+  form.onsubmit = null;
+  if (!view || !review) {return;}
+  element("review-heading").textContent = `Review ${review.name} at ${review.source}`;
+  const field = (name: string, content: string): void => {
+    appendText(body, "strong", name);
+    const block = document.createElement("pre");
+    block.textContent = content;
+    body.append(block);
+  };
+  field(`Jira story ${review.key}`, review.text.context);
+  field(view.criteria.find(criterion => criterion.id === review.criterion)?.displayId ?? review.criterion, review.text.criterion);
+  field("Saved scenario", review.text.gherkin);
+  if (review.text.example) {field("Selected example", review.text.example);}
+  appendText(body, "small", "Confirm that this test checks the criterion. Then rerun the test to update coverage.");
+  form.onsubmit = event => {
+    event.preventDefault();
+    sendReview("reviewSave", view, review.id);
+  };
+}
+
+function renderDetail(view: DetailView): void {
   heading.textContent = view.story.title ? `${view.story.key} · ${view.story.title}` : view.story.key;
   const criteria = view.criteria.map((item) => new Option(
     `${criterionLabel(item)}${item.total === 0 ? " (mapping gap)" : ""}`, item.id,
@@ -165,14 +214,17 @@ function renderDetail(view: Extract<StoryView, { view: "detail" }>): void {
   criterion.disabled = view.busy;
   element("criterion-field").hidden = criteria.length === 0;
   const selectedCriterion = view.criteria.find((item) => item.id === view.criterion);
+  const jiraCriterion = !!selectedCriterion?.evidence;
   const criterionNote = criteria.length === 0 ? "No explicit acceptance criteria for this story."
-    : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion." : "";
+    : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion."
+    : jiraCriterion ? "Review each linked test against the loaded Jira criterion, then rerun it to update coverage." : "";
   showText("criterion-note", criterionNote);
   showText("selected", `${view.selected.toLocaleString("en-US")} selected`);
   button("clear").disabled = view.busy || view.selected === 0;
   button("run").disabled = view.busy || view.selected === 0;
-  renderTable(["Select", "Test and source", "Criteria", "Evidence", "Failure"], view.rows,
-    (row, test) => renderTest(row, test, view.busy));
+  renderTable(["Select", "Test and source", "Criteria", "Latest test result",
+    ...(jiraCriterion ? ["Criterion evidence"] : []), "Failure"], view.rows,
+    (row, test) => renderTest(row, test, view, jiraCriterion));
 }
 
 function render(view: StoryView): void {
@@ -190,6 +242,7 @@ function render(view: StoryView): void {
     return;
   }
   const detail = view.view === "detail";
+  renderReview(detail ? view : undefined);
   element("results").hidden = false;
   element("view-switch").hidden = detail;
   element("selection").hidden = !detail;
@@ -242,7 +295,12 @@ function render(view: StoryView): void {
   button("previous").disabled = view.page <= 1;
   button("next").disabled = view.page >= totalPages;
   if (changedView || previous?.page !== view.page || previous?.query !== view.query) {element("table-scroll").scrollTop = 0;}
-  if (previous?.form) {
+  const previousReview = previous?.view === "detail" ? previous.review : undefined;
+  if (detail && view.review && previousReview?.id !== view.review.id) {
+    element("review-heading").focus();
+  } else if (detail && previousReview && !view.review && (focusKey || active?.closest("#criterion-review"))) {
+    if (!focusRow(`review-${previousReview.id}`)) {focusRow(`source-${previousReview.id}`);}
+  } else if (previous?.form) {
     if (linkReturnFocus && linkReturnFocus !== document.body && !linkReturnFocus.closest("[hidden]")) {
       linkReturnFocus.focus();
     }
@@ -262,6 +320,7 @@ query.addEventListener("input", () => post({ type: "search", query: query.value 
 criterion.addEventListener("change", () => post({ type: "filter", criterion: criterion.value }));
 button("previous").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page - 1 });}});
 button("next").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page + 1 });}});
+button("review-cancel").addEventListener("click", () => post({ type: "reviewCancel" }));
 window.addEventListener("message", (event: MessageEvent<StoryView>) => {
   const view = event.data;
   if (view?.view === "stories" || view?.view === "coverage" || view?.view === "detail") {render(view);}

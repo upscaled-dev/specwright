@@ -1,4 +1,4 @@
-import type { StoryLinkAction, StoryLinkForm, StoryView } from "./story-protocol";
+import { criterionLabel, type StoryLinkAction, type StoryLinkForm, type StoryView } from "./story-protocol";
 
 export function installStoryLinkForm(post: (action: StoryLinkAction) => void): (view: StoryView) => void {
   const element = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -144,14 +144,15 @@ export function installStoryLinkForm(post: (action: StoryLinkAction) => void): (
     load.hidden = !(criterionMode && model.jira);
     const active = document.activeElement;
     const focusedCheck = active instanceof HTMLInputElement && criteria.contains(active) ? active.value : undefined;
-    criteria.replaceChildren(...model.criteria.map(({ id, label }) => {
+    criteria.replaceChildren(...model.criteria.map(criterion => {
+      const { id } = criterion;
       const check = document.createElement("input");
       check.type = "checkbox";
       check.value = id;
       check.checked = model.selected.includes(id);
       check.addEventListener("change", () => change({ type: "linkCheck", id, checked: check.checked }));
       const row = document.createElement("label");
-      row.append(check, label === id ? label : `${id} · ${label}`);
+      row.append(check, criterionLabel(criterion));
       return row;
     }));
     const progress = model.saving ? "Saving link…" : busy ? view.notice : "";

@@ -100,7 +100,7 @@ Choose **Workspace > Story Explorer** or **Workspace > Coverage** in the Specwri
 1. Search **Story Explorer** for a key such as `SHOP-142` and open the story. You can start with a story that has no mapped tests.
 2. Choose **Link to story** or **Link to acceptance criterion**. For a criterion, you can also start from a mapping gap in **Coverage**.
 3. Search by scenario name or feature path and select a scenario or Examples block. A block link applies to all its rows. To give individual examples different coverage, put them in separate blocks.
-4. For criteria, choose **Load Jira details** to read the saved Jira field and subtasks, then check one or more criteria. Without Jira you can reuse known local IDs or enter a stable ID such as `CARD`. The form lists up to 200 local criteria and keeps the criterion you opened from Coverage selected.
+4. For criteria, choose **Load Jira details** to read the saved Jira field and subtasks, then check one or more criteria. Without Jira you can reuse known local IDs or enter a stable ID such as `CARD`, `AC1` or `AC 1`. The form lists up to 200 local criteria and keeps the criterion you opened from Coverage selected.
 5. Review the target and tags. **Save link** saves the local feature file and refreshes discovery. **Cancel** discards the form. If the feature changed, save it and reopen the form to review the new target.
 
 The form adds missing tags and keeps existing mappings. It never creates Jira issues, changes Xray coverage or publishes a run. Run selection checkboxes control execution separately.
@@ -115,7 +115,17 @@ Scenario: Authorize a card
   Given I pay with "Visa"
 ```
 
-Use the same identifier in Jira, for example `AC-CARD: Authorize a valid card`. Keep the ID when you reorder or reword the criteria. Use letters, digits or underscores after `AC-`, up to 48 characters. Give each criterion its own line and a unique ID. Duplicate IDs are ignored.
+Start each Jira text criterion on its own line with a unique ID followed by a colon. A named ID uses `AC-` followed by up to 48 letters, digits or underscores, for example `AC-CARD: Authorize a valid card`. For a multiline criterion, place the ID and colon on their own line before the steps. Jira code blocks can contain the steps or the full criterion.
+
+```text
+AC1:
+Given a customer has a valid card
+When they pay for their order
+Then the payment is approved
+And the order is confirmed
+```
+
+For story `SHOP-142`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Criteria without an explicit ID are skipped.
 
 - **Local only** shows explicit mappings from discovered tests. Coverage cannot identify criteria that have never been tagged until you load their definitions.
 - **Jira Cloud** uses the saved Jira connection when you choose **Load Jira details**. Specwright reads the issue summary, subtasks and description. To read a custom text field instead, set `playwrightBddRunner.stories.criteriaField` to its ID, such as `customfield_12345`. If your criteria are Jira subtasks, set `playwrightBddRunner.stories.criterionType` to the exact type name (default `Acceptance Criterion`). Tag the test with the child key, such as `@REQ_SHOP-143`, then load the parent to see the mapping.
@@ -124,6 +134,12 @@ Use the same identifier in Jira, for example `AC-CARD: Authorize a valid card`. 
 Opening the views uses local data. Loading Jira details is read-only and keeps up to 50 stories in the open panel, with up to 200 criteria per story. Close the panel to clear these details. If Jira is unavailable, local tags remain usable.
 
 **Coverage** distinguishes a mapping gap from a mapped test with incomplete evidence. Open a criterion to see its tests. Choose individual examples and select **Run selected**. Selections persist across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
+
+After you load Jira details, Coverage reports current evidence for each criterion separately from the latest test result. Open the criterion and choose **Review link** beside the scenario or example you checked. The preview shows the Jira criterion, its parent story context and the saved scenario. Choose **Confirm review**, then select the same test and choose **Run selected**. Coverage counts a result after a complete matching run starts later than the review.
+
+Reload Jira details to check for requirement changes. A changed criterion, its parent context and section headings, or a saved feature change can require a new review. A previous result can still appear for a named scenario at the same source line. An outline example's history applies only to the saved feature version that ran. Criteria without loaded Jira details show local test results.
+
+Coverage requires a complete review preview. When the parent uses both headings and text criteria, Coverage keeps the subtask mappings and shows **Baseline unknown** for them. The story context, criterion and saved scenario each have an 8,000-character limit. The feature file has a 512 KiB and 8,000-line limit. Story Explorer remembers up to 500 reviews in the open panel. Closing the panel or changing the Jira connection or story settings clears them.
 
 Results come from retained local runs and must match the saved feature version, scenario and example line. **No result** includes missing, skipped, cancelled, partial and outdated evidence. A cancelled or partial run with a known scope leaves results outside that scope available. After editing a feature, save and rerun the relevant examples. A local run does not publish results to Xray.
 

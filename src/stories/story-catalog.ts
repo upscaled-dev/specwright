@@ -4,7 +4,7 @@ import type { RunArtifact, RunArtifactOutcome } from "../traceability/contracts"
 import type { DefectRun } from "../defects/defect-history";
 import type { FailureTarget } from "../defects/defect-navigation";
 import type { Scenario } from "../types";
-import type { StoryCriterion, StoryRow, StorySummary } from "../webview/story-protocol";
+import type { CriterionEvidence, StoryCriterion, StoryRow, StorySummary } from "../webview/story-protocol";
 import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/feature-parser";
 import { extractKeys, type KeyExtractionGrammar } from "../traceability/tag-extraction";
 import { artifactKeyResolver, type TraceabilitySnapshot } from "../traceability/traceability-model";
@@ -12,6 +12,8 @@ import { predatesRun } from "../traceability/file-version";
 import { scenarioSelectionRefs } from "../traceability/batch-selection";
 import { normalizePath, refIdentity, scenarioRefFromScenario, underFolder } from "../traceability/scenario-ref";
 import type { JiraStory } from "./jira-story";
+import { CriterionReviews } from "./criterion-evidence";
+import { criterionTag } from "./criterion-id";
 
 export interface StoryTarget {
   item: vscode.TestItem;
@@ -23,7 +25,7 @@ export interface StoryTarget {
 export interface Story {
   summary: StorySummary;
   criteria: Map<string, StoryCriterion>;
-  rows: StoryRow[];
+  rows: (StoryRow & { criterionEvidence?: ReadonlyMap<string, CriterionEvidence> })[];
 }
 
 export function emptyStory(key: string): Story {
@@ -34,12 +36,24 @@ function location(file: string, line: number): string {return `${normalizePath(f
 
 type CatalogTarget = Omit<StoryTarget, "item">;
 
+interface RunEvidence {
+  status: StoryRow["status"];
+  name: string;
+  version: string | undefined;
+  kind: "scenario" | "outline" | "examplesBlock";
+  startedAt: number | undefined;
+  failure?: FailureTarget;
+  label?: string;
+}
+
 function evidenceBySource(
   runs: RunArtifact[], defects: readonly DefectRun[], targets: readonly CatalogTarget[], coverageGapAfter: string | null | undefined,
+  keepHistory: boolean,
 ) {
-  const evidence = new Map<string, { status: StoryRow["status"]; name: string; version: string | undefined;
-    failure?: FailureTarget; label?: string } | undefined>();
+  const evidence = new Map<string, RunEvidence | undefined>();
+  const history = new Map<string, RunEvidence>();
   let truncatedByGap = false;
+  let blocked = false;
   for (const run of runs) {
     if (run.id === coverageGapAfter) {truncatedByGap = true; break;}
     const failures = new Map<string, { target: FailureTarget; label: string } | undefined>();
@@ -50,16 +64,24 @@ function evidenceBySource(
         target: { runId: run.id, failureId: failure.id }, label: failure.report?.key ?? "Review failure",
       });
     }
+    const observed = keepHistory ? new Map<string, RunEvidence | undefined>() : undefined;
     for (const result of run.results) {
       const { scenario, sourceVersion } = result;
       const record = (line: number, outcome: RunArtifactOutcome): void => {
         const key = location(scenario.filePath, line);
-        if (evidence.has(key)) {return;}
+        if (evidence.has(key) && !observed) {return;}
         const status = run.state !== "complete" || !predatesRun(sourceVersion, run.startedAt) ? "No result"
           : outcome === "passed" ? "Passed" : outcome === "failed" || outcome === "timed-out" ? "Failed" : "No result";
         const failure = status === "Failed" && failures.get(key);
-        evidence.set(key, { status, name: scenario.outlineName ?? scenario.name, version: sourceVersion,
-          ...(failure ? { failure: failure.target, label: failure.label } : {}) });
+        const entry: RunEvidence = { status, name: scenario.outlineName ?? scenario.name, version: sourceVersion,
+          kind: scenario.kind, startedAt: status === "Passed" || status === "Failed" ? run.startedAt : undefined,
+          ...(failure ? { failure: failure.target, label: failure.label } : {}) };
+        if (!blocked && !evidence.has(key)) {evidence.set(key, entry);}
+        if (observed?.has(key)) {
+          const earlier = observed.get(key);
+          if (earlier) {earlier.startedAt = undefined;}
+          observed.set(key, undefined);
+        } else {observed?.set(key, entry);}
       };
       if (scenario.kind === "scenario") {record(scenario.line, result.outcome);}
       else {
@@ -68,6 +90,10 @@ function evidenceBySource(
         }
       }
     }
+    for (const [key, result] of observed ?? []) {
+      if (result?.startedAt !== undefined && !history.has(key)) {history.set(key, result);}
+    }
+    if (blocked) {continue;}
     // A newer selection claims missing rows too. Testing can select an outline or
     // Examples declaration instead of its individual example lines.
     const { selection } = run;
@@ -75,7 +101,11 @@ function evidenceBySource(
     const incomplete = run.state !== "complete";
     const feature = incomplete && selection.kind === "feature" ? normalizePath(selection.filePath) : undefined;
     const folder = incomplete && selection.kind === "folder" ? selection.folderPath : undefined;
-    if (incomplete && ((!refs && !feature && !folder) || refs?.some(ref => !ref.filePath))) {break;}
+    if (incomplete && ((!refs && !feature && !folder) || refs?.some(ref => !ref.filePath))) {
+      if (!keepHistory) {break;}
+      blocked = true;
+      continue;
+    }
     const missing = (key: string): void => {
       if (!evidence.has(key)) {evidence.set(key, undefined);}
     };
@@ -112,7 +142,7 @@ function evidenceBySource(
       }
     }
   }
-  return { evidence, truncatedByGap };
+  return { evidence, history, truncatedByGap: truncatedByGap && !blocked };
 }
 
 function count(target: StoryCriterion | StorySummary, status: StoryRow["status"]): void {
@@ -136,22 +166,30 @@ export function storyKeysFor(grammar: KeyExtractionGrammar, snapshot: Traceabili
 export function storyCatalog(
   targets: readonly CatalogTarget[], grammar: KeyExtractionGrammar, snapshot: TraceabilitySnapshot | undefined,
   jira: ReadonlyMap<string, JiraStory>, runs: RunArtifact[], defects: readonly DefectRun[], coverageGapAfter?: string | null,
+  reviews = new CriterionReviews(),
 ) {
   const stories = new Map<string, Story>();
   const failures = new Map<number, FailureTarget>();
-  const { evidence, truncatedByGap } = evidenceBySource(runs, defects, targets, coverageGapAfter);
+  const { evidence, history, truncatedByGap } = evidenceBySource(runs, defects, targets, coverageGapAfter, jira.size > 0);
   let evidenceGap = coverageGapAfter === null;
   const parentOf = new Map<string, string | undefined>();
   for (const [key, details] of jira) {
     const story = emptyStory(key);
     story.summary.title = details.title;
-    for (const [id, label] of details.criteria) {
-      story.criteria.set(id, { key, id, label, total: 0, passed: 0, failed: 0 });
+    for (const [id, criterion] of details.criteria) {
+      story.criteria.set(id, { key, id, ...criterion, total: 0, passed: 0, failed: 0, evidence: {} });
       if (details.children.has(id)) {parentOf.set(id, parentOf.has(id) ? undefined : key);}
     }
     stories.set(key, story);
   }
   const keysFor = storyKeysFor(grammar, snapshot);
+  const sources = new Map<string, number>();
+  if (jira.size) {
+    for (const { scenario } of targets) {
+      const key = location(scenario.filePath, scenario.lineNumber);
+      sources.set(key, (sources.get(key) ?? 0) + 1);
+    }
+  }
   for (const [id, { scenario, source, version }] of targets.entries()) {
     const tags = scenario.tags ?? [];
     const { local, remote, keys } = keysFor(scenario);
@@ -168,13 +206,11 @@ export function storyCatalog(
       if (parent) {associate(parent, key);}
     }
     for (const tag of tags) {
-      const match = /^@?AC_(.+-\d+)_([A-Z0-9_]{1,48})$/i.exec(tag);
-      const key = match?.[1]?.toUpperCase();
-      if (key && keys.has(key) && match?.[2]) {
-        const ref = `AC-${match[2].toUpperCase()}`;
-        const details = jira.get(key);
-        if (!details?.children.has(ref) && (!details?.readable || details.criteria.has(ref))) {associate(key, ref);}
-      }
+      const criterion = criterionTag(tag);
+      if (!criterion || !keys.has(criterion.key)) {continue;}
+      const { key, id: ref } = criterion;
+      const details = jira.get(key);
+      if (!details?.children.has(ref) && (!details?.readable || details.criteria.has(ref))) {associate(key, ref);}
     }
     const sourceKey = location(scenario.filePath, scenario.lineNumber);
     const prior = evidence.get(sourceKey);
@@ -183,6 +219,11 @@ export function storyCatalog(
     if (verified?.failure) {failures.set(id, verified.failure);}
     const runnable = !scenario.isScenarioOutline || isOutlineExampleRow(scenario);
     const status = runnable ? verified?.status ?? "No result" : "Not runnable";
+    const historical = history.get(sourceKey);
+    const sameTest = (result: RunEvidence): boolean => result.name === title &&
+      (result.kind !== "scenario") === scenario.isScenarioOutline;
+    const reviewVersion = sources.get(sourceKey) === 1 ? version : undefined;
+    const runStart = verified && sameTest(verified) ? verified.startedAt : undefined;
     evidenceGap ||= runnable && truncatedByGap && !evidence.has(sourceKey);
     const labels = tags.slice(0, 30).map(t => t.slice(0, 160));
     if (tags.length > labels.length) {labels.push(`+${tags.length - labels.length} more tags`);}
@@ -190,12 +231,25 @@ export function storyCatalog(
       const story = stories.get(key) ?? emptyStory(key);
       stories.set(key, story);
       const visibleTags = !local.has(key) && remote.includes(key) ? [...labels, `Xray · ${key}`] : labels;
-      story.rows.push({ id, name: scenarioDisplayName(scenario), source, tags: visibleTags, status,
-        criteria: [...ids], selected: false, ...(verified?.label ? { failure: verified.label } : {}) });
+      const details = jira.get(key);
+      const criterionEvidence = details && ids.size && runnable ? new Map<string, CriterionEvidence>() : undefined;
+      // A row line identifies an outline example only within the saved file revision.
+      const lastResult = details && runnable && historical && sameTest(historical) &&
+        (!scenario.isScenarioOutline || historical.version === version) ? historical.status : undefined;
+      story.rows.push({ id, name: scenarioDisplayName(scenario), source, tags: visibleTags, status, criteria: [...ids],
+        selected: false, ...(verified?.label ? { failure: verified.label } : {}),
+        ...(lastResult === "Passed" || lastResult === "Failed" ? { history: lastResult } : {}),
+        ...(criterionEvidence ? { criterionEvidence } : {}) });
       count(story.summary, status);
       for (const cid of ids) {
-        const criterion = story.criteria.get(cid) ?? { key, id: cid, label: "Local mapping", total: 0, passed: 0, failed: 0 };
-        if (status !== "Not runnable") {count(criterion, status);}
+        const criterion = story.criteria.get(cid) ?? { key, id: cid, label: "Local mapping", total: 0, passed: 0, failed: 0,
+          ...(details ? { evidence: {} } : {}) };
+        if (details && criterion.evidence && criterionEvidence) {
+          const state = reviews.evidence(key, cid, details, scenario, reviewVersion, runStart);
+          criterionEvidence.set(cid, state);
+          criterion.evidence[state] = (criterion.evidence[state] ?? 0) + 1;
+          count(criterion, state === "Current" ? status : "No result");
+        } else if (runnable) {count(criterion, status);}
         story.criteria.set(cid, criterion);
       }
     }

@@ -48,7 +48,9 @@ h1,p{margin:0}h1{font-size:25px;line-height:1.2;letter-spacing:-.5px;overflow-wr
 .story-key{font-weight:650;white-space:nowrap}
 .source-button{display:inline-block;margin-top:2px;font-family:var(--vscode-editor-font-family,monospace);font-size:12px;overflow-wrap:anywhere}
 .evidence-passed{color:var(--positive-text)}.evidence-failed{color:var(--failure-text)}.evidence-gap{color:var(--warning-text)}
-.evidence{display:block;font-weight:600;white-space:nowrap}
+.evidence{display:block;font-weight:600}
+#criterion-review{margin:8px 14px;padding:12px;border:1px solid var(--line);border-radius:6px}
+#criterion-review pre{margin:4px 0 12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .story-pager span{flex:1;color:var(--muted);font-size:12px}
 #empty{padding:20px 14px;border-top:1px solid var(--line)}
 .story-link-form{display:grid;gap:14px;max-width:46rem;margin-top:0}
@@ -95,6 +97,14 @@ ${renderWorkspaceHeader("Specwright", "Workspace / Story Explorer", '<button typ
         </div>
       </div>
       <p id="criterion-note" class="workspace-status" role="status" hidden></p>
+      <form id="criterion-review" aria-labelledby="review-heading" hidden>
+        <p id="review-heading" tabindex="-1"></p>
+        <div id="review-text"></div>
+        <div class="workspace-actions">
+          <button type="submit" id="review-save" class="workspace-action workspace-action--primary">Confirm review</button>
+          <button type="button" id="review-cancel" class="workspace-action">Cancel</button>
+        </div>
+      </form>
       <div id="table-scroll" class="table-scroll" role="region" aria-label="Story results" tabindex="0">
         <table class="workspace-table"><thead><tr id="columns"></tr></thead><tbody id="rows"></tbody></table>
       </div>

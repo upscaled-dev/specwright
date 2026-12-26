@@ -74,11 +74,21 @@ it("limits the form payload and makes every scenario, story and local criterion 
 });
 
 it("never substitutes a local text ID for an unavailable criterion or an AC project subtask", () => {
-  const jira = new Map([["SHOP-1", { title: "Cards", children: new Set(["AC-123"]), criteria: new Map([["AC-123", "Receipt"]]),
+  const jira = new Map([["SHOP-1", { title: "Cards", children: new Set(["AC-123"]), criteria: new Map([["AC-123", { label: "Receipt" }]]),
     readable: false, notice: "" }]]);
   const { change, render } = form(source, undefined, "", jira);
   render();
   change({ type: "linkScope", id: 0 });
   expect(change({ type: "linkField", field: "localId", value: "123" }).error).toContain("subtask");
   expect(form(source, undefined, "AC-REMOVED", jira).render().error).toContain("unavailable");
+});
+
+it("previews one canonical numbered tag for equivalent local IDs and preserves named codes", () => {
+  const { render, change } = form(source);
+  const localScope = render().scopes.find(scope => scope.label.includes("Examples · Local"))!;
+  change({ type: "linkScope", id: localScope.id });
+  for (const value of ["1", "01", "AC1", "AC 1", "AC01", "AC-1", "ac-01"]) {
+    expect(change({ type: "linkField", field: "localId", value })).toMatchObject({ localId: value, tags: ["@AC_SHOP-1_1"] });
+  }
+  expect(change({ type: "linkField", field: "localId", value: "AC-AC1" }).tags).toEqual(["@AC_SHOP-1_AC1"]);
 });

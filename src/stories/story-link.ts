@@ -11,6 +11,7 @@ import { storyKeysFor, type storyCatalog, type StoryTarget } from "./story-catal
 import { MAX_CRITERIA, type JiraStory } from "./jira-story";
 import type { StoryAction, StoryLinkForm } from "../webview/story-protocol";
 import { PAGE_SIZE } from "./story-browser";
+import { criterionTag, localCriterionId } from "./criterion-id";
 
 interface Scope {
   id: number;
@@ -66,11 +67,6 @@ function sharedKeys(scope: Scope, keysFor: ReturnType<typeof storyKeysFor>): Set
     if (!common.size) {break;}
   }
   return common ?? new Set();
-}
-
-function localId(input: string): string | undefined {
-  const code = input.trim().toUpperCase().replace(/^AC-/, "");
-  return /^[A-Z0-9_]{1,48}$/.test(code) ? `AC-${code}` : undefined;
 }
 
 const validTag = new RegExp(`^${TAG_TOKEN_PATTERN}$`);
@@ -174,14 +170,16 @@ export class StoryLink {
     const details = key ? jira.get(key) : undefined;
     const criterion = this.mode === "criterion";
     const local = criterion && !!key && !details?.readable;
-    const code = local && this.localId.trim() ? localId(this.localId) : undefined;
+    const code = local ? localCriterionId(this.localId) : undefined;
     const story = key && criterion ? stories.get(key) : undefined;
     const ambiguous = (id: string): boolean => !!details?.children.has(id) && parentOf.get(id) !== key;
     const criteria: StoryLinkForm["criteria"] = [];
     let conflict = false;
-    for (const { id, label } of story?.criteria.values() ?? []) {
+    for (const { id, label, displayId } of story?.criteria.values() ?? []) {
       if (ambiguous(id)) {conflict = true; continue;}
-      if (criteria.length < MAX_CRITERIA || this.checked.has(id)) {criteria.push({ id, label });}
+      if (criteria.length < MAX_CRITERIA || this.checked.has(id)) {
+        criteria.push({ id, label, ...(displayId ? { displayId } : {}) });
+      }
     }
     const ids = new Set(this.checked);
     if (code) {ids.add(code);}
@@ -235,7 +233,7 @@ export class StoryLink {
       if (details?.children.has(id)) {required.add(id);}
       else {
         required.add(key);
-        text.add(`@AC_${key}_${id.slice(3)}`);
+        text.add(id);
       }
     }
     this.covered ??= sharedKeys(scope, storyKeysFor(this.grammar, this.snapshot));
@@ -243,8 +241,12 @@ export class StoryLink {
     for (const id of required) {
       if (!this.covered.has(id)) {missing.add(tagFor(this.grammar.reqPrefix, id));}
     }
-    const existing = new Set(scope.targets[0]?.scenario.tags?.map(tag => tag.replace(/^@?/, "@").toUpperCase()));
-    for (const tag of text) {if (!existing.has(tag)) {missing.add(tag);}}
+    const existing = new Set<string>();
+    for (const tag of scope.targets[0]?.scenario.tags ?? []) {
+      const criterion = criterionTag(tag);
+      if (criterion?.key === key) {existing.add(criterion.id);}
+    }
+    for (const id of text) {if (!existing.has(id)) {missing.add(`@AC_${key}_${id.slice(3)}`);}}
     const tags = [...missing];
     const { reqKeys, testKeys } = extractKeys(tags, this.grammar);
     if (prefixesOverlap(this.grammar) || tags.some(tag => !validTag.test(tag)) || testKeys.length ||

@@ -1,31 +1,104 @@
 import { readJira, type JiraConnection } from "../xray/jira-request";
 import { defectIssueKey, jiraCloudSite } from "../defects/jira-defects";
+import { STEP_KEYWORDS } from "../providers/step-keywords";
 import { record } from "../webview/protocol-validation";
+import { criterionDefinition } from "./criterion-id";
 
 export const MAX_CRITERIA = 200;
+export const MAX_REVIEW_TEXT = 8_000;
+
+interface CriterionRevision {
+  readonly text: string;
+  readonly childId?: string;
+  readonly scope?: readonly string[];
+}
+
+interface JiraCriterion {
+  label: string;
+  displayId?: string;
+}
 
 export interface JiraStory {
   title: string;
-  criteria: Map<string, string>;
+  criteria: Map<string, JiraCriterion>;
   children: Set<string>;
   readable: boolean;
   notice: string;
+  revision?: {
+    readonly site: string;
+    readonly issueId: string;
+    readonly context: string;
+    readonly criteria: ReadonlyMap<string, CriterionRevision>;
+  };
 }
 
+interface Line {
+  text: string;
+  complete: boolean;
+  indent?: string;
+  heading?: number;
+}
+
+const stepLine = new RegExp(String.raw`^(?:${STEP_KEYWORDS})[ \t]+\S`, "i");
+
 // Jira paragraphs can split a single identifier across formatted text nodes.
-function* lines(value: unknown, depth = 0): Generator<string> {
-  if (depth > 24) {return;}
-  if (typeof value === "string") {yield* value.split(/\r?\n/); return;}
-  if (!record(value) || !Array.isArray(value["content"])) {return;}
-  if (value["type"] === "paragraph" || value["type"] === "heading") {
-    const text = value["content"].map((node: unknown) => {
-      if (record(node) && typeof node["text"] === "string") {return node["text"];}
-      return record(node) && node["type"] === "hardBreak" ? "\n" : " ";
-    }).join("");
-    yield* text.split(/\r?\n/);
+function* lines(value: unknown, depth = 0, indent = "", supported = true): Generator<Line> {
+  if (depth === 0 && typeof value === "string") {
+    for (const text of value.split(/\r?\n/)) {yield { text, complete: true };}
     return;
   }
-  for (const child of value["content"]) {yield* lines(child, depth + 1);}
+  if (depth > 24 || !record(value)) {
+    yield { text: "", complete: false };
+    return;
+  }
+  const type = value["type"];
+  const content = type === "paragraph" && value["content"] === undefined ? [] : value["content"];
+  if (!Array.isArray(content)) {
+    yield { text: "", complete: false };
+    return;
+  }
+  const heading = type === "heading";
+  const codeBlock = type === "codeBlock";
+  if (type === "paragraph" || heading || codeBlock) {
+    const attrs = value["attrs"];
+    const level = record(attrs) && typeof attrs["level"] === "number" ? attrs["level"] : 0;
+    const validLevel = Number.isSafeInteger(level) && level >= 1 && level <= 6;
+    let complete = supported && (!heading || validLevel && depth === 1);
+    const text = content.map((node: unknown) => {
+      if (record(node) && node["type"] === "hardBreak") {
+        complete &&= !codeBlock;
+        return "\n";
+      }
+      if (record(node) && node["type"] === "text" && typeof node["text"] === "string") {
+        const marks = node["marks"];
+        complete &&= marks === undefined || Array.isArray(marks) && marks.every((mark: unknown) => !codeBlock && record(mark) &&
+          (mark["type"] === "strong" || mark["type"] === "em" || mark["type"] === "code" || mark["type"] === "underline"));
+        return node["text"];
+      }
+      complete = false;
+      return " ";
+    }).join("");
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+      yield { text: line, complete, indent, ...(heading && index === 0 ? { heading: validLevel ? level : 1 } : {}) };
+    }
+    return;
+  }
+  if (type === "bulletList" || type === "orderedList") {
+    for (const child of content) {
+      yield* lines(child, depth + 1, indent + (type === "bulletList" ? "- " : "1. "),
+        supported && record(child) && child["type"] === "listItem");
+    }
+    return;
+  }
+  const known = type === "doc" && depth === 0 || type === "listItem" || type === "blockquote";
+  if (!known) {yield { text: "", complete: false };}
+  for (const child of content) {
+    yield* lines(child, depth + 1, type === "blockquote" ? `${indent}> ` : indent, supported && known);
+  }
+}
+
+function issueId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[1-9][0-9]{0,31}$/.test(value) ? value : undefined;
 }
 
 export function fetchStory(connection: JiraConnection, key: string, field: string, subtaskType: string): Promise<JiraStory> {
@@ -39,23 +112,94 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
       const fields = data["fields"];
       const title = fields["summary"];
       if (typeof title !== "string" || !title.trim()) {throw new Error("Jira did not return a summary.");}
-      const criteria = new Map<string, string>();
+      const criteria = new Map<string, JiraCriterion>();
+      const revisions = new Map<string, CriterionRevision>();
       const ambiguous = new Set<string>();
-      const add = (id: string, label: string): void => {
-        if (criteria.has(id)) {ambiguous.add(id);}
-        else if (criteria.size < MAX_CRITERIA) {criteria.set(id, label.trim().slice(0, 500));}
+      const seen = new Set<string>();
+      const add = (id: string, criterion: JiraCriterion, revision?: CriterionRevision): void => {
+        if (seen.has(id)) {ambiguous.add(id); return;}
+        seen.add(id);
+        const label = criterion.label.trim().slice(0, 500);
+        if (!label) {return;}
+        if (criteria.size < MAX_CRITERIA) {
+          criteria.set(id, { ...criterion, label });
+          if (revision) {revisions.set(id, revision);}
+        }
         else {throw new Error("Too many acceptance criteria.");}
       };
       const value = fields[field];
       const readable = value === null || typeof value === "string" ||
         (record(value) && value["type"] === "doc" && Array.isArray(value["content"]));
-      for (const line of lines(readable ? value : undefined)) {
-        const match = /^\s*(AC-[A-Za-z0-9_]{1,48})\s*:\s*(\S.*)$/i.exec(line);
-        if (match?.[1] && match[2]) {add(match[1].toUpperCase(), match[2]);}
+      const contextLines: string[] = [];
+      let contextComplete = readable;
+      let contextLength = title.length;
+      const headings: { level: number; lines: string[]; length: number; complete: boolean; text?: string }[] = [];
+      const parentSections: typeof headings = [];
+      const scopeFor = (sections: typeof headings): readonly string[] | null => {
+        const length = sections.reduce((sum, heading) => sum + 2 + heading.length, contextLength);
+        return contextComplete && length <= MAX_REVIEW_TEXT && sections.every(heading => heading.complete)
+          ? sections.map(heading => heading.text ??= heading.lines.join("\n").trimEnd()) : null;
+      };
+      let section: readonly string[] | null | undefined;
+      let hasTextCriteria = false;
+      let criterion: (JiraCriterion & { id: string; lines: string[]; complete: boolean }) | undefined;
+      const finish = (): void => {
+        if (!criterion) {return;}
+        const { id, label, displayId } = criterion;
+        const text = criterion.lines.join("\n").trimEnd();
+        add(id, { label, ...(displayId && displayId !== id ? { displayId } : {}) },
+          criterion.complete && section && text.length <= MAX_REVIEW_TEXT
+          ? { text, ...(section.length ? { scope: section } : {}) } : undefined);
+      };
+      for (const line of value === null ? [] : lines(readable ? value : undefined)) {
+        const match = criterionDefinition(line.text);
+        const text = (line.indent ?? "") + (match?.label ?? line.text);
+        const level = line.heading;
+        if (level !== undefined) {
+          finish();
+          criterion = undefined;
+          section = undefined;
+          let previous = headings.at(-1);
+          while (previous && previous.level >= level) {
+            headings.pop();
+            previous = headings.at(-1);
+          }
+          const headingText = `${"#".repeat(level)} ${line.text}`;
+          const heading = { level, lines: [headingText], length: headingText.length,
+            complete: line.complete && !match && !!line.text.trim() };
+          headings.push(heading);
+          if (!hasTextCriteria) {parentSections.push(heading);}
+          // Criterion IDs in headings can be linked, but their scope remains unknown.
+          if (!match) {continue;}
+        }
+        if (match) {
+          hasTextCriteria = true;
+          finish();
+          if (section === undefined) {section = scopeFor(headings);}
+          criterion = { ...match, lines: match.label ? [text] : [], complete: line.complete };
+        } else if (criterion) {
+          const label = line.text.trim();
+          if (!criterion.lines.length && stepLine.test(label)) {criterion.label = label;}
+          if (criterion.lines.length || label) {criterion.lines.push(text);}
+          criterion.complete &&= line.complete;
+        } else {
+          const heading = headings.at(-1);
+          if (heading) {
+            heading.lines.push(text);
+            heading.length += text.length + 1;
+            heading.complete &&= line.complete;
+          } else {
+            contextLength += text.length + (contextLines.length ? 1 : 2);
+            contextLines.push(text);
+            contextComplete &&= line.complete;
+          }
+        }
       }
+      finish();
       const children = new Set<string>();
       const subtasks = fields["subtasks"];
       if (Array.isArray(subtasks)) {
+        const childScope = hasTextCriteria && headings.length ? null : scopeFor(parentSections);
         for (const task of subtasks) {
           if (!record(task) || !record(task["fields"]) || typeof task["key"] !== "string") {continue;}
           const type = task["fields"]["issuetype"];
@@ -63,14 +207,20 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
           const child = defectIssueKey(task["key"]);
           if (child && child !== key && record(type) && type["name"] === subtaskType && typeof summary === "string") {
             children.add(child);
-            add(child, summary);
+            const childId = issueId(task["id"]);
+            add(child, { label: summary }, childId && childScope && summary.trim() && summary.length <= MAX_REVIEW_TEXT
+              ? { childId, text: summary, ...(childScope.length ? { scope: childScope } : {}) } : undefined);
           }
         }
       }
-      for (const id of ambiguous) {criteria.delete(id);}
+      for (const id of ambiguous) {criteria.delete(id); revisions.delete(id);}
       const notice = ambiguous.size ? "Duplicate criterion IDs were ignored. Review Jira."
         : !readable ? "Criteria text unavailable. Local mappings and visible subtasks are shown."
         : criteria.size ? "Showing identified criteria from Jira." : "Jira returned no explicit criteria.";
-      return { title: title.slice(0, 500), criteria, children, readable, notice };
+      const context = [title, contextLines.join("\n").trimEnd()].filter(Boolean).join("\n\n");
+      const id = issueId(data["id"]);
+      const revision = id && contextComplete && context.length <= MAX_REVIEW_TEXT
+        ? { site: connection.site, issueId: id, context, criteria: revisions } : undefined;
+      return { title: title.slice(0, 500), criteria, children, readable, notice, ...(revision ? { revision } : {}) };
     });
 }

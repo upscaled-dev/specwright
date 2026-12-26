@@ -13,10 +13,25 @@ export interface StorySummary {
 export interface StoryCriterion {
   key: string;
   id: string;
+  displayId?: string;
   label: string;
   total: number;
   passed: number;
   failed: number;
+  evidence?: Partial<Record<CriterionEvidence, number>>;
+}
+
+type CriterionLabel = Pick<StoryCriterion, "id" | "displayId" | "label">;
+
+export function criterionLabel({ id, displayId = id, label }: CriterionLabel): string {
+  return label === displayId ? label : `${displayId} · ${label}`;
+}
+
+export type CriterionEvidence =
+  "Baseline unknown" | "Review needed" | "Requirement changed" | "Test changed" | "Rerun needed" | "Current";
+
+export function canReviewCriterion(state: CriterionEvidence | undefined): boolean {
+  return state === "Review needed" || state === "Requirement changed" || state === "Test changed";
 }
 
 export interface StoryRow {
@@ -28,6 +43,17 @@ export interface StoryRow {
   status: "Passed" | "Failed" | "No result" | "Not runnable";
   selected: boolean;
   failure?: string;
+  history?: "Passed" | "Failed";
+  coverage?: CriterionEvidence;
+}
+
+export interface StoryCriterionReview {
+  id: number;
+  key: string;
+  criterion: string;
+  name: string;
+  source: string;
+  text: { context: string; criterion: string; gherkin: string; example?: string };
 }
 
 export interface StoryLinkForm {
@@ -42,7 +68,7 @@ export interface StoryLinkForm {
   page: number;
   pages: number;
   target: string;
-  criteria: { id: string; label: string }[];
+  criteria: CriterionLabel[];
   selected: string[];
   local: boolean;
   localId: string;
@@ -69,7 +95,7 @@ export type StoryView = Page & (
   | { view: "stories"; stories: StorySummary[] }
   | { view: "coverage"; criteria: StoryCriterion[] }
   | { view: "detail"; origin: "stories" | "coverage"; story: StorySummary; criteria: StoryCriterion[]; criterion: string; rows: StoryRow[];
-      selected: number; jira: boolean; jiraNotice: string }
+      selected: number; jira: boolean; jiraNotice: string; reviewRevision?: number; review?: StoryCriterionReview }
 );
 
 export type StoryLinkAction =
@@ -87,6 +113,8 @@ export type StoryAction =
   | { type: "page"; page: number }
   | { type: "story"; key: string; criterion: string }
   | { type: "filter"; criterion: string }
+  | { type: "reviewOpen" | "reviewSave"; id: number; reviewRevision: number }
+  | { type: "reviewCancel" }
   | { type: "select"; id: number; selected: boolean }
   | { type: "source" | "failure"; id: number };
 
@@ -100,6 +128,10 @@ export function isStoryAction(value: unknown, revision: number): value is StoryA
     case "refresh": case "stories": case "coverage": case "back": case "run":
     case "clear": case "jira": case "xray": case "linkStory": case "linkCriterion": return shape();
     case "linkCancel": case "linkLoad": return shape();
+    case "reviewCancel": return shape();
+    case "reviewOpen": case "reviewSave":
+      return shape("id", "reviewRevision") && Number.isSafeInteger(value["id"]) && Number(value["id"]) >= 0 &&
+        Number.isSafeInteger(value["reviewRevision"]) && Number(value["reviewRevision"]) > 0;
     case "linkField": {
       const field = value["field"];
       return shape("field", "value") && typeof value["value"] === "string" &&
