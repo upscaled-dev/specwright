@@ -1,11 +1,12 @@
 import * as path from "node:path";
 import { expect, it } from "vitest";
+import { addFrameworkCalls } from "../framework-map/calls";
 import { buildFrameworkGraph } from "../framework-map/graph";
-import { graphJson, maxGraphBytes } from "../framework-map/storage";
+import { graphJson, maxGraphBytes, serializeGraph } from "../framework-map/storage";
 import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
 import type { MapGraph } from "../webview/framework-map-protocol";
-import { bindImpactGraph, reviewCallers } from "./index";
+import { analyzeImpact, bindImpactGraph, reviewCallers } from "./index";
 
 const root = path.resolve("caller-review-test");
 const payment = "Given('a {word} payment using {word}', () => {});";
@@ -35,6 +36,112 @@ function snapshot(lines: readonly string[], revision = "a", {
   const nodeIds = graph.nodes.filter(node => node.type === "Step definition" && node.line === 1).map(node => node.id);
   return { bound, reviewed: { source: bound.source, nodeIds } };
 }
+
+const directCharge = "() => new Checkout().charge()";
+
+async function callSnapshot(revision: string, handler: string, setup = "", standard = directCharge) {
+  const registrations = [
+    "class Checkout { charge() {} delegatedCharge() { this.charge(); } }",
+    setup,
+    `Given('a standard payment', ${standard});`,
+    `Given('a delegated payment', ${handler});`,
+    `Given('a deferred payment', ${revision === "a" ? directCharge : "() => {}"});`,
+  ].join("\n");
+  const { scenarios } = FeatureParser.create().parseFeatureContent([
+    "Feature: Checkout",
+    ...["standard", "delegated", "deferred"].flatMap(kind => [
+      `  @SW_CASE_${kind}`, `  Scenario: ${kind} payment`, `    Given a ${kind} payment`,
+    ]),
+  ].join("\n"), { captureStepLocations: true })!;
+  const definitions = extractStepDefsFromSource(registrations).flatMap(definition =>
+    definition.keyword ? [{ ...definition, keyword: definition.keyword, filePath: path.join(root, "steps.ts") }] : []);
+  const graph = buildFrameworkGraph(root, scenarios.map(scenario => ({
+    ...scenario, filePath: path.join(root, "checkout.feature"),
+  })), definitions);
+  await addFrameworkCalls(graph, async file => file === "steps.ts" ? registrations : undefined);
+  const bound = bindImpactGraph(JSON.parse(serializeGraph(graph)), "checkout", revision.repeat(40));
+  const nodeIds = graph.nodes.flatMap(node => node.type === "Method" && node.title === "Checkout.charge" ? [node.id] : []);
+  return { bound, reviewed: { source: bound.source, nodeIds } };
+}
+
+it.each([
+  ["test.step", "() => test.step('charge', () => new Checkout().charge())", "", 1, 1, 0],
+  ["a fixture", "({ checkout }) => checkout.charge()", "", 1, 0, 0],
+  ["a callback body", "() => { const callback = () => new Checkout().charge(); }", "", 0, 1, 0],
+  ["an indirect method", "() => new Checkout().delegatedCharge()", "", 1, 0, 0],
+  ["a destructured method", "() => { const { charge } = new Checkout(); charge(); }", "", 1, 0, 0],
+  ["a namespace import", "() => new pages.Checkout().charge()", "import * as pages from './pages';", 1, 0, 0],
+  ["an optional computed call", "({ checkout }) => checkout?.['charge']()", "", 1, 0, 0],
+  ["an unverified named handler", "charge", "const charge = () => new Checkout().charge(); keep(charge);", 0, 0, 1],
+] as const)("keeps actual removals and reports a possible surviving caller after refactoring through %s", async (
+  _, handler, setup, unclassifiedCalls, skippedBodies, uninspectedBodies,
+) => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", handler, setup);
+  const report = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+  expect(report).toMatchObject({
+    status: "incomplete", reasons: ["unresolved-after-calls", "unresolved-callers"],
+    unresolvedCalls: { after: { unclassifiedCalls, skippedBodies, uninspectedBodies } },
+    current: [{ caller: { title: "standard payment", file: "checkout.feature", line: 3 } }],
+    removed: [{ caller: { title: "deferred payment", file: "checkout.feature", line: 9 } }],
+    unresolved: [{ caller: { title: "delegated payment", file: "checkout.feature", line: 6 }, side: "after", reason: "unresolved-path" }],
+  });
+});
+
+it.each([
+  ["function charge() { new Checkout().charge(); }", 9],
+  ["const charge = () => new Checkout().charge();", 6],
+] as const)("proves a surviving caller moved into the verified local declaration %s", async (setup, column) => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", "charge", setup);
+  const report = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+  expect(report).toMatchObject({
+    status: "complete", reasons: [], unresolved: [],
+    current: [
+      { caller: { title: "standard payment" } },
+      { caller: { title: "delegated payment" }, path: [
+        "scenario:checkout.feature:6", "step:checkout.feature:6:7", "definition:steps.ts:4", `handler:steps.ts:2:${column}`, ...after.reviewed.nodeIds,
+      ] },
+    ],
+    removed: [{ caller: { title: "deferred payment" } }],
+  });
+});
+
+it("reports missing call mappings independently of resolved Gherkin steps in impact analysis", async () => {
+  const { bound, reviewed } = await callSnapshot("b", "() => test.step('charge', () => new Checkout().charge())");
+  expect(analyzeImpact(bound, { source: reviewed.source, changedNodeIds: reviewed.nodeIds })).toMatchObject({
+    unresolved: { missing: 0, ambiguous: 0 },
+    unresolvedCalls: { unclassifiedCalls: 1, skippedBodies: 1, uninspectedBodies: 0 },
+    mapped: 1, results: [{ scenario: { title: "standard payment", file: "checkout.feature", line: 3 } }],
+  });
+});
+
+it("does not treat an unsupported call as a gap on paths to a reviewed step definition", async () => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", "({ checkout }) => checkout.charge()");
+  const nodeIds = ["definition:steps.ts:4"];
+  const report = reviewCallers(before.bound, after.bound, {
+    before: { ...before.reviewed, nodeIds }, after: { ...after.reviewed, nodeIds },
+  });
+  expect(report).toMatchObject({
+    status: "complete", reasons: [], unresolved: [], removed: [], current: [{ caller: { title: "delegated payment" } }],
+  });
+  expect(report).not.toHaveProperty("unresolvedCalls");
+});
+
+it("protects the surviving caller when the after export has no reviewed code node", async () => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", "({ checkout }) => checkout.charge()", "", "() => {}");
+  expect(after.reviewed.nodeIds).toEqual([]);
+  const report = reviewCallers(before.bound, after.bound, {
+    before: before.reviewed, after: after.reviewed,
+  });
+  expect(report).toMatchObject({
+    status: "incomplete", reasons: ["unresolved-after-calls", "unresolved-callers"], current: [],
+    removed: [{ caller: { title: "standard payment" } }, { caller: { title: "deferred payment" } }],
+    unresolved: [{ caller: { title: "delegated payment" }, side: "after", reason: "unresolved-path" }],
+  });
+});
 
 it("keeps a moved surviving row and detects a surviving test that dropped its relationship", () => {
   const before = snapshot(outline([visa, amex]));

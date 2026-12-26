@@ -23,7 +23,7 @@ const phraseLexical = new RegExp(
 const fieldIdentifiers = new RegExp(String.raw`${identifiers.source}(?:\.\d+)*`, "giu");
 const member = String.raw`\p{L}[\p{L}\p{M}\p{N}]*`;
 const memberWords = new RegExp(`^${member}(?:\\.${member})*$`, "u");
-const foldedLiteral = (token: string) => token.toLowerCase().replace(/([$€£¥])[ \t]+|[ \t]+(?=[%$€£¥]$)/g, "$1");
+const foldedLiteral = (token: string) => token.normalize("NFKC").toLowerCase().replace(/([$€£¥])[ \t]+|[ \t]+(?=[%$€£¥]$)/g, "$1");
 
 function canonicalQuantity(value: string): string {
   switch (value) {
@@ -41,7 +41,7 @@ function canonicalQuantity(value: string): string {
   return decimal ? `${sign}${whole}.${decimal}` : `${sign}${whole}`;
 }
 
-export function* sourceTerms(text: string) {
+export function* sourceTerms(text: string, select?: Parameters<typeof words>[1]) {
   for (const match of text.matchAll(lexical)) {
     const quantity = match[1];
     const offset = match.index;
@@ -49,7 +49,7 @@ export function* sourceTerms(text: string) {
       if (quantity.length <= maxTokenLength) {yield { term: canonicalQuantity(quantity), offset };}
       continue;
     }
-    for (const term of words(match[0].normalize("NFKC"))) {
+    for (const term of words(match[0], select)) {
       if (term.length <= maxTokenLength) {yield { term, offset };}
     }
   }
@@ -58,19 +58,23 @@ export function* sourceTerms(text: string) {
 export function* phraseTerms(text: string) {
   for (const [token] of text.matchAll(phraseLexical)) {
     // Keep an occupied position when a token is too long to index.
-    yield token.length <= maxTokenLength ? foldedLiteral(token) : undefined;
+    const normalized = token.length <= maxTokenLength ? foldedLiteral(token) : undefined;
+    yield normalized && normalized.length <= maxTokenLength ? normalized : undefined;
   }
 }
 
-export function* fieldTerms(text: string) {
+export function* fieldTerms(text: string, select?: Parameters<typeof words>[1]) {
   for (const [token, literal, wording] of text.replace(fieldIdentifiers, " ").matchAll(phraseLexical)) {
     if (token.length > maxTokenLength || token.startsWith("@")) {continue;}
     if (literal) {yield foldedLiteral(literal);}
     else if (wording && memberWords.test(wording)) {
-      for (const term of words(wording.normalize("NFKC"))) {
+      for (const term of words(wording, select)) {
         if (term.length <= maxTokenLength) {yield term;}
       }
     }
-    else if (wording) {yield wording.toLowerCase();}
+    else if (wording) {
+      const normalized = foldedLiteral(wording);
+      if (normalized.length <= maxTokenLength) {yield normalized;}
+    }
   }
 }

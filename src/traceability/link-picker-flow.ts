@@ -1,5 +1,6 @@
 import { RemoteSearchCapability } from "./contracts";
 import { LinkScenarioPick } from "./link-scenario";
+import { WEBVIEW_LINK_ROW_LIMIT } from "../webview/protocol";
 
 export type LinkPickerRowKind = "test" | "create" | "hint";
 
@@ -109,17 +110,25 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
       ui.setBusy(false);
     };
 
-    const withCreate = (rows: readonly LinkPickerRow[]): LinkPickerRow[] => (
-      deps.createLabel !== undefined
-        ? [{ id: CREATE_ROW_ID, key: deps.createLabel, kind: "create" }, ...rows]
-        : [...rows]
+    const localPicks = (query: string): readonly LinkScenarioPick[] => (
+      query === ""
+        ? deps.orphanSuggestions
+        : filterPicks(deps.localCandidates, query)
     );
 
-    const localRows = (query: string): LinkPickerRow[] => (
-      query === ""
-        ? withCreate(deps.orphanSuggestions.map(toRow))
-        : withCreate(filterPicks(deps.localCandidates, query).map(toRow))
-    );
+    const showRows = (picks: readonly LinkScenarioPick[], hint?: string): void => {
+      const rows: LinkPickerRow[] = [];
+      if (deps.createLabel !== undefined) {
+        rows.push({ id: CREATE_ROW_ID, key: deps.createLabel, kind: "create" });
+      }
+      const slots = WEBVIEW_LINK_ROW_LIMIT - rows.length;
+      if (picks.length > slots - (hint === undefined ? 0 : 1)) {
+        hint = `Showing ${slots - 1} of ${picks.length} tests. Narrow your search for more.`;
+      }
+      rows.push(...picks.slice(0, slots - (hint === undefined ? 0 : 1)).map(toRow));
+      if (hint !== undefined) {rows.push({ id: HINT_ROW_ID, key: hint, kind: "hint" });}
+      ui.setRows(rows);
+    };
 
     const runSearch = (query: string): void => {
       const remoteSearch = deps.remoteSearch;
@@ -136,21 +145,11 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
           if (done || token !== searchToken) {
             return;
           }
-          const remoteRows = result.tests
-            .filter((test) => !deps.syncedKeys.has(test.key))
-            .map((test): LinkPickerRow => ({
-              id: test.key,
-              key: test.key,
-              kind: "test",
-              ...(test.summary !== undefined ? { summary: test.summary } : {}),
-            }));
-          const rows: LinkPickerRow[] = [...localRows(query), ...remoteRows];
+          const remotePicks = result.tests.filter((test) => !deps.syncedKeys.has(test.key));
           // No remote matches → the QuickPick's honest feedback: a "no matches" note on a complete
           // fetch, a "did not complete" note when the fetch paged short. Rendered non-interactively.
-          if (remoteRows.length === 0) {
-            rows.push({ id: HINT_ROW_ID, key: result.complete ? NO_MATCHES_HINT : INCOMPLETE_HINT, kind: "hint" });
-          }
-          ui.setRows(rows);
+          const hint = remotePicks.length === 0 ? (result.complete ? NO_MATCHES_HINT : INCOMPLETE_HINT) : undefined;
+          showRows([...localPicks(query), ...remotePicks], hint);
         })
         .catch((error: unknown) => {
           if (done || token !== searchToken) {
@@ -168,7 +167,7 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
     ui.onSearch((value) => {
       supersede();
       query = value.trim();
-      ui.setRows(localRows(query));
+      showRows(localPicks(query));
       if (deps.remoteSearch !== undefined && query.length >= REMOTE_MIN_CHARS) {
         timer = setTimeout(() => runSearch(query), SEARCH_DEBOUNCE_MS);
       }
@@ -199,7 +198,7 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
           linked = linked.filter((row) => row.key !== key);
           supersede();
           ui.setLinked(linked);
-          ui.setRows(localRows(query));
+          showRows(localPicks(query));
         }
         return true;
       };
@@ -240,6 +239,6 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
     });
 
     ui.setLinked(linked);
-    ui.setRows(localRows(""));
+    showRows(localPicks(""));
   });
 }

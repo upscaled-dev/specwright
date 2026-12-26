@@ -92,7 +92,38 @@ it("uses an explicit glossary, supports Unicode and never guesses from control w
   expect(run("When I then the").total).toBe(0);
   expect(run("Kaffee").total).toBe(0);
   expect(run("Kaffee", [["Café", "kaffee"]]).results[0]?.scenario.id).toBe("drink");
-  expect(run("paymnts").results[0]?.evidence[0]?.signals[0]).toMatchObject({ method: "trigram", terms: ["payments"] });
+  expect(run("paymnts").results[0]?.evidence[0]?.signals[0]).toMatchObject({
+    method: "trigram", terms: ["payments"], correction: { source: "paymnts", term: "payments", similarity: 2 / 3 },
+  });
+  const privateQuery = run("Bearer paymnts");
+  expect(privateQuery.total).toBe(0);
+  expect(JSON.stringify(privateQuery)).not.toContain("paymnts");
+});
+
+it.each([
+  ["authorized", "unauthorized"], ["unauthorized", "authorized"],
+  ["valid", "invalid"], ["invalid", "valid"], ["e10045", "e10046"], ["payment9", "paymnts"],
+])("does not interpret %s as a typo for %s", (title, text) => {
+  const data: MapGraph = { schemaVersion: 1, scope: "full", nodes: [node("different", title)], edges: [] };
+  expect(analyzeImpact(data, { requirements: [{ id: "AC", text }] })).toMatchObject({ total: 0, results: [] });
+});
+
+it.each([
+  ["PayPal checkout", "paypal", "PayPal", "paypal"],
+  ["paypal checkout", "PayPal", "paypal", "paypal"],
+  ["E2E checkout", "e2e", "E2E", "e2e"],
+  ["e2e checkout", "E2E", "e2e", "e2e"],
+  ["Café checkout", "Cafe\u0301", "Café", "café"],
+  ["Cafe\u0301 checkout", "Café", "Cafe\u0301", "café"],
+] as const)("uses one exact text term to find %s with either spelling", (title, first, second, term) => {
+  const data: MapGraph = { schemaVersion: 1, scope: "full", nodes: [node("checkout", title)], edges: [] };
+  const run = (before: string) => analyzeImpact(data, { requirements: [{ id: "AC", before, after: null }] });
+  expect(run(first)).toMatchObject({
+    total: 1, results: [{ scenario: { title }, evidence: [{ signals: [
+      { method: "bm25", terms: [term] }, { method: "phrase", terms: [term] },
+    ] }] }],
+  });
+  expect(run(first)).toEqual(run(second));
 });
 
 it("rejects malformed or out-of-scope input before returning a misleading empty result", () => {
@@ -177,11 +208,12 @@ it("validates the bound graph and request identities without printing inputs", (
 
 it("bounds fuzzy comparisons and still ranks known terms", () => {
   const data = graph();
-  const terms = Array.from({ length: 14000 }, (_, i) => `reference${i}`);
+  const suffix = (i: number) => i.toString(16).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+  const terms = Array.from({ length: 14000 }, (_, i) => `reference${suffix(i)}`);
   while (terms.length) {
     data.nodes.push(node(`extra-${terms.length}`, terms.splice(-200).join(" ")));
   }
-  const missing = Array.from({ length: 80 }, (_, i) => `unfamiliarvocabulary${i}`).join(" ");
+  const missing = Array.from({ length: 80 }, (_, i) => `unfamiliarvocabulary${suffix(i)}`).join(" ");
   const report = analyzeImpact(data, { requirements: [{ id: "AC", text: `payments ${missing}` }] });
   expect(report.warnings).toEqual([expect.stringContaining("Skipped typo matching for AC")]);
   expect(report.results.map((row) => row.scenario.id)).toEqual(["visa", "amex"]);

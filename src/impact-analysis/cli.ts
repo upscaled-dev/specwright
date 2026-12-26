@@ -52,8 +52,11 @@ function replayJson(report: ReplayReport) {
     const baseline = { ...comparison };
     delete baseline.bm25f;
     delete baseline.boolean;
-    graphJson({ ...report, comparison: baseline, warnings: warnings.filter(warning =>
-      warning !== bm25fLimitWarning && warning !== booleanLimitWarning) });
+    const primary = { ...report, comparison: baseline, warnings: warnings.filter(warning =>
+      warning !== bm25fLimitWarning && warning !== booleanLimitWarning) };
+    // Preserve the formatted baseline limit. Actual output includes metadata and has its own byte check.
+    const metadata = new Set(["labels", "omitted", "tie", "tied"]);
+    graphJson(primary, 2, (key, value) => (metadata.has(key) ? undefined : value));
   }
   if (comparison.boolean) {
     checkBaseline();

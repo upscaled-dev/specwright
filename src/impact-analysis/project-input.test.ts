@@ -53,6 +53,22 @@ it("keeps raw wording, canonical Jira aliases, CRLF offsets and ADF paragraph bo
   expect(item("Unnumbered text").criteria).toEqual([]);
 });
 
+it("preserves text and offsets from incomplete Jira document lines", () => {
+  const paragraph = (text: string, marks?: object[]) => ({ type: "paragraph", content: [{ type: "text", text, marks }] });
+  const description = { type: "doc", content: [
+    paragraph("AC1- Check the payout"),
+    { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [paragraph("Table receipt")] }] }] },
+    paragraph("AC2- Open the receipt", [{ type: "link", attrs: { href: "https://example.invalid/receipt" } }]),
+    { type: "media" },
+  ] };
+  const item = readProject({ ...scope, issues: [{ ...issue, description }] }).issues[0]!;
+  expect(item.descriptionIncomplete).toBe(true);
+  expect(item.description).toContain("Table receipt");
+  expect(item.description).not.toContain("https://example.invalid");
+  expect(item.criteria.map(({ text, start, end }) => item.description.slice(start, end) === text)).toEqual([true, true]);
+  expect(item.criteria[1]?.text).toBe("AC2- Open the receipt");
+});
+
 it("distinguishes an empty project from unavailable fields, an invalid export and an incomplete page sequence", () => {
   expect(readProject({ ...scope, issues: [] }).issues).toEqual([]);
   const next = { isLast: false, nextPageToken: "page2", issues: [api] };
@@ -69,7 +85,8 @@ it("distinguishes an empty project from unavailable fields, an invalid export an
   }
   for (const invalid of [null, { id: 1 }, { id: "0" }, { key: "WRONG-1" }, { key: "unavailable" }, { key: null },
     { summary: " " }, { summary: 0 }, { summary: "x".repeat(2001) }, { description: {} },
-    { description: { type: "doc", content: [{ type: "media" }] } }, { description: "x".repeat(65537) },
+    { description: undefined }, { description: { type: "doc" } }, { description: { type: "doc", content: {} } },
+    { description: "x".repeat(65537) },
     { description: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "X".repeat(65537) }] }] } },
     { description: "AC1- First\n".repeat(201) }, { labels: [{}] }, { components: null }, { labels: ["X".repeat(257)] },
     { labels: Array(101) }, { updated: false }, { updated: "invalid" }, { updated: "X".repeat(65) }]) {

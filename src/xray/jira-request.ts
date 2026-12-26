@@ -38,8 +38,12 @@ export function jiraBasicAuthHeader(credentials: XrayJiraCredentials): string {
   return `Basic ${basicAuthValue(credentials)}`;
 }
 
+export function jiraAuthSecrets(credentials: XrayJiraCredentials): string[] {
+  return [basicAuthValue(credentials), credentials.token];
+}
+
 export function jiraSecrets(credentials: XrayJiraCredentials): string[] {
-  return [basicAuthValue(credentials), credentials.token, credentials.email];
+  return [...jiraAuthSecrets(credentials), credentials.email];
 }
 
 async function readBody(response: Response, signal: AbortSignal) {

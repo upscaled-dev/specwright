@@ -737,7 +737,7 @@ it("keeps a valid labelled report when the optional BM25F window would push it o
     }
     for (const [prefix, warning] of [
       ["", "BM25F comparison exceeds the report size limit."],
-      ["倉".repeat(1900), "BM25F comparison limit reached. Narrow the map or requirements and retry."],
+      ["aaa" + "倉".repeat(1899), "BM25F comparison limit reached. Narrow the map or requirements and retry."],
     ] as const) {
       populate(3198, 2631, prefix);
       const output = run("--replay", labels);
@@ -746,6 +746,8 @@ it("keeps a valid labelled report when the optional BM25F window would push it o
       expect(report.warnings).toEqual([warning]);
       expect(report.comparison.bm25f).toEqual({ status: "unavailable" });
       expect(report.shortlist).toMatchObject({ found: 10, missed: 3188 });
+      expect(report.labels).toEqual({ cases: 3198, relevant: 3198, irrelevant: 0, unreviewed: 0 });
+      expect(report.comparison.bm25.tie).toEqual({ size: 3198, taken: 10 });
       expect(output.startsWith('{"snapshot"')).toBe(true);
     }
     populate(3300);
@@ -763,7 +765,7 @@ it("keeps a valid labelled report when the optional BM25F window would push it o
           results: constrained.slice(0, 10).map(({ id }) => ({ id, outcome: "relevant" })) },
       },
     });
-    populate(3198, 2631, "x".repeat(1000) + "/");
+    populate(3198, 2631, "a" + "x".repeat(999) + "/");
     const reduced = run("--replay", labels);
     expect(Buffer.byteLength(reduced)).toBeLessThanOrEqual(maxGraphBytes);
     expect(JSON.parse(reduced)).toMatchObject({

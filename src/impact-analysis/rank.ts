@@ -1,13 +1,15 @@
 import { isScenario } from "../framework-map/browser";
 import { FrameworkRetrieval } from "../framework-map/retrieval";
-import { MAP_TYPES, type MapGraph, type MapNode } from "../webview/framework-map-protocol";
+import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode } from "../webview/framework-map-protocol";
 import type { stepOrder, workflowOrder } from "./order";
 import type { PhraseMatch } from "./phrases";
+import type { TypoCorrection } from "./terms";
 
 interface Seed {
   node: MapNode;
   terms: string[];
   score: number;
+  correction?: TypoCorrection;
 }
 
 interface Route<Match extends Seed> {
@@ -38,15 +40,43 @@ export function ranks(scores: Map<MapNode, number>) {
   return result;
 }
 
+const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+export function sourceOrder(a: MapNode, b: MapNode): number {
+  return compareText(a.file, b.file) || a.line - b.line || compareText(a.id, b.id);
+}
+
+export function rankOrder(positions: ReadonlyMap<MapNode, number>) {
+  return [...positions].sort(([a, left], [b, right]) => left - right || sourceOrder(a, b));
+}
+
+export function rankWindow(ordered: ReturnType<typeof rankOrder>, limit: number) {
+  const selected = ordered.slice(0, limit).map(([node]) => node);
+  const position = ordered[limit - 1]?.[1];
+  if (position === undefined || position !== ordered[limit]?.[1]) {return { selected };}
+  let start = limit - 1;
+  let end = limit + 1;
+  while (ordered[start - 1]?.[1] === position) {start--;}
+  while (ordered[end]?.[1] === position) {end++;}
+  return { selected, tie: { size: end - start, taken: limit - start }, tied: ordered.slice(start, end).map(([node]) => node) };
+}
+
 // A validated full map has strict levels. Each reverse edge is visited once per pass.
 export function impactGraph(graph: MapGraph) {
   const index = new FrameworkRetrieval(graph);
   const scenarios = graph.nodes.filter(isScenario);
   const order = [...MAP_TYPES].reverse().flatMap((type) => graph.nodes.filter((node) => node.type === type));
   const unresolved = { missing: 0, ambiguous: 0 };
-  for (const step of graph.nodes) {
-    if (step.type !== "Step") {continue;}
-    const count = index.forward.get(step.id)?.length ?? 0;
+  const incompleteBodies: MapNode[] = [];
+  const counts = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 0 };
+  for (const node of graph.nodes) {
+    const gaps = node.callGaps;
+    if (gaps) {
+      incompleteBodies.push(node);
+      for (const field of CALL_GAP_FIELDS) {counts[field] += gaps[field];}
+    }
+    if (node.type !== "Step") {continue;}
+    const count = index.forward.get(node.id)?.length ?? 0;
     if (!count) {unresolved.missing++;}
     if (count > 1) {unresolved.ambiguous++;}
   }
@@ -163,7 +193,8 @@ export function impactGraph(graph: MapGraph) {
       explain(scenario: MapNode) {
         const signals = channels.flatMap(({ method, routes, positions }) => {
           const route = routes.get(scenario);
-          return route ? [{ method, rank: positions.get(scenario), terms: route.seed.terms, path: route.path }] : [];
+          return route ? [{ method, rank: positions.get(scenario), terms: route.seed.terms, path: route.path,
+            ...(route.seed.correction && { correction: route.seed.correction }) }] : [];
         });
         const exact = phraseRoutes?.get(scenario);
         const sequence = sequences.get(scenario);
@@ -180,5 +211,6 @@ export function impactGraph(graph: MapGraph) {
     };
   }
 
-  return { index, scenarios, unresolved, dependencies, callers, rank };
+  const callGaps = incompleteBodies.length ? { counts, nodes: incompleteBodies } : undefined;
+  return { index, scenarios, unresolved, callGaps, dependencies, callers, rank };
 }

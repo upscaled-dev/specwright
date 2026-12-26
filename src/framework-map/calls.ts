@@ -5,7 +5,7 @@ import type { ParsedStepDef } from "../providers/step-definition-provider";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { bind, bindDeclaration, bodyWrites, classWrites, handlerBindings, importedClassBinding, inCurrentBody, newReceiver,
   type Bindings, type InlineHandler, type SourceBindings } from "./bindings";
-import { handlerNode, importedHandlerResolver, namedImport, namedStepHandlers, syntax, type HandlerSpan } from "./handlers";
+import { handlerNode, importedHandlerResolver, namedImport, namedStepHandlers, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
 import type { StepRegistration } from "./matching";
 import { maxPortablePathLength, portablePath } from "./storage";
@@ -14,6 +14,7 @@ interface ModuleSource extends SourceBindings {
   exports: Map<string, string>;
   handlers: Map<number, InlineHandler | null>;
   namedHandlers: Pick<ReturnType<typeof namedStepHandlers>, "imports" | "exports">;
+  localHandlers: Map<number, NamedHandler>;
   registrations: Map<number, RegistrationCall[]>;
   matchKeywords: boolean;
 }
@@ -113,7 +114,7 @@ function registration(call: t.CallExpression, source: string, bindings: Bindings
   return undefined;
 }
 
-function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers"> {
+function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers" | "localHandlers"> {
   const bindings: Bindings = new Map();
   const exports = new Map<string, string>();
   const handlers: ModuleSource["handlers"] = new Map();
@@ -172,19 +173,24 @@ function inspectModule(program: t.Program, source: string, definitions: Map<t.No
     matchKeywords: keywordOptions.length > 0 && keywordOptions.every(Boolean) };
 }
 
-function moduleNamedHandlers(program: t.Program, definitions: ReadonlyMap<t.Node, StepRegistration>, { bindings, writes }: SourceBindings) {
-  return namedStepHandlers(program, definitions, ({ callee }) => {
-    if (callee.type !== "Identifier" || (bindings.has(callee.name) && bindings.get(callee.name)?.kind !== "step")) {return false;}
-    return !writes.hasName(callee.name);
-  });
+function verifiedRegistration({ callee }: t.CallExpression, { bindings, writes }: SourceBindings): boolean {
+  return callee.type === "Identifier" && (!bindings.has(callee.name) || bindings.get(callee.name)?.kind === "step")
+    && !writes.hasName(callee.name);
 }
 
-function callSites(body: t.Node): t.CallExpression[] {
-  const calls: t.CallExpression[] = [];
+function moduleNamedHandlers(program: t.Program, definitions: ReadonlyMap<t.Node, StepRegistration>, module: SourceBindings) {
+  return namedStepHandlers(program, definitions, call => verifiedRegistration(call, module));
+}
+
+function callSites(body: t.Node) {
+  const calls: (t.CallExpression | t.OptionalCallExpression)[] = [];
+  let skippedBodies = 0;
   for (const node of syntax(body, inCurrentBody)) {
-    if (node.type === "CallExpression") {calls.push(node);}
+    if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {calls.push(node);}
+    if (!inCurrentBody(node)) {skippedBodies++;}
   }
-  return calls.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+  calls.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+  return { calls, skippedBodies };
 }
 
 function member(call: t.CallExpression): { object: t.Expression; name: string } | undefined {
@@ -364,8 +370,13 @@ export function frameworkSourceInspector(read: ReadSource) {
         const program = parseProgram(text, parse);
         const definitions = new Map<t.Node, StepRegistration>();
         const module = inspectModule(program, text, definitions);
-        const { imports, exports } = moduleNamedHandlers(program, definitions, module);
-        result = { ...module, namedHandlers: { imports, exports } };
+        const { imports, exports, uses } = moduleNamedHandlers(program, definitions, module);
+        const localHandlers = new Map<number, NamedHandler>();
+        for (const [call, handler] of uses) {
+          const line = call.callee.loc?.start.line;
+          if (line !== undefined && handler.verified && verifiedRegistration(call, module)) {localHandlers.set(line, handler);}
+        }
+        result = { ...module, namedHandlers: { imports, exports }, localHandlers };
       } catch {
         // An unparseable module supplies no verified registrations or call sites.
       }
@@ -431,6 +442,12 @@ export function addFrameworkCalls(graph: MapGraph, read: ReadSource): Promise<vo
   return frameworkSourceInspector(read).addCalls(graph);
 }
 
+function recordCallGaps(node: MapNode, unclassifiedCalls: number, skippedBodies: number, uninspectedBodies = 0): void {
+  if (unclassifiedCalls || skippedBodies || uninspectedBodies) {
+    node.callGaps = { unclassifiedCalls, skippedBodies, uninspectedBodies };
+  }
+}
+
 async function enrichGraph(
   graph: MapGraph,
   load: (file: string) => Promise<ModuleSource | undefined>,
@@ -454,11 +471,14 @@ async function enrichGraph(
     links.add(link);
     graph.edges.push({ from: from.id, to: node.id });
   };
-  const addBodyCalls = async (from: MapNode, handler: InlineHandler, module: SourceBindings): Promise<void> => {
+  const addBodyCalls = async (from: MapNode, handler: InlineHandler | t.FunctionDeclaration, module: SourceBindings): Promise<void> => {
     const local = { bindings: handlerBindings(handler), writes: bodyWrites(handler.body) };
-    for (const call of callSites(handler.body)) {
+    const { calls, skippedBodies } = callSites(handler.body);
+    let resolved = 0;
+    for (const call of calls) {
+      if (call.type !== "CallExpression") {continue;}
       const request = requestNode(from.file, call, local);
-      if (request) {append(from, request);}
+      if (request) {append(from, request); resolved++; continue;}
       const target = member(call);
       if (!target) {continue;}
       let binding = newReceiver(target.object, target.name, local, module, call);
@@ -483,22 +503,48 @@ async function enrichGraph(
       const node = method && methodNode(file, declaration.id?.name, target.name, method);
       if (!method || !node) {continue;}
       append(from, node);
+      resolved++;
       if (inspectedMethods.has(node.id)) {continue;}
       inspectedMethods.add(node.id);
-      for (const call of callSites(method.body)) {
+      const sites = callSites(method.body);
+      let requests = 0;
+      for (const call of sites.calls) {
+        if (call.type !== "CallExpression") {continue;}
         const request = requestNode(node.file, call, undefined, info.writes);
-        if (request) {append(node, request);}
+        if (request) {append(node, request); requests++;}
       }
+      recordCallGaps(node, sites.calls.length - requests, sites.skippedBodies);
     }
+    recordCallGaps(from, calls.length - resolved, skippedBodies);
   };
 
   for (const definition of definitions) {
     const module = await load(definition.file);
-    if (module?.registrations.get(definition.line)?.length !== 1) {continue;}
+    if (module?.registrations.get(definition.line)?.length !== 1) {
+      recordCallGaps(definition, 0, 0, 1);
+      continue;
+    }
+    const local = module.localHandlers.get(definition.line);
+    if (local) {
+      const declaration = local.declaration;
+      const handler = declaration.type === "FunctionDeclaration" ? declaration : declaration.init;
+      if (handler?.type === "FunctionDeclaration" || handler?.type === "FunctionExpression" || handler?.type === "ArrowFunctionExpression") {
+        const node = handlerNode(definition.file, local);
+        append(definition, node);
+        if (!inspectedHandlers.has(node.id)) {
+          inspectedHandlers.add(node.id);
+          await addBodyCalls(node, handler, module);
+        }
+        continue;
+      }
+    }
     const imported = module.namedHandlers.imports.get(definition.line);
     if (imported) {
       const found = await resolveHandler(imported, definition.file);
-      if (!found) {continue;}
+      if (!found) {
+        recordCallGaps(definition, 0, 0, 1);
+        continue;
+      }
       const { node, span } = found;
       append(definition, node);
       if (!inspectedHandlers.has(node.id)) {
@@ -506,10 +552,12 @@ async function enrichGraph(
         const owner = await load(node.file);
         const handler = owner && await loadHandler(node.file, span);
         if (owner && handler) {await addBodyCalls(node, handler, owner);}
+        else {recordCallGaps(node, 0, 0, 1);}
       }
       continue;
     }
     const handler = module.handlers.get(definition.line);
     if (handler) {await addBodyCalls(definition, handler, module);}
+    else {recordCallGaps(definition, 0, 0, 1);}
   }
 }

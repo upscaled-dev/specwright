@@ -1,5 +1,5 @@
 import { maxGraphBytes } from "../framework-map/storage";
-import { jiraSecrets, readJira, type JiraConnection } from "../xray/jira-request";
+import { jiraAuthSecrets, readJira, type JiraConnection } from "../xray/jira-request";
 import { projectPage, projectScope, ProjectRecords, type ProjectIssue } from "./project-input";
 import { buildProjectIndex } from "./project-worker-client";
 import type { ProjectSearch } from "./project-search";
@@ -88,7 +88,7 @@ export class ProjectSession {
       signal.throwIfAborted();
       const batch = new ProjectRecords(project, true);
       const tokens = new Set<string>();
-      const secrets = jiraSecrets(connection.credentials).filter(Boolean);
+      const secrets = jiraAuthSecrets(connection.credentials).filter(Boolean);
       let nextPageToken: string | undefined;
       let budget = maxGraphBytes;
       do {

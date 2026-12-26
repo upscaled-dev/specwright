@@ -1,5 +1,6 @@
 import {
-  isHostEnvelope,
+  hasValidHostBody,
+  isHostEnvelopeHeader,
   WEBVIEW_PROTOCOL_VERSION,
   type HostMessage,
   type HostMessageBySurface,
@@ -12,6 +13,7 @@ export function installRouter(): void {
   const handlers = new Map<SurfaceName, (message: HostMessage) => void>();
   let shellHandler: ((message: HostMessageBySurface["shell"]) => void) | undefined;
   let revision = 0;
+  let warned = false;
 
   const post = (surface: SurfaceName | "shell", body: Record<string, unknown>): void => {
     vscode.postMessage({ version: WEBVIEW_PROTOCOL_VERSION, session, revision, surface, body });
@@ -27,8 +29,16 @@ export function installRouter(): void {
   };
 
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
-    if (!isHostEnvelope(event.data, session, revision)) {return;}
+    if (!isHostEnvelopeHeader(event.data, session, revision)) {return;}
+    // The host checks input against its latest revision even when that message cannot be painted.
     revision = event.data.revision;
+    if (!hasValidHostBody(event.data)) {
+      if (!warned) {
+        warned = true;
+        window.console.warn("Coverage Board rejected a host message body.", { surface: event.data.surface, revision });
+      }
+      return;
+    }
     if (event.data.surface === "shell") {shellHandler?.(event.data.body as HostMessageBySurface["shell"]);}
     else {handlers.get(event.data.surface)?.(event.data.body);}
   });

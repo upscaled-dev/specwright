@@ -197,7 +197,7 @@ export function installBoard(): void {
 
   // The scope selector's options, All Projects first. The host owns the list and the selection, so this
   // repaints both on every render rather than tracking either.
-  function renderScope(projects: readonly string[], project: string): void {
+  function renderScope(projects: readonly string[], project: string, overflow = 0): void {
     scopeSelect.textContent = '';
     const all = document.createElement('option');
     all.value = '';
@@ -208,6 +208,12 @@ export function installBoard(): void {
       option.value = key;
       option.textContent = key;
       scopeSelect.appendChild(option);
+    }
+    if (overflow > 0) {
+      const notice = document.createElement('option');
+      notice.disabled = true;
+      notice.textContent = `${overflow} more projects. Use All projects to filter by key.`;
+      scopeSelect.appendChild(notice);
     }
     scopeSelect.value = project;
   }
@@ -518,7 +524,7 @@ export function installBoard(): void {
   window.__spec.register('board', (msg: BoardHostMessage) => {
     if (msg.type === 'render') {
       filtering = msg.filtering;
-      renderScope(msg.projects, msg.project);
+      renderScope(msg.projects, msg.project, msg.projectOverflow);
       renderIconVerb(createTests, msg.createVerb, 'Create tests');
       for (const button of mappingActionButtons) {
         const action = mappingAction(button.dataset['mappingAction']);

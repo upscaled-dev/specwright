@@ -29,14 +29,20 @@ type Parsed = {
   supported: boolean;
 };
 type Value = { value: string; unit: string };
+type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
 
 const numericTail = /(?<op>>=|<=|[><=≥≤]|\b(?:above|below|at\s+least|at\s+most|greater\s+than|more\s+than|less\s+than|equal\s+to)\b)\s*(?:(?<unit>[A-Z]{3}|[$€£¥])\s*)?(?<amount>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/di;
 const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
 const vagueTime = /\b(?:quickly|promptly|soon|timely|as soon as possible)\b/i;
 const compound = /\b(?:and|or|nor|not|no|never|without|either|unless|if|when|whenever|where|wherever|while|until|before|after|prior|following|during|once|then|otherwise|only|must|shall|should|may)\b/i;
+const ambiguousWording = /n['’]t\b|\b(?:cannot|regardless|irrespective|apart|even|despite|notwithstanding)\b/i;
+const quantifier = /\b(?:all|any|both|each|every|few|many|most|none|several|some|multiple|numerous|half|percent|percentage|one|two|three|four|five|six|seven|eight|nine|ten|dozen|hundred|thousand|million|billion)\b/i;
 const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|she|him|her|his|i|me|my|this|that|these|those)\b/i;
 const unresolvedQuantity = /\b(?:above|below|over|under|at\s+(?:least|most)|(?:greater|more|less)\s+than|equal\s+to|exactly|roughly|approximately|about|around|nearly|almost|USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|NZD|INR|BRL|ZAR|HKD|SGD|KRW|dollars?|cents?|euros?|pounds?)\b/i;
-const thresholdModifier = /(?:^|\s)(?:well|far|just|[\p{L}\p{M}]+ly)$/iu;
+const thresholdModifier = /\b(?:well|far|just|much|little|way|very|too|quite|rather|barely|enough)\b|[\p{L}\p{M}]+ly$/iu;
+const articles = new Set(["a", "an", "the"]);
+const linkingVerbs = new Set(["be", "become", "appear", "feel", "look", "remain", "seem", "sound", "stay"]);
+const embeddedPredicate = /\b(?:am|is|are|was|were|be|been|being|can|could|will|would|might)\b/i;
 
 const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
 
@@ -50,7 +56,12 @@ function span(source: string, start = 0, end = source.length): Span {
 
 function plain(text: string) {
   return /^[\p{L}\p{M}][\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'’-]*)*$/u.test(text)
-    && !compound.test(text) && !unresolvedQuantity.test(text);
+    && !compound.test(text) && !ambiguousWording.test(text) && !quantifier.test(text) && !unresolvedQuantity.test(text);
+}
+
+function hasImplicitObject(action: string) {
+  const [verb, second, ...rest] = action.split(" ");
+  return !!verb && !!second && !linkingVerbs.has(verb) && (articles.has(second) ? rest.length === 1 : rest.length === 0);
 }
 
 export function exceptionIn(text: string) {
@@ -168,10 +179,17 @@ function parse(source: string): Parsed {
   let condition: Condition | undefined;
   if (numeric) {
     const prefix = normalize(numeric.prefix.text);
-    const subject = explicitGuard ? prefix.replace(/ (?:is|are)$/, "") : normalize(action.body.text);
-    const leftoverCopula = !!explicitGuard && /\b(?:is|are)\b/.test(subject);
-    if (plain(subject) && !leftoverCopula && !thresholdModifier.test(prefix)) {
-      condition = { mode, subject, value: "amount" };
+    if (explicitGuard) {
+      const subject = prefix.replace(/ (?:is|are)$/, "");
+      const hasPredicate = subject !== prefix || /^[><=≥≤]/.test(numeric.threshold.span.text);
+      if (hasPredicate && plain(subject) && !embeddedPredicate.test(subject) && !thresholdModifier.test(subject)) {
+        condition = { mode, subject, value: "amount" };
+      }
+    } else {
+      const subject = normalize(action.body.text);
+      if (plain(subject) && hasImplicitObject(subject) && !thresholdModifier.test(subject)) {
+        condition = { mode, subject, value: "amount" };
+      }
     }
   } else if (explicitGuard) {
     const copula = /(?<=\s)(?:is|are)(?=\s)/i.exec(explicitGuard.text);
@@ -211,6 +229,22 @@ function render(amount: bigint, unit: string): Value {
   return { value, unit };
 }
 
+function changedBoundaries(first: Interval, second: Interval, candidates: readonly bigint[], unit: string) {
+  const changed = candidates.flatMap(value => {
+    const beforeApplies = contains(first, value);
+    const afterApplies = contains(second, value);
+    return beforeApplies === afterApplies ? [] : [{ value, beforeApplies, afterApplies }];
+  });
+  const example = changed[0];
+  if (!example) {return {};}
+  const witness = ({ value, beforeApplies, afterApplies }: typeof example): Boundary =>
+    ({ ...render(value, unit), beforeApplies, afterApplies });
+  if (changed.every(point => point.beforeApplies === example.beforeApplies)) {return { boundary: witness(example) };}
+  const lowest = changed.reduce((min, point) => (point.value < min.value ? point : min));
+  const highest = changed.reduce((max, point) => (point.value > max.value ? point : max));
+  return { boundaries: [witness(lowest), witness(highest)] };
+}
+
 export function compareRules(before: string, after: string) {
   if ([before, after].some(text => typeof text !== "string" || text.length > maxPassageLength || !text.trim())) {
     throw new Error("Expected two nonempty rule passages of at most 8,192 characters.");
@@ -223,7 +257,7 @@ export function compareRules(before: string, after: string) {
     const fragment = spanFor(rule, field);
     return fragment ? [[field, fragment]] : [];
   })) as Partial<Record<Field, Span>>;
-  const changes = fields.filter(field => !same(field)).map(field => ({
+  const changes: { field: Field | "passage"; before: Span | null; after: Span | null }[] = fields.filter(field => !same(field)).map(field => ({
     field, before: spanFor(a, field) ?? null, after: spanFor(b, field) ?? null,
   }));
   const questions: Question[] = [];
@@ -234,6 +268,7 @@ export function compareRules(before: string, after: string) {
   if (!a.supported || !b.supported) {
     ask("unsupported", "Can each passage be stated as one actor, obligation, action and supported condition?",
       !a.supported ? span(before) : undefined, !b.supported ? span(after) : undefined);
+    if (before.trim() !== after.trim()) {changes.push({ field: "passage", before: span(before), after: span(after) });}
   }
   const hasException = spanFor(a, "exception") ?? spanFor(b, "exception");
   if (hasException) {
@@ -260,7 +295,7 @@ export function compareRules(before: string, after: string) {
   }
 
   let overlap: "overlapping" | "disjoint" | "unknown" = "unknown";
-  let boundary: (Value & { beforeApplies: boolean; afterApplies: boolean }) | undefined;
+  let boundaries: ReturnType<typeof changedBoundaries> = {};
   let conflict: { before: Span; after: Span; witness?: Value } | undefined;
   const supported = a.supported && b.supported && matchesScope && !hasException && !hasReferences && !a.vague && !b.vague
     && !spanFor(a, "order") && !spanFor(b, "order");
@@ -274,11 +309,7 @@ export function compareRules(before: string, after: string) {
     overlap = common === undefined ? "disjoint" : "overlapping";
     witness = common === undefined ? undefined : render(common, x.unit);
     if (same("obligation") && same("polarity")) {
-      const changed = [left, right, left - 1n, left + 1n, right - 1n, right + 1n]
-        .find(value => contains(first, value) !== contains(second, value));
-      if (changed !== undefined) {
-        boundary = { ...render(changed, x.unit), beforeApplies: contains(first, changed), afterApplies: contains(second, changed) };
-      }
+      boundaries = changedBoundaries(first, second, [left, right, left - 1n, left + 1n, right - 1n, right + 1n], x.unit);
     }
   }
   if (overlap === "overlapping" && !same("polarity") && a.parts.obligation?.key === "must" && b.parts.obligation?.key === "must") {
@@ -286,6 +317,6 @@ export function compareRules(before: string, after: string) {
   }
   return {
     before, after, spans: { before: spans(a), after: spans(b) }, changes, questions,
-    evidence: { overlap, ...(boundary && { boundary }), ...(conflict && { conflict }) },
+    evidence: { overlap, ...boundaries, ...(conflict && { conflict }) },
   };
 }

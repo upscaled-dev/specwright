@@ -117,9 +117,10 @@ function validGlossary(value: unknown): value is string[][] {
   for (const group of value) {
     if (!Array.isArray(group) || group.length < 2 || group.length > 8) {return false;}
     for (const term of group) {
-      if (typeof term !== "string" || term.length > 64 || !/^[\p{L}\p{M}\p{N}]+$/u.test(term)
-        || words(term).length !== 1 || seen.has(term.toLowerCase())) {return false;}
-      seen.add(term.toLowerCase());
+      if (typeof term !== "string" || term.length > 64 || !/^[\p{L}\p{M}\p{N}]+$/u.test(term)) {return false;}
+      const [word, extra] = words(term);
+      if (!word || extra !== undefined || word.length > 64 || seen.has(word)) {return false;}
+      seen.add(word);
     }
   }
   return true;

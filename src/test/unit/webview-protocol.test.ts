@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   isHostEnvelope,
   parseClientEnvelope,
+  WEBVIEW_LINK_ROW_LIMIT,
+  WEBVIEW_PROJECT_LIMIT,
   WEBVIEW_PROTOCOL_VERSION,
   type BoardHostMessage,
   type SurfaceName,
@@ -65,6 +67,9 @@ describe("webview protocol", () => {
     expect(acceptedHost("link", { type: "rows", rows: [{ id: "CALC-7", key: "CALC-7", kind: "issue" }] })).toBe(false);
     expect(acceptedHost("link", { type: "linked", rows: [{ key: "CALC-8", remoteMissing: "yes" }] })).toBe(false);
     expect(acceptedHost("link", { type: "rows", rows: [{ id: "CALC-7", key: "CALC-7", kind: "test", token: "secret" }] })).toBe(false);
+    const rows = Array.from({ length: WEBVIEW_LINK_ROW_LIMIT + 1 }, (_, index) => ({ id: `CALC-${index}`, key: `CALC-${index}`, kind: "test" }));
+    expect(acceptedHost("link", { type: "rows", rows: rows.slice(1) })).toBe(true);
+    expect(acceptedHost("link", { type: "rows", rows })).toBe(false);
   });
 
   it("accepts publish creation and search requests with bounded user input", () => {
@@ -93,6 +98,12 @@ describe("webview protocol", () => {
       knownProjectKeys: ["CALC"], attachments: { available: true, suggestions: [attachment], uploadLimitBytes: 1024, evidenceStream: "both" },
     };
     expect(acceptedHost("publish", { type: "model", model })).toBe(true);
+    const keys = Array.from({ length: WEBVIEW_PROJECT_LIMIT + 1 }, (_, index) => `CALC${index}`);
+    expect(acceptedHost("publish", { type: "model", model: { ...model, knownProjectKeys: keys.slice(1) } })).toBe(true);
+    expect(acceptedHost("publish", { type: "model", model: { ...model, knownProjectKeys: keys } })).toBe(false);
+    expect(acceptedHost("board", { ...boardRender(), projects: keys.slice(1), projectOverflow: 1 })).toBe(true);
+    expect(acceptedHost("board", { ...boardRender(), projects: keys })).toBe(false);
+    expect(acceptedHost("board", { ...boardRender(), projectOverflow: 1.5 })).toBe(false);
     expect(acceptedHost("publish", { type: "runs", runs: [run], selectedRunId: "run-1" })).toBe(true);
     expect(acceptedHost("publish", { type: "retry", runs: [run], selectedRunId: "run-1" })).toBe(true);
     for (const override of [{ project: "CALC" }, { republish: { target: "CALC-9", publishedAt: "yesterday" } }, { pendingAttachments: 2 }]) {

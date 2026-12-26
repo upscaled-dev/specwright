@@ -1,6 +1,6 @@
 import { bm25Idf, bm25Normalization, bm25TermScore, titleIndexLimits } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
-import { contribution, ranks, type impactGraph } from "./rank";
+import { contribution, ranks, type impactGraph, type rankWindow } from "./rank";
 import { fieldTerms } from "./search-lexicon";
 import { isContentTerm } from "./terms";
 
@@ -30,13 +30,13 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
   const fields = Object.fromEntries(Object.entries(weights).map(([field, weight]) => [
     field, { weight, total: 0, documents: new Map(), postings: new Map() } satisfies FieldIndex,
   ])) as Record<Field, FieldIndex>;
-  const titles = new Map<MapNode, string[]>();
+  const titles = new Map<MapNode, { terms: string[]; length: number }>();
   function tokensFor(node: MapNode) {
     const known = titles.get(node);
     if (known) {return known;}
-    const terms = Array.from(fieldTerms(node.title));
-    titles.set(node, terms);
-    return terms;
+    const indexed = { terms: Array.from(fieldTerms(node.title, "all")), length: Array.from(fieldTerms(node.title, () => true)).length };
+    titles.set(node, indexed);
+    return indexed;
   }
   let remainingWork = 20_000_000;
   const spend = (checks: number) => (remainingWork -= checks) >= 0;
@@ -56,14 +56,14 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
   let positions = 0;
   for (const scenario of scenarios) {
     const indexed = walk(scenario, node => {
-      const terms = tokensFor(node);
+      const { terms, length } = tokensFor(node);
       positions += terms.length;
       if (positions > titleIndexLimits.tokens) {return false;}
       if (!terms.length) {return true;}
       const field = fields[fieldOf(node)];
-      field.total += terms.length;
+      field.total += length;
       const document = field.documents.get(scenario) ?? { node: scenario, length: 0 };
-      document.length += terms.length;
+      document.length += length;
       field.documents.set(scenario, document);
       for (const term of terms) {
         let posting = field.postings.get(term);
@@ -83,7 +83,7 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
     ({ weight, average: total / scenarios.length || 1, postings }));
 
   function search(text: string): Clause | undefined {
-    const terms = new Set(Array.from(fieldTerms(text)).filter(isContentTerm));
+    const terms = new Set(Array.from(fieldTerms(text, term => vocabulary.has(term))).filter(isContentTerm));
     const scores = new Map<MapNode, number>();
     for (const term of terms) {
       const frequencies = new Map<MapNode, number>();
@@ -109,7 +109,7 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
     const matches = new Map(matchedClauses.map(clause => [clause, new Map<Field, Witness>()]));
     const finished = walk(node, source => {
       const field = fieldOf(source);
-      const indexed = tokensFor(source);
+      const { terms: indexed } = tokensFor(source);
       if (!spend(matches.size)) {return false;}
       for (const [clause, found] of matches) {
         if (found.has(field)) {continue;}
@@ -131,7 +131,8 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
 
 export function fieldComparison(
   graph: ReturnType<typeof impactGraph>, sides: Side[],
-  window: (score: (node: MapNode) => number) => { top: MapNode[]; additional: MapNode[] },
+  window: (score: (node: MapNode) => number) => { top: MapNode[]; additional: MapNode[];
+    tie: ReturnType<typeof rankWindow>["tie"]; additionalTie: ReturnType<typeof rankWindow>["tie"] },
 ) {
   const unavailable = { status: "unavailable", warning: bm25fLimitWarning } as const;
   const index = fieldSearch(graph);
@@ -177,5 +178,6 @@ export function fieldComparison(
   }
   const results = explain(selected.top);
   const additional = results && explain(selected.additional);
-  return results && additional ? { status: "available" as const, results, additional } : unavailable;
+  return results && additional ? { status: "available" as const, results, additional, tie: selected.tie,
+    additionalTie: selected.additionalTie } : unavailable;
 }

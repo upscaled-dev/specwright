@@ -11,6 +11,7 @@ export interface ProjectIssue {
   updated: string;
   summary: string;
   description: string;
+  descriptionIncomplete?: true;
   labels: string[];
   components: string[];
   criteria: { id: string; text: string; start: number; end: number }[];
@@ -24,6 +25,7 @@ const maxText = 65_536;
 // positions in its rendered text, using the same paragraph reader as Story Explorer.
 function passage(value: unknown) {
   let description = "";
+  let descriptionIncomplete = false;
   const starts: { id: string; start: number; end?: number }[] = [];
   const seen = new Set<string>();
   const repeated = new Set<string>();
@@ -42,11 +44,13 @@ function passage(value: unknown) {
     if (description.length > maxText) {throw new Error("Description exceeds the text limit.");}
     for (const line of description.matchAll(/[^\r\n]+/g)) {mark(line[0], line.index, /^#{1,6}\s/.test(line[0]));}
   } else if (value !== null) {
-    if (!record(value) || value["type"] !== "doc") {throw new Error("Jira description is unavailable.");}
+    if (!record(value) || value["type"] !== "doc" || !Array.isArray(value["content"])) {
+      throw new Error("Jira description is unavailable.");
+    }
     const parts: string[] = [];
     let length = 0;
     for (const line of jiraLines(value)) {
-      if (!line.complete) {throw new Error("Unsupported Jira description content.");}
+      descriptionIncomplete ||= !line.complete;
       const indent = line.indent ?? "";
       const part = indent + line.text;
       mark(line.text, length, line.heading !== undefined, indent);
@@ -62,7 +66,7 @@ function passage(value: unknown) {
     const text = description.slice(start, limit).trimEnd();
     criteria.push({ id, text, start, end: start + text.length });
   }
-  return { description, criteria };
+  return { description, criteria, ...(descriptionIncomplete && { descriptionIncomplete: true as const }) };
 }
 
 export function contextSpans(description: string, criteria: ProjectIssue["criteria"]) {

@@ -1,4 +1,5 @@
 import type * as vscode from "vscode";
+import { WEBVIEW_PROJECT_LIMIT } from "../webview/protocol";
 
 const PROJECT_SCOPE_KEY = "playwrightBddRunner.board.projectScope";
 
@@ -12,6 +13,13 @@ export function normalizeProjectKeys(keys: readonly string[]): string[] {
     }
   }
   return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+export function projectOptions(keys: readonly string[], ...preferred: (string | undefined)[]): readonly string[] {
+  if (keys.length <= WEBVIEW_PROJECT_LIMIT) {return keys;}
+  const retained = new Set(normalizeProjectKeys(preferred.map((key) => key ?? "")).filter((key) => keys.includes(key)));
+  const first = keys.filter((key) => !retained.has(key)).slice(0, WEBVIEW_PROJECT_LIMIT - retained.size);
+  return normalizeProjectKeys([...first, ...retained]);
 }
 
 export interface ProjectUniverseSources {

@@ -5,7 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { build } from "esbuild";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { Logger } from "../utils/logger";
 import { readProject } from "./project-input";
+import { ProjectSession } from "./project-session";
 import { buildProjectIndex } from "./project-worker-client";
 import project from "./example/project.json";
 
@@ -38,6 +40,37 @@ it("runs exact and ranked searches in a separate worker and recovers after an in
     await expect(index.search("receipt", 1)).rejects.toThrow(/unavailable/);
     expect(index.signal.aborted).toBe(true);
   } finally {index.dispose();}
+});
+
+it("downloads ordinary and incomplete Jira descriptions into the worker without treating a mentioned email as a secret", async () => {
+  const credentials = { email: "reader@example.invalid", token: "private-token" };
+  const updated = "2026-11-24T12:00:00Z";
+  const description = { type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "Contact " },
+    { type: "text", text: credentials.email, marks: [{ type: "link", attrs: { href: `mailto:${credentials.email}` } }] },
+    { type: "emoji", attrs: { shortName: ":wave:" } },
+    { type: "text", text: " for escrow advice." },
+  ] }] };
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ isLast: true, issues: [
+    { id: "1", key: "SHOP-1", fields: { updated, summary: "Ordinary record", description: "AC1- Check receipts." } },
+    { id: "2", key: "SHOP-2", fields: { updated, summary: "Escrow record", description } },
+  ] }));
+  const session = new ProjectSession({ site: project.site, credentials, fetchImpl, logger: Logger.create() }, {
+    project: "SHOP", timeZone: "UTC", from: "2026-11-24", until: "2026-11-25",
+  }, (data, signal) => buildProjectIndex(data, signal, file));
+  try {
+    await session.refresh();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const ordinary = await session.search("SHOP-1 AC1");
+    expect(ordinary.results[0]).toMatchObject({ issue: { key: "SHOP-1" }, criterion: { text: "AC1- Check receipts." } });
+    expect(ordinary.results[0]?.issue).not.toHaveProperty("descriptionIncomplete");
+    const partial = await session.search("escrow advice");
+    expect(partial.results[0]).toMatchObject({
+      issue: { key: "SHOP-2", descriptionIncomplete: true },
+      context: { text: expect.stringContaining(`Contact ${credentials.email}`) },
+    });
+    expect(JSON.stringify(partial)).not.toContain(credentials.token);
+  } finally {session.dispose();}
 });
 
 it("stops on cancellation, a failed build, a worker exit or a missing ready message", async () => {

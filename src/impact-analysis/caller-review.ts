@@ -7,15 +7,18 @@ import { namedNode, reviewCases, reviewIdentity } from "./review-identity";
 import { resolveImpactGraph, type ImpactGraph } from "./snapshot";
 
 function callerPaths(graph: MapGraph, ids: string[]) {
-  const { index, scenarios, callers, unresolved } = impactGraph(graph);
-  const routes = callers(ids.map(id => {
+  const { index, scenarios, callers, unresolved, callGaps } = impactGraph(graph);
+  const targets = ids.map(id => {
     const node = index.nodes.get(id);
     if (!node) {throw new Error("Unknown reviewed target ID in the impact graph.");}
     return { node, score: 1, terms: [] };
-  }));
+  });
+  const codeTargets = targets.some(({ node }) => node.type === "Handler" || node.type === "Method" || node.type === "API request");
+  const routes = callers(targets);
   const hasUnresolvedStep = (node: MapNode) => (index.forward.get(node.id) ?? [])
     .some(step => index.forward.get(step.id)?.length !== 1);
-  return { scenarios, routes, unresolved, hasUnresolvedStep };
+  const callsWithGaps = () => callGaps && callers(callGaps.nodes.map(node => ({ node, score: 1, terms: [] })));
+  return { scenarios, routes, unresolved, hasUnresolvedStep, codeTargets, callGaps: callGaps?.counts, callsWithGaps };
 }
 
 interface CallerPath {
@@ -53,6 +56,11 @@ export function reviewCallers(before: ImpactGraph | undefined, after: ImpactGrap
   if (!previous) {reasons.push("missing-before");}
   if (previous && (previous.unresolved.missing || previous.unresolved.ambiguous)) {reasons.push("unresolved-before-steps");}
   if (next.unresolved.missing || next.unresolved.ambiguous) {reasons.push("unresolved-after-steps");}
+  const beforeCallGaps = previous?.codeTargets ? previous.callGaps : undefined;
+  const afterCallGaps = previous?.codeTargets || next.codeTargets ? next.callGaps : undefined;
+  const pathsWithGaps = previous && afterCallGaps ? next.callsWithGaps() : undefined;
+  if (beforeCallGaps) {reasons.push("unresolved-before-calls");}
+  if (afterCallGaps) {reasons.push("unresolved-after-calls");}
   const beforeSource = previous && original?.source;
   const header = { schemaVersion: 1, scope: "caller-review", ...(beforeSource && { beforeSource }), source: replacement.source } as const;
 
@@ -97,7 +105,7 @@ export function reviewCallers(before: ImpactGraph | undefined, after: ImpactGrap
       const match = currentCases.resolve(identity);
       if (match.status === "found") {
         if (next.routes.has(match.value)) {continue;}
-        if (next.hasUnresolvedStep(match.value)) {
+        if (next.hasUnresolvedStep(match.value) || pathsWithGaps?.has(match.value)) {
           add(unresolved, { ...row, side: "after", reason: "unresolved-path" });
           continue;
         }
@@ -109,7 +117,11 @@ export function reviewCallers(before: ImpactGraph | undefined, after: ImpactGrap
     }
   }
   if (unresolved.length) {reasons.push("unresolved-callers");}
-  const summary = { ...header, status: reasons.length ? "incomplete" : "complete", reasons } as const;
+  const summary = { ...header, status: reasons.length ? "incomplete" : "complete", reasons,
+    ...(beforeCallGaps || afterCallGaps ? { unresolvedCalls: {
+      ...(beforeCallGaps && { before: beforeCallGaps }), ...(afterCallGaps && { after: afterCallGaps }),
+    } } : {}),
+  } as const;
   const emptyReport = { ...summary, current: [], removed: [], unresolved: [] };
   countBytes(Buffer.byteLength(JSON.stringify(emptyReport, null, 2)) + 1);
   return { ...summary, current, removed, unresolved };

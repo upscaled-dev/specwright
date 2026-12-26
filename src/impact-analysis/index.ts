@@ -5,7 +5,7 @@ import { booleanFilter, booleanLimitWarning } from "./boolean";
 import { inspectSourceChanges } from "./changes";
 import { impactRequest, type ImpactRequest } from "./input";
 import { phraseIndex } from "./phrases";
-import { impactGraph, ranks } from "./rank";
+import { impactGraph, rankOrder, rankWindow, ranks, sourceOrder } from "./rank";
 import { resolveImpactGraph, type ImpactGraph, type ImpactRevision } from "./snapshot";
 import { termSearch } from "./terms";
 import { groupByWording, wordingBudgetWarning } from "./wording-groups";
@@ -20,7 +20,7 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   const hasNodeIds = changedNodeIds.length > 0 || requirements.some(({ linked }) => linked?.length);
   const { graph, source } = resolveImpactGraph(input, proof, hasNodeIds, revision);
   const indexed = impactGraph(graph);
-  const { index, scenarios, unresolved, callers, rank } = indexed;
+  const { index, scenarios, unresolved, callGaps, callers, rank } = indexed;
   const nodeFor = (id: string) => {
     const node = index.nodes.get(id);
     if (!node) {throw new Error("Unknown node ID in the impact graph.");}
@@ -83,8 +83,8 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
     if (!path && !linked.length && !score) {return [];}
     return [{ node, linked, path, score, mapped: !!path || linked.length > 0 }];
   });
-  if (criteria.length) {
-    const positions = ranks(new Map(rankedCandidates.map(({ node, score }) => [node, score])));
+  const positions = criteria.length ? ranks(new Map(rankedCandidates.map(({ node, score }) => [node, score]))) : undefined;
+  if (positions) {
     rankedCandidates.sort((a, b) => Number(b.mapped) - Number(a.mapped)
       || (positions.get(a.node) ?? 0) - (positions.get(b.node) ?? 0));
   }
@@ -101,40 +101,37 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
     const links = new Set(criteria.flatMap(({ links }) => [...links]));
     const mapped = new Set(candidates.filter((row) => row.mapped).map(({ node }) => node));
     const text = rankings.map((ranked) => ranked.comparisonScores());
-    function first(nodes: MapNode[], eligible = (_node: MapNode) => true) {
-      const selected: MapNode[] = [];
-      for (const node of nodes) {
-        if (selected.length >= limit) {break;}
-        if (eligible(node)) {selected.push(node);}
-      }
-      return selected;
-    }
-
     function order(scoreFor: (node: MapNode) => number) {
       const scores = new Map<MapNode, number>();
       for (const node of scenarios) {
         const score = scoreFor(node);
         if (score) {scores.set(node, score);}
       }
-      const positions = ranks(scores);
-      return [...scores.keys()].sort((a, b) => (positions.get(a) ?? 0) - (positions.get(b) ?? 0));
+      return rankOrder(ranks(scores));
     }
-    function windows(ordered: MapNode[], eligible = (_node: MapNode) => true) {
-      return { top: first(ordered, eligible), additional: first(ordered, (node) => !mapped.has(node) && eligible(node)) };
+    function windows(ordered: ReturnType<typeof order>, eligible = (_node: MapNode) => true) {
+      const available = ordered.filter(([node]) => eligible(node));
+      const top = rankWindow(available, limit);
+      const additional = rankWindow(available.filter(([node]) => !mapped.has(node)), limit);
+      return { top: top.selected, additional: additional.selected, tie: top.tie, additionalTie: additional.tie };
     }
     const ids = (nodes: MapNode[]) => nodes.map(({ id }) => id);
     const textOrder = (method: keyof (typeof text)[number]) => (text.length
       ? order((node) => text.reduce((total, criterion) => total + criterion[method](node), 0)) : []);
-    function textWindows(ordered: MapNode[], eligible?: (node: MapNode) => boolean) {
-      const { top, additional } = windows(ordered, eligible);
-      return { ids: ids(top), additional: ids(additional) };
+    function textWindows(ordered: ReturnType<typeof order>, eligible?: (node: MapNode) => boolean) {
+      const { top, additional, tie, additionalTie } = windows(ordered, eligible);
+      return { ids: ids(top), additional: ids(additional), tie, additionalTie };
     }
     const textWindow = (method: keyof (typeof text)[number]) => textWindows(textOrder(method));
     const combined = textOrder("combined");
+    function unranked(nodes: MapNode[]) {
+      const sorted = ids(nodes.sort(sourceOrder));
+      return { ids: sorted.slice(0, limit), omitted: Math.max(0, sorted.length - limit) };
+    }
 
     return {
-      links: ids(first(scenarios, (node) => links.has(node))),
-      changedPaths: ids(first(scenarios, (node) => routes.has(node))),
+      links: unranked(scenarios.filter(node => links.has(node))),
+      changedPaths: unranked(scenarios.filter(node => routes.has(node))),
       titles: textWindow("titles"),
       bm25: textWindow("bm25"),
       glossary: textWindow("glossary"),
@@ -155,7 +152,8 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   }
 
   return {
-    graph, source, candidates, criteria, changed, handlers: diff.handlers, warnings, unresolved, page, pageSize, comparison,
+    graph, source, candidates, positions, criteria, changed, handlers: diff.handlers, warnings, unresolved,
+    unresolvedCalls: callGaps?.counts, page, pageSize, comparison,
     boolean, constraintEvidence: filter?.explain,
     sourceWarnings: diff.warnings, warningEvidence, unresolvedChangedFiles: diff.unresolvedChangedFiles,
   };
@@ -163,7 +161,7 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
 
 export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, groupWording = false) {
   const {
-    source, candidates, criteria, changed, handlers, warnings, unresolved, page, pageSize, boolean, constraintEvidence,
+    source, candidates, criteria, changed, handlers, warnings, unresolved, unresolvedCalls, page, pageSize, boolean, constraintEvidence,
   } = rankImpact(graph, request, revision);
   const wording = groupWording ? groupByWording(candidates) : undefined;
   if (groupWording && !wording) {warnings.push(wordingBudgetWarning);}
@@ -196,6 +194,7 @@ export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revisi
   return {
     schemaVersion: 1, scope: "impact", ...(source && { source }), ...(revision && { revision }),
     changed, ...(handlers && { handlers }), warnings, unresolved,
+    ...(unresolvedCalls && { unresolvedCalls }),
     requirements,
     ...(boolean && { boolean }),
     ...(groupWording && { wordingGroups: wording?.summary ?? { status: "unavailable" as const } }),

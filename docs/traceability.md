@@ -137,6 +137,8 @@ Run **Specwright: Open Coverage Board** from the Command Palette or the Traceabi
 
 Use the **View project** selector at the top of the board to choose the project the board works in. It narrows what the board shows, loads that project, and is the target for create and publish actions. Later ordinary syncs follow the checked project list. Use **Select projects...** next to **Sync** in the Mapping toolbar to change that list.
 
+If **View project** reports more projects than it can list, choose **All projects** and filter synced coverage by project or issue key. In **Publish**, you can enter a project key directly when it is missing from the suggestions.
+
 The Matrix shows one page of rows at a time. Use its **Prev** and **Next** controls to reach later rows, or use the board search to filter all synced results before paging. A feature file can appear on more than one page; its Matrix group count shows rows on the current page.
 
 In Mapping, select **Open story** on a scenario or test card to open that story in the tracker. Scenario tags and synced test coverage provide the keys.
@@ -159,6 +161,8 @@ There are two local-linking workflows:
 
 1. In **Mapping**, drag an untraced scenario onto an available or mapped test. You can also drag an available test onto an untraced scenario.
 2. In the Traceability panel, select **Link Scenario to Test** on the scenario row. The picker can use synced tests and, when available, search Xray for a test.
+
+The picker shows a limited set of suggestions when many tests match. Search by test key or summary to find a specific test, including synced tests outside the initial list.
 
 Confirming an existing test inserts its `@TEST_…` tag into the local feature file. **Unlink** removes only that local test tag. Neither action edits the remote Xray test.
 

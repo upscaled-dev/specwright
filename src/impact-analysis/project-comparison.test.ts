@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { run } from "./cli";
 import initial from "./example/project.json";
 import changed from "./example/project-after.json";
-import { compareProjectRules } from "./project-comparison";
+import { checkProjectRules, compareProjectRules } from "./project-comparison";
 import { readProject } from "./project-input";
 
 const before = readProject(initial);
@@ -66,8 +66,41 @@ it("shows unchanged exclusions in a summary, preamble or sibling and withholds i
       return readProject({ ...snapshot, issues: [{ ...issue, summary, description }] });
     };
     const report = compareProjectRules(qualify(initial), qualify(changed), "SHOP-142", "AC1");
-    expect(report).toMatchObject({ status: "confirmation-required", before: { qualification: expect.stringContaining(exemption) } });
-    expect(report).not.toHaveProperty("comparison");
+    expect(report).toMatchObject({
+      status: "confirmation-required", before: { qualification: expect.stringContaining(exemption) },
+      comparison: { changes: [{ field: "boundary" }], evidence: { overlap: "unknown" } },
+    });
+  }
+});
+
+it("shows local wording changes under an unchanged contextual qualifier only for current revisions", () => {
+  const summary = "Policy version 3";
+  const qualified = readProject({ ...initial, issues: [{ ...initial.issues[0]!, summary }] });
+  const version = (updated: string) => readProject({ ...changed, issues: [{ ...issue, summary, updated }] });
+  const current = compareProjectRules(qualified, version("2026-12-02T09:00:00Z"), "SHOP-142", "AC1");
+  expect(current).toMatchObject({
+    status: "confirmation-required", question: expect.stringContaining("surrounding"),
+    comparison: { changes: [{ field: "boundary" }], evidence: { overlap: "unknown" } },
+  });
+  const stale = compareProjectRules(qualified, version("2026-12-31T00:00:00Z"), "SHOP-142", "AC1");
+  expect(stale).toMatchObject({ status: "confirmation-required", question: expect.stringContaining("revisions") });
+  expect(stale).not.toHaveProperty("comparison");
+});
+
+it("withholds comparisons and conflicts for an incomplete Jira description", () => {
+  const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
+  const description = { type: "doc", content: [
+    paragraph("Domestic transfers only."),
+    paragraph("AC1- The bank must review payouts at least USD 5,000."),
+    paragraph("AC2- The bank must not review payouts at least USD 5,000."),
+    { type: "rule" },
+  ] };
+  const partial = readProject({ ...changed, issues: [{ ...issue, description }] });
+  for (const result of [compareProjectRules(before, partial, "SHOP-142", "AC1"), checkProjectRules(partial, "SHOP-142", "AC1", "AC2")]) {
+    expect(result).toMatchObject({
+      status: "confirmation-required", question: expect.stringContaining("incomplete"), after: { descriptionIncomplete: true },
+    });
+    expect(result).not.toHaveProperty("comparison");
   }
 });
 

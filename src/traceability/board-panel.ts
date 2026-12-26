@@ -83,7 +83,7 @@ export class BoardPanel {
     this.board = new BoardSurface(this.hostFor("board"), deps);
     this.publish = new PublishSurface(
       this.hostFor("publish"), deps.publishDelegate, deps.startPublish,
-      () => this.activeTab === "publish" && this.panel.active
+      () => this.activeTab === "publish" && this.panel.active, deps.defaultProject
     );
     this.disposables.push(this.panel.onDidChangeViewState(() => {
       if (this.panel.active) {this.publish.refreshRuns();}

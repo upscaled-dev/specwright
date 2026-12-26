@@ -14,7 +14,7 @@ const maxVocabulary = 100_000;
 const previewLength = 384;
 
 type Span = { start: number; end: number };
-type ClientIssue = Pick<ProjectIssue, "id" | "key" | "summary" | "updated">;
+type ClientIssue = Pick<ProjectIssue, "id" | "key" | "summary" | "updated" | "descriptionIncomplete">;
 type Criterion = ProjectIssue["criteria"][number];
 type Document = { id: number } & Partial<Record<Field, string | undefined>>;
 type IndexedIssue = {
@@ -38,11 +38,11 @@ type SearchRow = { issue: ClientIssue; exact: Candidate["exact"]; matches: Retur
 const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const stableScore = (score: number) => Number(score.toPrecision(12));
 
-function terms(text: string): string[] {
-  return Array.from(sourceTerms(text), ({ term }) => term);
+function terms(text: string, select: Parameters<typeof sourceTerms>[1]): string[] {
+  return Array.from(sourceTerms(text, select), ({ term }) => term);
 }
 
-function queryTerms(query: string, knownKeys: ReadonlySet<string>) {
+function queryTerms(query: string, knownKeys: ReadonlySet<string>, vocabulary: ReadonlyMap<string, number>) {
   const issueKeys = new Set<string>();
   const issueIds = new Set<string>();
   const criteria = new Set<string>();
@@ -68,7 +68,7 @@ function queryTerms(query: string, knownKeys: ReadonlySet<string>) {
     offset = match.index + match[0].length;
   }
   text.push(query.slice(offset));
-  const wording = [...new Set(terms(text.join(" ")))];
+  const wording = [...new Set(terms(text.join(" "), term => vocabulary.has(term)))];
   const querySize = wording.length + issueKeys.size + issueIds.size + criteria.size
     + [...tags.values()].reduce((total, ids) => total + ids.size, 0);
   if (querySize > maxQueryTerms) {throw new Error("Project search query exceeds the term limit.");}
@@ -97,7 +97,7 @@ function excerpt({ description, context }: IndexedIssue, matching: readonly stri
   if (matching.length) {
     const wanted = new Set(matching);
     for (const span of context) {
-      for (const { term, offset } of sourceTerms(description.slice(span.start, span.end))) {
+      for (const { term, offset } of sourceTerms(description.slice(span.start, span.end), "all")) {
         if (!wanted.has(term)) {continue;}
         const start = span.start + Math.max(0, offset - 80);
         const end = Math.min(span.end, start + previewLength);
@@ -132,7 +132,7 @@ export class ProjectSearch {
     let nextDocument = 0;
     let totalCriteria = 0;
     const field = (text: string, distinct = false) => {
-      const parsed = terms(text);
+      const parsed = terms(text, "all");
       const unique = new Set(parsed);
       const tokens = distinct ? [...unique] : parsed;
       remaining -= tokens.length;
@@ -142,7 +142,7 @@ export class ProjectSearch {
       }
       return tokens.length ? tokens.join(" ") : undefined;
     };
-    for (const { id, key, summary, updated, description, labels, components, criteria } of
+    for (const { id, key, summary, updated, description, descriptionIncomplete, labels, components, criteria } of
       [...issues].sort((a, b) => compareText(a.key, b.key))) {
       if (ids.has(id) || this.keys.has(key)) {throw new Error("Duplicate issue in project search.");}
       ids.add(id);
@@ -163,7 +163,10 @@ export class ProjectSearch {
         this.index.add({ id: document, criterion: field(criterionWording(criterion.text)) });
         return { criterion: { ...criterion }, document };
       });
-      this.items.push({ issue: { id, key, summary, updated }, description, context, document, criteria: children });
+      this.items.push({
+        issue: { id, key, summary, updated, ...(descriptionIncomplete && { descriptionIncomplete }) },
+        description, context, document, criteria: children,
+      });
     }
   }
 
@@ -172,7 +175,7 @@ export class ProjectSearch {
       throw new Error("Expected a size-limited project search query.");
     }
     if (!Number.isSafeInteger(page) || page < 1 || page > projectPageLimit) {throw new Error("Invalid project search page.");}
-    const { wording, issueKeys, issueIds, criteria, tags } = queryTerms(query, this.keys);
+    const { wording, issueKeys, issueIds, criteria, tags } = queryTerms(query, this.keys, this.occurrences);
     if (wording.length > 1 && wording.reduce((n, term) => n + (this.occurrences.get(term) ?? 0), 0) > 100_000) {
       throw new Error("Too many project matches. Narrow the search terms.");
     }

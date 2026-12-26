@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { trackingId } from "../defects/execution-case";
 import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { fileVersion } from "../traceability/file-version";
-import { MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
+import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
 
 export const graphPath = ".specwright/graph.json";
@@ -27,14 +27,16 @@ export interface Snapshot {
   version?: string;
 }
 
-export function graphJson(value: object, spaces = 2): string {
-  const text = tryGraphJson(value, spaces);
+type JsonReplacer = (key: string, value: unknown) => unknown;
+
+export function graphJson(value: object, spaces = 2, replacer?: JsonReplacer): string {
+  const text = tryGraphJson(value, spaces, replacer);
   if (text === undefined) {throw new Error("Framework Map exceeds the snapshot size limit.");}
   return text;
 }
 
-export function tryGraphJson(value: object, spaces = 2): string | undefined {
-  const text = `${JSON.stringify(value, null, spaces)}\n`;
+export function tryGraphJson(value: object, spaces = 2, replacer?: JsonReplacer): string | undefined {
+  const text = `${JSON.stringify(value, replacer, spaces)}\n`;
   return Buffer.byteLength(text) <= maxGraphBytes ? text : undefined;
 }
 
@@ -54,6 +56,16 @@ function validCaseIdentity(value: unknown, type: MapNode["type"], line: number):
     && (!hasExample || trackingId(value["example"]) !== undefined);
 }
 
+function validCallGaps(value: unknown, type: MapNode["type"]): boolean {
+  if (type !== "Step definition" && type !== "Handler" && type !== "Method") {return false;}
+  if (!record(value) || !exact(value, CALL_GAP_FIELDS)) {return false;}
+  return CALL_GAP_FIELDS.every(key => {
+    const count = value[key];
+    // Bound every count so aggregating all nodes stays within safe integers.
+    return typeof count === "number" && Number.isInteger(count) && count >= 0 && count <= 0xffffffff;
+  }) && CALL_GAP_FIELDS.some(key => value[key] !== 0);
+}
+
 function validGraph(value: unknown): value is MapGraph {
   if (!record(value) || !exact(value, ["schemaVersion", "scope", "nodes", "edges"])
     || value["schemaVersion"] !== 1 || value["scope"] !== "full") {return false;}
@@ -64,8 +76,9 @@ function validGraph(value: unknown): value is MapGraph {
   for (const node of nodes) {
     if (!record(node)) {return false;}
     const hasIdentity = "caseIdentity" in node;
-    if (!exact(node, hasIdentity ? ["id", "type", "title", "file", "line", "caseIdentity"]
-      : ["id", "type", "title", "file", "line"])) {return false;}
+    const hasCallGaps = "callGaps" in node;
+    if (!exact(node, ["id", "type", "title", "file", "line",
+      ...(hasIdentity ? ["caseIdentity"] : []), ...(hasCallGaps ? ["callGaps"] : [])])) {return false;}
     const id = node["id"];
     const title = node["title"];
     const file = node["file"];
@@ -74,7 +87,8 @@ function validGraph(value: unknown): value is MapGraph {
     if (!type || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
       || typeof file !== "string" || !portablePath(file) || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
       || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)
-      || (hasIdentity && !validCaseIdentity(node["caseIdentity"], type, line))) {return false;}
+      || (hasIdentity && !validCaseIdentity(node["caseIdentity"], type, line))
+      || (hasCallGaps && !validCallGaps(node["callGaps"], type))) {return false;}
     types.set(id, type);
   }
   const seen = new Set<string>();

@@ -1,6 +1,7 @@
 import { exact, record } from "./protocol-validation";
 
 export const MAP_TYPES = ["Scenario", "Example", "Step", "Step definition", "Handler", "Method", "API request"] as const;
+export const CALL_GAP_FIELDS = ["unclassifiedCalls", "skippedBodies", "uninspectedBodies"] as const;
 export interface MapNode {
   id: string;
   type: typeof MAP_TYPES[number];
@@ -8,6 +9,7 @@ export interface MapNode {
   file: string;
   line: number;
   caseIdentity?: { id: string; outlineLine?: number; example?: string };
+  callGaps?: Record<typeof CALL_GAP_FIELDS[number], number>;
 }
 export interface MapGraph {
   schemaVersion: 1;

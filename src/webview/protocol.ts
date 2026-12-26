@@ -172,6 +172,7 @@ export interface BoardRenderMessage {
   readonly availableEmptyText: string;
   readonly filtering: boolean;
   readonly projects: readonly string[];
+  readonly projectOverflow?: number;
   readonly project: string;
   readonly scoped: boolean;
   readonly createVerb: BoardVerb;
@@ -248,6 +249,8 @@ export type HostMessage = HostMessageBySurface[keyof HostMessageBySurface];
 const STRING_LIMIT = 512;
 const PATH_LIMIT = 2_048;
 export const WEBVIEW_ATTACHMENT_LIMIT = 64;
+export const WEBVIEW_LINK_ROW_LIMIT = 256;
+export const WEBVIEW_PROJECT_LIMIT = 256;
 const ATTACHMENT_TRANSPORT_LIMIT = 128;
 const SESSION_LIMIT = 128;
 const HOST_PROJECTION_LIMIT = 50_000;
@@ -499,7 +502,7 @@ function validAttachments(value: unknown): boolean {
 function validModel(value: unknown): boolean {
   return record(value) && exact(value, ["title", "runs", "selectedRunId", "jiraSearchAvailable", "knownProjectKeys", "attachments"]) &&
     text(value["title"]) && objectArray(value["runs"], validRun) && text(value["selectedRunId"]) &&
-    typeof value["jiraSearchAvailable"] === "boolean" && stringArray(value["knownProjectKeys"], 128) && validAttachments(value["attachments"]);
+    typeof value["jiraSearchAvailable"] === "boolean" && stringArray(value["knownProjectKeys"], WEBVIEW_PROJECT_LIMIT) && validAttachments(value["attachments"]);
 }
 
 function validHostBody(surface: SurfaceName | "shell", body: Record<string, unknown>): boolean {
@@ -512,18 +515,19 @@ function validHostBody(surface: SurfaceName | "shell", body: Record<string, unkn
   if (surface === "link") {
     if (body["type"] === "reset") {return exact(body, ["type", "title", "searchPlaceholder"]) && text(body["title"]) && text(body["searchPlaceholder"]);}
     if (body["type"] === "busy") {return exact(body, ["type", "busy"]) && typeof body["busy"] === "boolean";}
-    if (body["type"] === "rows") {return exact(body, ["type", "rows"]) && objectArray(body["rows"], validLinkPickerRow);}
+    if (body["type"] === "rows") {return exact(body, ["type", "rows"]) && objectArray(body["rows"], validLinkPickerRow, WEBVIEW_LINK_ROW_LIMIT);}
     return body["type"] === "linked" && exact(body, ["type", "rows"]) && objectArray(body["rows"], validLinkedRow);
   }
   if (surface === "board") {
     if (body["type"] === "syncProgress") {return exact(body, ["type", "text"]) && text(body["text"]);}
     const keys = ["type", "scenarios", "available", "mapped", "sections", "pageSize", "matrix", "matrixPage", "executions", "availableEmptyText", "filtering", "projects", "project", "scoped", "createVerb", "syncVerb", "syncScopeVerb", "untracedHelper", "testSetVerb", "addToTestSetVerb", "testPlanVerb", "addToTestPlanVerb", "mappingHelper", "executionVerb"];
     const budget: ProjectionBudget = { remaining: HOST_PROJECTION_LIMIT };
-    return body["type"] === "render" && exact(body, keys) && projectedArray(body["scenarios"], validScenarioCard, budget) &&
+    return body["type"] === "render" && exactOrOptional(body, keys, ["projectOverflow"]) && projectedArray(body["scenarios"], validScenarioCard, budget) &&
       projectedArray(body["available"], validTestCard, budget) && projectedArray(body["mapped"], validTestCard, budget) && projectedArray(body["matrix"], validMatrixGroup, budget) && validPage(body["matrixPage"]) &&
       projectedArray(body["executions"], validExecution, budget) && record(body["sections"]) && exact(body["sections"], ["untraced", "available", "mapped"]) &&
       validSection(body["sections"]["untraced"]) && validSection(body["sections"]["available"]) && validSection(body["sections"]["mapped"]) && Number.isSafeInteger(body["pageSize"]) &&
-      projectedStrings(body["projects"], 128, budget) &&
+      projectedStrings(body["projects"], WEBVIEW_PROJECT_LIMIT, budget) &&
+      (body["projectOverflow"] === undefined || (number(body["projectOverflow"], 1) && Number.isSafeInteger(body["projectOverflow"]))) &&
       text(body["project"]) && text(body["availableEmptyText"]) &&
       typeof body["filtering"] === "boolean" && typeof body["scoped"] === "boolean" &&
       ["createVerb", "syncVerb", "syncScopeVerb", "testSetVerb", "addToTestSetVerb", "testPlanVerb", "addToTestPlanVerb", "executionVerb"].every((key) => validVerb(body[key])) &&
@@ -551,12 +555,17 @@ function validHostBody(surface: SurfaceName | "shell", body: Record<string, unkn
     text(body["runId"]) && Number.isSafeInteger(body["remaining"]) && (body["remaining"] as number) >= 0;
 }
 
+export function isHostEnvelopeHeader(value: unknown, session: string, revision: number): value is WebviewEnvelope<unknown> {
+  return record(value) && exact(value, ["version", "session", "revision", "surface", "body"]) &&
+    value["version"] === WEBVIEW_PROTOCOL_VERSION && value["session"] === session &&
+    Number.isSafeInteger(value["revision"]) && (value["revision"] as number) > revision &&
+    oneOf(value["surface"], ["shell", "board", "link", "publish"] as const);
+}
+
+export function hasValidHostBody(envelope: WebviewEnvelope<unknown>): envelope is WebviewEnvelope<HostMessage> {
+  return record(envelope.body) && validHostBody(envelope.surface, envelope.body);
+}
+
 export function isHostEnvelope(value: unknown, session: string, revision: number): value is WebviewEnvelope<HostMessage> {
-  if (!record(value) || !exact(value, ["version", "session", "revision", "surface", "body"]) ||
-      value["version"] !== WEBVIEW_PROTOCOL_VERSION || value["session"] !== session ||
-      !Number.isSafeInteger(value["revision"]) || (value["revision"] as number) <= revision ||
-      !oneOf(value["surface"], ["shell", "board", "link", "publish"] as const) || !record(value["body"]) || !text(value["body"]["type"], 64)) {
-    return false;
-  }
-  return validHostBody(value["surface"], value["body"]);
+  return isHostEnvelopeHeader(value, session, revision) && hasValidHostBody(value);
 }

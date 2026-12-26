@@ -9,16 +9,16 @@ function restriction(text: string) {
   return !!exceptionIn(text) || /[\d<>≤≥=]|\b(?:exclude\w*|waiv\w*|skip\w*|override\w*|ignore\w*|never|not|no|if|when|without|below|above|under|over|minimum|maximum)\b/i.test(text);
 }
 
-function source(snapshot: Snapshot, issue: ProjectIssue | undefined, id: string, paired?: string) {
-  if (!issue) {return { scope: snapshot.scope };}
-  const { key, id: issueId, updated, summary, description, criteria } = issue;
+function source(snapshot: Snapshot, issue: ProjectIssue, id: string, paired?: string) {
+  const { key, id: issueId, updated, summary, description, descriptionIncomplete, criteria } = issue;
   const context = contextSpans(description, criteria).map(({ start, end }) => description.slice(start, end));
   const criterion = criteria.find(item => item.id === id);
   const companion = criteria.filter(item => item.id !== id && item.id !== paired).map(item => criterionWording(item.text));
   const qualification = [summary, ...context, ...companion].find(restriction);
   const wording = criterion && criterionWording(criterion.text);
   const wordingStart = criterion && wording !== undefined ? criterion.end - wording.length : undefined;
-  return { scope: snapshot.scope, key, issueId, updated, summary, context, qualification, criterion, wordingStart, wording };
+  return { scope: snapshot.scope, key, issueId, updated, summary, context, qualification, criterion, wordingStart, wording,
+    ...(descriptionIncomplete && { descriptionIncomplete }) };
 }
 
 export function checkProjectRules(snapshot: Snapshot, key: string, first: string, second: string) {
@@ -43,28 +43,37 @@ function compare(before: Snapshot, after: Snapshot, key: string, criterion: stri
   if (!original || !id) {throw new Error("Choose a known original issue and a valid criterion ID.");}
   const current = after.issues.find(item => item.id === original.id);
   const left = source(before, original, id, paired);
-  const right = source(after, current, paired ?? id, id);
-  const confirm = (question: string) => ({ status: "confirmation-required", question, before: left, after: right });
-  if (key !== current?.key || !left.wording || !right.wording
-    || original.criteria.length !== current.criteria.length
-    || original.criteria.some((item, i) => current.criteria[i]?.id !== item.id)) {
-    return confirm("Confirm the issue and criterion identities, including any rename, split or merge.");
-  }
-  if (original.summary !== current.summary || JSON.stringify(left.context) !== JSON.stringify(right.context)
-    || original.criteria.some((item, i) => item.id !== id && item.text !== current.criteria[i]?.text)) {
-    return confirm("Confirm the scope of the changed context or companion criteria.");
-  }
-  if (left.qualification || right.qualification) {
-    return confirm("Does the surrounding restriction or exemption apply to this rule?");
-  }
+  const right = current && source(after, current, paired ?? id, id);
+  const confirm = (question: string) => ({ status: "confirmation-required", question, before: left, after: right ?? { scope: after.scope } });
+  const identityQuestion = "Confirm the issue and criterion identities, including any rename, split or merge.";
+  if (!right || key !== current?.key) {return confirm(identityQuestion);}
   if ((original.updated && Date.parse(original.updated) > Date.parse(before.scope.capturedAt))
     || (current.updated && Date.parse(current.updated) > Date.parse(after.scope.capturedAt))
     || (!paired && original.updated && current.updated && (Date.parse(original.updated) > Date.parse(current.updated)
       || (Date.parse(original.updated) === Date.parse(current.updated) && left.wording !== right.wording)))) {
     return confirm("Check the source revisions against the capture times.");
   }
+  if (left.descriptionIncomplete || right.descriptionIncomplete) {
+    return confirm("A Jira description is incomplete. Check the original criteria in Jira.");
+  }
+  if (!left.wording || !right.wording || original.criteria.length !== current.criteria.length
+    || original.criteria.some((item, i) => current.criteria[i]?.id !== item.id)) {
+    return confirm(identityQuestion);
+  }
+  if (original.summary !== current.summary || JSON.stringify(left.context) !== JSON.stringify(right.context)
+    || original.criteria.some((item, i) => item.id !== id && item.text !== current.criteria[i]?.text)) {
+    return confirm("Confirm the scope of the changed context or companion criteria.");
+  }
   const comparison = compareRules(left.wording, right.wording);
+  const mode = paired ? "same-snapshot" : "revisions";
+  if (left.qualification || right.qualification) {
+    return {
+      ...confirm("Does the surrounding restriction or exemption apply to this rule?"),
+      mode,
+      comparison: { ...comparison, evidence: { overlap: "unknown" as const } },
+    };
+  }
   // A reversal across revisions is a change. Only simultaneous rules can conflict.
   if (!paired) {delete comparison.evidence.conflict;}
-  return { status: "compared", mode: paired ? "same-snapshot" : "revisions", before: left, after: right, comparison };
+  return { status: "compared", mode, before: left, after: right, comparison };
 }

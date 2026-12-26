@@ -5,13 +5,18 @@ import { JSDOM } from "jsdom";
 import * as vscode from "vscode";
 import { describe, expect, it, vi } from "vitest";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
-import { EXECUTIONS } from "./helpers/board-panel-driver";
+import { connectBrowserClient, deps as boardDeps, EXECUTIONS, fakeScope, MODEL, win } from "./helpers/board-panel-driver";
 import { boardFragment } from "../../traceability/board-fragment";
+import { BoardPanel } from "../../traceability/board-panel";
 import { BoardSurface, type BoardSurfaceDeps } from "../../traceability/board-surface";
 import { buildBoardViewModel, type BoardViewModel } from "../../traceability/board-data";
 import { buildTraceabilitySnapshot } from "../../traceability/traceability-model";
 import { validatedAdapter } from "../../traceability/validated-adapter";
-import type { TraceabilityAdapter } from "../../traceability/contracts";
+import type { RemoteMetadataSnapshot, TraceabilityAdapter } from "../../traceability/contracts";
+import { runLinkPickerFlow } from "../../traceability/link-picker-flow";
+import { linkScenarioPicks } from "../../traceability/link-scenario";
+import { resolveProjectUniverse } from "../../traceability/project-scope";
+import { searchJiraProjects } from "../../xray/jira-project-search";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { Logger } from "../../utils/logger";
 import { XrayMetadataCapability } from "../../xray/xray-metadata";
@@ -20,6 +25,7 @@ import { CommandManager } from "../../commands/command-manager";
 import { TraceabilityCommands } from "../../commands/traceability-commands";
 import { captureHandlers, makeContext, memento } from "./helpers/command-manager-harness";
 import { XrayClient } from "../../xray/xray-client";
+import { projectFromKey } from "../../xray/xray-adapter";
 import { XrayMetadataCache } from "../../xray/xray-metadata-cache";
 import { LINK_FRAGMENT } from "../../traceability/link-picker-panel";
 import { PUBLISH_FRAGMENT } from "../../traceability/publish-dialog-panel";
@@ -33,7 +39,7 @@ import type {
   SurfaceName,
   WebviewEnvelope,
 } from "../../webview/protocol";
-import { parseClientEnvelope } from "../../webview/protocol";
+import { parseClientEnvelope, WEBVIEW_LINK_ROW_LIMIT, WEBVIEW_PROJECT_LIMIT } from "../../webview/protocol";
 
 const tabs = ["mapping", "matrix", "executions", "publish", "link"] as const;
 
@@ -226,6 +232,250 @@ async function expectNoSeriousViolations(dom: JSDOM): Promise<void> {
 }
 
 describe("coverage board browser client", () => {
+  it("shows a bounded set of synced links and confirms a test beyond the initial list after narrowing the search", async () => {
+    const tests = new Map(Array.from({ length: 300 }, (_, index) => {
+      const key = `CALC-${index + 100}`;
+      return [key, { key, summary: `Calculator case ${index + 100}` }];
+    }));
+    const remote: RemoteMetadataSnapshot = {
+      tests, fetchedScopes: ["CALC"], catalogueProjects: ["CALC"], completeProjects: ["CALC"],
+      verifiedAbsentKeys: [], stale: false, errors: [],
+    };
+    const grammar = {
+      testPrefix: "TEST_", reqPrefix: "REQ_", keyShape: /^[A-Z]+-\d+$/u,
+      canonicalizeKey: (key: string) => key, projectOf: projectFromKey,
+    };
+    const snapshot = buildTraceabilitySnapshot([], {}, grammar, remote);
+    const linkExisting = vi.fn(() => Promise.resolve());
+    const instance = BoardPanel.open(boardDeps());
+    const panel = win.__webviewPanels.at(-1)!;
+    const completion = runLinkPickerFlow({
+      ui: instance.link.begin({ title: "Link scenario to Xray test", searchPlaceholder: "Search Xray tests" }),
+      linkedTests: [],
+      orphanSuggestions: snapshot.orphans.map(({ testKey, meta }) => ({ key: testKey, summary: meta.summary })),
+      localCandidates: linkScenarioPicks(remote),
+      syncedKeys: new Set(remote.tests.keys()),
+      createLabel: "Create new Xray test",
+      linkExisting,
+      createNew: () => Promise.resolve(),
+      openLinked: () => undefined,
+      unlink: () => Promise.resolve(),
+      logSearchError: () => undefined,
+      logUnlinkError: () => undefined,
+    });
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const document = dom.window.document;
+      const results = document.getElementById("link-results")!;
+      expect(results.textContent).toContain("CALC-100Calculator case 100");
+      expect(results.textContent).toContain("Create new Xray test");
+      expect(results.textContent).not.toContain("CALC-399");
+      expect(results.children).toHaveLength(WEBVIEW_LINK_ROW_LIMIT);
+      const hint = results.querySelector<HTMLElement>(".hint-row")!;
+      expect(hint.textContent).toContain("Narrow your search");
+      hint.click();
+      await pumpHost();
+      expect(linkExisting).not.toHaveBeenCalled();
+
+      const search = document.getElementById("link-search") as HTMLInputElement;
+      search.value = "Calculator case";
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      await pumpHost();
+      expect(results.children).toHaveLength(WEBVIEW_LINK_ROW_LIMIT);
+      expect(results.querySelector(".hint-row")?.textContent).toContain("Narrow your search");
+      search.value = "Calculator case 399";
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      await pumpHost();
+      expect(results.querySelector(".hint-row")).toBeNull();
+      const match = [...results.children].find((row) => row.textContent?.includes("CALC-399")) as HTMLElement;
+      expect(match.textContent).toBe("CALC-399Calculator case 399");
+      match.click();
+      await pumpHost();
+      expect(linkExisting).toHaveBeenCalledExactlyOnceWith("CALC-399", true);
+      await completion;
+      expect(document.getElementById("tab-link")?.hidden).toBe(true);
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("selects the last of 200 Jira projects on the board and in the publish form alongside local keys", async () => {
+    const site = "acme.atlassian.net";
+    const directory = await searchJiraProjects({
+      site, credentials: { email: "test@example.com", token: "fixture" }, logger: Logger.create(),
+      fetchImpl: (url) => {
+        const start = Number(new URL(url).searchParams.get("startAt"));
+        const next = start + 50;
+        return Promise.resolve(new Response(JSON.stringify({
+          values: Array.from({ length: 50 }, (_, index) => ({ key: `JIRA${100 + start + index}`, name: `Project ${start + index + 1}` })),
+          isLast: next === 200,
+          ...(next < 200 ? { nextPage: `https://${site}/rest/api/3/project/search?startAt=${next}` } : {}),
+        })));
+      },
+    });
+    expect(directory.truncated).toBe(false);
+    expect(directory.projects).toHaveLength(200);
+    const projects = resolveProjectUniverse({
+      directoryProjects: directory.projects.map(({ key }) => key), tagDerivedKeys: ["CALC"], defaultKey: "PAY",
+    });
+    const projectScope = fakeScope();
+    const autoSync = vi.fn(() => Promise.resolve());
+    const model: BoardViewModel = {
+      ...MODEL,
+      available: [...MODEL.available, {
+        key: "JIRA299-1", summary: "End of directory", project: "JIRA299", links: [], pills: [], reqKeys: [],
+      }],
+    };
+    const instance = BoardPanel.open(boardDeps({ buildModel: () => model, knownProjects: () => projects, projectScope, autoSync }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const document = dom.window.document;
+      const scope = document.getElementById("scope-select") as HTMLSelectElement;
+      expect(document.querySelector("#scenario-cards .card")?.textContent).toContain("Log in");
+      expect([...scope.options].slice(1).map(({ value }) => value)).toEqual(projects);
+      scope.value = "JIRA299";
+      scope.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await pumpHost();
+      expect(projectScope.get(projects)).toBe("JIRA299");
+      expect(autoSync).toHaveBeenCalledExactlyOnceWith("JIRA299");
+      expect(document.getElementById("available-cards")?.textContent).toContain("End of directory");
+      expect(document.getElementById("available-cards")?.textContent).not.toContain("PAY-9");
+
+      const confirmation = instance.publish.beginFlow().present({
+        ...publishModel, knownProjectKeys: projects,
+        runs: [{ ...publishModel.runs[0]!, label: "Calculator run", defaultSummary: "Calculator results" }],
+      });
+      await pumpHost();
+      expect((document.getElementById("run-select") as HTMLSelectElement).selectedOptions[0]?.textContent).toBe("Calculator run");
+      const project = document.getElementById("project") as HTMLInputElement;
+      project.focus();
+      const results = document.getElementById("project-results")!;
+      expect([...results.children].map(({ textContent }) => textContent)).toEqual(projects);
+      project.value = "jira299";
+      project.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      expect(results.children).toHaveLength(1);
+      results.firstElementChild!.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true }));
+      document.getElementById("publish")!.click();
+      await pumpHost();
+      expect(await confirmation).toMatchObject({
+        runId: "run-1", request: { mode: "create-new", project: "JIRA299", summary: "Calculator results" },
+      });
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("preserves the selected and default project when the board and publish suggestions overflow", async () => {
+    const projects = resolveProjectUniverse({
+      tagDerivedKeys: Array.from({ length: 300 }, (_, index) => `LOCAL${index + 100}`),
+      syncSettingKeys: ["ZZ-SCOPE"], defaultKey: "ZZ-DEFAULT",
+    });
+    const projectScope = fakeScope("ZZ-SCOPE");
+    const model: BoardViewModel = {
+      ...MODEL,
+      available: [{ key: "LOCAL399-1", summary: "Last local test", project: "LOCAL399", links: [], pills: [], reqKeys: [] }],
+    };
+    const instance = BoardPanel.open(boardDeps({
+      knownProjects: () => projects, projectScope, buildModel: () => model, defaultProject: () => "zz-default",
+    }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const document = dom.window.document;
+      const scope = document.getElementById("scope-select") as HTMLSelectElement;
+      const offered = [...scope.options].filter((option) => !option.disabled && option.value).map(({ value }) => value);
+      expect(offered).toHaveLength(WEBVIEW_PROJECT_LIMIT);
+      expect(scope.value).toBe("ZZ-SCOPE");
+      expect(offered).toContain("ZZ-DEFAULT");
+      expect(offered).not.toContain("LOCAL399");
+      expect(scope.querySelector("option:disabled")?.textContent).toContain("46 more projects");
+
+      const confirmation = instance.publish.beginFlow().present({
+        ...publishModel, knownProjectKeys: projects,
+        runs: [{ ...publishModel.runs[0]!, project: { value: "ZZ-SCOPE", fromDerivation: false, fromScope: true }, defaultSummary: "Local results" }],
+      });
+      await pumpHost();
+      const project = document.getElementById("project") as HTMLInputElement;
+      expect(project.value).toBe("ZZ-SCOPE");
+      project.focus();
+      expect([...document.getElementById("project-results")!.children].map(({ textContent }) => textContent)).toEqual(offered);
+      project.value = "LOCAL399";
+      project.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      document.getElementById("publish")!.click();
+      await pumpHost();
+      expect(await confirmation).toMatchObject({ request: { project: "LOCAL399" } });
+
+      document.getElementById("tab-mapping")!.click();
+      await pumpHost();
+      scope.value = "";
+      scope.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      await pumpHost();
+      const search = document.getElementById("search") as HTMLInputElement;
+      search.value = "LOCAL399-1";
+      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      await pumpHost();
+      expect(document.querySelector("#available-cards .key-link")?.textContent).toBe("LOCAL399-1");
+      expect(document.getElementById("available-cards")?.textContent).toContain("Last local test");
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("keeps the previous board interactive when the current revision's body is rejected", async () => {
+    const openIssue = vi.fn();
+    const instance = BoardPanel.open(boardDeps({ openIssue }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const document = dom.window.document;
+      const warn = vi.spyOn(dom.window["console"], "warn").mockImplementation(() => undefined);
+      const test = document.querySelector<HTMLButtonElement>("#available-cards .key-link")!;
+      expect(test.textContent).toBe("PAY-9");
+      test.click();
+      await pumpHost();
+      expect(openIssue).toHaveBeenCalledExactlyOnceWith("PAY-9");
+      openIssue.mockClear();
+
+      instance.board.syncProgress("Private sync value ".repeat(30));
+      await pumpHost();
+      const rejected = panel.webview.__posted.at(-1)!;
+      const send = (data: unknown): void => {
+        dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data }));
+      };
+      send(rejected);
+      send({ ...rejected, revision: rejected.revision + 3, version: 2 });
+      send({ ...rejected, revision: rejected.revision + 3, session: "foreign" });
+      send({ ...rejected, revision: rejected.revision + 3, surface: "unknown" });
+      send({ ...rejected, revision: rejected.revision + 3, extra: true });
+      expect(document.getElementById("sync-strip")?.hidden).toBe(true);
+      test.click();
+      await pumpHost();
+      expect(openIssue).toHaveBeenCalledExactlyOnceWith("PAY-9");
+      expect(warn.mock.calls).toEqual([["Coverage Board rejected a host message body.", { surface: "board", revision: rejected.revision }]]);
+      send({ ...rejected, body: { type: "syncProgress", text: "Stale progress" } });
+      expect(document.getElementById("sync-strip")?.hidden).toBe(true);
+
+      instance.board.syncProgress("Second private value ".repeat(30));
+      await pumpHost();
+      expect(warn).toHaveBeenCalledTimes(1);
+      test.click();
+      await pumpHost();
+      expect(openIssue.mock.calls).toEqual([["PAY-9"], ["PAY-9"]]);
+
+      instance.board.syncProgress("Loading payments");
+      await pumpHost();
+      expect(document.getElementById("sync-strip")?.hidden).toBe(false);
+      expect(document.getElementById("sync-strip-text")?.textContent).toBe("Loading payments");
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
   it("opens story links from tagged scenarios and synced coverage in the tracker", async () => {
     const grammar = {
       testPrefix: "TEST_", reqPrefix: "REQ_", keyShape: /^[A-Z]+-\d+$/u,
@@ -669,7 +919,7 @@ Scenario: No story
     const valid = { version: 1, session: "local", revision: 2, surface: "board", body: boardRender() };
     client.sendRaw({ ...valid, version: 2 });
     client.sendRaw({ ...valid, session: "foreign" });
-    client.sendRaw({ ...valid, body: { type: "render" } });
+    client.sendRaw({ ...valid, revision: 1, body: { type: "render" } });
     client.sendRaw(valid);
     client.sendRaw({ ...valid, revision: 1, body: { ...boardRender(), scenarios: [] } });
     expect(client.dom.window.document.querySelectorAll("#scenario-cards .card")).toHaveLength(1);

@@ -323,10 +323,14 @@ it("shows which fulfilment scenarios enter the first ten when step order is scor
     routes[i]!.indexOf("confirm payment") < routes[i]!.indexOf("reserve stock")).map(({ id }) => id);
   const irrelevant = scenarios.slice(1).filter(({ id }) => !relevant.includes(id)).map(({ id }) => id);
   const report = replayImpact(fulfilment, query, { snapshot, relevant, irrelevant, missingTests: [] });
-  expect(report.comparison?.withoutOrder).toMatchObject({ found: 4, irrelevant: 5, unreviewed: 1, missed: 8 });
-  expect(report.comparison?.withoutOrder.results.map(({ id }) => id)).toEqual(scenarios.slice(0, 10).map(({ id }) => id));
-  expect(report.comparison?.combined).toMatchObject({ found: 10, irrelevant: 0, unreviewed: 0, missedIds: relevant.slice(10) });
-  expect(report.comparison?.combined.additional.results.map(({ id }) => id)).toEqual(relevant.slice(0, 10));
+  const first = scenarios.slice(0, 10).map(({ id }) => id);
+  const firstWithOrder = relevant.slice(0, 10);
+  expect(report.comparison?.withoutOrder).toMatchObject({ tie: { size: 24, taken: 10 } });
+  expect(report.comparison?.withoutOrder.results.map(({ id }) => id)).toEqual(first);
+  expect(report.comparison?.combined).toMatchObject({
+    tie: { size: 12, taken: 10 }, found: 10, irrelevant: 0, unreviewed: 0, missedIds: relevant.filter(id => !firstWithOrder.includes(id)),
+  });
+  expect(report.comparison?.combined.additional.results.map(({ id }) => id)).toEqual(firstWithOrder);
 });
 
 it("requires different lines within the scenario file, even for imported graphs with shared nodes", () => {

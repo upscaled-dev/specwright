@@ -192,6 +192,28 @@ it("pages stable local matches without requesting additional Jira pages", async 
   expect(fetch).toHaveBeenCalledTimes(3);
 });
 
+it("paints searchable text with an explicit incomplete description notice", async () => {
+  const { view, fetch, host } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  const first = rows[0]!;
+  const description = { type: "doc", content: [{ type: "paragraph", content: [
+    { type: "text", text: "Manual remittance reviewer " },
+    { type: "text", text: email, marks: [{ type: "link", attrs: { href: `mailto:${email}` } }] },
+  ] }] };
+  fetch.mockResolvedValueOnce(Response.json({ ...all, issues: [{ ...first, fields: { ...first.fields, description } }, ...rows.slice(1)] }));
+  view.scope();
+  await view.click("#download");
+  await view.search("remittance reviewer");
+  expect(view.text(".project-result h3")).toContain("SHOP-142");
+  expect(view.text(".project-result pre")).toBe(`Manual remittance reviewer ${email}`);
+  expect(view.text(".project-result .workspace-status")).toContain("Description incomplete");
+  expect(view.find(".project-result").querySelector("a")).toBeNull();
+  expect(JSON.stringify(host.webview.__posted)).not.toContain(token);
+  await view.search("SHOP-143 AC2");
+  expect(view.text(".project-result pre")).toBe("AC2- The shop must send the original receipt.");
+  expect(view.text(".project-result .workspace-status")).not.toContain("Description incomplete");
+});
+
 it("clears earlier matches when a search is rejected and keeps the input available to edit", async () => {
   const { view, fetch, host } = await open();
   await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));

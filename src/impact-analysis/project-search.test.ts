@@ -99,6 +99,20 @@ it("keeps parent-only results at issue scope and returns bounded context from th
   expect(normalized.context?.text).toBe(amounts.description.slice(normalized.context?.start, normalized.context?.end));
 });
 
+it.each([
+  ["PayPal", "paypal", "paypal"], ["E2E", "e2e", "e2e"], ["Café", "Cafe\u0301", "café"],
+])("finds Jira project text for %s with either spelling and retains the original context", (original, variant, term) => {
+  const first = source(1, { context: `Handle ${original} payments.` });
+  const second = source(2, { context: `Track ${variant} checkout.` });
+  const search = new ProjectSearch([first, second]);
+  const result = search.search(original);
+  expect(result.results).toEqual(expect.arrayContaining([first, second].map(issue => expect.objectContaining({
+    issue: expect.objectContaining({ key: issue.key }), matches: [{ field: "description", terms: [term] }],
+    context: { text: issue.description, start: 0, end: issue.description.length },
+  }))));
+  expect(search.search(variant)).toEqual(result);
+});
+
 it("distinguishes issue key, issue ID and AC aliases without attaching a missing criterion", () => {
   const search = new ProjectSearch([
     source(1, { key: "AC-123", blocks: ["AC2: Add approvals", "AC3: Verify"] }),

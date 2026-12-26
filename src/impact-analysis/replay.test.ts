@@ -92,7 +92,7 @@ it.each(["comparison", "warning", "bm25f"] as const)("rejects changed %s predict
         compared();
         const methods = result.comparison(limit);
         if (changed && drift === "comparison") {
-          return { ...methods, changedPaths: [...methods.changedPaths].reverse() };
+          return { ...methods, changedPaths: { ...methods.changedPaths, ids: [...methods.changedPaths.ids].reverse() } };
         }
         const fielded = methods.bm25f;
         if (changed && drift === "bm25f" && fielded?.status === "available") {
@@ -176,14 +176,14 @@ it("scores the checkout callers separately from the unrelated refund suggestion 
 
 it("grades exact phrases and their marginal ranking effect against the same dated labels", () => {
   const data: MapGraph = { ...graph, edges: [], nodes: [
-    { id: "shuffled", type: "Scenario", file: "payout.feature", line: 1, title: "funds release" },
-    { id: "exact", type: "Scenario", file: "payout.feature", line: 2, title: "release funds" },
+    { id: "a-shuffled", type: "Scenario", file: "payout.feature", line: 1, title: "funds release" },
+    { id: "b-exact", type: "Scenario", file: "payout.feature", line: 2, title: "release funds" },
   ] };
   const query = { requirements: [{ id: "AC-1", before: "release funds", after: "view receipt" }] };
-  const labels = { ...datedReplayImpact(data, query, cutoff), relevant: ["exact"], irrelevant: ["shuffled"] };
+  const labels = { ...datedReplayImpact(data, query, cutoff), relevant: ["b-exact"], irrelevant: ["a-shuffled"] };
   const report = datedReplayImpact(data, query, cutoff, labels);
-  const exact = { id: "exact", outcome: "relevant" };
-  const shuffled = { id: "shuffled", outcome: "irrelevant" };
+  const exact = { id: "b-exact", outcome: "relevant" };
+  const shuffled = { id: "a-shuffled", outcome: "irrelevant" };
   expect(report).toMatchObject({ asOf: cutoff, laterDefects: { total: 0 }, comparison: {
     phrase: { results: [exact], precision: 1, recall: 1, additional: { results: [exact] } },
     withoutPhrase: { results: [shuffled, exact] }, combined: { results: [exact, shuffled] },
@@ -294,9 +294,9 @@ it("freezes the ordered historical selection and grades each later defect separa
   const review = { ...template, laterDefects };
   const { laterDefects: graded, ...performance } = datedReplayImpact(bound, { ...query, page: 4 }, cutoff, review);
   expect(graded).toEqual({
-    total: 5, mapped: 1, suggested: 1, missed: 1, missingTest: 1, unknown: 1,
+    total: 5, mapped: 1, suggested: 0, tied: 2, missed: 0, missingTest: 1, unknown: 1,
     results: [
-      { id: "SPW-201", status: "mapped" }, { id: "SPW-202", status: "suggested" }, { id: "SPW-203", status: "missed" },
+      { id: "SPW-201", status: "mapped" }, { id: "SPW-202", status: "tied" }, { id: "SPW-203", status: "tied" },
       { id: "SPW-204", status: "missing-test" }, { id: "SPW-205", status: "unknown" },
     ],
   });
@@ -306,7 +306,9 @@ it("freezes the ordered historical selection and grades each later defect separa
   });
   expect(performance).not.toHaveProperty("missingTests");
   const empty = datedReplayImpact(bound, query, cutoff, template);
-  expect(empty).toEqual({ ...performance, laterDefects: { total: 0, mapped: 0, suggested: 0, missed: 0, missingTest: 0, unknown: 0, results: [] } });
+  expect(empty).toEqual({ ...performance, laterDefects: {
+    total: 0, mapped: 0, suggested: 0, tied: 0, missed: 0, missingTest: 0, unknown: 0, results: [],
+  } });
 });
 
 it("grades the documented dated checkout example through replay and benchmark", () => {
@@ -381,7 +383,7 @@ it("validates later defect chronology, IDs, scope and combined reproducer limits
   expect(() => grade(overBudget)).toThrow(/size-limited array or null/);
 });
 
-it("adds scores across criteria while keeping a glossary hit below the fused cutoff visible", () => {
+it("adds scores across criteria and reports a glossary hit within the tie at the fused cutoff", () => {
   const titles = [...Array<string>(10).fill("Payout"), "Payout Balance", "Refund", ...Array<string>(12).fill("Other")];
   const data: MapGraph = {
     ...graph, edges: [], nodes: titles.map((title, i) => ({
@@ -396,7 +398,7 @@ it("adds scores across criteria while keeping a glossary hit below the fused cut
   const comparison = replayImpact(data, query, review).comparison;
   expect(comparison?.titles.results[0]).toEqual({ id: "10", outcome: "relevant" });
   expect(comparison?.combined).toMatchObject({
-    found: 1, irrelevant: 1, unreviewed: 8, missed: 13, missedIds: ["11", ...missed.slice(0, 9)],
+    found: 1, irrelevant: 1, unreviewed: 8, missed: 13, missedIds: ["11", ...missed.slice(0, 9)], tie: { size: 11, taken: 9 },
   });
   expect(comparison?.glossary).toMatchObject({
     found: 1, missed: 13, missedIds: ["10", ...missed.slice(0, 9)],
@@ -404,6 +406,56 @@ it("adds scores across criteria while keeping a glossary hit below the fused cut
   });
   const reversed = replayImpact(data, query, { ...review, relevant: ["0"], irrelevant: review.relevant }).comparison;
   expect(reversed?.combined.results.map(({ id }) => id)).toEqual(comparison?.combined.results.map(({ id }) => id));
+});
+
+it("reports split tie groups and label coverage independently of graph order", () => {
+  const cutoffNodes: MapGraph["nodes"] = Array.from({ length: 13 }, (_, i) => ({
+    id: `case-${String(i).padStart(2, "0")}`, title: "Card payment", file: "payment.feature", line: i + 2, type: "Scenario",
+  }));
+  cutoffNodes.push({ id: "definite", title: "Card payment card payment", file: "payment.feature", line: 15, type: "Scenario" });
+  cutoffNodes.push({ id: "outside", title: "Revoke credentials", file: "payment.feature", line: 16, type: "Scenario" });
+  const score = (nodes: MapGraph["nodes"]) => {
+    const data: MapGraph = { schemaVersion: 1, scope: "full", nodes, edges: [] };
+    const requirements = [{ id: "criterion", before: "Card payment", after: null }];
+    const query = { requirements };
+    const template = replayImpact(data, query);
+    const report = replayImpact(data, query, { ...template, relevant: ["case-01"], irrelevant: ["outside"] });
+    const dateTemplate = datedReplayImpact(data, query, cutoff);
+    const dated = datedReplayImpact(data, query, cutoff, {
+      ...dateTemplate, relevant: ["case-01"], irrelevant: [], laterDefects: [
+        { id: "CASE-1", reportedAt, reproducers: ["case-01"] },
+        { id: "CASE-2", reportedAt, reproducers: ["case-12"] },
+        { id: "CASE-3", reportedAt, reproducers: ["case-01", "definite"] },
+        { id: "CASE-4", reportedAt, reproducers: ["outside"] },
+      ],
+    });
+    expect(report).toMatchObject({ labels: { cases: 15, relevant: 1, irrelevant: 1, unreviewed: 13 },
+      comparison: {
+        bm25: { tie: { size: 13, taken: 9 }, additional: { tie: { size: 13, taken: 9 } } },
+        bm25f: { tie: { size: 13, taken: 9 }, additional: { tie: { size: 13, taken: 9 } } },
+      },
+    });
+    expect(dated).toMatchObject({ labels: { cases: 15, relevant: 1, irrelevant: 0, unreviewed: 14 }, suggestions: { tie: { size: 13, taken: 9 } },
+      laterDefects: { tied: 2, suggested: 1, missed: 1, results: [
+        { id: "CASE-1", status: "tied" }, { id: "CASE-2", status: "tied" },
+        { id: "CASE-3", status: "suggested" }, { id: "CASE-4", status: "missed" },
+      ] },
+    });
+    return { comparisons: report.comparison, laterDefects: dated.laterDefects };
+  };
+  expect(score(cutoffNodes)).toEqual(score([...cutoffNodes].reverse()));
+});
+
+it("reports omitted callers and explicit links beyond the unranked comparison windows", () => {
+  const { data, bound, query } = payoutFixture();
+  const linked = data.nodes.slice(0, 11).map(({ id }) => id);
+  const changedNodeIds = data.nodes.slice(0, 13).map(({ id }) => id);
+  const input = { ...query, changedNodeIds, requirements: [{ id: "criteria", text: "checkout", linked }] };
+  const form = replayImpact(bound, input);
+  expect(replayImpact(bound, input, form)).toMatchObject({
+    links: { total: 11 }, mapped: { total: 13 },
+    comparison: { links: { total: 10, omitted: 1 }, changedPaths: { total: 10, omitted: 3 } },
+  });
 });
 
 it("rejects stale IDs, different source pairs or revisions, conflicting labels and unknown outcomes", () => {

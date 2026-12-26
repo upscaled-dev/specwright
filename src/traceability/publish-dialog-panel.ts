@@ -4,6 +4,7 @@ import { errMsg, serverText } from "../utils/text";
 import { PublishTarget } from "./contracts";
 import { jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import { AttachmentSuggestion, PublishDialogModel, PublishDialogResult, PublishRunOption } from "./publish-flow";
+import { projectOptions } from "./project-scope";
 import { SurfaceFragment, SurfaceHost } from "./webview-host";
 import { WEBVIEW_ATTACHMENT_LIMIT, type PublishClientMessage } from "../webview/protocol";
 
@@ -94,7 +95,8 @@ export class PublishSurface {
     private readonly host: SurfaceHost<"publish">,
     private readonly delegate: PublishDialogDelegate,
     private readonly startPublish: (canStart?: () => boolean, preselectId?: string) => void,
-    private readonly isActive: () => boolean
+    private readonly isActive: () => boolean,
+    private readonly defaultProject?: () => string
   ) {
     host.onMessage((message) => this.handle(message));
     host.onDidDispose(() => this.dispose());
@@ -200,13 +202,16 @@ export class PublishSurface {
 
   private setModel(model: PublishDialogModel): void {
     const suggestions = model.attachments.suggestions;
+    const project = model.runs.find((run) => run.id === model.selectedRunId)?.project.value;
+    const knownProjectKeys = projectOptions(model.knownProjectKeys, project, this.defaultProject?.());
     this.attachmentWarning = suggestions.length > WEBVIEW_ATTACHMENT_LIMIT ? ATTACHMENT_LIMIT_HINT : undefined;
-    this.model = suggestions.length > WEBVIEW_ATTACHMENT_LIMIT
-      ? {
-          ...model,
-          attachments: { ...model.attachments, suggestions: suggestions.slice(0, WEBVIEW_ATTACHMENT_LIMIT) },
-        }
-      : model;
+    this.model = {
+      ...model,
+      knownProjectKeys,
+      attachments: this.attachmentWarning
+        ? { ...model.attachments, suggestions: suggestions.slice(0, WEBVIEW_ATTACHMENT_LIMIT) }
+        : model.attachments,
+    };
   }
 
   // A rebuilt webview starts with an empty disabled form, so a present still waiting repaints its run.

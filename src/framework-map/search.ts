@@ -1,10 +1,21 @@
 import type { MapNode } from "../webview/framework-map-protocol";
 
-const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 export const titleIndexLimits = { tokens: 500_000, vocabulary: 100_000 } as const;
 
-export function words(value: string): string[] {
-  return value.replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+function* wordGroups(value: string): Iterable<[string, ...string[]]> {
+  for (const token of value.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
+    const whole = token.toLowerCase();
+    const parts = /\p{N}/u.test(token) ? [token] : token.split(/(?=\p{Lu})(?<=\p{Ll}\p{M}*)/u);
+    yield parts.length > 1 ? [whole, ...parts.map(part => part.toLowerCase())] : [whole];
+  }
+}
+
+export function words(value: string, select?: "all" | ((whole: string) => boolean)): string[] {
+  return Array.from(wordGroups(value)).flatMap(group => {
+    if (select === "all" || group.length === 1) {return group;}
+    return select?.(group[0]) ? [group[0]] : group.slice(1);
+  });
 }
 
 // Index titles only. File names, node types and line numbers must not distort term statistics.
@@ -12,12 +23,15 @@ function indexTitles(nodes: readonly MapNode[]) {
   const postings = new Map<string, Map<MapNode, number>>();
   const lengths = new Map<MapNode, number>();
   let count = 0;
+  let positions = 0;
   for (const node of nodes) {
-    const terms = words(node.title);
-    count += terms.length;
+    const groups = Array.from(wordGroups(node.title));
+    const terms = groups.flat();
+    count += groups.length;
+    positions += terms.length;
     // A compact graph can still contain millions of distinct terms. Keep exact lookup available.
-    if (count > titleIndexLimits.tokens) {return undefined;}
-    lengths.set(node, terms.length);
+    if (positions > titleIndexLimits.tokens) {return undefined;}
+    lengths.set(node, groups.length);
     for (const term of terms) {
       let matches = postings.get(term);
       if (!matches) {
@@ -63,6 +77,8 @@ export class TitleSearch {
   public get limited(): boolean {return !this.index;}
 
   public vocabulary(): Iterable<string> {return this.index?.postings.keys() ?? [];}
+
+  public hasTerm(term: string): boolean {return this.index?.postings.has(term) ?? false;}
 
   private locate(query: string, candidates: readonly MapNode[]): SearchHit[] | undefined {
     const location = /^(.*\.[a-z0-9]+|):(\d+)$/i.exec(query.trim());
@@ -117,7 +133,7 @@ export class TitleSearch {
     const locations = this.locate(query, candidates);
     if (locations) {return locations;}
 
-    const tokens = [...new Set(words(query))];
+    const tokens = [...new Set(words(query, term => this.hasTerm(term)))];
     const scores = this.termScores(tokens, evidence);
     const parts = phrase.split(" ");
     const hits: SearchHit[] = [];

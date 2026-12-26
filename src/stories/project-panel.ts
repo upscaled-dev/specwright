@@ -251,11 +251,14 @@ export class ProjectPanel implements vscode.Disposable {
     try {
       const { total, pageSize, page: resultPage, results } = await session.search(query, requestedPage);
       if (this.page !== page) {return;}
-      page.results = { query, total, pageSize, page: resultPage, rows: results.map(({ issue, criterion, context, exact }) => ({
-        key: issue.key, summary: issue.summary, updated: issue.updated,
-        match: exact.criterionId ? "Exact criterion match" : exact.issueKey || exact.issueId ? "Exact issue match" : "Text match",
-        text: criterion?.text ?? context?.text ?? "", ...(criterion ? { criterion: criterion.id } : {}),
-      })) };
+      page.results = { query, total, pageSize, page: resultPage, rows: results.map(({ issue, criterion, context, exact }) => {
+        const match = exact.criterionId ? "Exact criterion match" : exact.issueKey || exact.issueId ? "Exact issue match" : "Text match";
+        return {
+          key: issue.key, summary: issue.summary, updated: issue.updated,
+          match: issue.descriptionIncomplete ? `${match} · Description incomplete` : match,
+          text: criterion?.text ?? context?.text ?? "", ...(criterion ? { criterion: criterion.id } : {}),
+        };
+      }) };
       page.notice = "";
     } catch {
       delete page.results;

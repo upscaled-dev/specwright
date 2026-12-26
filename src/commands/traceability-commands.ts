@@ -319,6 +319,7 @@ export class TraceabilityCommands {
         const current = this.deps.subsystem();
         return this.projectUniverse(current?.getActiveAdapter());
       },
+      defaultProject: () => this.deps.config.xrayDefaultProjectKey,
       projectScope: subsystem?.projectScope() ?? NO_PROJECT_SCOPE,
       mappingPageSize: subsystem?.mappingPageSize() ?? NO_MAPPING_PAGE_SIZE,
       buildExecutions: () =>

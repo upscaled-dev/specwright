@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { Logger } from "../utils/logger";
+import { jiraBasicAuthHeader } from "../xray/jira-request";
 import { ProjectSearch } from "./project-search";
 import { ProjectSession, type BuildIndex } from "./project-session";
 import project from "./example/project.json";
@@ -21,6 +22,18 @@ const rows = project.issues.map(({ id, key, ...fields }) => ({ id, key, fields: 
 const first = { isLast: false, nextPageToken: "second", issues: rows.slice(0, 1) };
 const last = { isLast: true, issues: rows.slice(1) };
 const all = { isLast: true, issues: rows };
+
+it("retains the signed-in email when it is part of returned issue wording", async () => {
+  const [item] = rows;
+  const row = { ...item, fields: { ...item!.fields, description: `Ask ${connection.credentials.email} about dispatch.` } };
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...all, issues: [row] }));
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  try {
+    await session.refresh();
+    expect((await session.search("dispatch")).results[0]?.context?.text).toBe(row.fields.description);
+    expect(JSON.stringify(session)).not.toContain(connection.credentials.email);
+  } finally {session.dispose();}
+});
 
 it("reads only the requested project and dates, retains a complete search on interruption and drops obsolete terms on replacement", async () => {
   const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(last));
@@ -127,6 +140,10 @@ it("rejects corrupt or private text, counts actual bytes and clears the account 
   const row = rows[0]!;
   fetchImpl.mockResolvedValueOnce(Response.json({ ...all, issues: [{ ...row, fields: { ...row.fields, description } }] }));
   await expect(session.refresh()).rejects.toThrow(/private connection/);
+  const basic = jiraBasicAuthHeader(connection.credentials);
+  fetchImpl.mockResolvedValueOnce(Response.json({ ...all, issues: [{ ...row, fields: { ...row.fields, labels: [basic] } }] }));
+  await expect(session.refresh()).rejects.toThrow(/^A Jira field contains private connection data\.$/);
+  expect(JSON.stringify(await session.search("SHOP-142"))).not.toContain(basic);
   let page = 0;
   fetchImpl.mockImplementation(async () => new Response(JSON.stringify({ issues: [], nextPageToken: String(++page) }).padEnd(250_000)));
   await expect(session.refresh()).rejects.toThrow(/limit/);

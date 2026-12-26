@@ -179,6 +179,57 @@ it.each([
   expect(report.questions).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "unsupported" })]));
 });
 
+it.each([
+  ["be at least USD 10", "be more than USD 5,000"],
+  ["be at least USD 100", "be less than USD 50"],
+])("does not infer an implicit threshold for %s versus %s", (before, after) => {
+  const report = compareRules(`The fee must ${before}.`, `The fee must not ${after}.`);
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
+});
+
+it.each([
+  "if the amount isn't above GBP 19", "if the amount isn’t above GBP 19", "if the amount cannot be above GBP 19",
+  "if the amount could be > GBP 19",
+  "much above GBP 19", "ten percent above GBP 19", "a little above GBP 19", "slightly above GBP 19",
+  "by a fraction above GBP 19", "two hundred percent above GBP 19", "if the amount is markedly above GBP 19",
+  "regardless of amounts above GBP 19", "even if the amount is above GBP 19", "apart from amounts above GBP 19",
+])("does not infer a financial boundary from %s", suffix => {
+  const report = compareRules(`The processor must flag invoices ${suffix}.`, `The processor must not flag invoices ${suffix}.`);
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
+});
+
+it.each(["some", "most", "all", "several", "every"])("withholds conflicts for the quantifier %s", quantifier => {
+  for (const [actor, action] of [[`${quantifier} clerks`, "review invoices"], ["Clerks", `review ${quantifier} invoices`]]) {
+    const report = compareRules(`${actor} must ${action}.`, `${actor} must not ${action}.`);
+    expect(report.evidence).toEqual({ overlap: "unknown" });
+    expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
+  }
+});
+
+it("cites both full passages when unsupported wording changes", () => {
+  const before = "Limit USD 5,000.";
+  const after = "Limit USD 50,000.";
+  expect(compareRules(before, after)).toMatchObject({
+    changes: [{ field: "passage", before: { start: 0, end: before.length, text: before }, after: { start: 0, end: after.length, text: after } }],
+    questions: [{ kind: "unsupported" }],
+    evidence: { overlap: "unknown" },
+  });
+  expect(compareRules(before, before).changes).toEqual([]);
+});
+
+it("cites the two opposite changes when a supported threshold reverses direction", () => {
+  const report = compareRules("The processor must flag invoices at most GBP 19.", "The processor must flag invoices at least GBP 19.");
+  expect(report.evidence).toEqual({
+    overlap: "overlapping",
+    boundaries: [
+      { value: "18.99", unit: "GBP", beforeApplies: true, afterApplies: false },
+      { value: "19.01", unit: "GBP", beforeApplies: false, afterApplies: true },
+    ],
+  });
+});
+
 it("asks for a time target without inventing one", () => {
   const before = "The service must respond quickly.";
   const after = "The service must respond promptly.";
@@ -216,10 +267,16 @@ it("agrees with direct comparisons around every pair of signed cent thresholds",
     for (const right of rules) {
       const differs = (value: number) => left.applies(value) !== right.applies(value);
       const both = (value: number) => left.applies(value) && right.applies(value);
-      const { boundary, overlap } = compareRules(left.sentence, right.sentence).evidence;
+      const { boundary, boundaries, overlap } = compareRules(left.sentence, right.sentence).evidence;
       expect(overlap).toBe(cents.some(both) ? "overlapping" : "disjoint");
-      expect(!!boundary).toBe(cents.some(differs));
-      if (boundary) {expect(differs(Number(boundary.value.replace(".", "")))).toBe(true);}
+      const examples = boundaries ?? (boundary ? [boundary] : []);
+      expect(examples).toHaveLength(new Set(cents.filter(differs).map(left.applies)).size);
+      for (const example of examples) {
+        const value = Number(example.value.replace(".", ""));
+        expect(differs(value)).toBe(true);
+        expect(example.beforeApplies).toBe(left.applies(value));
+        expect(example.afterApplies).toBe(right.applies(value));
+      }
       const contrary = right.sentence.replace("must", "must not");
       const { conflict } = compareRules(left.sentence, contrary).evidence;
       expect(!!conflict).toBe(cents.some(both));

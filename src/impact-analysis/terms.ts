@@ -1,3 +1,4 @@
+import { REDACTED, redactFrameworkMapText } from "../framework-map/presentation";
 import { words, type TitleSearch } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { stepOrder, workflowOrder } from "./order";
@@ -5,6 +6,12 @@ import { stepOrder, workflowOrder } from "./order";
 const common = new Set(("a an and are as at be been by can do does for from given had has have i if in is it must of on or "
   + "should that the then to was when will with would").split(" "));
 export const isContentTerm = (term: string) => !common.has(term);
+export type TypoCorrection = { source: string; term: string; similarity: number };
+
+const canCorrect = (term: string) => term.length >= 5 && term.length <= 64 && !/\p{N}/u.test(term)
+  && term !== "redacted" && isContentTerm(term);
+
+const leadingTrigram = (word: string) => ` ${[...word].slice(0, 2).join("")}`;
 
 function trigrams(word: string): Set<string> {
   const letters = [" ", ...word, " "];
@@ -14,26 +21,33 @@ function trigrams(word: string): Set<string> {
 }
 
 // Only repair absent terms. Exact vocabulary and explicit terminology take precedence.
-function corrections(unknown: string[], vocabulary: Set<string>): Map<string, number> {
-  const best = new Map<string, { term: string; dice: number }>();
-  const queries = unknown.map((term) => ({ term, grams: trigrams(term) }));
-  if (!queries.length) {return new Map();}
+function corrections(unknown: string[], vocabulary: Set<string>) {
+  const best = new Map<string, TypoCorrection>();
+  const queries = unknown.map(source => ({ source, leading: leadingTrigram(source), grams: trigrams(source) }));
+  const result = new Map<string, TypoCorrection>();
+  if (!queries.length) {return result;}
   for (const word of vocabulary) {
-    if (word.length < 5 || word.length > 64 || common.has(word)) {continue;}
+    if (!canCorrect(word)) {continue;}
+    const leading = leadingTrigram(word);
     const grams = trigrams(word);
-    for (const { term, grams: target } of queries) {
-      if (2 * Math.min(grams.size, target.size) < 0.6 * (grams.size + target.size)) {continue;}
+    for (const { source, leading: start, grams: target } of queries) {
+      if (start !== leading || 2 * Math.min(grams.size, target.size) < 0.6 * (grams.size + target.size)) {continue;}
       let shared = 0;
       for (const gram of target) {if (grams.has(gram)) {shared++;}}
-      const dice = 2 * shared / (grams.size + target.size);
-      const previous = best.get(term);
-      if (dice >= 0.6 && (!previous || dice > previous.dice || (dice === previous.dice && word < previous.term))) {
-        best.set(term, { term: word, dice });
+      const similarity = 2 * shared / (grams.size + target.size);
+      const previous = best.get(source);
+      if (similarity >= 0.6 && (!previous || similarity > previous.similarity || (similarity === previous.similarity && word < previous.term))) {
+        best.set(source, { source, term: word, similarity });
       }
     }
   }
-  const result = new Map<string, number>();
-  for (const { term, dice } of best.values()) {result.set(term, Math.max(result.get(term) ?? 0, dice));}
+  for (const repair of best.values()) {
+    const previous = result.get(repair.term);
+    if (!previous || repair.similarity > previous.similarity
+      || (repair.similarity === previous.similarity && repair.source < previous.source)) {
+      result.set(repair.term, repair);
+    }
+  }
   return result;
 }
 
@@ -41,29 +55,37 @@ export function termSearch(index: TitleSearch, synonyms: string[][]) {
   if (index.limited) {return undefined;}
   const vocabulary = new Set(index.vocabulary());
   let remainingChecks = 20_000_000;
-  const groups = synonyms.map((group) => group.map((word) => word.toLowerCase()));
+  const groups = synonyms.map(group => group.map(word => words(word)[0] ?? word));
   const glossary = new Map(groups.flatMap((group) => group.map((word) => [word, group[0] ?? word] as const)));
   const workflow = workflowOrder(glossary);
-  const hits = (terms: string[], similarity?: Map<string, number>) => {
+  const hits = (terms: string[], repairs?: Map<string, TypoCorrection>) => {
     const selected = new Set(terms);
-    const matches: { node: MapNode; terms: string[]; score: number }[] = [];
+    const matches: { node: MapNode; terms: string[]; score: number; correction?: TypoCorrection }[] = [];
     for (const [node, { value }] of index.termScores(terms, true)) {
-      const matched = [...new Set(words(node.title).filter((word) => selected.has(word)))];
-      const weight = similarity ? Math.max(...matched.map((word) => similarity.get(word) ?? 0)) : 1;
-      matches.push({ node, terms: matched, score: value * weight });
+      const matched = [...new Set(words(node.title, "all").filter((word) => selected.has(word)))];
+      let correction: TypoCorrection | undefined;
+      if (repairs) {
+        for (const term of matched) {
+          const repair = repairs.get(term);
+          if (repair && (!correction || repair.similarity > correction.similarity
+            || (repair.similarity === correction.similarity && term < correction.term))) {correction = repair;}
+        }
+      }
+      matches.push({ node, terms: matched, score: value * (correction?.similarity ?? 1), ...(correction && { correction }) });
     }
     return matches;
   };
   return (text: string) => {
-    const tokens = new Set(words(text).filter(isContentTerm));
+    const safeText = redactFrameworkMapText(text.normalize("NFKC")).replaceAll(REDACTED, " ");
+    const tokens = new Set(words(safeText, word => vocabulary.has(word) || glossary.has(word)).filter(isContentTerm));
     const expanded = groups.filter((group) => group.some((word) => tokens.has(word))).flat();
     const known = new Set(expanded);
-    const unknown = [...tokens].filter((word) => word.length >= 5 && word.length <= 64 && !vocabulary.has(word) && !known.has(word));
+    const unknown = [...tokens].filter(word => canCorrect(word) && !vocabulary.has(word) && !known.has(word));
     // Each padded word has at most one trigram per UTF-16 unit. Skip a whole criterion before an expensive scan.
     const checks = vocabulary.size * unknown.reduce((total, word) => total + word.length, 0);
     const limited = checks > remainingChecks;
     if (!limited) {remainingChecks -= checks;}
-    const fuzzy = limited ? new Map<string, number>() : corrections(unknown, vocabulary);
+    const fuzzy = limited ? new Map<string, TypoCorrection>() : corrections(unknown, vocabulary);
     return {
       limited, ...(text.includes("->") ? { workflow: workflow(text) } : { order: stepOrder(text, glossary) }),
       bm25: hits([...tokens]),

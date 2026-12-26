@@ -18,7 +18,7 @@ import {
   sectionSelection,
 } from "./board-data";
 import { MappingPageSizeStore } from "./mapping-page-size";
-import { ProjectScopeStore } from "./project-scope";
+import { projectOptions, type ProjectScopeStore } from "./project-scope";
 import { SurfaceHost } from "./webview-host";
 import type { BoardClientMessage } from "../webview/protocol";
 
@@ -80,6 +80,7 @@ interface RenderMessage {
   filtering: boolean;
   // The scope selector's options and its current selection ("" is All Projects).
   projects: readonly string[];
+  projectOverflow?: number;
   project: string;
   // Whether a project scope is narrowing these lists. The create verb is computed from it here, since a
   // create needs a target project; the webview reads `createVerb`, not this.
@@ -160,6 +161,7 @@ export interface BoardSurfaceDeps {
   // appear with the snapshot that carries them, and a sync-scope or default-project edit reaches the
   // list through the board rebuild `affectsBoard` schedules.
   knownProjects(): readonly string[];
+  defaultProject?(): string;
   // Where the selection lives between sessions; it also owns coercing a key that has left `knownProjects`
   // back to All Projects.
   readonly projectScope: ProjectScopeStore;
@@ -587,6 +589,8 @@ export class BoardSurface {
     };
     this.matrixPage = matrix.meta.page;
     const createVerb = this.createVerb(project);
+    const projects = projectOptions(this.projects, project, this.deps.defaultProject?.());
+    const projectOverflow = this.projects.length - projects.length;
     const message: RenderMessage = {
       type: "render",
       scenarios: untraced.items,
@@ -603,7 +607,8 @@ export class BoardSurface {
       executions: filterExecutionRows(this.executions, this.query),
       availableEmptyText: filtered.availableEmptyText,
       filtering: sectionFiltering(this.query, ""),
-      projects: this.projects,
+      projects,
+      ...(projectOverflow > 0 ? { projectOverflow } : {}),
       project: project ?? "",
       scoped: project !== undefined,
       createVerb,
