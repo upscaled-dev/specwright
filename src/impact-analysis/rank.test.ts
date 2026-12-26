@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { analyzeImpact } from "./index";
+import { analyzeImpact, bindImpactGraph } from "./index";
 import { impactGraph, ranks } from "./rank";
 
 function node(id: string, title: string, type: MapNode["type"] = "Scenario"): MapNode {
@@ -19,6 +19,10 @@ function graph(): MapGraph {
     edges: [["visa", "a"], ["amex", "b"], ["a", "def"], ["b", "def"], ["def", "method"], ["method", "api"]]
       .map(([from, to]) => ({ from: from!, to: to! })),
   };
+}
+
+function bind(data: MapGraph) {
+  return bindImpactGraph(data, "checkout", "a".repeat(40));
 }
 
 it("returns the stationary PageRank mass for shared callers and fuses tied ranks equally", () => {
@@ -51,16 +55,20 @@ it("does not promote uncertain step edges or reverse direction through a sibling
   const data = graph();
   data.nodes.push(node("other", "Another definition", "Step definition"), node("missing", "Unknown", "Step"));
   data.edges.push({ from: "b", to: "other" }, { from: "audit", to: "missing" });
-  const report = analyzeImpact(data, { changedNodeIds: ["api"], requirements: [{ id: "AC", text: "payments" }] });
+  const snapshot = bind(data);
+  const report = analyzeImpact(snapshot, {
+    source: snapshot.source, changedNodeIds: ["api"], requirements: [{ id: "AC", text: "payments" }],
+  });
   expect(report.results.map((row) => row.scenario.id)).toEqual(["visa"]);
   expect(report.unresolved).toEqual({ ambiguous: 1, missing: 1 });
   expect(report.warnings).toHaveLength(2);
-  expect(analyzeImpact(graph(), { changedNodeIds: ["a"] }).total).toBe(1);
+  const original = bind(graph());
+  expect(analyzeImpact(original, { source: original.source, changedNodeIds: ["a"] }).total).toBe(1);
 });
 
 it("keeps explicit links ahead of suggestions and exact vocabulary distinct from typo repair", () => {
-  const data = graph();
-  const request = { requirements: [
+  const data = bind(graph());
+  const request = { source: data.source, requirements: [
     { id: "AC-1", text: "unavailable", linked: ["audit", "audit"] },
     { id: "AC-2", text: "authorize payment" },
   ] };
@@ -89,9 +97,13 @@ it("uses an explicit glossary, supports Unicode and never guesses from control w
 
 it("rejects malformed or out-of-scope input before returning a misleading empty result", () => {
   const data = graph();
+  const bound = bind(data);
+  expect(() => analyzeImpact(bound, { source: bound.source, changedNodeIds: ["unknown"] })).toThrow(/Unknown node ID/);
+  expect(() => analyzeImpact(bound, {
+    source: bound.source, requirements: [{ id: "AC-1", text: "pay", linked: ["api"] }],
+  })).toThrow(/point to a scenario or example/);
   for (const bad of [
-    {}, { changedNodeIds: ["unknown"] }, { changedNodeIds: ["api"], pageSize: 101 },
-    { requirements: [{ id: "AC-1", text: "pay", linked: ["api"] }] },
+    {}, { changedNodeIds: ["api"], pageSize: 101 },
     { requirements: [{ id: "AC-1", text: "pay" }, { id: "AC-1", text: "debit" }] },
     { requirements: [{ id: "AC-1", text: "X".repeat(2049) }] },
     { changedNodeIds: ["api"], synonyms: [["bank", "lender"], ["BANK", "branch"]] },
@@ -100,6 +112,67 @@ it("rejects malformed or out-of-scope input before returning a misleading empty 
   ]) {expect(() => analyzeImpact(data, bad)).toThrow();}
   data.edges.push({ from: "api", to: "def" });
   expect(() => analyzeImpact(data, { changedNodeIds: ["api"] })).toThrow(/Invalid framework map/);
+});
+
+it("requires source proof for each kind of explicit ID even on an empty page", () => {
+  const data = graph();
+  const bound = bind(data);
+  for (const references of [
+    { changedNodeIds: ["api"] },
+    { requirements: [{ id: "AC", text: "payments", linked: ["visa"] }] },
+  ]) {
+    const request = { ...references, page: 50, pageSize: 1 };
+    expect(() => analyzeImpact(data, request)).toThrow(/require a bound impact graph/);
+    expect(() => analyzeImpact(bound, request)).toThrow(/original bound graph/);
+    expect(analyzeImpact(bound, { ...request, source: bound.source })).toMatchObject({
+      source: bound.source, page: 50, results: [],
+    });
+  }
+});
+
+it("rejects an otherwise valid fallback when the repository, commit or graph fingerprint differs", () => {
+  const data = graph();
+  const original = bind(data);
+  const changed = { ...data, nodes: data.nodes.map(node => node.id === "visa" ? { ...node, title: "Delete account" } : node) };
+  const request = {
+    source: original.source,
+    requirements: [{ id: "AC", text: "payments", linked: ["missing"] }],
+    changedNodeIds: ["also-missing"],
+  };
+  for (const other of [
+    bindImpactGraph(data, "other-checkout", original.source.revision),
+    bindImpactGraph(data, original.source.repositoryId, "b".repeat(40)),
+    bind(changed),
+  ]) {
+    expect(() => analyzeImpact(other, request)).toThrow(/request source does not match/);
+  }
+  expect(() => analyzeImpact({ ...original, graph: changed }, request)).toThrow(/content does not match/);
+  const textOnly = { requirements: [{ id: "AC", text: "payments", linked: [] }], changedNodeIds: [] };
+  expect(analyzeImpact(data, textOnly)).toMatchObject({ mapped: 0, total: 2 });
+  expect(analyzeImpact(data, textOnly)).not.toHaveProperty("source");
+  expect(() => analyzeImpact(data, { ...textOnly, source: original.source })).toThrow(/require a bound impact graph/);
+});
+
+it("validates the bound graph and request identities without printing inputs", () => {
+  const data = graph();
+  const bound = bind(data);
+  for (const repository of ["", "_checkout", "x".repeat(101), "/private/checkout", "https://user:secret@example.invalid"]) {
+    expect(() => bindImpactGraph(data, repository, bound.source.revision)).toThrow(/Use a repository ID/);
+  }
+  for (const revision of ["main", "abc123", "A".repeat(40), "a".repeat(41)]) {
+    expect(() => bindImpactGraph(data, "checkout", revision)).toThrow(/full lowercase commit ID/);
+  }
+  const request = { source: bound.source, changedNodeIds: ["api"] };
+  for (const source of [
+    { ...bound.source, revision: "" },
+    { ...bound.source, graphFingerprint: "a".repeat(63) },
+    { ...bound.source, extra: "secret" },
+  ]) {
+    expect(() => analyzeImpact({ ...bound, source }, request)).toThrow(/valid source identity/);
+    expect(() => analyzeImpact(bound, { ...request, source })).toThrow(/^Invalid impact source proof\.$/);
+  }
+  const extra = { ...bound, path: "/private/checkout" };
+  expect(() => analyzeImpact(extra, request)).toThrow(/^Expected a bound impact graph with a valid source identity\.$/);
 });
 
 it("bounds fuzzy comparisons and still ranks known terms", () => {
@@ -117,8 +190,9 @@ it("bounds fuzzy comparisons and still ranks known terms", () => {
 it("preserves code paths and explicit links when text analysis exceeds the shared index limit", () => {
   const data = graph();
   for (let i = 0; i < 501; i++) {data.nodes.push(node(String(i), "z ".repeat(1000)));}
-  const report = analyzeImpact(data, {
-    changedNodeIds: ["method"],
+  const snapshot = bind(data);
+  const report = analyzeImpact(snapshot, {
+    source: snapshot.source, changedNodeIds: ["method"],
     requirements: [{ id: "A", text: "confirm", linked: ["audit"] }, { id: "B", text: "charge" }],
   });
   expect(report.requirements).toEqual([
@@ -182,7 +256,8 @@ it("keeps reversed process order as a suggestion and requires an explicit criter
   const unlinked = analyzeImpact(data, { requirements: [{ id: "AC", text }] });
   expect(unlinked.requirements[0]).toEqual({ id: "AC", status: "unlinked", linked: 0, textMatches: 2 });
   expect(unlinked.results[0]?.score).toBe(unlinked.results[1]?.score);
-  const linked = analyzeImpact(data, { requirements: [{ id: "AC", text, linked: ["intended"] }] });
+  const bound = bind(data);
+  const linked = analyzeImpact(bound, { source: bound.source, requirements: [{ id: "AC", text, linked: ["intended"] }] });
   expect(linked.results.map(({ scenario, mapped }) => [scenario.id, mapped])).toEqual([
     ["intended", true], ["reversed", false],
   ]);

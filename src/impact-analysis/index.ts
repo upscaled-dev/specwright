@@ -1,20 +1,22 @@
 import { isScenario } from "../framework-map/browser";
-import { serializeGraph } from "../framework-map/storage";
-import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
+import type { MapNode } from "../webview/framework-map-protocol";
 import { inspectSourceChanges } from "./changes";
 import { impactRequest, type ImpactRequest } from "./input";
 import { impactGraph, ranks } from "./rank";
+import { resolveImpactGraph, type ImpactGraph, type ImpactRevision } from "./snapshot";
 import { termSearch } from "./terms";
 
 export type { ImpactRequest } from "./input";
+export { bindImpactGraph, type ImpactGraph, type ImpactSource } from "./snapshot";
 
-export function rankImpact(graph: MapGraph, request: ImpactRequest) {
-  serializeGraph(graph);
-  const { requirements, synonyms, changedNodeIds, changes, page, pageSize } = impactRequest(request);
+export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
+  const { source: proof, requirements, synonyms, changedNodeIds, changes, page, pageSize } = impactRequest(request);
+  const hasNodeIds = changedNodeIds.length > 0 || requirements.some(({ linked }) => linked?.length);
+  const { graph, source } = resolveImpactGraph(input, proof, hasNodeIds, revision);
   const { index, scenarios, unresolved, callers, rank } = impactGraph(graph);
   const nodeFor = (id: string) => {
     const node = index.nodes.get(id);
-    if (!node) {throw new Error("Unknown node ID. Use the graph for the selected revision.");}
+    if (!node) {throw new Error("Unknown node ID in the impact graph.");}
     return node;
   };
   const { diff, warningEvidence } = inspectSourceChanges(index.nodes, changes);
@@ -88,20 +90,21 @@ export function rankImpact(graph: MapGraph, request: ImpactRequest) {
   }
 
   return {
-    candidates, criteria, changed, handlers: diff.handlers, warnings, unresolved, page, pageSize, comparison,
+    graph, source, candidates, criteria, changed, handlers: diff.handlers, warnings, unresolved, page, pageSize, comparison,
     sourceWarnings: diff.warnings, warningEvidence, unresolvedChangedFiles: diff.unresolvedChangedFiles,
   };
 }
 
-export function analyzeImpact(graph: MapGraph, request: ImpactRequest) {
-  const { candidates, criteria, changed, handlers, warnings, unresolved, page, pageSize } = rankImpact(graph, request);
+export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
+  const { source, candidates, criteria, changed, handlers, warnings, unresolved, page, pageSize } = rankImpact(graph, request, revision);
   const start = (page - 1) * pageSize;
   const results = candidates.slice(start, start + pageSize).map(({ node, linked, path, score, mapped }) => ({
     scenario: node, linked, changePath: path, score, mapped,
     evidence: criteria.flatMap(({ id, ranked }) => (ranked?.scores.has(node) ? [{ id, ...ranked.explain(node) }] : [])),
   }));
   return {
-    schemaVersion: 1, scope: "impact", changed, ...(handlers && { handlers }), warnings, unresolved,
+    schemaVersion: 1, scope: "impact", ...(source && { source }), ...(revision && { revision }),
+    changed, ...(handlers && { handlers }), warnings, unresolved,
     requirements: criteria.map(({ id, links, ranked }) => ({
       id, linked: links.size, textMatches: ranked?.scores.size ?? null,
       status: links.size ? "linked" : !ranked ? "unavailable" : ranked.scores.size ? "unlinked" : "no-match",

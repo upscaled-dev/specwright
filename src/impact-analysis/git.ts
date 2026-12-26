@@ -1,13 +1,13 @@
 import { execFileSync } from "node:child_process";
 import type { SourceChange } from "./changes";
 import { maxFiles, maxSourceBytes, maxTotalBytes } from "./input";
+import { isFullCommitId } from "./snapshot";
 
-const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const utf8 = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
 
 // Only the CLI opts in to reading local objects. Never use paths, filters or checkout files to read blobs.
 export function gitChanges(base: string, head: string, cutoff?: number): SourceChange[] {
-  if (!objectId.test(base) || !objectId.test(head)) {throw new Error("Use two full commit IDs.");}
+  if (!isFullCommitId(base) || !isFullCommitId(head)) {throw new Error("Use two full commit IDs.");}
   const deadline = Date.now() + 15_000;
   const git = (...args: string[]) => {
     const timeout = deadline - Date.now();
@@ -54,7 +54,7 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
     const file = fields[i + 1];
     const from = meta?.[1];
     const to = meta?.[2];
-    if (!file || !from || !to || !objectId.test(from) || !objectId.test(to)) {
+    if (!file || !isFullCommitId(from) || !isFullCommitId(to)) {
       throw new Error("Only regular files in local Git revisions are supported.");
     }
     changes.push({ file, before: source(from), after: source(to) });

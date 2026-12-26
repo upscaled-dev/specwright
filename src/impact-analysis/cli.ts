@@ -8,7 +8,7 @@ import { readProject } from "./project-input";
 import { checkProjectRules, compareProjectRules } from "./project-comparison";
 import { ProjectSearch } from "./project-search";
 import { gitChanges } from "./git";
-import { analyzeImpact } from "./index";
+import { analyzeImpact, bindImpactGraph, type ImpactGraph } from "./index";
 import { maxObservationBytes } from "./input";
 import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayCutoff, replayImpact } from "./replay";
 
@@ -38,6 +38,13 @@ function readJson(file: string, limit: number, csv = false): unknown {
 
 export function run(args: string[]) {
   const [map, input, ...options] = args;
+  if (map === "--bind-graph") {
+    const [repositoryId, revision] = options;
+    if (!input || !repositoryId || !revision || options.length !== 2) {
+      throw new Error("Usage: node impact.cjs --bind-graph graph.json REPOSITORY_ID FULL_REVISION");
+    }
+    return graphJson(bindImpactGraph(readJson(input, maxGraphBytes) as MapGraph, repositoryId, revision));
+  }
   if (map === "--history") {
     const flag = options.indexOf("--query");
     const query = flag < 0 ? undefined : options[flag + 1];
@@ -87,7 +94,7 @@ export function run(args: string[]) {
     throw new Error("Usage: node impact.cjs graph.json request.json [--git BASE_COMMIT HEAD_COMMIT]"
       + " [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]");
   }
-  const graph = readJson(map, maxGraphBytes) as MapGraph;
+  const graph = readJson(map, maxGraphBytes) as ImpactGraph;
   const request = readJson(input, 8 * 1024 * 1024);
   if (!record(request)) {throw new Error("Expected a JSON request object.");}
   if (base && head) {
@@ -111,7 +118,7 @@ export function run(args: string[]) {
       ? replayImpact(graph, request, review, revision)
       : datedReplayImpact(graph, request, asOf, review, revision));
   }
-  return graphJson({ ...analyzeImpact(graph, request), revision });
+  return graphJson(analyzeImpact(graph, request, revision));
 }
 
 if (typeof require !== "undefined" && require.main === module) {

@@ -2,6 +2,7 @@ import { portablePath } from "../framework-map/storage";
 import { words } from "../framework-map/search";
 import { exact, record } from "../webview/protocol-validation";
 import type { SourceChange } from "./changes";
+import { isImpactSource, type ImpactSource } from "./snapshot";
 
 export interface Requirement {
   id: string;
@@ -10,6 +11,7 @@ export interface Requirement {
 }
 
 export interface ImpactRequest {
+  source?: ImpactSource;
   requirements?: Requirement[];
   synonyms?: string[][];
   changedNodeIds?: string[];
@@ -85,12 +87,13 @@ function validGlossary(value: unknown): value is string[][] {
   return true;
 }
 
-export function impactRequest(value: unknown): Required<ImpactRequest> {
+export function impactRequest(value: unknown) {
   if (!record(value) || Object.keys(value).some((key) =>
-    !["requirements", "synonyms", "changedNodeIds", "changes", "page", "pageSize"].includes(key))) {
+    !["source", "requirements", "synonyms", "changedNodeIds", "changes", "page", "pageSize"].includes(key))) {
     throw new Error("Expected an impact request with known fields.");
   }
-  const { requirements = [], synonyms = [], changedNodeIds = [], changes = [], page = 1, pageSize = 50 } = value;
+  const { source, requirements = [], synonyms = [], changedNodeIds = [], changes = [], page = 1, pageSize = 50 } = value;
+  if (source !== undefined && !isImpactSource(source)) {throw new Error("Invalid impact source proof.");}
   if (!validRequirements(requirements)) {throw new Error("Invalid or oversized requirements.");}
   if (!validGlossary(synonyms)) {throw new Error("Use disjoint groups of single-word synonyms.");}
   if (!ids(changedNodeIds) || !validChanges(changes)) {throw new Error("Invalid or oversized set of changes.");}
@@ -101,5 +104,5 @@ export function impactRequest(value: unknown): Required<ImpactRequest> {
   if (!requirements.length && !changedNodeIds.length && !Array.isArray(value["changes"])) {
     throw new Error("Supply at least one requirement or change.");
   }
-  return { requirements, synonyms, changedNodeIds, changes, page, pageSize };
+  return { source, requirements, synonyms, changedNodeIds, changes, page, pageSize };
 }

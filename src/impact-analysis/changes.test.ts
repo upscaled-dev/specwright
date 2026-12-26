@@ -7,7 +7,7 @@ import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { changedNodes } from "./changes";
-import { analyzeImpact } from "./index";
+import { analyzeImpact, bindImpactGraph } from "./index";
 
 const root = path.resolve("sample-workspace");
 const methodsFile = "pages/payments.ts";
@@ -481,7 +481,8 @@ describe("changedNodes", () => {
     const before = steps.replace("'I pay',", "'I pay', { tags: '@card' },");
     const after = before.replace("@card", "@mobile");
     const definitionId = `definition:${stepsFile}:2`;
-    const previous = analyzeImpact(await produce(methods, before), { changedNodeIds: [definitionId] });
+    const original = bindImpactGraph(await produce(methods, before), "payments", "a".repeat(40));
+    const previous = analyzeImpact(original, { source: original.source, changedNodeIds: [definitionId] });
     expect(previous.results.map(({ scenario }) => scenario.title)).toEqual(["Pay by card"]);
     const report = analyzeImpact(await produce(methods, after), { changes: [{ file: stepsFile, before, after }] });
     expect(report.changed.map(({ id }) => id)).toEqual([definitionId]);

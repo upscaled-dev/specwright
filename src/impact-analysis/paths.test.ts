@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { expect, it } from "vitest";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { analyzeImpact } from "./index";
+import { analyzeImpact, bindImpactGraph } from "./index";
 
 // Enumerate all valid wiring of two independent steps, two definitions, a method and an API.
 // Keeping the nodes in reverse order also checks that the input need not be topologically sorted.
@@ -34,10 +34,11 @@ function forwardPaths(graph: MapGraph, node: MapNode): string[][] {
 it("agrees with every shortest forward path for every nonempty change set on the small maps", () => {
   let tested = 0;
   for (const graph of maps()) {
+    const bound = bindImpactGraph(graph, "checkout", "a".repeat(40));
     const choices = graph.nodes.slice(-2).map((scenario) => forwardPaths(graph, scenario));
     for (let mask = 1; mask < 2 ** graph.nodes.length; mask++) {
       const changedNodeIds = graph.nodes.filter((_, i) => mask & (1 << i)).map((node) => node.id);
-      const report = analyzeImpact(graph, { changedNodeIds });
+      const report = analyzeImpact(bound, { source: bound.source, changedNodeIds });
       const expected = choices.map((paths) => paths.filter((path) => changedNodeIds.includes(path.at(-1)!)))
         .filter((paths) => paths.length);
       assert.equal(report.mapped, expected.length);

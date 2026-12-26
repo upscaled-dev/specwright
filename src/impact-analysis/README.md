@@ -90,7 +90,7 @@ node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/e
 
 Between the commands, review the full population independently. Set each case's `relevant` to `true`, `false`, or `null` when you cannot tell or have yet to review it. Record eligible defects in `missingTests` or, with `--as-of`, in [`laterDefects`](#grade-defects-reported-after-a-cutoff). You can also record `reviewDurationMs` and add `warningJudgments` rows with `rule`, `file` and `actionable` using the [warning review rules](#review-warning-quality). Include silent changes when you judge that a warning was warranted.
 
-Preserve every case, its order and identity, the review scope, and the fingerprint fields. `snapshot` binds the graph and change inputs. `predictionFingerprint` also binds the selection order, comparison windows and warning outputs from the engine that prepared the form. The command rejects a form that no longer matches. A form and report each have a 16 MiB limit, and embedded review duration and warning judgments use the same 4 MiB observation limit as benchmarks.
+Preserve every case, its order and identity, the review scope, and the fingerprint fields. Keep the `source` field when the form includes one. `snapshot` binds the graph and change inputs. `predictionFingerprint` also binds the selection order, comparison windows and warning outputs from the engine that prepared the form. The command rejects a form that no longer matches. A form and report each have a 16 MiB limit, and embedded review duration and warning judgments use the same 4 MiB observation limit as benchmarks.
 
 The second command reveals the benchmark, including the method comparisons, missed cases, unreviewed suggestions and false warnings. Replay timing includes pilot form validation and fingerprinting. Notifications remain disabled.
 
@@ -104,7 +104,7 @@ node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/e
 ```
 
 1. Rebuild the full graph at the revision under review. Use only the requirements, known defects, glossary and links available when the change was made. Keep later failures and fixes out of the request. With Git, put `--git BASE HEAD` before `--replay` both times.
-2. Save the blank form locally. Keep its `snapshot` fingerprint intact. It binds the graph, change inputs and any Git revisions, excluding page settings. Keep JSON field order and record the engine version separately. The fingerprint detects mismatched inputs. The evaluator cannot verify when those inputs became available.
+2. Save the blank form locally. Keep its `snapshot` fingerprint and any `source` field intact. The fingerprint binds the graph, change inputs, graph source identity when supplied, and any Git revisions, excluding page settings. Keep JSON field order and record the engine version separately. The fingerprint detects mismatched inputs. The evaluator cannot verify when those inputs became available.
 3. Review the full suite independently, including cases the engine missed. Put scenario or example IDs from the graph into `relevant` or `irrelevant`. Omit uncertain cases. Put unique defect IDs that lacked an existing regression test into `missingTests`. Keep each list within 50,000 entries and the file within 16 MiB. A defect ID may use up to 100 ASCII letters, digits, underscores, dots, colons or hyphens.
 4. Run again with the completed form. Compare explicit links alone, all mapped callers including links, the first ten additional suggestions, and their combined shortlist. Each group reports precision among reviewed results and recall among all labelled relevant cases. An undefined ratio is `null`. Unreviewed rows remain separate. Each group has a `missed` count and a `missedIds` list of the relevant cases outside that group, in the order supplied in `relevant`. The top-level `missedIds` repeats `shortlist.missedIds` for existing consumers. Replay results are independent of display paging. Defects without tests never enter those ratios.
 
@@ -196,11 +196,26 @@ The synthetic review records one actionable and one false `unsupported-file` war
 
 ## Analyze your own change
 
-1. Export **Full JSON** from a refreshed [Framework Map](../../docs/framework-map.md) for the revision under review. Use a single folder. The graph must describe the after revision. Version 1 has no revision fingerprint, so verify this before relying on any result.
-2. Prepare a JSON request. Supply one or more of `requirements`, `changedNodeIds` and `changes`. A requirement has a unique ID, text and optional `linked` array of explicit scenario or example IDs from this graph. Use separate records for individual criteria. A story link alone cannot establish a criterion link. Use `changedNodeIds` for known methods, API calls or other graph nodes. Source pairs use the exact relative paths in the map.
+1. Export **Full JSON** from a refreshed [Framework Map](../../docs/framework-map.md) for the after revision. Use a single folder. You can use a plain export for text or source changes. If you supply node IDs, [bind the export first](#bind-explicit-node-ids-to-an-export).
+2. Prepare a JSON request. Supply one or more of `requirements`, `changedNodeIds` and `changes`. A requirement has a unique ID, text and optional `linked` array of scenario or example IDs. Use separate records for individual criteria. A story link alone cannot establish a criterion link. Use `changedNodeIds` for known methods, API calls or other graph nodes you reviewed. Source pairs use the exact relative paths in the map.
 3. Run `node out/impact.cjs graph.json request.json`. Read the JSON on stdout. Invalid inputs fail with a nonzero exit code. Inspect warnings before interpreting an empty result. Adjust the one-based `page` and `pageSize` fields to review the whole set. The default is 50 per page and the maximum is 100.
-4. For two local commits, run `node out/impact.cjs graph.json request.json --git BASE HEAD` from the trusted repository containing the commits. Substitute full lowercase commit IDs. Use `{}` for a code-only request. Omit `changes` in Git mode. Git needs support for `--no-lazy-fetch`. The adapter reads local objects with no checkout, rename detection, remote fetch, external diff or text conversion. Paths are relative to the repository root. A renamed file appears as a removal and an addition. Compare smaller revisions or use explicit source pairs if the diff includes unsupported files. The report records the two requested revisions. Identical trees produce an empty source comparison, equivalent to supplying `"changes": []` explicitly.
+4. For two local commits, run `node out/impact.cjs graph.json request.json --git BASE HEAD` from the trusted repository containing the commits. Substitute full lowercase commit IDs. With a bound export, its source revision must equal `HEAD`. Use `{}` for a code-only request. Omit `changes` in Git mode. Git needs support for `--no-lazy-fetch`. The adapter reads local objects with no checkout, rename detection, remote fetch, external diff or text conversion. Paths are relative to the repository root. A renamed file appears as a removal and an addition. Compare smaller revisions or use explicit source pairs if the diff includes unsupported files. The report records the two requested revisions. Identical trees produce an empty source comparison, equivalent to supplying `"changes": []` explicitly.
 5. To use the engine directly, import `analyzeImpact(graph, request)` from [index.ts](index.ts). It is synchronous, in memory and independent of Git and VS Code. Run it outside the editor event loop. No editor command or UI is installed.
+
+### Bind explicit node IDs to an export
+
+Choose a stable, non-secret ID for the repository. Use 1 to 100 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Set `REVISION` to the full lowercase commit ID of the export. Save the bound graph alongside the original export.
+
+```sh
+node out/impact.cjs --bind-graph graph.json checkout "$REVISION" > bound.json
+node -p 'JSON.stringify(require("./bound.json").source, null, 2)'
+```
+
+When you first review IDs in `bound.json`, copy its `source` object into the top level of your request with the `linked` or `changedNodeIds` arrays. Run `node out/impact.cjs bound.json request.json`. The report includes the repository ID, revision and graph fingerprint under `source`. Use the original bound graph and request for later pages, replay, pilot or benchmark. For a new export, review its IDs again before preparing a new request. A scenario ID based on a file and line can refer to a different scenario after an edit.
+
+For library callers, `bindImpactGraph(graph, repositoryId, revision)` in [index.ts](index.ts) returns the same bound input. Use `analyzeImpact(bound, { source: bound.source, changedNodeIds: reviewedIds })` with IDs reviewed in that graph. If you pass a Git revision range to an impact library function, its `head` must match the bound revision.
+
+The binding checks the supplied repository ID and revision against the request and verifies the fingerprint of the serialized full graph. Preserve the exported graph and its order. The caller is responsible for verifying which checkout produced the export. Binding does not query Git or verify the declared origin. Invalid or missing proof for explicit IDs stops analysis before it can return any mapped cases or suggestions.
 
 ## Reading the report
 

@@ -6,11 +6,11 @@ import { exact, record } from "../webview/protocol-validation";
 import { sourceWarningRules } from "./changes";
 import { rankImpact, type ImpactRequest } from "./index";
 import { maxObservationBytes, utcTimestamp } from "./input";
+import { sameImpactSource, type ImpactGraph, type ImpactRevision } from "./snapshot";
 
 const replayLimit = 10;
 const maxReviewIds = 50000;
 const defectId = /^[\w.:-]{1,100}$/;
-type ReplayRevision = { base: string; head: string };
 
 function uniqueIds(value: unknown, allowed: (id: string) => boolean): Set<string> {
   if (!Array.isArray(value) || value.length > maxReviewIds) {throw new Error("Expected unique labels for this snapshot.");}
@@ -75,9 +75,10 @@ function gradeLaterDefects(
   return { total: results.length, ...tested, missingTest, unknown, results };
 }
 
-function prepareReplay(graph: MapGraph, request: ImpactRequest, revision?: ReplayRevision, asOf?: string) {
+function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, asOf?: string) {
   const timeframe = asOf === undefined ? undefined : { asOf, cutoff: replayCutoff(asOf) };
-  const ranking = rankImpact(graph, request);
+  const ranking = rankImpact(input, request, revision);
+  const { graph, source } = ranking;
   const { requirements, changes, changedNodeIds, synonyms } = request;
   const mapped = ranking.candidates.filter(row => row.mapped);
   const ids = (rows: typeof ranking.candidates) => rows.map(({ node }) => node.id);
@@ -87,26 +88,27 @@ function prepareReplay(graph: MapGraph, request: ImpactRequest, revision?: Repla
   const suggestionIds = ids(suggestions);
   const dated = timeframe ? [timeframe.asOf, mappedIds, suggestionIds] : [];
   const snapshot = createHash("sha256").update(JSON.stringify([
-    graph, requirements, changes, changedNodeIds, synonyms, revision, ...dated,
+    graph, requirements, changes, changedNodeIds, synonyms, revision, ...dated, ...(source ? [source] : []),
   ])).digest("hex");
   let methods: ReturnType<typeof ranking.comparison> | undefined;
   return {
-    graph, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds,
+    graph, source, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds,
     comparisons: () => methods ??= ranking.comparison(replayLimit),
   };
 }
 
 /** Rank once, before consulting later outcomes. Keep every mapped caller regardless of the display page. */
 function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unknown) {
-  const { graph, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
+  const { graph, source, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
   const { warnings, unresolved, sourceWarnings, warningEvidence, unresolvedChangedFiles } = ranking;
   if (labels === undefined) {
     const laterDefects = timeframe ? [] : undefined;
-    return { snapshot, relevant: [], irrelevant: [], missingTests: [], laterDefects };
+    return { snapshot, source, relevant: [], irrelevant: [], missingTests: [], laterDefects };
   }
-  const keys = timeframe ? ["snapshot", "asOf", "relevant", "irrelevant", "laterDefects"]
-    : ["snapshot", "relevant", "irrelevant", "missingTests"];
-  if (!record(labels) || !exact(labels, keys) || labels["snapshot"] !== snapshot || labels["asOf"] !== timeframe?.asOf) {
+  const keys = ["snapshot", "relevant", "irrelevant", ...(timeframe ? ["asOf", "laterDefects"] : ["missingTests"]),
+    ...(source ? ["source"] : [])];
+  if (!record(labels) || !exact(labels, keys) || labels["snapshot"] !== snapshot || labels["asOf"] !== timeframe?.asOf
+    || (source && !sameImpactSource(labels["source"], source))) {
     throw new Error("Expected review labels for the same graph and change.");
   }
   const cases = new Set(graph.nodes.filter(isScenario).map(node => node.id));
@@ -160,7 +162,7 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
   const shortlist = measure([...mappedIds, ...suggestionIds]);
   const methods = comparisons();
   return {
-    snapshot, revision, warnings, unresolved, missingTests,
+    snapshot, source, revision, warnings, unresolved, missingTests,
     links: measure(linkedIds),
     mapped: measure(mappedIds), suggestions: measure(suggestionIds), shortlist,
     missedIds: shortlist.missedIds,
@@ -182,8 +184,8 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
 
 function publicReport<Replay extends ReturnType<typeof evaluateReplay>>(replay: Replay) {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
-  const { metrics, laterDefects, ...report } = replay;
-  return report;
+  const { source, metrics, laterDefects, ...report } = replay;
+  return { ...report, ...(source && { source }) };
 }
 
 function datedReport<Report extends { snapshot: string; missingTests: unknown }, Defects>(
@@ -195,14 +197,14 @@ function datedReport<Report extends { snapshot: string; missingTests: unknown },
   return { snapshot, asOf, ...results, laterDefects };
 }
 
-export function replayImpact(graph: MapGraph, request: ImpactRequest, labels?: unknown, revision?: ReplayRevision) {
+export function replayImpact(graph: ImpactGraph, request: ImpactRequest, labels?: unknown, revision?: ImpactRevision) {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
-  const { metrics, laterDefects, ...report } = evaluateReplay(prepareReplay(graph, request, revision), labels);
-  return report;
+  const { source, metrics, laterDefects, ...report } = evaluateReplay(prepareReplay(graph, request, revision), labels);
+  return { ...report, ...(source && { source }) };
 }
 
 export function datedReplayImpact(
-  graph: MapGraph, request: ImpactRequest, asOf: string, labels?: unknown, revision?: ReplayRevision,
+  graph: ImpactGraph, request: ImpactRequest, asOf: string, labels?: unknown, revision?: ImpactRevision,
 ) {
   const replay = evaluateReplay(prepareReplay(graph, request, revision, asOf), labels);
   return datedReport(publicReport(replay), asOf, replay.laterDefects);
@@ -350,29 +352,29 @@ function finishBenchmark(graph: MapGraph, replay: ReturnType<typeof evaluateRepl
 }
 
 function measureBenchmark(
-  graph: MapGraph, request: ImpactRequest, labels: unknown, revision?: ReplayRevision, observations?: unknown, asOf?: string,
+  graph: ImpactGraph, request: ImpactRequest, labels: unknown, revision?: ImpactRevision, observations?: unknown, asOf?: string,
 ) {
   const start = performance.now();
-  const replay = evaluateReplay(prepareReplay(graph, request, revision, asOf), labels);
-  return finishBenchmark(graph, replay, start, observations);
+  const prepared = prepareReplay(graph, request, revision, asOf);
+  return finishBenchmark(prepared.graph, evaluateReplay(prepared, labels), start, observations);
 }
 
 export function benchmarkImpact(
-  graph: MapGraph, request: ImpactRequest, labels: unknown, revision?: ReplayRevision, observations?: unknown,
+  graph: ImpactGraph, request: ImpactRequest, labels: unknown, revision?: ImpactRevision, observations?: unknown,
 ) {
   const { replay, benchmark } = measureBenchmark(graph, request, labels, revision, observations);
   return { ...publicReport(replay), benchmark };
 }
 
 export function datedBenchmarkImpact(
-  graph: MapGraph, request: ImpactRequest, asOf: string, labels: unknown, revision?: ReplayRevision, observations?: unknown,
+  graph: ImpactGraph, request: ImpactRequest, asOf: string, labels: unknown, revision?: ImpactRevision, observations?: unknown,
 ) {
   const { replay, benchmark } = measureBenchmark(graph, request, labels, revision, observations, asOf);
   return { ...datedReport(publicReport(replay), asOf, replay.laterDefects), benchmark };
 }
 
 function pilotTemplate(prepared: ReturnType<typeof prepareReplay>) {
-  const { graph, timeframe, revision, snapshot, ranking, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
+  const { graph, source, timeframe, revision, snapshot, ranking, linkedIds, mappedIds, suggestionIds, comparisons } = prepared;
   const { warningEvidence, warnings, unresolved } = ranking;
   const prediction = createHash("sha256");
   for (const part of [
@@ -387,7 +389,7 @@ function pilotTemplate(prepared: ReturnType<typeof prepareReplay>) {
     .map(({ id, type, title, file, line }) => ({ id, type, title, file, line, relevant: null }));
   return {
     snapshot, predictionFingerprint: prediction.digest("hex"),
-    ...(revision && { revision }), ...(timeframe && { asOf: timeframe.asOf }),
+    ...(source && { source }), ...(revision && { revision }), ...(timeframe && { asOf: timeframe.asOf }),
     cases, changedFiles: [...warningEvidence.changedFiles].sort(), warningRules: [...sourceWarningRules],
     reviewDurationMs: null, warningJudgments: [],
     ...(timeframe ? { laterDefects: [] } : { missingTests: [] }),
@@ -398,7 +400,7 @@ function sameStrings(actual: unknown, expected: readonly string[]) {
   return Array.isArray(actual) && actual.length === expected.length && expected.every((item, i) => actual[i] === item);
 }
 
-function sameRevision(actual: unknown, expected: ReplayRevision | undefined) {
+function sameRevision(actual: unknown, expected: ImpactRevision | undefined) {
   if (!expected) {return actual === undefined;}
   return record(actual) && exact(actual, ["base", "head"]) && actual["base"] === expected.base && actual["head"] === expected.head;
 }
@@ -407,6 +409,7 @@ function pilotReview(form: unknown, template: ReturnType<typeof pilotTemplate>) 
   if (!record(form) || !exact(form, Object.keys(template))
     || form["snapshot"] !== template.snapshot || form["predictionFingerprint"] !== template.predictionFingerprint
     || form["asOf"] !== template.asOf || !sameRevision(form["revision"], template.revision)
+    || (template.source && !sameImpactSource(form["source"], template.source))
     || !sameStrings(form["changedFiles"], template.changedFiles) || !sameStrings(form["warningRules"], template.warningRules)) {
     throw new Error("Expected a pilot form for the same graph, change and predictions.");
   }
@@ -432,7 +435,7 @@ function pilotReview(form: unknown, template: ReturnType<typeof pilotTemplate>) 
   }
   const snapshot = template.snapshot;
   const labels = {
-    snapshot, relevant, irrelevant,
+    snapshot, ...(template.source && { source: template.source }), relevant, irrelevant,
     ...(template.asOf === undefined ? { missingTests: form["missingTests"] }
       : { asOf: template.asOf, laterDefects: form["laterDefects"] }),
   };
@@ -447,14 +450,14 @@ function pilotReview(form: unknown, template: ReturnType<typeof pilotTemplate>) 
 }
 
 export function pilotImpact(
-  graph: MapGraph, request: ImpactRequest, form?: unknown, revision?: ReplayRevision, asOf?: string,
+  graph: ImpactGraph, request: ImpactRequest, form?: unknown, revision?: ImpactRevision, asOf?: string,
 ) {
   const start = performance.now();
   const prepared = prepareReplay(graph, request, revision, asOf);
   const template = pilotTemplate(prepared);
   if (form === undefined) {return template;}
   const { labels, observations } = pilotReview(form, template);
-  const { replay, benchmark } = finishBenchmark(graph, evaluateReplay(prepared, labels), start, observations);
+  const { replay, benchmark } = finishBenchmark(prepared.graph, evaluateReplay(prepared, labels), start, observations);
   const report = publicReport(replay);
   return { ...(asOf === undefined ? report : datedReport(report, asOf, replay.laterDefects)), benchmark };
 }

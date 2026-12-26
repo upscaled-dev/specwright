@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { expect, it } from "vitest";
 import { buildFrameworkGraph } from "../framework-map/graph";
 import { FeatureParser } from "../parsers/feature-parser";
-import { analyzeImpact } from "./index";
+import { analyzeImpact, bindImpactGraph } from "./index";
 import { replayImpact } from "./replay";
 
 function workflow(feature: string) {
@@ -37,9 +37,9 @@ it("ranks the matching workflow above its reversal and shows both Gherkin lines"
 });
 
 it("matches both directions, independent of graph order, and keeps explicit links first across pages", () => {
-  const graph = { ...transfer, edges: [...transfer.edges].reverse() };
+  const graph = bindImpactGraph({ ...transfer, edges: [...transfer.edges].reverse() }, "transfers", "a".repeat(40));
   const legacy = transfer.nodes[0]!;
-  const request = { requirements: [
+  const request = { source: graph.source, requirements: [
     { id: "current", text: "Release funds AFTER verify identity.", linked: [legacy.id] },
     { id: "past", text: "Verify identity after release funds" },
     criterion,

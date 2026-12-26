@@ -9,7 +9,8 @@ import { buildFrameworkGraph } from "../framework-map/graph";
 import { maxGraphBytes, serializeGraph } from "../framework-map/storage";
 import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
-import type { analyzeImpact } from "./index";
+import type { MapGraph } from "../webview/framework-map-protocol";
+import { bindImpactGraph, type analyzeImpact } from "./index";
 import { run as runImpact } from "./cli";
 import request from "./example/request.json";
 import sample from "./example/graph.json";
@@ -22,6 +23,49 @@ function buildCli(cwd: string) {
   buildSync({ entryPoints: [path.join(__dirname, "cli.ts")], outfile: cli, platform: "node", bundle: true });
   return cli;
 }
+
+it("links the parsed case from its bound export and rejects a new case at the same file and line", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-source-"));
+  try {
+    const cli = buildCli(cwd);
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd, encoding: "utf8", timeout: 10000 });
+    const feature = "customer.feature";
+    const exportMap = (name: string, title: string, step: string) => {
+      const { scenarios } = FeatureParser.create().parseFeatureContent(
+        `Feature: Customers\n  Scenario: ${title}\n    When ${step}`, { captureStepLocations: true },
+      )!;
+      const graph = buildFrameworkGraph(cwd, scenarios.map(scenario => ({ ...scenario, filePath: path.join(cwd, feature) })), []);
+      const full = path.join(cwd, `${name}.json`);
+      const bound = path.join(cwd, `${name}-bound.json`);
+      writeFileSync(full, serializeGraph(graph));
+      const binding = run("--bind-graph", full, "customer-portal", "a".repeat(40));
+      expect(binding).toMatchObject({ status: 0, stderr: "" });
+      writeFileSync(bound, binding.stdout);
+      return { bound, node: graph.nodes[0]!, source: JSON.parse(binding.stdout).source };
+    };
+    const before = exportMap("before", "Authorise Visa payment", "I approve the card");
+    const after = exportMap("after", "Delete the customer account", "I confirm deletion");
+    expect(before.node.id).toBe(after.node.id);
+    const input = path.join(cwd, "request.json");
+    writeFileSync(input, JSON.stringify({
+      source: before.source, requirements: [{ id: "PAY-1", text: "Visa", linked: [before.node.id] }],
+    }));
+    const valid = run(before.bound, input);
+    expect(valid).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(valid.stdout)).toMatchObject({
+      source: { repositoryId: "customer-portal", revision: "a".repeat(40), graphFingerprint: before.source.graphFingerprint },
+      mapped: 1, total: 1, results: [{
+        scenario: { id: before.node.id, title: "Authorise Visa payment", file: feature, line: 2 },
+        linked: ["PAY-1"], mapped: true,
+      }],
+    });
+    expect(valid.stdout).not.toContain(cwd);
+    const reused = run(after.bound, input);
+    expect(reused).toMatchObject({ status: 1, stdout: "", stderr: expect.stringContaining("request source does not match") });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 it.each([
   "export function fulfil() { return 1; }",
@@ -155,7 +199,9 @@ it.each([
     expect(observed(report)).toEqual(paths);
 
     const requestNode = graph.nodes.find(({ title }) => title === "POST /shipments")!;
-    const seeded = analyze({ changedNodeIds: [requestNode.id] });
+    const bound = bindImpactGraph(graph, "dispatch", "a".repeat(40));
+    writeFileSync(map, JSON.stringify(bound));
+    const seeded = analyze({ source: bound.source, changedNodeIds: [requestNode.id] });
     expect(seeded.mapped).toBe(2);
     expect(observed(seeded)).toEqual(paths.map((route) => [...route, ["API request", "POST /shipments", serviceFile, 3]]));
     expect(graph.edges).toContainEqual({ from: graph.nodes.find(({ type }) => type === "Handler")!.id,
@@ -284,11 +330,14 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
       expect(future.stderr).toContain("Git commits must be recorded by the replay cutoff.");
     }
     const unrelated = "scenario:checkout.feature:13";
-    writeFileSync(map, JSON.stringify({
-      ...sample,
-      nodes: [...sample.nodes, { id: unrelated, type: "Scenario", title: "Sign in", file: "checkout.feature", line: 13 }],
-    }));
+    const checkout = sample as MapGraph;
+    const bound = bindImpactGraph({
+      ...checkout,
+      nodes: [...checkout.nodes, { id: unrelated, type: "Scenario", title: "Sign in", file: "checkout.feature", line: 13 }],
+    }, "checkout", head);
+    writeFileSync(map, JSON.stringify(bound));
     writeFileSync(input, JSON.stringify({
+      source: bound.source,
       requirements: [{ id: "AC-PAY", text: "Reimbursement", linked: [amex] }],
       synonyms: request.synonyms,
       pageSize: 1,
@@ -298,7 +347,7 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     const scored = run("--git", base, head, "--replay", labels);
     expect(scored).toMatchObject({ status: 0, stderr: "" });
     expect(JSON.parse(scored.stdout)).toMatchObject({
-      revision: { base, head },
+      source: bound.source, revision: { base, head },
       links: { found: 1, missed: 3, missedIds: [unrelated, refund, visa] },
       mapped: { found: 2, missed: 2, missedIds: [unrelated, refund] },
       suggestions: { found: 1, missed: 3, missedIds: [unrelated, amex, visa] },
@@ -310,7 +359,9 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
         glossary: { additional: { results: [{ id: refund, outcome: "relevant" }] } },
       },
     });
-    expect(run("--git", head, base, "--replay", labels)).toMatchObject({ status: 1, stdout: "" });
+    expect(run("--git", head, base, "--replay", labels)).toMatchObject({
+      status: 1, stdout: "", stderr: expect.stringContaining("must match the Git head"),
+    });
     writeFileSync(input, "{}");
     const bom = structuredClone(sample);
     const method = bom.nodes.find((n) => n.title === "Checkout.submit")!;

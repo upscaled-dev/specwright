@@ -122,7 +122,9 @@ it("retains legacy report types and exposes dated outcomes to TypeScript callers
   expectTypeOf<ReturnType<typeof benchmarkImpact>["missingTests"]>().toEqualTypeOf<number>();
   const linkCount = (report: ReturnType<typeof replayImpact>) =>
     report.shortlist ? report.comparison.links.total : report.relevant.length;
+  expect(ordinary).not.toHaveProperty("source");
   expect(linkCount(ordinary)).toBe(0);
+  expect(replayImpact(graph, request, ordinary)).toMatchObject({ shortlist: { total: 3, unreviewed: 3 } });
   expect(linkCount(replayImpact(graph, request, labels))).toBe(0);
 
   const dated = datedReplayImpact(graph, request, cutoff);
@@ -171,16 +173,17 @@ function payoutFixture() {
       id: String(i), title: i === 123 ? "Unrelated" : "Payout", file: "test.feature", line: i + 1, type: "Example",
     })), edges: [],
   };
+  const bound = ranking.bindImpactGraph(data, "payouts", "a".repeat(40));
   const linked = data.nodes.slice(0, 111).map(node => node.id);
-  const query = { requirements: [{ id: "A", text: "Payout", linked }], changedNodeIds: ["111"], pageSize: 1 };
-  return { data, query };
+  const query = { source: bound.source, requirements: [{ id: "A", text: "Payout", linked }], changedNodeIds: ["111"], pageSize: 1 };
+  return { data, bound, query };
 }
 
 it("scores all mapped rows plus ten suggestions once even when the UI shows only one row", () => {
-  const { data, query } = payoutFixture();
-  const { snapshot } = replayImpact(data, query);
-  const review = { snapshot, relevant: ["123", "121", "110", "122", "111"], irrelevant: ["112"], missingTests: [] };
-  const report = replayImpact(data, { ...query, page: 4 }, review);
+  const { data, bound, query } = payoutFixture();
+  const unlabelled = replayImpact(bound, query);
+  const review = { ...unlabelled, relevant: ["123", "121", "110", "122", "111"], irrelevant: ["112"] };
+  const report = replayImpact(bound, { ...query, page: 4 }, review);
   const firstTen = data.nodes.slice(0, 10).map(({ id }) => ({ id, outcome: "unreviewed" }));
   const nextTen = data.nodes.slice(112, 122).map(({ id }) => ({
     id, outcome: id === "112" ? "irrelevant" : id === "121" ? "relevant" : "unreviewed",
@@ -204,9 +207,8 @@ it("scores all mapped rows plus ten suggestions once even when the UI shows only
       combined: { results: firstTen, additional: { results: nextTen } },
     },
   });
-  expect(replayImpact(data, query, review)).toEqual(report);
-  const unlabelled = { snapshot, relevant: [], irrelevant: [], missingTests: [] };
-  expect(replayImpact(data, query, unlabelled)).toMatchObject({
+  expect(replayImpact(bound, query, review)).toEqual(report);
+  expect(replayImpact(bound, query, unlabelled)).toMatchObject({
     links: { precision: null, recall: null, missed: 0, missedIds: [] },
     mapped: { precision: null, recall: null, missed: 0, missedIds: [] },
     suggestions: { precision: null, recall: null, missed: 0, missedIds: [] },
@@ -215,14 +217,42 @@ it("scores all mapped rows plus ten suggestions once even when the UI shows only
   });
 });
 
+it("checks source proof and the supplied head across replay, pilot and benchmark", () => {
+  const { data, bound, query } = payoutFixture();
+  const revision = { base: "b".repeat(40), head: bound.source.revision };
+  const labels = replayImpact(bound, query, undefined, revision);
+  const pilot = pilotImpact(bound, query, undefined, revision, cutoff);
+  expect(labels.source?.repositoryId).toBe("payouts");
+  expect(pilot).toMatchObject({ source: bound.source, revision });
+  expect(pilotImpact(bound, query, pilot, revision, cutoff)).toMatchObject({
+    source: bound.source, revision, links: { total: 111 }, benchmark: { cases: 124 },
+  });
+  expect(benchmarkImpact(bound, query, labels, revision)).toMatchObject({
+    source: bound.source, revision, links: { total: 111 }, benchmark: { cases: 124 },
+  });
+  const wrong = ranking.bindImpactGraph(data, "other-payouts", bound.source.revision);
+  for (const run of [
+    (input: ranking.ImpactGraph, git: typeof revision) => replayImpact(input, query, labels, git),
+    (input: ranking.ImpactGraph, git: typeof revision) => datedReplayImpact(input, query, cutoff, undefined, git),
+    (input: ranking.ImpactGraph, git: typeof revision) => pilotImpact(input, query, pilot, git, cutoff),
+    (input: ranking.ImpactGraph, git: typeof revision) => benchmarkImpact(input, query, labels, git),
+    (input: ranking.ImpactGraph, git: typeof revision) => datedBenchmarkImpact(input, query, cutoff, labels, git),
+  ]) {
+    expect(() => run(wrong, revision)).toThrow(/request source does not match/);
+    expect(() => run(bound, { ...revision, head: revision.base })).toThrow(/match the Git head/);
+  }
+  expect(() => replayImpact(bound, query, { ...labels, source: wrong.source }, revision)).toThrow(/same graph and change/);
+  expect(() => pilotImpact(bound, query, { ...pilot, source: wrong.source }, revision, cutoff)).toThrow(/same graph, change and predictions/);
+});
+
 it("freezes the ordered historical selection and grades each later defect separately from test relevance", () => {
-  const { data, query } = payoutFixture();
-  const template = datedReplayImpact(data, query, cutoff);
+  const { data, bound, query } = payoutFixture();
+  const template = datedReplayImpact(bound, query, cutoff);
   const ids = data.nodes.map(({ id }) => id);
   const snapshot = createHash("sha256").update(JSON.stringify([
-    data, query.requirements, null, query.changedNodeIds, null, null, cutoff, ids.slice(0, 112), ids.slice(112, 122),
+    data, query.requirements, null, query.changedNodeIds, null, null, cutoff, ids.slice(0, 112), ids.slice(112, 122), bound.source,
   ])).digest("hex");
-  expect(template).toEqual({ snapshot, asOf: cutoff, relevant: [], irrelevant: [], laterDefects: [] });
+  expect(template).toEqual({ snapshot, source: bound.source, asOf: cutoff, relevant: [], irrelevant: [], laterDefects: [] });
   const laterDefects = [
     { id: "SPW-201", reportedAt, reproducers: ["121", "111"] },
     { id: "SPW-202", reportedAt, reproducers: ["121"] },
@@ -231,7 +261,7 @@ it("freezes the ordered historical selection and grades each later defect separa
     { id: "SPW-205", reportedAt, reproducers: null },
   ];
   const review = { ...template, laterDefects };
-  const { laterDefects: graded, ...performance } = datedReplayImpact(data, { ...query, page: 4 }, cutoff, review);
+  const { laterDefects: graded, ...performance } = datedReplayImpact(bound, { ...query, page: 4 }, cutoff, review);
   expect(graded).toEqual({
     total: 5, mapped: 1, suggested: 1, missed: 1, missingTest: 1, unknown: 1,
     results: [
@@ -244,7 +274,7 @@ it("freezes the ordered historical selection and grades each later defect separa
     shortlist: { total: 122, found: 0, irrelevant: 0, unreviewed: 122, precision: null, recall: null },
   });
   expect(performance).not.toHaveProperty("missingTests");
-  const empty = datedReplayImpact(data, query, cutoff, template);
+  const empty = datedReplayImpact(bound, query, cutoff, template);
   expect(empty).toEqual({ ...performance, laterDefects: { total: 0, mapped: 0, suggested: 0, missed: 0, missingTest: 0, unknown: 0, results: [] } });
 });
 
