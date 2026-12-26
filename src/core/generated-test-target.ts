@@ -1,8 +1,13 @@
 import * as fs from "node:fs";
+import { open, realpath } from "node:fs/promises";
 import * as path from "node:path";
+import { generatedSpecFilter, isSameOrInsideDir, toPathFilterRegex } from "../utils/working-dir";
+import { listGeneratedSpecs } from "./generated-spec-freshness";
+import { duplicateTitleAdvice, inspectGeneratedTests } from "./generated-test-titles";
 import {
   parseBddFileData,
-  parseBddSourceData,
+  parseBddSourcePath,
+  newestGeneratedSpecPath,
   resolveGeneratedSpecPaths,
 } from "../parsers/bdd-file-data-parser";
 
@@ -18,6 +23,57 @@ export function generatedSpecPaths(
   return resolveGeneratedSpecPaths(workingDir, featuresGenDir, featurePath);
 }
 
+/** Scope a feature or folder using the source identities in the current generated directory. */
+export async function scopedGeneratedSpecFilter(workingDir: string, featuresGenDir: string, target: string, signal?: AbortSignal): Promise<string> {
+  const root = path.resolve(workingDir, featuresGenDir);
+  const candidates = await listGeneratedSpecs(root, signal);
+  if (candidates === undefined) {
+    throw new Error(`Could not scan generated specs in ${root}. Run bddgen and check playwrightBddRunner.featuresGenDir before retrying.`);
+  }
+  const newest = new Map<string, string>();
+  for (const spec of candidates) {
+    signal?.throwIfAborted();
+    const stem = spec.match(/^(.*\.feature)\.spec\.[jt]s$/u)?.[1];
+    if (stem === undefined) {continue;}
+    const selected = newest.has(stem) ? newestGeneratedSpecPath(stem) : spec;
+    if (selected === undefined) {throw new Error(`Generated specs for ${stem} changed during selection. Run bddgen and retry.`);}
+    newest.set(stem, selected);
+  }
+  const specs: string[] = [];
+  const header = Buffer.alloc(8192);
+  for (const spec of newest.values()) {
+    const source = parseBddSourcePath(await readGeneratedHeader(spec, header, signal), workingDir);
+    if (source === undefined) {
+      throw new Error(`Generated spec ${spec} has no readable source identity. Run bddgen and retry.`);
+    }
+    if (isSameOrInsideDir(source, target)) {specs.push(spec);}
+  }
+  if (specs.length === 0) {
+    throw new Error(`No generated specs match ${target}. Run bddgen and check playwrightBddRunner.featuresGenDir before retrying.`);
+  }
+  const physicalRoot = path.resolve(await realpath(workingDir), featuresGenDir);
+  signal?.throwIfAborted();
+  return generatedSpecFilter(physicalRoot, specs.sort().map((spec) => path.join(physicalRoot, path.relative(root, spec))));
+}
+
+async function readGeneratedHeader(spec: string, buffer: Buffer, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  const handle = await open(spec, "r");
+  try {
+    let offset = 0;
+    while (offset < buffer.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) {return buffer.toString("utf8", 0, offset);}
+      offset += bytesRead;
+    }
+    const lastCompleteLine = buffer.lastIndexOf(10);
+    return lastCompleteLine === -1 ? "" : buffer.toString("utf8", 0, lastCompleteLine);
+  } finally {
+    await handle.close();
+  }
+}
+
 function samePath(first: string, second: string): boolean {
   const normalize = (value: string): string => {
     const resolved = path.resolve(value);
@@ -29,14 +85,6 @@ function samePath(first: string, second: string): boolean {
 interface VerifiedGeneratedSpec {
   readonly path: string;
   readonly content: string;
-}
-
-// Playwright applies a case-insensitive search regex to a bare positional path. Its explicit
-// `/.../` form lets this target carry a case-sensitive, end-anchored generated spec identity;
-// otherwise `foo.feature` can select `Foo.feature` or a same-basename sibling.
-function exactSpecSelector(specArg: string): string {
-  const escaped = specArg.replaceAll("\\", "/").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return `/${escaped}$/`;
 }
 
 function readVerifiedGeneratedSpecs(
@@ -51,7 +99,7 @@ function readVerifiedGeneratedSpecs(
     let content: string;
     try {content = fs.readFileSync(specPath, "utf8");}
     catch {return { reason: `generated spec ${specPath} could not be read` };}
-    const source = parseBddSourceData(content, workingDir)?.featurePath;
+    const source = parseBddSourcePath(content, workingDir);
     if (source === undefined) {
       return {
         reason: `generated spec ${specPath} has no "Generated from" source identity; regenerate it before running`,
@@ -112,7 +160,7 @@ export function missingStepSkipLines(
   return lines;
 }
 
-/** Resolve every selected source row in every BDD project that owns the feature. */
+/** Resolve each selected source row in all BDD projects that generated it. */
 export function exactGeneratedTargets(
   workingDir: string,
   featuresGenDir: string,
@@ -136,22 +184,41 @@ export function exactGeneratedTargets(
   );
   if ("reason" in verified) {return verified;}
   const targets: string[] = [];
+  const unmatched = new Set(sourceLines);
   for (const { path: specPath, content } of verified.specs) {
-    const testLines = parseBddFileData(content)?.testLines;
+    const mapping = parseBddFileData(content);
+    if (mapping === undefined) {
+      return { reason: `invalid bddFileData mapping in ${specPath}. Regenerate it before running` };
+    }
+    if (!sourceLines.some((line) => mapping.testLines.has(line))) {continue;}
+    const registrations = inspectGeneratedTests(content, mapping.pickleLines);
+    if (registrations?.duplicate !== undefined) {
+      return { reason: `duplicate Playwright test title at feature lines ${registrations.duplicate.join(" and ")}. ${duplicateTitleAdvice}` };
+    }
+    // Require a one-to-one match. A shifted row can land on another test's actual registration.
+    for (const line of mapping.pickleLines.keys()) {
+      if (registrations?.testLines.get(line) !== true) {
+        return { reason: `${specPath}:${line}: line ${line} does not identify a generated test registration. Regenerate it before running` };
+      }
+    }
+    if (registrations?.testLines.size !== mapping.pickleLines.size) {
+      return { reason: `Generated spec ${specPath} contains test registrations missing from bddFileData. Regenerate it before running` };
+    }
     const relative = path.relative(workingDir, specPath);
     const specArg = relative === "" || relative.startsWith("..") || path.isAbsolute(relative)
       ? specPath
       : relative;
+    const selector = strictSelectors ? toPathFilterRegex(workingDir, specPath, "spec") : specArg.split(path.sep).join("/");
     for (const sourceLine of sourceLines) {
-      const pwTestLine = testLines?.get(sourceLine);
-      if (pwTestLine === undefined) {
-        return {
-          reason: `line ${sourceLine} has no bddFileData mapping in ${specPath} (stale spec or feature/spec drift)`,
-        };
-      }
-      const pathSelector = specArg.split(path.sep).join("/");
-      targets.push(`${strictSelectors ? exactSpecSelector(pathSelector) : pathSelector}:${pwTestLine}`);
+      const pwTestLine = mapping.testLines.get(sourceLine);
+      if (pwTestLine === undefined) {continue;}
+      unmatched.delete(sourceLine);
+      targets.push(`${selector}:${pwTestLine}`);
     }
+  }
+  const missing = unmatched.values().next().value;
+  if (missing !== undefined) {
+    return { reason: `line ${missing} has no bddFileData mapping in any verified generated spec (tag filter, stale spec or feature/spec drift)` };
   }
   return { targets };
 }

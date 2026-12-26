@@ -53,7 +53,7 @@ function corrections(unknown: string[], vocabulary: Set<string>) {
 
 export function termSearch(index: TitleSearch, synonyms: string[][]) {
   if (index.limited) {return undefined;}
-  const vocabulary = new Set(index.vocabulary());
+  const correctionWords = new Set(Array.from(index.vocabulary()).filter(word => !index.isCompoundAlias(word)));
   let remainingChecks = 20_000_000;
   const groups = synonyms.map(group => group.map(word => words(word)[0] ?? word));
   const glossary = new Map(groups.flatMap((group) => group.map((word) => [word, group[0] ?? word] as const)));
@@ -77,15 +77,15 @@ export function termSearch(index: TitleSearch, synonyms: string[][]) {
   };
   return (text: string) => {
     const safeText = redactFrameworkMapText(text.normalize("NFKC")).replaceAll(REDACTED, " ");
-    const tokens = new Set(words(safeText, word => vocabulary.has(word) || glossary.has(word)).filter(isContentTerm));
+    const tokens = new Set(words(safeText, word => index.hasTerm(word) || glossary.has(word)).filter(isContentTerm));
     const expanded = groups.filter((group) => group.some((word) => tokens.has(word))).flat();
     const known = new Set(expanded);
-    const unknown = [...tokens].filter(word => canCorrect(word) && !vocabulary.has(word) && !known.has(word));
+    const unknown = [...tokens].filter(word => canCorrect(word) && !index.hasTerm(word) && !known.has(word));
     // Each padded word has at most one trigram per UTF-16 unit. Skip a whole criterion before an expensive scan.
-    const checks = vocabulary.size * unknown.reduce((total, word) => total + word.length, 0);
+    const checks = correctionWords.size * unknown.reduce((total, word) => total + word.length, 0);
     const limited = checks > remainingChecks;
     if (!limited) {remainingChecks -= checks;}
-    const fuzzy = limited ? new Map<string, TypoCorrection>() : corrections(unknown, vocabulary);
+    const fuzzy = limited ? new Map<string, TypoCorrection>() : corrections(unknown, correctionWords);
     return {
       limited, ...(text.includes("->") ? { workflow: workflow(text) } : { order: stepOrder(text, glossary) }),
       bm25: hits([...tokens]),

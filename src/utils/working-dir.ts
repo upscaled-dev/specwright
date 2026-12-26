@@ -15,9 +15,9 @@ interface FolderLike {
 }
 
 /** A file must be strictly below the root. A sibling, the root itself and other drives are excluded. */
-export function relativeChildPath(root: string, file: string): string | undefined {
-  const relative = path.relative(root, file);
-  return relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+export function relativeChildPath(root: string, file: string, paths: path.PlatformPath = path): string | undefined {
+  const relative = paths.relative(root, file);
+  return relative && relative !== ".." && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative)
     ? relative : undefined;
 }
 
@@ -90,23 +90,41 @@ export function workspaceFolderRootFor(
   return undefined;
 }
 
-/**
- * The Playwright positional path filter for a feature file or folder, expressed relative to the
- * resolved working dir. Playwright treats a positional argument as a regular expression, so this
- * forward-slashes it (a Windows-separator path reads as regex poison and matches nothing; the
- * v0.3.9 gotcha) and escapes every regex metacharacter. Relativizing against the working dir (the
- * owning Playwright-config package), not the workspace root, is what makes the filter match the
- * generated specs when the config lives in a monorepo subdirectory. A target outside the working dir
- * falls back to the target as-is, still forward-slashed and escaped.
- */
-export function toPathFilterRegex(workingDir: string, target: string): string {
-  const rel = path.relative(workingDir, target);
-  const base = rel === "" || rel.startsWith("..") ? target : rel;
-  const escaped = base.replaceAll("\\", "/").replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  // The filter is a search regex, so without a boundary `a.feature` also matches the sibling
-  // `a.feature2.feature` and folder `sub` also matches `subdir`. The next character after a real
-  // match is always a separator (folder), the generated `.spec.js` suffix (file), or the end.
-  return `${escaped}(?=[./]|$)`;
+/** An explicit Playwright regex keeps path selection case-sensitive. */
+export function toPathFilterRegex(workingDir: string, target: string, kind: "source" | "spec" = "source"): string {
+  const windows = [workingDir, target].some((value) => path.win32.isAbsolute(value) && !path.posix.isAbsolute(value));
+  const paths = windows ? path.win32 : path.posix;
+  const absolute = canonicalCwd(paths.resolve(workingDir, target), windows);
+  const relative = relativeChildPath(workingDir, absolute, paths);
+  const base = relative ?? absolute;
+  const separator = windows ? String.raw`[/\\]` : "/";
+  const escaped = escapePath(base, paths.sep, separator);
+  const start = relative === undefined ? "^" : `(?:^|${separator})`;
+
+  // Source scopes match the mirrored paths inside generated roots.
+  let end = base.endsWith(paths.sep) ? "" : separator;
+  if (kind === "spec") {
+    end = "$";
+  } else if (absolute.endsWith(".feature") && !isDirectory(absolute)) {
+    end = String.raw`\.spec\.[jt]s$`;
+  }
+  return `/${start}${escaped}${end}/`;
+}
+
+/** Match verified generated specs by their complete paths as Playwright sees them. */
+export function generatedSpecFilter(root: string, specs: readonly string[]): string {
+  const windows = process.platform === "win32";
+  const separator = windows ? String.raw`[/\\]` : "/";
+  const escape = (value: string): string => escapePath(value, path.sep, separator);
+  const prefix = escape(canonicalCwd(root, windows));
+  const suffixes = specs.map((spec) => escape(path.relative(root, spec)));
+  return `/^${prefix}${root.endsWith(path.sep) ? "" : separator}(?:${suffixes.join("|")})$/`;
+}
+
+function escapePath(value: string, pathSeparator: string, regexSeparator: string): string {
+  return value.split(pathSeparator)
+    .map((component) => component.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(regexSeparator);
 }
 
 /**
@@ -137,8 +155,13 @@ export function findNearestPlaywrightConfigDir(
 
 function searchStartDir(target: string): string {
   const resolved = path.resolve(target);
+  return isDirectory(resolved) ? resolved : path.dirname(resolved);
+}
+
+function isDirectory(target: string): boolean {
   try {
-    if (fs.statSync(resolved).isDirectory()) {return resolved;}
-  } catch { /* a path that no longer exists is treated as a file */ }
-  return path.dirname(resolved);
+    return fs.statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
 }

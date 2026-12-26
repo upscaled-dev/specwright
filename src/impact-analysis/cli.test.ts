@@ -209,6 +209,76 @@ it("reports a deleted caller separately from surviving and new callers in two fu
   }
 }, 20000);
 
+it("keeps a real removal separate from unresolved calls and explains the gap in labelled replay", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-caller-gaps-"));
+  try {
+    const file = "checkout.feature";
+    const stepFile = "steps.ts";
+    const methodFile = "checkout.ts";
+    const feature = ["Feature: Checkout", ...["Visa", "Amex", "Cash"].flatMap(card => [
+      `  @SW_CASE_${card.toLowerCase()}`, `  Scenario: Pay by ${card}`, `    Given I select ${card}`,
+    ])].join("\n");
+    const { scenarios } = FeatureParser.create().parseFeatureContent(feature, { captureStepLocations: true })!;
+    const save = (name: string, content: string) => {
+      const filename = path.join(cwd, `${name}.json`);
+      writeFileSync(filename, content);
+      return filename;
+    };
+    const direct = "() => new Checkout().submit()";
+    const empty = "() => {}";
+    const exportMap = async (name: string, revision: string, visa: string, cash: string) => {
+      const steps = ["import { Checkout, Derived, WithField } from './checkout';", `Given('I select Visa', ${visa});`,
+        `Given('I select Amex', ${direct});`, `Given('I select Cash', ${cash});`].join("\n");
+      const methods = "export class Checkout { constructor(settle = false) { if (settle) this.submit(); } "
+        + "submit() {} receipt() {} viaParam(value = this.submit()) { return value; } }\n"
+        + "export class Derived extends Checkout { receipt() {} }\n"
+        + "export class WithField { paid = new Checkout().submit(); receipt() {} }";
+      const inspector = frameworkSourceInspector(async name => name === stepFile ? steps : name === methodFile ? methods : undefined);
+      const definitions = (await inspector.registrations(stepFile, extractStepDefsFromSource(steps)))
+        .map(definition => ({ ...definition, filePath: path.join(cwd, stepFile) }));
+      const graph = buildFrameworkGraph(cwd, scenarios.map(scenario => ({ ...scenario, filePath: path.join(cwd, file) })), definitions);
+      await inspector.addCalls(graph);
+      const { source, graph: bound } = bindImpactGraph(graph, "checkout", revision.repeat(40));
+      const nodeIds = [bound.nodes.find(node => node.title === "Checkout.submit")!.id];
+      return { file: save(name, JSON.stringify({ source, graph: bound })), review: { source, nodeIds }, graph: bound };
+    };
+    const before = await exportMap("before", "a", direct, direct);
+    for (const [i, visa] of ["() => new Checkout().viaParam()", "({ value = new Checkout().submit() } = {}) => {}",
+      "() => new Checkout(true)", "(value = new Checkout(true)) => {}",
+      "() => new Checkout(true).receipt()", "() => { const payment = new Checkout(true); payment.receipt(); }",
+      "() => new Derived(true).receipt()", "() => new WithField().receipt()",
+      "() => new Checkout().submit`card`"].entries()) {
+      const after = await exportMap(`after-${i}`, "b", visa, empty);
+      const reviewFile = save("review", JSON.stringify({ before: before.review, after: after.review }));
+      const report = JSON.parse(runImpact(["--review-callers", before.file, after.file, reviewFile]));
+      expect(report).toMatchObject({
+        status: "incomplete", current: [{ caller: { title: "Pay by Amex", file, line: 6 } }],
+        removed: [{ caller: { title: "Pay by Cash", file, line: 9 } }],
+        unresolved: [{ caller: { title: "Pay by Visa", file, line: 3 } }],
+      });
+      const input = save("request", JSON.stringify({ source: after.review.source, changedNodeIds: after.review.nodeIds }));
+      const impact = JSON.parse(runImpact([after.file, input]));
+      expect(impact).toMatchObject({ mapped: 1, unresolvedCalls: { unclassifiedCalls: expect.any(Number) } });
+      expect(impact.unresolvedCalls.unclassifiedCalls).toBeGreaterThan(0);
+      if (visa.includes(".receipt()")) {
+        const receipt = after.graph.nodes.find(node => node.title.endsWith(".receipt"))!;
+        const receiptInput = save("receipt", JSON.stringify({ source: after.review.source, changedNodeIds: [receipt.id] }));
+        expect(JSON.parse(runImpact([after.file, receiptInput]))).toMatchObject({ mapped: 1, results: [{
+          scenario: { title: "Pay by Visa", file, line: 3 }, changePath: expect.arrayContaining([receipt]),
+        }] });
+      }
+      const args = [after.file, input, "--replay"];
+      const labels = save("labels", JSON.stringify({ ...JSON.parse(runImpact(args)),
+        relevant: ["scenario:checkout.feature:3", "scenario:checkout.feature:6"] }));
+      expect(JSON.parse(runImpact([...args, labels]))).toMatchObject({
+        unresolvedCalls: impact.unresolvedCalls, shortlist: { recall: 0.5 },
+      });
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 it.each([
   "export function fulfil() { return 1; }",
   "export const fulfil = () => { return 1; };",
@@ -703,7 +773,7 @@ it("rejects oversized blank and scored pilot output without writing a partial re
   }
 }, 20000);
 
-it("keeps a valid labelled report when the optional BM25F window would push it over the output limit", () => {
+it("keeps valid labelled reports at the size limit with or without optional comparisons", () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-bm25f-limit-"));
   try {
     const map = path.join(cwd, "graph.json");
@@ -793,6 +863,20 @@ it("keeps a valid labelled report when the optional BM25F window would push it o
       expect(report.comparison.bm25f).toEqual(versioned ? { status: "unavailable" } : undefined);
       expect(report.shortlist).toMatchObject({ found: 10, missed: count - 10 });
     }
+
+    writeFileSync(input, JSON.stringify({ requirements: [{ id: "title", text: "refund" }] }));
+    const plain = populate(3212, 1225);
+    const output = run("--replay", labels);
+    expect(output.startsWith('{"snapshot"')).toBe(true);
+    expect(Buffer.byteLength(output)).toBeLessThanOrEqual(maxGraphBytes);
+    const report = JSON.parse(output);
+    expect(report).toMatchObject({
+      labels: { cases: 3212, relevant: 3212, irrelevant: 0, unreviewed: 0 }, shortlist: { found: 10, missed: 3202 },
+      comparison: { bm25: { tie: { size: 3212, taken: 10 },
+        results: plain.slice(0, 10).map(({ id }) => ({ id, outcome: "relevant" })) } },
+    });
+    populate(3300);
+    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

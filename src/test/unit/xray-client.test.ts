@@ -41,6 +41,7 @@ interface ClientOptions {
   fetchImpl: FetchLike;
   credentials?: () => Promise<XrayCredentials | undefined>;
   logger?: Logger;
+  requireCurrent?: () => void;
 }
 
 function makeClient(options: ClientOptions): XrayClient {
@@ -52,6 +53,7 @@ function makeClient(options: ClientOptions): XrayClient {
     sleep: () => Promise.resolve(),
     random: () => 0,
     now: () => 1_000,
+    requireCurrent: options.requireCurrent,
   });
 }
 
@@ -1356,6 +1358,43 @@ describe("XrayClient response normalization", () => {
     const client = makeClient({ fetchImpl });
     await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
       .rejects.toThrow("Mutation failed (HTTP 400)");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("directs recovery to the previous site when a dispatched write aborts after a switch", async () => {
+    const controller = new AbortController();
+    let switched = false;
+    const fetchImpl = vi.fn<FetchLike>((url) => {
+      if (url.endsWith("/authenticate")) {return Promise.resolve(response(200, JSON.stringify(JWT)));}
+      switched = true;
+      controller.abort();
+      return Promise.reject(new Error("aborted"));
+    });
+    const client = makeClient({ fetchImpl, requireCurrent: () => {
+      if (switched) {throw new Error("site changed");}
+    } });
+    await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }, controller.signal))
+      .rejects.toMatchObject({ operationId: expect.any(String), message: expect.stringContaining("Check the previous site.") });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([200, 502, 503])("keeps previous-site guidance for a switched create response with HTTP %s", async (status) => {
+    let switched = false;
+    const fetchImpl = vi.fn<FetchLike>((url) => {
+      if (url.endsWith("/authenticate")) {return Promise.resolve(response(200, JSON.stringify(JWT)));}
+      switched = true;
+      const body = status === 503 ? {} : {
+        data: { createTestExecution: { testExecution: { issueId: "392" } } },
+        ...(status === 200 ? { errors: [{ message: "Partial result" }] } : {}),
+      };
+      return Promise.resolve(response(status, JSON.stringify(body)));
+    });
+    const client = makeClient({ fetchImpl, requireCurrent: () => {
+      if (switched) {throw new Error("site changed");}
+    } });
+    const result = await client.createTestExecution("CALC", "Nightly").catch((error: unknown) => error);
+    expect(result).toMatchObject({ operationId: expect.any(String), message: expect.stringContaining("Check the previous site.") });
+    expect((result as Error).message).toContain(status === 503 ? "HTTP 503" : "issue id 392");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });

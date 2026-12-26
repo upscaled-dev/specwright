@@ -45,6 +45,23 @@ it("matches whole phrases in vetted titles, without adding text candidates", () 
   ]);
 });
 
+it("uses canonical comparison symbols and token lengths in required and excluded phrases", () => {
+  const word = `${"x".repeat(63)}é`;
+  const decomposed = word.normalize("NFD");
+  const graph = graphWith([
+    node("equal", "Refund age = 21"), node("different", "Refund age ≠ 21"),
+    node("blocked", `Refund age =\u0338 21 ${decomposed}`),
+  ]);
+  const report = analyzeImpact(graph, {
+    requirements: [{ id: "AC1", text: "refund" }], constraints: { all: ["age =\u0338 21"], none: [word] },
+  });
+  expect(report.boolean).toMatchObject({ status: "available", excluded: 2 });
+  expect(report.results.map(({ scenario }) => scenario.id)).toEqual(["different"]);
+  expect(report.results[0]?.constraintEvidence).toEqual([
+    { group: "all", operand: 0, file: "refund.feature", line: 1, tokenStart: 1 },
+  ]);
+});
+
 it("keeps proven paths even when all suggestions are excluded", () => {
   const graph = bindImpactGraph(graphWith([
     node("mapped", "Refund original"), node("optional", "Refund other"),

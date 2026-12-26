@@ -232,13 +232,15 @@ async function expectNoSeriousViolations(dom: JSDOM): Promise<void> {
 }
 
 describe("coverage board browser client", () => {
-  it("shows a bounded set of synced links and confirms a test beyond the initial list after narrowing the search", async () => {
+  it.each(["synced", "remote"] as const)("puts an exact %s issue key above similarly named links before limiting the list", async (source) => {
     const tests = new Map(Array.from({ length: 300 }, (_, index) => {
-      const key = `CALC-${index + 100}`;
+      const key = `APAY-${index + 7000}`;
       return [key, { key, summary: `Calculator case ${index + 100}` }];
     }));
+    const exact = { key: "PAY-7", summary: "Exact test" };
+    if (source === "synced") {tests.set(exact.key, exact);}
     const remote: RemoteMetadataSnapshot = {
-      tests, fetchedScopes: ["CALC"], catalogueProjects: ["CALC"], completeProjects: ["CALC"],
+      tests, fetchedScopes: ["APAY", "PAY"], catalogueProjects: ["APAY", "PAY"], completeProjects: ["APAY", "PAY"],
       verifiedAbsentKeys: [], stale: false, errors: [],
     };
     const grammar = {
@@ -249,6 +251,7 @@ describe("coverage board browser client", () => {
     const linkExisting = vi.fn(() => Promise.resolve());
     const instance = BoardPanel.open(boardDeps());
     const panel = win.__webviewPanels.at(-1)!;
+    const remoteSearch = vi.fn(() => Promise.resolve({ tests: source === "remote" ? [exact] : [], complete: true }));
     const completion = runLinkPickerFlow({
       ui: instance.link.begin({ title: "Link scenario to Xray test", searchPlaceholder: "Search Xray tests" }),
       linkedTests: [],
@@ -256,6 +259,7 @@ describe("coverage board browser client", () => {
       localCandidates: linkScenarioPicks(remote),
       syncedKeys: new Set(remote.tests.keys()),
       createLabel: "Create new Xray test",
+      ...(source === "remote" ? { remoteSearch: { search: remoteSearch, mergeKeys: () => Promise.resolve() } } : {}),
       linkExisting,
       createNew: () => Promise.resolve(),
       openLinked: () => undefined,
@@ -267,9 +271,9 @@ describe("coverage board browser client", () => {
     try {
       const document = dom.window.document;
       const results = document.getElementById("link-results")!;
-      expect(results.textContent).toContain("CALC-100Calculator case 100");
+      expect(results.textContent).toContain("APAY-7000Calculator case 100");
       expect(results.textContent).toContain("Create new Xray test");
-      expect(results.textContent).not.toContain("CALC-399");
+      expect(results.textContent).not.toContain("Exact test");
       expect(results.children).toHaveLength(WEBVIEW_LINK_ROW_LIMIT);
       const hint = results.querySelector<HTMLElement>(".hint-row")!;
       expect(hint.textContent).toContain("Narrow your search");
@@ -278,23 +282,91 @@ describe("coverage board browser client", () => {
       expect(linkExisting).not.toHaveBeenCalled();
 
       const search = document.getElementById("link-search") as HTMLInputElement;
-      search.value = "Calculator case";
+      search.value = "pay-7";
       search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
       await pumpHost();
+      if (source === "remote") {
+        await vi.waitFor(() => expect(remoteSearch).toHaveBeenCalledWith("pay-7", expect.any(AbortSignal)));
+        await pumpHost();
+      }
       expect(results.children).toHaveLength(WEBVIEW_LINK_ROW_LIMIT);
       expect(results.querySelector(".hint-row")?.textContent).toContain("Narrow your search");
-      search.value = "Calculator case 399";
-      search.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-      await pumpHost();
-      expect(results.querySelector(".hint-row")).toBeNull();
-      const match = [...results.children].find((row) => row.textContent?.includes("CALC-399")) as HTMLElement;
-      expect(match.textContent).toBe("CALC-399Calculator case 399");
+      const match = results.children[1] as HTMLElement;
+      expect(match.textContent).toBe("PAY-7Exact test");
       match.click();
       await pumpHost();
-      expect(linkExisting).toHaveBeenCalledExactlyOnceWith("CALC-399", true);
+      expect(linkExisting).toHaveBeenCalledExactlyOnceWith("PAY-7", source === "synced");
       await completion;
       expect(document.getElementById("tab-link")?.hidden).toBe(true);
     } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("holds row actions after a rejected render until the new selection is painted", async () => {
+    const available = (keys: readonly string[]): BoardViewModel["available"] =>
+      keys.map((key) => ({ key, project: "PAY", pills: [], links: [], reqKeys: [] }));
+    let model = { ...MODEL, available: available(["PAY-1", "PAY-2"]) };
+    const change = new vscode.EventEmitter<void>();
+    const createTestSet = vi.fn(() => [...BoardPanel.selectedTests()]);
+    const instance = BoardPanel.open(boardDeps({
+      buildModel: () => model, onDidChange: change.event, projectScope: fakeScope("PAY"), createTestSet,
+    }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const keys = (): (string | null)[] => [...doc.querySelectorAll("#available-cards .key-link")].map((row) => row.textContent);
+      const checkAll = (): void => doc.getElementById("available-select-all")!.click();
+      const create = (): void => doc.getElementById("available-create-test-set")!.click();
+      expect(keys()).toEqual(["PAY-1", "PAY-2"]);
+      checkAll();
+      await pumpHost();
+      create();
+      await pumpHost();
+      expect(createTestSet).toHaveLastReturnedWith(["PAY-1", "PAY-2"]);
+      checkAll();
+      await pumpHost();
+      doc.querySelector<HTMLInputElement>("#available-cards input[type=checkbox]")!.click();
+      await pumpHost();
+      createTestSet.mockClear();
+
+      const row = { ...MODEL.mapped[0]!, key: "PAY-2", project: "PAY" };
+      model = { ...model, available: available(["PAY-1", "PAY-3"]), mapped: [{
+        ...row, links: [{ ...row.links[0]!, name: "Long scenario ".repeat(40) }],
+      }] };
+      const warn = vi.spyOn(dom.window["console"], "warn").mockImplementation(() => undefined);
+      change.fire();
+      await pumpHost();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(keys()).toEqual(["PAY-1", "PAY-2"]);
+      instance.board.syncProgress("Refreshing payments");
+      await pumpHost();
+      expect(doc.getElementById("sync-strip-text")?.textContent).toBe("Refreshing payments");
+      doc.getElementById("tab-publish")!.click();
+      await pumpHost();
+      expect(doc.getElementById("pane-publish")?.hidden).toBe(false);
+      doc.getElementById("tab-mapping")!.click();
+      await pumpHost();
+      checkAll();
+      await pumpHost();
+      create();
+      await pumpHost();
+      expect(createTestSet).not.toHaveBeenCalled();
+      expect(BoardPanel.selectedTests()).toEqual(["PAY-1"]);
+
+      model = { ...model, mapped: [row] };
+      change.fire();
+      await pumpHost();
+      expect(keys()).toEqual(["PAY-1", "PAY-3"]);
+      checkAll();
+      await pumpHost();
+      create();
+      await pumpHost();
+      expect(createTestSet).toHaveLastReturnedWith(["PAY-1", "PAY-3"]);
+    } finally {
+      change.dispose();
       panel.dispose();
       dom.window.close();
     }

@@ -7,7 +7,7 @@ import { OUTLINE_ID_SEPARATOR } from "../../../test-providers/constants";
 import { activatedTestProvider, waitUntil } from "./fixture-host";
 import { openTestRunOutput, savedTestRuns, type SavedRun } from "./native-test-results";
 import { connectProgressUi } from "./progress-ui";
-import { shellQuote } from "../../../utils/shell";
+import { quoteExecutableArgument, shellQuote } from "../../../utils/shell";
 
 const PROGRESS_ENV = "SPECWRIGHT_NATIVE_PROGRESS_ROOT";
 const OUTLINE = "Native progress <row>";
@@ -61,7 +61,7 @@ suite("observed native run progress", () => {
       await settings.update("playwrightCommand", "npx playwright test", vscode.ConfigurationTarget.Workspace);
       await settings.update("useConfigReporters", true, vscode.ConfigurationTarget.Workspace);
       await settings.update("preRunCommand", `node ${shellQuote(command)} preparing`, vscode.ConfigurationTarget.Workspace);
-      await settings.update("bddgenCommand", `node ${shellQuote(command)} generating`, vscode.ConfigurationTarget.Workspace);
+      await settings.update("bddgenCommand", `node ${quoteExecutableArgument(command)} generating`, vscode.ConfigurationTarget.Workspace);
       for (const entry of ["testing", "editor"] as const) {
         for (const file of fs.readdirSync(root)) {fs.unlinkSync(path.join(root, file));}
         const previousIds = new Set(savedTestRuns().map((run) => run.id));

@@ -87,6 +87,29 @@ it("shows local wording changes under an unchanged contextual qualifier only for
   expect(stale).not.toHaveProperty("comparison");
 });
 
+it.each(["doesn't", "doesn’t", "doesnʼt", "doesnʻt"])("withholds definite evidence when surrounding context says %s apply", verb => {
+  const summary = `This policy ${verb} apply to payouts.`;
+  const withSummary = (snapshot: typeof initial) => readProject({ ...snapshot, issues: [{ ...snapshot.issues[0]!, summary }] });
+  const report = compareProjectRules(withSummary(initial), withSummary(changed), "SHOP-142", "AC1");
+  expect(report).toMatchObject({
+    status: "confirmation-required", before: { qualification: summary },
+    comparison: { changes: [{ field: "boundary" }], evidence: { overlap: "unknown" } },
+  });
+  expect(report).not.toHaveProperty("comparison.evidence.boundary");
+});
+
+it("keeps the original passages and asks for review beyond the rule comparison limit", () => {
+  const wording = "x".repeat(8_193);
+  const description = `AC1- The bank must review payouts.\nAC2- ${wording}`;
+  const data = readProject({ ...initial, issues: [{ ...initial.issues[0]!, description }] });
+  const report = checkProjectRules(data, "SHOP-142", "AC1", "AC2");
+  expect(report).toMatchObject({
+    status: "confirmation-required", question: expect.stringContaining("8,192"),
+    after: { wording, wordingStart: description.indexOf(wording), criterion: { end: description.length } },
+  });
+  expect(report).not.toHaveProperty("comparison");
+});
+
 it("withholds comparisons and conflicts for an incomplete Jira description", () => {
   const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
   const description = { type: "doc", content: [

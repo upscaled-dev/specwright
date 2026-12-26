@@ -1,7 +1,7 @@
 import { bm25Idf, bm25Normalization, bm25TermScore, titleIndexLimits } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { contribution, ranks, type impactGraph, type rankWindow } from "./rank";
-import { fieldTerms } from "./search-lexicon";
+import { fieldGroups, fieldTerms } from "./search-lexicon";
 import { isContentTerm } from "./terms";
 
 const weights = {
@@ -34,7 +34,8 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
   function tokensFor(node: MapNode) {
     const known = titles.get(node);
     if (known) {return known;}
-    const indexed = { terms: Array.from(fieldTerms(node.title, "all")), length: Array.from(fieldTerms(node.title, () => true)).length };
+    const groups = Array.from(fieldGroups(node.title));
+    const indexed = { terms: groups.flat(), length: groups.length };
     titles.set(node, indexed);
     return indexed;
   }

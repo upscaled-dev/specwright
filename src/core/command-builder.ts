@@ -1,7 +1,7 @@
 import { TestExecutionOptions } from "../types";
 import { ExtensionConfig } from "./extension-config";
 import { resolveWorkerCount } from "../commands/prompt-worker-count";
-import { shellQuote } from "../utils/shell";
+import { quoteExecutableArgument } from "../utils/shell";
 import { Logger } from "../utils/logger";
 
 // Callers sometimes pass "" for an unknown scenario/outline name; treating it as a real name
@@ -100,6 +100,13 @@ export class CommandBuilder {
     tagExpression?: string,
     titles: readonly string[] = []
   ): { bddgenCommand: string | undefined; playwrightCommand: string } {
+    return {
+      bddgenCommand: this.buildBddgen(tagExpression),
+      playwrightCommand: this.buildPathFilterPlaywrightCommand(pathFilter, titles),
+    };
+  }
+
+  public buildPathFilterPlaywrightCommand(pathFilter: string, titles: readonly string[]): string {
     const playwrightParts: string[] = [this.config.playwrightCommand, this.quote(pathFilter)];
     if (titles.length > 0) {
       playwrightParts.push(
@@ -112,10 +119,7 @@ export class CommandBuilder {
       parallel: this.config.parallelExecution,
       dryRun: this.config.dryRun,
     });
-    return {
-      bddgenCommand: this.buildBddgen(tagExpression),
-      playwrightCommand: playwrightParts.join(" "),
-    };
+    return playwrightParts.join(" ");
   }
 
   public buildTagCommand(tag: string): string {
@@ -229,7 +233,7 @@ export class CommandBuilder {
 
   // An empty bddgenCommand is the user's statement that generation is delegated to their Playwright
   // config, so nothing is synthesized here, tags or not.
-  private buildBddgen(tagExpression?: string): string | undefined {
+  public buildBddgen(tagExpression?: string): string | undefined {
     const cmd = this.config.bddgenCommand.trim();
     if (!cmd) {return undefined;}
     const effective = tagExpression ?? this.config.tags;
@@ -296,6 +300,6 @@ export class CommandBuilder {
   }
 
   private quote(value: string): string {
-    return shellQuote(value);
+    return quoteExecutableArgument(value);
   }
 }

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 import * as fs from "node:fs";
+import { withGeneratedRegistrations } from "./helpers/generated-spec";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import * as vscode from "vscode";
@@ -644,10 +645,10 @@ describe("TestExecutor debugScenario", () => {
     for (const relative of ["features/a.feature.spec.js", "browser/a.feature.spec.js"]) {
       const spec = nodePath.join(root, ".features-gen", relative);
       fs.mkdirSync(nodePath.dirname(spec), { recursive: true });
-      fs.writeFileSync(spec, `// Generated from: features/a.feature
+      fs.writeFileSync(spec, withGeneratedRegistrations(`// Generated from: features/a.feature
 const bddFileData = [ // bdd-data-start
   {"pwTestLine":7,"pickleLine":3},
-]; // bdd-data-end`);
+]; // bdd-data-end`));
     }
     const fakeDebug = makeFakeDebug();
     const { executor } = makeExecutor(
@@ -660,9 +661,126 @@ const bddFileData = [ // bdd-data-start
 
     expect(fakeDebug.startCalls).toHaveLength(1);
     const command = (fakeDebug.startCalls[0]!.config["runtimeArgs"] as string[]).join(" ");
-    expect(command).toContain("features/a\\.feature\\.spec\\.js$/:7");
-    expect(command).toContain("browser/a\\.feature\\.spec\\.js$/:7");
+    const separator = nodePath.sep === "\\" ? String.raw`[/\\]` : "/";
+    expect(command).toContain(`features${separator}a\\.feature\\.spec\\.js$/:7`);
+    expect(command).toContain(`browser${separator}a\\.feature\\.spec\\.js$/:7`);
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["current map", "  test('Visa checkout', async () => {});", ""],
+    ["inserted registration", "  test('Guest checkout', async () => {});", "  test('Visa checkout', async () => {});"],
+    ["named callback beside mapped test", "  const extra = async () => {}; test('Unexpected', extra); test('Visa checkout', async () => {});", ""],
+    ["failing registration beside mapped test", "  test.fail('Unexpected', async () => {}); test('Visa checkout', async () => {});", ""],
+    ["non-registering modifier", "  test.fail(); test('Visa checkout', async () => {});", ""],
+  ] as const)("validates Run and Debug against a %s", async (mode, matchingLine, extraLine) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "run-debug-registration-"));
+    try {
+      const feature = nodePath.join(root, "features/a.feature");
+      fs.mkdirSync(nodePath.dirname(feature), { recursive: true });
+      fs.writeFileSync(feature, "Feature: Cards\n\nScenario: Visa checkout\n  Given a card\n\nScenario: Shared checkout\n  Given a card\n");
+      const spec = nodePath.join(root, ".features-gen/features/a.feature.spec.js");
+      fs.mkdirSync(nodePath.dirname(spec), { recursive: true });
+      fs.writeFileSync(spec, [
+        "// Generated from: features/a.feature",
+        "test.describe('Cards', () => {",
+        matchingLine,
+        extraLine || "  test('Shared checkout', async () => {});",
+        extraLine ? "  test('Shared checkout', async () => {});" : "",
+        "});",
+        "// == technical section ==",
+        "const bddFileData = [ // bdd-data-start",
+        '  {"pwTestLine":3,"pickleLine":3},',
+        '  {"pwTestLine":4,"pickleLine":6},',
+        "]; // bdd-data-end",
+      ].join("\n"));
+      const fakeDebug = makeFakeDebug();
+      const fakeWindow = makeFakeWindow();
+      const shell = vi.fn<ShellRunner>(async (_command, _workingDir, env) => {
+        if (env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"]) {fs.writeFileSync(env["PLAYWRIGHT_JSON_OUTPUT_NAME"], '{"suites":[]}');}
+        return { success: true, output: "", error: "", returnCode: 0 };
+      });
+      const { executor } = makeExecutor(makeConfig({ workingDirectory: root }), shell, {
+        debug: fakeDebug.debug, window: fakeWindow.window,
+      });
+      const options = { filePath: feature, lineNumber: 3, scenarioName: "Visa checkout" };
+
+      const run = await executor.runScenarioWithOutput(options);
+      await executor.debugScenario(options);
+
+      const runCommands = shell.mock.calls.filter(([command]) => command.includes("playwright test"));
+      if (mode === "current map" || mode === "non-registering modifier") {
+        expect(runCommands).toHaveLength(1);
+        expect(runCommands[0]?.[0]).toContain("$/:3");
+        expect(fakeDebug.startCalls).toHaveLength(1);
+        expect((fakeDebug.startCalls[0]?.config["runtimeArgs"] as string[]).join(" ")).toContain("$/:3");
+      } else {
+        expect(runCommands).toHaveLength(0);
+        expect(run.infrastructureFailure).toContain("Regenerate it before running");
+        expect(fakeDebug.startCalls).toHaveLength(0);
+        expect(fakeWindow.errorMessages).toEqual([expect.stringContaining("Regenerate it before running")]);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { title: "Pay by wallet", line: 6, project: "mobile" },
+    { title: "Pay by debit", line: 9, project: undefined },
+  ])("resolves Debug for $title across tag-filtered projects", async ({ title, line, project }) => {
+    const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "debug-filtered-projects-"));
+    try {
+      const feature = nodePath.join(root, "features/a.feature");
+      fs.mkdirSync(nodePath.dirname(feature), { recursive: true });
+      fs.writeFileSync(feature, [
+        "Feature: Payments",
+        "  @browser",
+        "  Scenario: Pay by card",
+        "    Given a cart",
+        "  @mobile",
+        "  Scenario: Pay by wallet",
+        "    Given a cart",
+        "  @other",
+        "  Scenario: Pay by debit",
+        "    Given a cart",
+      ].join("\n"));
+      for (const [project, method, pickleLine] of [["browser", "card", 3], ["mobile", "wallet", 6]] as const) {
+        const spec = nodePath.join(root, `.features-gen/${project}/a.feature.spec.js`);
+        fs.mkdirSync(nodePath.dirname(spec), { recursive: true });
+        fs.writeFileSync(spec, [
+          "// Generated from: features/a.feature",
+          `test('Pay by ${method}', async () => {});`,
+          "const bddFileData = [ // bdd-data-start",
+          `  {"pwTestLine":2,"pickleLine":${pickleLine},"steps":[]},`,
+          "]; // bdd-data-end",
+        ].join("\n"));
+      }
+      const fakeDebug = makeFakeDebug();
+      const fakeWindow = makeFakeWindow();
+      const { executor } = makeExecutor(makeConfig({ workingDirectory: root }), okShell, {
+        debug: fakeDebug.debug, window: fakeWindow.window,
+      });
+
+      await executor.debugScenario({ filePath: feature, scenarioName: title, lineNumber: line });
+
+      if (project === undefined) {
+        expect(fakeDebug.startCalls).toEqual([]);
+        expect(fakeWindow.errorMessages).toEqual([expect.stringContaining("line 9 has no bddFileData mapping")]);
+      } else {
+        expect(fakeWindow.errorMessages).toEqual([]);
+        expect(fakeDebug.startCalls).toHaveLength(1);
+        const args = fakeDebug.startCalls[0]!.config["runtimeArgs"] as string[];
+        const targets = args.filter((arg) => arg.includes("a\\.feature"));
+        expect(targets).toEqual([expect.stringMatching(/^\/.*\/:2$/)]);
+        const filter = new RegExp(targets[0]!.slice(1, -3));
+        expect(filter.test(nodePath.join(root, `.features-gen/${project}/a.feature.spec.js`))).toBe(true);
+        expect(filter.test(nodePath.join(root, ".features-gen/browser/a.feature.spec.js"))).toBe(false);
+        expect(args).not.toContain("--grep");
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

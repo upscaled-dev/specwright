@@ -1,27 +1,13 @@
-/**
- * Wrap a value in shell-safe double quotes for the shell that `spawn(..., { shell: true })`
- * (and the js-debug node-terminal) will run the command through.
- *
- * The two shells disagree about the backslash, which is why this must branch:
- *   - POSIX (sh/bash/zsh): inside double quotes, `\` escapes `\`, `$`, `` ` `` and `"`; so all
- *     four must be backslash-escaped.
- *   - Windows (cmd.exe): backslash is NOT an escape character. POSIX-style doubling leaks the
- *     extra backslashes through to the child verbatim, which corrupted every value containing
- *     one: `--grep "v2\.0"` became the regex `v2\\.0` (matches nothing) and the precise
- *     `dir\file.spec.js:12` target became `dir\\file.spec.js:12`; both silently degraded a
- *     single-row run into a whole-outline name-grep. On win32 we instead follow the
- *     CommandLineToArgvW rules the child's own argv parser applies (the qntm.org/cmd algorithm,
- *     as used by cross-spawn): backslashes are literal UNLESS they precede a double quote, so
- *     only runs before a `"` (including our closing one) are doubled.
- */
+/** Quote an argument for a command that runs through a platform shell. */
 export function shellQuote(
   value: string,
   platform: NodeJS.Platform = process.platform
 ): string {
-  return platform === "win32" ? windowsQuote(value) : posixQuote(value);
+  return platform === "win32" ? windowsQuote(value) : quoteExecutableArgument(value);
 }
 
-function posixQuote(value: string): string {
+/** Quote an argument for parseExecutableCommand, whose syntax is the same on every platform. */
+export function quoteExecutableArgument(value: string): string {
   const escaped = value
     .replaceAll("\\", String.raw`\\`)
     .replaceAll("$", String.raw`\$`)

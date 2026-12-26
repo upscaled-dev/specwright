@@ -439,6 +439,58 @@ describe("ProviderRegistry", () => {
     registry.dispose();
   });
 
+  it("scopes references and usage lenses to each folder's current step paths", () => {
+    const previous = vscode.workspace.workspaceFolders;
+    const app = { name: "app", uri: vscode.Uri.file("/app"), index: 0 };
+    const lib = { name: "lib", uri: vscode.Uri.file("/lib"), index: 1 };
+    const folders = new vscode.EventEmitter<vscode.WorkspaceFoldersChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders").mockImplementation(folders.event);
+    Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [] });
+    const fallback = "features/steps/**/*.ts";
+    let libGlob = "custom/*.ts";
+    const defaults = vscode.workspace.getConfiguration();
+    vi.spyOn(vscode.workspace, "getConfiguration").mockImplementation((_section, resource) =>
+      resource === lib.uri ? {
+        ...defaults,
+        get: (key: string, fallback: unknown) => key === "stepDefinitionPaths" ? [libGlob] : fallback,
+      } as vscode.WorkspaceConfiguration : defaults);
+    const references = vi.spyOn(vscode.languages, "registerReferenceProvider");
+    const lenses = vi.spyOn(vscode.languages, "registerCodeLensProvider");
+    const ctx = makeFakeConfig({
+      enableCodeLens: false, enableStepDefinitionNavigation: false,
+      stepDefinitionPaths: [fallback], stepReferencesMode: "on", stepUsageCodeLensMode: "on",
+    });
+    const registry = new ProviderRegistry(ctx.config, stubFeatureParser, stubLogger);
+    const assertSelectors = (patterns: vscode.GlobPattern[]): void => {
+      const expected = patterns.map((pattern) => ({ scheme: "file", pattern }));
+      expect(references.mock.lastCall?.[0]).toEqual(expected);
+      expect(lenses.mock.lastCall?.[0]).toEqual(expected);
+    };
+    const appPattern = new vscode.RelativePattern(app, fallback);
+    try {
+      registry.applyCurrent();
+      assertSelectors([fallback]);
+
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [app, lib] });
+      folders.fire({ added: [app, lib], removed: [] });
+      assertSelectors([appPattern, new vscode.RelativePattern(lib, libGlob)]);
+
+      libGlob = "support/*.ts";
+      ctx.fireChange();
+      assertSelectors([appPattern, new vscode.RelativePattern(lib, libGlob)]);
+
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: [app] });
+      folders.fire({ added: [], removed: [lib] });
+      assertSelectors([appPattern]);
+      expect(lang.__counters.referenceDisposeCount).toBe(3);
+      expect(lang.__counters.usageCodeLensDisposeCount).toBe(3);
+    } finally {
+      registry.dispose();
+      folders.dispose();
+      Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: previous });
+    }
+  });
+
   it("keeps formatting and usage CodeLens registered only while enabled", () => {
     const ctx = makeFakeConfig({
       enableCodeLens: false, enableStepDefinitionNavigation: false,

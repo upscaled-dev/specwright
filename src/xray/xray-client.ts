@@ -3,7 +3,7 @@ import { isTrustRevocation, RemoteOutcomeUnknownError } from "../core/workspace-
 import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
 import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../traceability/adapter-contract";
 import { AddTestsToContainerResult, NormalizedStatus, TestContainerKind, TestContainerTarget } from "../traceability/contracts";
-import { JIRA_KEY_SHAPE } from "./xray-adapter";
+import { JIRA_KEY_SHAPE, projectFromKey } from "./xray-adapter";
 import { XrayCredentials } from "./xray-credential-store";
 import { XrayRegion, xrayBaseUrl } from "./xray-region";
 import { describeJwt, graphqlErrorSummaries } from "./xray-diagnostics";
@@ -398,7 +398,7 @@ function parseCreated(result: Record<string, unknown> | undefined, field: string
   const issue = responseRecord(result?.[field]);
   const { collectionItems, stringLength } = INTEGRATION_ADAPTER_RESPONSE_LIMITS;
   const rawKey = readString(responseRecord(issue?.["jira"])?.["key"]);
-  const key = rawKey !== undefined && rawKey.length <= stringLength ? rawKey.toUpperCase() : undefined;
+  const key = rawKey !== undefined && rawKey.length <= stringLength ? rawKey.trim().toUpperCase() : undefined;
   const issueId = receiptIssueId(issue?.["issueId"]);
   const record: { key?: string; issueId?: string } = {};
   if (key !== undefined && key.length <= stringLength && JIRA_KEY_SHAPE.test(key)) {record.key = key;}
@@ -609,7 +609,7 @@ export class XrayClient {
 
   // Read the Cucumber Test receipt inline. A returned issue can still be missing its Jira key.
   public createTest(spec: XrayCreateTestSpec, signal?: AbortSignal): Promise<XrayCreatedTest> {
-    return this.mutate("createTest", "xray.test.create", createTestMutation(spec), signal, "test");
+    return this.mutate("createTest", "xray.test.create", createTestMutation(spec), signal, {field: "test", project: spec.project});
   }
 
   // Author a Test Set / Test Plan holding tests addressed by their remote issue ids.
@@ -686,7 +686,7 @@ export class XrayClient {
     signal: AbortSignal | undefined
   ): Promise<XrayCreatedTest> {
     const query = createContainerMutation(mutation, field, project, summary, testIssueIds);
-    return this.mutate(mutation, operation, query, signal, field);
+    return this.mutate(mutation, operation, query, signal, {field, project});
   }
 
   // Replace an existing test's Gherkin body and read the stored text back from the SAME response. An
@@ -703,13 +703,13 @@ export class XrayClient {
   }
 
   private mutate(name: string, operation: RemoteOperationName, query: string, signal: AbortSignal | undefined): Promise<Record<string, unknown> | undefined>;
-  private mutate(name: string, operation: RemoteOperationName, query: string, signal: AbortSignal | undefined, createdField: string): Promise<XrayCreatedTest>;
+  private mutate(name: string, operation: RemoteOperationName, query: string, signal: AbortSignal | undefined, creation: {field: string; project: string}): Promise<XrayCreatedTest>;
   private mutate(
     name: string,
     operation: RemoteOperationName,
     query: string,
     signal: AbortSignal | undefined,
-    createdField?: string
+    creation?: {field: string; project: string}
   ): Promise<XrayCreatedTest | Record<string, unknown> | undefined> {
     const identity = operationIdentity(operation);
     return this.graphql(query, identity, signal, (body, rejectedStatus) => {
@@ -720,10 +720,12 @@ export class XrayClient {
       if (rejectedStatus !== undefined && !hasResult) {return undefined;}
       const result = responseRecord(value);
       const errors = envelope?.["errors"];
-      const malformedErrors = errors !== undefined && !Array.isArray(errors);
+      const malformedErrors = errors !== undefined && (!Array.isArray(errors) || errors.some(
+        (entry: unknown) => !readString(responseRecord(entry)?.["message"])?.trim()
+      ));
       const hasErrors = Array.isArray(errors) && errors.length > 0;
       if (malformedErrors || rejectedStatus !== undefined || (hasResult && hasErrors)) {
-        const issue = createdField === undefined ? result : responseRecord(result?.[createdField]);
+        const issue = creation === undefined ? result : responseRecord(result?.[creation.field]);
         const id = receiptIssueId(issue?.["issueId"]);
         const issueNote = id !== undefined ? ` for issue id ${id}` : "";
         const reason = malformedErrors
@@ -740,10 +742,16 @@ export class XrayClient {
         }
         throw new XrayMutationError(summaries.join("; "));
       }
-      if (createdField === undefined) {return result;}
-      const created = parseCreated(result, createdField);
+      if (creation === undefined) {return result;}
+      const created = parseCreated(result, creation.field);
       if (created === undefined) {
         throw new RemoteOutcomeUnknownError("The Xray write", identity.id, "Xray returned no usable create receipt.");
+      }
+      if (created.key !== undefined && projectFromKey(created.key) !== creation.project.trim().toUpperCase()) {
+        const issueNote = created.issueId !== undefined ? ` (issue id ${created.issueId})` : "";
+        throw new RemoteOutcomeUnknownError(
+          "The Xray write", identity.id, `Xray returned ${created.key}${issueNote} for a create in ${creation.project}.`
+        );
       }
       return created;
     });
@@ -918,23 +926,22 @@ export class XrayClient {
     return runRemoteOperation(
       async () => {
         const response = await this.timedFetch(url, init, signal, identity);
-        if (!response.ok) {inspectRejection?.(response);}
-        // A rate-limit or server fault is retryable; every other status (incl. 401/400) is handled by
-        // the caller. Retry-After is folded into the shared policy delay when the service supplies it.
-        if (response.status === 429 || response.status >= 500) {
-          throw new RetryableError(`HTTP ${response.status}`, response.retryAfterMs);
-        }
-        const received = receive(response);
-        // A receipt for the previous site cannot be applied to the new site's local state.
-        if (response.ok && REMOTE_OPERATION_POLICY[identity.name].class !== "read") {
-          try {
-            this.deps.requireCurrent?.();
-          } catch {
-            throw new RemoteOutcomeUnknownError(
-              "The Xray write", identity.id, "The site changed during the request. Check the previous site."
-            );
+        const write = REMOTE_OPERATION_POLICY[identity.name].class !== "read";
+        let received: T;
+        try {
+          if (!response.ok) {inspectRejection?.(response);}
+          if (response.status === 429 || response.status >= 500) {
+            throw new RetryableError(`HTTP ${response.status}`, response.retryAfterMs);
           }
+          received = receive(response);
+        } catch (error) {
+          if (write && (error instanceof RemoteOutcomeUnknownError || error instanceof RetryableError)) {
+            this.requireCurrentAfterWrite(identity, error);
+          }
+          throw error;
         }
+        // Decode first so an uncertain receipt keeps its issue ID when we add the site warning.
+        if (response.ok && write) {this.requireCurrentAfterWrite(identity);}
         return received;
       },
       {
@@ -946,6 +953,19 @@ export class XrayClient {
         abortError: () => new XrayAbortError(),
       }
     );
+  }
+
+  private requireCurrentAfterWrite(identity: OperationIdentity, error?: RemoteOutcomeUnknownError | RetryableError): void {
+    try {
+      this.deps.requireCurrent?.();
+    } catch {
+      const guidance = "The site changed during the request. Check the previous site.";
+      if (error instanceof RemoteOutcomeUnknownError) {
+        error.message += ` ${guidance}`;
+        throw error;
+      }
+      throw new RemoteOutcomeUnknownError("The Xray write", identity.id, error ? `${error.message}. ${guidance}` : guidance);
+    }
   }
 
   // The body read stays inside the timed window (matches the probe): a server that returns headers
@@ -966,16 +986,15 @@ export class XrayClient {
     const onAbort = (): void => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    let started = false;
     try {
-      started = true;
       const response = await this.fetchImpl(url, { ...init, signal: controller.signal });
       const bodyText = await response.text();
       const retryAfterMs = retryAfterMilliseconds(response.headers?.get("retry-after") ?? null, this.now());
       return { status: response.status, ok: response.ok, bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     } catch (error) {
-      if (started && operation && signal?.aborted && REMOTE_OPERATION_POLICY[operation.name].class !== "read") {
-        throw new RetryableError("Request aborted after dispatch");
+      if (operation && REMOTE_OPERATION_POLICY[operation.name].class !== "read") {
+        this.requireCurrentAfterWrite(operation);
+        if (signal?.aborted) {throw new RetryableError("Request aborted after dispatch");}
       }
       if (isTrustRevocation(signal)) {
         throw signal?.reason ?? new XrayAbortError();

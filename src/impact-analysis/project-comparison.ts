@@ -1,12 +1,13 @@
 import { localCriterionId } from "../stories/criterion-id";
 import { contextSpans, criterionWording, type ProjectIssue, type readProject } from "./project-input";
-import { compareRules, exceptionIn } from "./rule-comparison";
+import { compareRules, exceptionIn, maxRulePassageLength, negativeWording } from "./rule-comparison";
 
 type Snapshot = ReturnType<typeof readProject>;
 
 // An unchanged exemption can still exclude the amount that changed.
 function restriction(text: string) {
-  return !!exceptionIn(text) || /[\d<>≤≥=]|\b(?:exclude\w*|waiv\w*|skip\w*|override\w*|ignore\w*|never|not|no|if|when|without|below|above|under|over|minimum|maximum)\b/i.test(text);
+  return !!exceptionIn(text) || negativeWording.test(text)
+    || /[\d<>≤≥=]|\b(?:exclude\w*|waiv\w*|skip\w*|override\w*|ignore\w*|if|when|below|above|under|over|minimum|maximum)\b/i.test(text);
 }
 
 function source(snapshot: Snapshot, issue: ProjectIssue, id: string, paired?: string) {
@@ -64,8 +65,11 @@ function compare(before: Snapshot, after: Snapshot, key: string, criterion: stri
     || original.criteria.some((item, i) => item.id !== id && item.text !== current.criteria[i]?.text)) {
     return confirm("Confirm the scope of the changed context or companion criteria.");
   }
-  const comparison = compareRules(left.wording, right.wording);
   const mode = paired ? "same-snapshot" : "revisions";
+  if (Math.max(left.wording.length, right.wording.length) > maxRulePassageLength) {
+    return { ...confirm("Review the original criteria. One or both rule passages exceed the 8,192-character comparison limit."), mode };
+  }
+  const comparison = compareRules(left.wording, right.wording);
   if (left.qualification || right.qualification) {
     return {
       ...confirm("Does the surrounding restriction or exemption apply to this rule?"),

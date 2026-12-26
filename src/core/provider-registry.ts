@@ -73,11 +73,9 @@ export class ProviderRegistry implements vscode.Disposable {
   private readonly workspaceNavigationProviders: ReadonlyMap<string, WorkspaceNavigationTreeDataProvider>;
   private lastTagIndexPattern: string | undefined;
   private lastStepPaths: readonly string[] | undefined;
-  private diagnosticsKey: string | undefined;
+  private stepDiscoveryKey: string | undefined;
   private lastCompletionStepPaths: readonly string[] | undefined;
   private lastHoverStepPaths: readonly string[] | undefined;
-  private lastReferencesStepPaths: readonly string[] | undefined;
-  private lastUsageCodeLensStepPaths: readonly string[] | undefined;
   private readonly foldersChanged: vscode.Disposable;
   private lastLiteralPromotionStepPaths: readonly string[] | undefined;
   private readonly configChangeDisposable: vscode.Disposable;
@@ -158,15 +156,15 @@ export class ProviderRegistry implements vscode.Disposable {
       this.lastStepPaths = undefined;
     }
 
-    const diagPaths = this.config.stepDefinitionPaths;
-    const key = this.stepResolver.discoveryKey(diagPaths);
-    const discoveryChanged = key !== this.diagnosticsKey;
-    this.diagnosticsKey = key;
+    const stepPaths = this.config.stepDefinitionPaths;
+    const key = this.stepResolver.discoveryKey(stepPaths);
+    const discoveryChanged = key !== this.stepDiscoveryKey;
+    this.stepDiscoveryKey = key;
     if (this.config.enableStepDiagnostics) {
       if (!this.diagnosticsProvider) {
         this.startDiagnostics();
       } else if (discoveryChanged) {
-        this.diagnosticsProvider.setStepGlobs(diagPaths);
+        this.diagnosticsProvider.setStepGlobs(stepPaths);
       }
     } else if (this.diagnosticsProvider) {
       this.stopDiagnostics();
@@ -175,8 +173,8 @@ export class ProviderRegistry implements vscode.Disposable {
     this.reconcileCompletion();
     this.reconcileTagCompletion();
     this.reconcileStepHover();
-    this.reconcileStepReferences();
-    this.reconcileStepUsageCodeLens();
+    this.reconcileStepReferences(stepPaths, discoveryChanged);
+    this.reconcileStepUsageCodeLens(stepPaths, discoveryChanged);
     this.reconcileUnusedStepDiagnostics(discoveryChanged);
     this.reconcileStepLiteralPromotion();
     this.reconcileTableFormatting();
@@ -357,73 +355,46 @@ export class ProviderRegistry implements vscode.Disposable {
     }
   }
 
-  private reconcileStepReferences(): void {
+  private reconcileStepReferences(paths: readonly string[], discoveryChanged: boolean): void {
     const enabled = shouldRegisterCompletion(
       this.config.stepReferencesMode,
       isCucumberAutocompletePresent()
     );
     if (!enabled) {
-      if (this.referencesDisposable) {
-        this.referencesDisposable.dispose();
-        this.referencesDisposable = undefined;
-        this.lastReferencesStepPaths = undefined;
-      }
+      this.referencesDisposable?.dispose();
+      this.referencesDisposable = undefined;
       this.maybeDisposeUsageIndex();
       return;
     }
-    const paths = this.config.stepDefinitionPaths;
-    if (!this.referencesDisposable) {
-      this.registerReferenceProvider(paths);
-    } else if (!arraysEqual(paths, this.lastReferencesStepPaths)) {
-      this.referencesDisposable.dispose();
-      this.registerReferenceProvider(paths);
+    if (!this.referencesDisposable || discoveryChanged) {
+      this.referencesDisposable?.dispose();
+      const provider = new StepReferenceProvider(this.stepResolver, this.ensureUsageIndex(), [...paths]);
+      this.referencesDisposable = vscode.languages.registerReferenceProvider(this.stepResolver.stepFileSelector(paths), provider);
+      this.logger.info("Step references enabled");
     }
   }
 
-  private registerReferenceProvider(paths: readonly string[]): void {
-    const provider = new StepReferenceProvider(this.stepResolver, this.ensureUsageIndex(), [...paths]);
-    const selector: vscode.DocumentSelector = paths.map((pattern) => ({ pattern, scheme: "file" }));
-    this.referencesDisposable = vscode.languages.registerReferenceProvider(selector, provider);
-    this.lastReferencesStepPaths = paths;
-    this.logger.info(`Step references enabled (paths: ${paths.join(", ")})`);
-  }
-
-  private reconcileStepUsageCodeLens(): void {
+  private reconcileStepUsageCodeLens(paths: readonly string[], discoveryChanged: boolean): void {
     const enabled = shouldRegisterCompletion(
       this.config.stepUsageCodeLensMode,
       isCucumberAutocompletePresent()
     );
     if (!enabled) {
-      if (this.usageCodeLensDisposable) {
-        this.usageCodeLensDisposable.dispose();
-        this.usageCodeLensDisposable = undefined;
-        this.lastUsageCodeLensStepPaths = undefined;
-      }
-      if (this.usageCodeLensProvider) {
-        this.usageCodeLensProvider.dispose();
-        this.usageCodeLensProvider = undefined;
-      }
+      this.usageCodeLensDisposable?.dispose();
+      this.usageCodeLensDisposable = undefined;
+      this.usageCodeLensProvider?.dispose();
+      this.usageCodeLensProvider = undefined;
       this.maybeDisposeUsageIndex();
       return;
     }
-    const paths = this.config.stepDefinitionPaths;
-    if (!this.usageCodeLensDisposable) {
-      this.registerUsageCodeLensProvider(paths);
-    } else if (!arraysEqual(paths, this.lastUsageCodeLensStepPaths)) {
-      this.usageCodeLensDisposable.dispose();
+    if (!this.usageCodeLensDisposable || discoveryChanged) {
+      this.usageCodeLensDisposable?.dispose();
       this.usageCodeLensProvider?.dispose();
-      this.usageCodeLensProvider = undefined;
-      this.registerUsageCodeLensProvider(paths);
+      const provider = new StepUsageCodeLensProvider(this.ensureUsageIndex());
+      this.usageCodeLensDisposable = vscode.languages.registerCodeLensProvider(this.stepResolver.stepFileSelector(paths), provider);
+      this.usageCodeLensProvider = provider;
+      this.logger.info("Step usage CodeLens enabled");
     }
-  }
-
-  private registerUsageCodeLensProvider(paths: readonly string[]): void {
-    const provider = new StepUsageCodeLensProvider(this.ensureUsageIndex());
-    const selector: vscode.DocumentSelector = paths.map((pattern) => ({ pattern, scheme: "file" }));
-    this.usageCodeLensDisposable = vscode.languages.registerCodeLensProvider(selector, provider);
-    this.usageCodeLensProvider = provider;
-    this.lastUsageCodeLensStepPaths = paths;
-    this.logger.info(`Step usage CodeLens enabled (paths: ${paths.join(", ")})`);
   }
 
   private reconcileUnusedStepDiagnostics(discoveryChanged: boolean): void {
@@ -579,10 +550,8 @@ export class ProviderRegistry implements vscode.Disposable {
     this.lastHoverStepPaths = undefined;
     this.referencesDisposable?.dispose();
     this.referencesDisposable = undefined;
-    this.lastReferencesStepPaths = undefined;
     this.usageCodeLensDisposable?.dispose();
     this.usageCodeLensDisposable = undefined;
-    this.lastUsageCodeLensStepPaths = undefined;
     this.usageCodeLensProvider?.dispose();
     this.usageCodeLensProvider = undefined;
     this.unusedStepDiagnostics?.dispose();

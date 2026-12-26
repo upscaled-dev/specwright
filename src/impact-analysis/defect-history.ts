@@ -125,9 +125,9 @@ function wording(groups: readonly Group[], query: string | undefined) {
   const wordingClues: Clue[] = [];
   if (query === undefined) {return { wordingClues, wordingLimited: false };}
   if (typeof query !== "string" || query.length > 2048) {throw new Error("Expected a size-limited defect wording query.");}
-  const terms = [...new Set(words(query))];
-  if (terms.length > 100) {throw new Error("Defect wording query exceeds the term limit.");}
-  if (!terms.length) {return { wordingClues, wordingLimited: false };}
+  const components = new Set(words(query));
+  if (components.size > 100) {throw new Error("Defect wording query exceeds the term limit.");}
+  if (!components.size) {return { wordingClues, wordingLimited: false };}
   const sources = new Map<MapNode, { group: Group; report: Report }>();
   for (const group of groups) {
     for (const report of group.evidence) {
@@ -140,17 +140,18 @@ function wording(groups: readonly Group[], query: string | undefined) {
   }
   const index = new TitleSearch([...sources.keys()]);
   if (index.limited) {return { wordingClues, wordingLimited: true };}
+  const terms = [...new Set(words(query, term => index.hasTerm(term)))];
+  if (terms.length > 100) {throw new Error("Defect wording query exceeds the term limit.");}
   const ranked = [...index.termScores(terms, true)].sort((a, b) => b[1].value - a[1].value || a[0].line - b[0].line);
   const groupsSeen = new Set<string>();
   for (const [node] of ranked) {
     const source = sources.get(node);
     if (!source || groupsSeen.has(source.group.id)) {continue;}
     const { group, report } = source;
-    const matched = new Set(words(node.title));
     wordingClues.push({
       id: group.id, key: group.key, title: group.title, classification: group.classification,
       source: { id: report.id, key: report.key },
-      terms: terms.filter(term => matched.has(term)),
+      terms: index.matchedTerms(node, terms),
     });
     groupsSeen.add(group.id);
     if (wordingClues.length === 10) {break;}

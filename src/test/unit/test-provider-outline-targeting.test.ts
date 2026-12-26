@@ -5,6 +5,7 @@
  * mapping regressions (a passing scenario showing as skipped, outline examples not mapping, and
  * out-of-scope features running the wrong file).
  */
+import { withGeneratedRegistrations } from "./helpers/generated-spec";
 import { fakeMemento, makeFixture, reportJson } from "./helpers/test-provider-fixture";
 import type { Fixture } from "./helpers/test-provider-fixture";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
@@ -32,7 +33,7 @@ import { LegacyArtifactGateway } from "../../ui/legacy-artifact-gateway";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
 import { parseExecutableCommand, runBoundedCommand } from "../../core/bounded-command-runner";
-import { shellQuote } from "../../utils/shell";
+import { quoteExecutableArgument } from "../../utils/shell";
 
 
 
@@ -371,7 +372,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       let debugResult: Awaited<ReturnType<typeof runBoundedCommand>> | undefined;
       const startDebugging = vi.spyOn(vscode.debug, "startDebugging").mockImplementation(async (_folder, config) => {
         const launch = config as { runtimeExecutable: string; runtimeArgs: string[] };
-        debugCommand = [launch.runtimeExecutable, ...launch.runtimeArgs.map((arg) => shellQuote(arg))].join(" ");
+        debugCommand = [launch.runtimeExecutable, ...launch.runtimeArgs].map(quoteExecutableArgument).join(" ");
         debugResult = await runBoundedCommand({ command: debugCommand, workingDir: root, logger });
         return true;
       });
@@ -793,6 +794,8 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     // A Windows-style feature item: VS Code lowercase drive + backslashes. No discovery needed;
     // the run path only reads the item's uri/id/label.
     const winPath = "c:\\repo\\features\\a.feature";
+    fs.writeFileSync(fixture.genSpecPath,
+      fs.readFileSync(fixture.genSpecPath, "utf8").replace("features/test.feature", winPath));
     const featureItem = controller.createTestItem(winPath, "A feature", { fsPath: winPath });
     controller.items.add(featureItem);
 
@@ -914,13 +917,13 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       // own path and substituted-title fallbacks. Keep this map aligned with the feature above.
       fs.writeFileSync(
         fixture.genSpecPath,
-        [
+        withGeneratedRegistrations([
           "// Generated from: features/test.feature",
           "const bddFileData = [ // bdd-data-start",
           '  {"pwTestLine":14,"pickleLine":8},',
           '  {"pwTestLine":20,"pickleLine":9},',
           "]; // bdd-data-end",
-        ].join("\n")
+        ].join("\n"))
       );
     });
 

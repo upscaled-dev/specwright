@@ -46,6 +46,24 @@ it("replays the documented offline history and keeps wording clues independent o
   expect(reviewHistory(data, amex).confirmed).toEqual([]);
 });
 
+it.each(["QuickShip", "quickship"])("explains whole compound matches for %s", query => {
+  const data = history(report(1, { title: "quickship" }), report(2, { title: "QuickShip unavailable" }),
+    report(3, { title: "Ship unavailable" }));
+  const { wordingClues } = reviewHistory(data, undefined, query);
+  expect(wordingClues.map(({ key, source, terms }) => [key, source.key, terms])).toEqual([
+    ["SHOP-1", "SHOP-1", ["quickship"]], ["SHOP-2", "SHOP-2", ["quickship"]],
+  ]);
+});
+
+it("counts distinct compound aliases selected by the index toward the wording query limit", () => {
+  const aliases = Array.from({ length: 101 }, (_, i) =>
+    `a${String.fromCharCode(97 + Math.floor(i / 10))}X${String.fromCharCode(97 + i % 10)}`);
+  const data = history(report(1, { title: aliases.join(" ") }));
+  const valid = reviewHistory(data, undefined, aliases.slice(0, 100).join(" "));
+  expect(valid.wordingClues[0]?.terms).toHaveLength(100);
+  expect(() => reviewHistory(data, undefined, aliases.join(" "))).toThrow(/wording query exceeds the term limit/);
+});
+
 it("counts each issue once and keeps distinct runs and reopenings unmodified", () => {
   const original: Report["runs"][number] = {
     runId: "attempt", attempt: 1, identity: visa, kind: "original", outcome: "failed", project: "chromium",

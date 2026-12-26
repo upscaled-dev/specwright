@@ -1,4 +1,4 @@
-import { words } from "../framework-map/search";
+import { selectWords, wordGroups } from "../framework-map/search";
 
 const maxTokenLength = 64;
 export const identifiers = /(?<![\p{L}\p{M}\p{N}_-])(?:@?AC_[A-Z][A-Z0-9_-]*-\d+_[A-Z0-9_]{1,48}|id:\d+|AC-[A-Z0-9_]{1,48}|AC[ \t]?\d{1,48}|[A-Z][A-Z0-9_-]*-\d+)(?=-[ \t]|-$|[^\p{L}\p{M}\p{N}_-]|$)/giu;
@@ -23,7 +23,7 @@ const phraseLexical = new RegExp(
 const fieldIdentifiers = new RegExp(String.raw`${identifiers.source}(?:\.\d+)*`, "giu");
 const member = String.raw`\p{L}[\p{L}\p{M}\p{N}]*`;
 const memberWords = new RegExp(`^${member}(?:\\.${member})*$`, "u");
-const foldedLiteral = (token: string) => token.normalize("NFKC").toLowerCase().replace(/([$€£¥])[ \t]+|[ \t]+(?=[%$€£¥]$)/g, "$1");
+const foldedLiteral = (token: string) => token.toLowerCase().replace(/([$€£¥])[ \t]+|[ \t]+(?=[%$€£¥]$)/g, "$1");
 
 function canonicalQuantity(value: string): string {
   switch (value) {
@@ -41,40 +41,62 @@ function canonicalQuantity(value: string): string {
   return decimal ? `${sign}${whole}.${decimal}` : `${sign}${whole}`;
 }
 
-export function* sourceTerms(text: string, select?: Parameters<typeof words>[1]) {
+function* lexicalTerms(text: string, select?: Parameters<typeof selectWords>[1]) {
   for (const match of text.matchAll(lexical)) {
     const quantity = match[1];
     const offset = match.index;
+    if (match[0].toLowerCase().length > maxTokenLength) {continue;}
     if (quantity !== undefined) {
-      if (quantity.length <= maxTokenLength) {yield { term: canonicalQuantity(quantity), offset };}
+      yield { term: canonicalQuantity(quantity), offset };
       continue;
     }
-    for (const term of words(match[0], select)) {
-      if (term.length <= maxTokenLength) {yield { term, offset };}
+    for (const term of selectWords(wordGroups(match[0]), select)) {
+      yield { term, offset };
     }
   }
 }
 
+export function* sourceTerms(text: string, select?: Parameters<typeof selectWords>[1]) {
+  for (const { term } of lexicalTerms(text.normalize("NFKC"), select)) {yield term;}
+}
+
+export function firstSourceTermOffset(text: string, wanted: ReadonlySet<string>): number | undefined {
+  const normalized = text.normalize("NFKC");
+  for (const { term, offset } of lexicalTerms(normalized, "all")) {
+    if (!wanted.has(term)) {continue;}
+    if (text === normalized) {return offset;}
+    // Find the source prefix ending at the normalized token boundary. If one character
+    // expands to several normalized characters, point to the original character.
+    let start = 0;
+    let end = text.length;
+    while (start < end) {
+      const middle = Math.ceil((start + end) / 2);
+      if (text.slice(0, middle).normalize("NFKC").length <= offset) {start = middle;}
+      else {end = middle - 1;}
+    }
+    return /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(Math.max(0, start - 1), start + 1)) ? start - 1 : start;
+  }
+  return undefined;
+}
+
 export function* phraseTerms(text: string) {
-  for (const [token] of text.matchAll(phraseLexical)) {
+  for (const [token] of text.normalize("NFKC").matchAll(phraseLexical)) {
     // Keep an occupied position when a token is too long to index.
     const normalized = token.length <= maxTokenLength ? foldedLiteral(token) : undefined;
     yield normalized && normalized.length <= maxTokenLength ? normalized : undefined;
   }
 }
 
-export function* fieldTerms(text: string, select?: Parameters<typeof words>[1]) {
-  for (const [token, literal, wording] of text.replace(fieldIdentifiers, " ").matchAll(phraseLexical)) {
+export function* fieldGroups(text: string): ReturnType<typeof wordGroups> {
+  for (const [token, literal, wording] of text.normalize("NFKC").replace(fieldIdentifiers, " ").matchAll(phraseLexical)) {
     if (token.length > maxTokenLength || token.startsWith("@")) {continue;}
-    if (literal) {yield foldedLiteral(literal);}
-    else if (wording && memberWords.test(wording)) {
-      for (const term of words(wording, select)) {
-        if (term.length <= maxTokenLength) {yield term;}
-      }
-    }
-    else if (wording) {
-      const normalized = foldedLiteral(wording);
-      if (normalized.length <= maxTokenLength) {yield normalized;}
-    }
+    const normalized = foldedLiteral(token);
+    if (normalized.length > maxTokenLength) {continue;}
+    if (wording && memberWords.test(wording)) {yield* wordGroups(wording);}
+    else if (wording || literal) {yield [normalized];}
   }
+}
+
+export function fieldTerms(text: string, select?: Parameters<typeof selectWords>[1]) {
+  return selectWords(fieldGroups(text), select);
 }

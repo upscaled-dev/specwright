@@ -4,10 +4,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import * as vscode from "vscode";
+import { parseExecutableCommand } from "../../core/bounded-command-runner";
 import { TestExecutor, ShellRunner } from "../../core/test-executor";
 import { canReuseGeneratedSpecs } from "../../core/generated-spec-reuse";
 import { normalizePathKey } from "../../utils/playwright-json-parser";
 import { fileVersion } from "../../traceability/file-version";
+import { withGeneratedRegistrations } from "./helpers/generated-spec";
 
 interface ShellCall {
   command: string;
@@ -27,7 +29,7 @@ describe("TestExecutor working-directory inference (monorepo)", () => {
       calls.push({ command, workingDir, ...(extraEnv ? { extraEnv } : {}) });
       return { success: true, output: "{}", error: "", returnCode: 0 };
     };
-    tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "executor-cwd-"));
+    tmpDir = fs.realpathSync(fs.mkdtempSync(nodePath.join(os.tmpdir(), "executor-cwd-")));
   });
 
   afterEach(() => {
@@ -61,6 +63,87 @@ describe("TestExecutor working-directory inference (monorepo)", () => {
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.workingDir).toBe(nodePath.join(tmpDir, "packages", "e2e"));
+  });
+
+  it("passes an exact directory selector to Playwright for a monorepo folder run", async () => {
+    write("packages/e2e/playwright.config.ts", "export default {};");
+    write("packages/e2e/features/login/child.feature", "Feature: Login flow");
+    write("packages/e2e/features/login.feature", "Feature: Login page");
+    const intended = write("packages/e2e/.features-gen/features/login/child.feature.spec.js", "// Generated from: features/login/child.feature\n");
+    const sibling = write("packages/e2e/.features-gen/features/login.feature.spec.js", "// Generated from: features/login.feature\n");
+    const prefixed = write("packages/e2e/.features-gen/myfeatures/login/child.feature.spec.js", "// Generated from: myfeatures/login/child.feature\n");
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), recordingShell, {
+      workspace: makeWorkspace(),
+    });
+
+    await executor.runPathFilterWithOutput(nodePath.join(tmpDir, "packages/e2e/features/login"));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.workingDir).toBe(nodePath.join(tmpDir, "packages/e2e"));
+    const { args } = parseExecutableCommand(calls[0]!.command);
+    const filter = args[args.indexOf("test") + 1]!;
+    const explicit = filter.startsWith("/") && filter.endsWith("/");
+    const regex = explicit ? new RegExp(filter.slice(1, -1)) : new RegExp(filter, "i");
+    expect([intended, sibling, prefixed].filter((file) => regex.test(file))).toEqual([intended]);
+    expect(explicit).toBe(true);
+  });
+
+  it("limits a generated path run to the intended source in each project", async () => {
+    const project = "spec/e2e";
+    write(`${project}/playwright.config.ts`, "export default {};");
+    const generated = ".bdd+[generated]";
+    const specs = new Map([
+      ["spec/one.feature", [`${generated}/spec/one.feature.spec.js`]],
+      ["features/login/one.feature", [`${generated}/features/login/one.feature.spec.js`, `${generated}/Chrome+CI/login/one.feature.spec.ts`]],
+      ["other/features/login/two.feature", [`${generated}/other/features/login/two.feature.spec.js`]],
+      ["features/pay (cash).feature", [`${generated}/features/pay (cash).feature.spec.js`, `${generated}/Chrome+CI/pay (cash).feature.spec.ts`]],
+      ["archive/features/pay (cash).feature", [`${generated}/archive/features/pay (cash).feature.spec.js`]],
+      ["features/other.feature", [`${generated}/features/other.feature.spec.js`]],
+    ]);
+    const generatedFile = (relative: string): string => nodePath.join(tmpDir, project, relative);
+    for (const source of specs.keys()) {write(`${project}/${source}`, "Feature: Example\n");}
+    const shell: ShellRunner = async (command, cwd, env) => {
+      if (command === "npx bddgen") {
+        for (const [source, files] of specs) {
+          for (const file of files) {write(`${project}/${file}`, `// Generated from: ${source}\n`);}
+        }
+      }
+      return recordingShell(command, cwd, env);
+    };
+    const { executor } = makeExecutor(makeConfig({ featuresGenDir: generated }), shell, { workspace: makeWorkspace() });
+    const all = [...specs.values()].flat().map(generatedFile);
+    for (const [target, source] of [["spec", "spec/one.feature"], ["features/login", "features/login/one.feature"],
+      ["features/pay (cash).feature", "features/pay (cash).feature"], ["features/other.feature", "features/other.feature"]] as const) {
+      await executor.runPathFilterWithOutput(generatedFile(target));
+      const { args } = parseExecutableCommand(calls.at(-1)!.command);
+      const filter = new RegExp(args[args.indexOf("test") + 1]!.slice(1, -1));
+      expect(all.filter((file) => filter.test(file))).toEqual(specs.get(source)!.map(generatedFile));
+    }
+  });
+
+  it.each([false, true])("declines a delegated scope that has no matching generated spec (directory exists: %s)", async (exists) => {
+    const feature = write("features/pay.feature", "Feature: Payment\n");
+    if (exists) {write(".features-gen/archive/features/pay.feature.spec.js", "// Generated from: archive/features/pay.feature\n");}
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), recordingShell, { workspace: makeWorkspace() });
+
+    const result = await executor.runPathFilterWithOutput(feature);
+
+    expect(result.infrastructureFailure).toContain("Run bddgen and check playwrightBddRunner.featuresGenDir");
+    expect(calls).toEqual([]);
+  });
+
+  it("does not run a broader folder when verified selectors exceed the command budget", async () => {
+    const source = "features/pay.feature";
+    const feature = write(source, "Feature: Payment\n");
+    for (let index = 0; index < 130; index++) {
+      write(`.features-gen/project-${index}-${"x".repeat(180)}/${source}.spec.js`, `// Generated from: ${source}\n`);
+    }
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), recordingShell, { workspace: makeWorkspace() });
+
+    const result = await executor.runPathFilterWithOutput(feature);
+
+    expect(result.infrastructureFailure).toContain("The scoped Playwright command exceeds the safe argument limit");
+    expect(calls).toEqual([]);
   });
 
   it("falls back to the workspace folder root when no playwright.config exists", async () => {
@@ -133,7 +216,7 @@ describe("TestExecutor exact-target generation", () => {
   function write(relPath: string, content = ""): string {
     const abs = nodePath.join(tmpDir, ...relPath.split("/"));
     fs.mkdirSync(nodePath.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, content);
+    fs.writeFileSync(abs, withGeneratedRegistrations(content));
     return abs;
   }
 
@@ -776,14 +859,31 @@ const bddFileData = [ // bdd-data-start
     expect(calls[0]).toContain(":13");
   });
 
-  it("runs all selected outline rows in one command across projects", async () => {
-    const feature = write("features/a.feature", "Feature: F");
-    for (const [project, first, second] of [["browser", 9, 13], ["mobile", 19, 23]] as const) {
+  it("runs selected outline rows in one command across tag-filtered projects", async () => {
+    const feature = write("features/a.feature", [
+      "Feature: Payments",
+      "  Scenario Outline: Pay by <method>",
+      "    Given a cart",
+      "    @browser",
+      "    Examples:",
+      "      | method |",
+      "      | card   |",
+      "    @mobile",
+      "    Examples:",
+      "      | method |",
+      "      | wallet |",
+      "      | debit  |",
+    ].join("\n"));
+    const projects = [
+      ["browser", [[7, "card"]]],
+      ["mobile", [[11, "wallet"], [12, "debit"]]],
+    ] as const;
+    for (const [project, rows] of projects) {
       write(`.features-gen/${project}/a.feature.spec.js`, [
         "// Generated from: features/a.feature",
+        ...rows.map(([, method]) => `test('Pay by ${method}', async () => {});`),
         "const bddFileData = [ // bdd-data-start",
-        `  {"pwTestLine":${first},"pickleLine":7,"steps":[]},`,
-        `  {"pwTestLine":${second},"pickleLine":8,"steps":[]},`,
+        ...rows.map(([line], i) => `  {"pwTestLine":${i + 2},"pickleLine":${line},"steps":[]},`),
         "]; // bdd-data-end",
       ].join("\n"));
     }
@@ -796,17 +896,24 @@ const bddFileData = [ // bdd-data-start
       workspace: makeWorkspace(),
     });
 
-    await executor.runScenarioWithOutput({
+    const result = await executor.runScenarioWithOutput({
       filePath: feature,
-      outlineName: "Outline",
-      sourceLineTargets: [7, 8],
+      outlineName: "Pay by <method>",
+      sourceLineTargets: [7, 11],
     });
 
+    expect(result.infrastructureFailure).toBeUndefined();
     expect(calls).toHaveLength(1);
-    for (const line of [9, 13, 19, 23]) {
-      expect(calls[0]).toContain(`:${line}`);
+    const { args } = parseExecutableCommand(calls[0]!);
+    const targets = args.filter((arg) => arg.includes("a\\.feature"));
+    expect(targets).toHaveLength(projects.length);
+    const candidates = projects.map(([project]) => nodePath.join(tmpDir, `.features-gen/${project}/a.feature.spec.js`));
+    for (const [index, target] of targets.entries()) {
+      expect(target).toMatch(/^\/.*\/:2$/);
+      const filter = new RegExp(target.slice(1, -3));
+      expect(candidates.filter((candidate) => filter.test(candidate))).toEqual([candidates[index]]);
     }
-    expect(calls[0]).not.toContain("--grep");
+    expect(args).not.toContain("--grep");
   });
 
   it("does not launch Playwright when a selected outline row lacks a generated mapping", async () => {

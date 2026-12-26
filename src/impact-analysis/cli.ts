@@ -44,7 +44,7 @@ type ReplayReport = ReturnType<typeof replayImpact> | ReturnType<typeof datedRep
 
 function replayJson(report: ReplayReport) {
   const comparison = "comparison" in report ? report.comparison : undefined;
-  if (!comparison?.bm25f && !comparison?.boolean) {return graphJson(report);}
+  if (!comparison) {return graphJson(report);}
   const text = tryGraphJson(report);
   if (text !== undefined) {return text;}
   const warnings = "warnings" in report ? report.warnings ?? [] : [];
@@ -58,7 +58,7 @@ function replayJson(report: ReplayReport) {
     const metadata = new Set(["labels", "omitted", "tie", "tied"]);
     graphJson(primary, 2, (key, value) => (metadata.has(key) ? undefined : value));
   }
-  if (comparison.boolean) {
+  if (comparison.boolean || !comparison.bm25f) {
     checkBaseline();
     const compact = tryGraphJson(report, 0);
     if (compact !== undefined) {return compact;}
@@ -78,7 +78,7 @@ function replayJson(report: ReplayReport) {
   }
 
   // A baseline within the formatted limit may leave too little room for the warning and status.
-  if (!comparison.boolean) {checkBaseline();}
+  if (!comparison.boolean && comparison.bm25f) {checkBaseline();}
   const reduced = comparison.boolean?.status === "available" ? {
     ...report,
     warnings: [...fieldWarnings, "Boolean comparison exceeds the report size limit."],

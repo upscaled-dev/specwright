@@ -45,6 +45,8 @@ Include enough placeholders in an outline title to make each generated title uni
 
 Choose **Run Example** or **Debug Example** above that row to target it. Code generation still runs when the project requires it, but Specwright targets the matching row and reports the outcome there.
 
+When BDD projects use different tag filters, a selected scenario or Examples row runs or debugs in every project that generated it. If any selected case is missing from all generated projects, Specwright stops before launching Playwright.
+
 ![Run one Scenario Outline Examples row](../images/running_example.gif)
 
 ### Run by tag
@@ -133,7 +135,8 @@ CodeLens and menu actions continue to pass their exact target. The Testing view 
 
 ## Limits to be aware of
 
-- Specwright targets generated-spec lines and verifies each generated file's `Generated from` source identity. If it cannot prove that a current generated spec belongs to the requested feature, or cannot resolve its line for a targeted scenario or Examples row, it fails closed. Run `bddgen`, then check `playwrightBddRunner.featuresGenDir` and your bddgen features configuration.
+- Feature and folder runs use the source path recorded in each generated spec. Selecting `features/login` leaves out both `features/login.feature` and `archive/features/login`. If you manage generation yourself, run `bddgen` before selecting a file or folder.
+- Run and Debug check the `Generated from` source path and the generated test lines for the selected scenario or Examples row. If a line points to a suite instead of a test, Specwright stops before launching Playwright. Run `bddgen`, then check `playwrightBddRunner.featuresGenDir` and your bddgen features configuration.
 - A breakpoint on a shared Background step pauses once for every scenario that executes that step.
 - Code generation and result mapping depend on the output format emitted by your installed `playwright-bdd` and Playwright versions.
 

@@ -64,6 +64,22 @@ describe("offline title search", () => {
     expect(engine.retrieve("Which checkout uses mobile?").results[0]?.node.id).toBe("app");
   });
 
+  it("uses whole terms only when they appear in the selected search scope", () => {
+    const scenario = node("scenario", "Submit order", "Scenario", 8);
+    const method = node("method", "Form.submitOrder", "Method", 21, "form.ts");
+    const other = node("other", "Submit refund");
+    const browser = new MapBrowser(graph([scenario, method, other]));
+    const search = (query: string, filter: "nodes" | "scenarios") =>
+      browser.search({ type: "search", query, filter, page: 0 }).rows;
+    expect(search("submit order", "scenarios")).toEqual([scenario]);
+    expect(search("submitOrder", "scenarios")).toEqual([scenario]);
+    expect(search("submitOrder", "nodes")).toEqual([method]);
+
+    const whole = node("whole", "Confirm submitOrder", "Scenario", 13);
+    const updated = new MapBrowser(graph([scenario, method, other, whole]));
+    expect(updated.search({ type: "search", query: "submitOrder", filter: "scenarios", page: 0 }).rows).toEqual([whole]);
+  });
+
   it("keeps navigation available when a pathological number of terms exceeds the index budget", () => {
     const nodes = Array.from({ length: 510 }, (_, i) => node(String(i), "x ".repeat(1000)));
     nodes.push(node("target", "A unique match"));

@@ -45,14 +45,14 @@ function isGeneratedSpec(relativePath: string): boolean {
   return /\.spec\.(?:[cm]?[jt]s|jsx|tsx)$/i.test(relativePath);
 }
 
-async function fingerprintTree(
+async function listTree(
   root: string,
   include: (relativePath: string) => boolean,
   signal: AbortSignal | undefined,
   ignoredDirectories: ReadonlySet<string>,
-  skipDirectory?: (relativePath: string) => boolean,
-  deadline = Date.now() + MAX_SCAN_MS
-): Promise<string[] | undefined> {
+  skipDirectory: ((relativePath: string) => boolean) | undefined,
+  deadline: number
+): Promise<Array<{ absolute: string; relative: string }> | undefined> {
   const pending: Array<{ directory: string; relative: string; depth: number }> = [{
     directory: root,
     relative: "",
@@ -86,6 +86,26 @@ async function fingerprintTree(
       }
     } catch {return undefined;}
   }
+  return files;
+}
+
+/** Use the same bounded traversal when a path run needs the generated source headers. */
+export async function listGeneratedSpecs(root: string, signal?: AbortSignal): Promise<string[] | undefined> {
+  // The short deadline is for the optional cache lookup. A scoped run needs the full result.
+  const files = await listTree(root, isGeneratedSpec, signal, new Set(), undefined, Number.POSITIVE_INFINITY);
+  return files?.map(({ absolute }) => absolute);
+}
+
+async function fingerprintTree(
+  root: string,
+  include: (relativePath: string) => boolean,
+  signal: AbortSignal | undefined,
+  ignoredDirectories: ReadonlySet<string>,
+  skipDirectory: ((relativePath: string) => boolean) | undefined,
+  deadline: number
+): Promise<string[] | undefined> {
+  const files = await listTree(root, include, signal, ignoredDirectories, skipDirectory, deadline);
+  if (!files) {return undefined;}
   const fingerprints = new Array<string>(files.length);
   let next = 0;
   let failed = false;

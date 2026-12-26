@@ -5,7 +5,7 @@
  * mapping regressions (a passing scenario showing as skipped, outline examples not mapping, and
  * out-of-scope features running the wrong file).
  */
-import { fakeMemento, makeFixture, reportJson } from "./helpers/test-provider-fixture";
+import { fakeMemento, makeFixture, reportJson, writeFixtureSpec } from "./helpers/test-provider-fixture";
 import type { Fixture } from "./helpers/test-provider-fixture";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
@@ -1056,17 +1056,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
   it("explains a skip caused by bddgen's missing-step skip-scenario marker", async () => {
     // Regenerate the fixture spec with the scenario marked skipped, the shape bddgen writes
     // under missingSteps: "skip-scenario" when a step has no definition.
-    fs.writeFileSync(
-      fixture.genSpecPath,
-      [
-        "// Generated from: features/test.feature",
-        "const bddFileData = [ // bdd-data-start",
-        '  {"pwTestLine":6,"pickleLine":4,"skipped":true},',
-        '  {"pwTestLine":18,"pickleLine":12},',
-        '  {"pwTestLine":24,"pickleLine":13},',
-        "]; // bdd-data-end",
-      ].join("\n")
-    );
+    writeFixtureSpec(fixture.genSpecPath, "missing-step");
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const out = reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "skipped" }]);
       if (env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"]) {fs.writeFileSync(env["PLAYWRIGHT_JSON_OUTPUT_NAME"], out);}
@@ -1085,17 +1075,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
   });
 
   it("stays quiet about a deliberate @skip skip", async () => {
-    fs.writeFileSync(
-      fixture.genSpecPath,
-      [
-        "// Generated from: features/test.feature",
-        "const bddFileData = [ // bdd-data-start",
-        '  {"pwTestLine":6,"pickleLine":4,"skipped":true,"tags":["@skip"]},',
-        '  {"pwTestLine":18,"pickleLine":12},',
-        '  {"pwTestLine":24,"pickleLine":13},',
-        "]; // bdd-data-end",
-      ].join("\n")
-    );
+    writeFixtureSpec(fixture.genSpecPath, "tag");
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const out = reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "skipped" }]);
       if (env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"]) {fs.writeFileSync(env["PLAYWRIGHT_JSON_OUTPUT_NAME"], out);}

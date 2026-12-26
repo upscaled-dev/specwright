@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
+import { parseExecutableCommand } from "../../core/bounded-command-runner";
 import { CommandBuilder } from "../../core/command-builder";
 import type { Logger } from "../../utils/logger";
+import { toPathFilterRegex } from "../../utils/working-dir";
 import type { TestExecutionOptions } from "../../types";
 
 function loggerStub(): Logger {
@@ -360,6 +362,33 @@ describe("CommandBuilder", () => {
     expect(cmd).toContain('npx bddgen --tags "@smoke and not @wip"');
     expect(cmd).toContain('npx playwright test "features/login');
     expect(cmd).not.toContain("--grep");
+  });
+
+  it("preserves filters, titles and tags through the Windows executable argument parser", () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
+      const title = 'Pay $5 `today` with "cash"';
+      const spec = 'C:\\repo\\.features-gen\\Pay $5 `today`.feature.spec.js';
+      const pathFilter = toPathFilterRegex("C:\\repo", spec, "spec");
+      const tags = '@pay\\$5 and not @`card`';
+      const { bddgenCommand, playwrightCommand } = builder.buildPathFilterCommandParts(pathFilter, tags, [title]);
+
+      const generation = parseExecutableCommand(bddgenCommand!);
+      const run = parseExecutableCommand(playwrightCommand);
+      expect(generation.args.slice(-2)).toEqual(["--tags", tags]);
+      expect(run.args).toContain(pathFilter);
+      expect(new RegExp(pathFilter.slice(1, -1)).test(spec)).toBe(true);
+      const titleFilter = new RegExp(run.args[run.args.indexOf("--grep") + 1]!);
+      expect(titleFilter.test(`features/pay.feature.spec.js Payments ${title}`)).toBe(true);
+      expect(titleFilter.test(`features/pay.feature.spec.js Payments ${title.replace("$", "")}`)).toBe(false);
+
+      const target = `${pathFilter}:12`;
+      const debug = builder.buildDebugCommandParts({ filePath: "features/pay.feature", specLineTargets: [target] });
+      expect(parseExecutableCommand(debug.playwrightCommand).args).toContain(target);
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it("scopes several titles of one file to its positional filter and one escaped --grep", () => {

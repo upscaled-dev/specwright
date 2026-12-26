@@ -1,4 +1,4 @@
-const maxPassageLength = 8_192;
+export const maxRulePassageLength = 8_192;
 const units = new Set(["USD", "EUR", "GBP", "CAD", "AUD"]);
 const operatorNames = {
   ">": ">", "above": ">", "greater than": ">", "more than": ">",
@@ -34,14 +34,18 @@ type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
 const numericTail = /(?<op>>=|<=|[><=≥≤]|\b(?:above|below|at\s+least|at\s+most|greater\s+than|more\s+than|less\s+than|equal\s+to)\b)\s*(?:(?<unit>[A-Z]{3}|[$€£¥])\s*)?(?<amount>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/di;
 const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
 const vagueTime = /\b(?:quickly|promptly|soon|timely|as soon as possible)\b/i;
-const compound = /\b(?:and|or|nor|not|no|never|without|either|unless|if|when|whenever|where|wherever|while|until|before|after|prior|following|during|once|then|otherwise|only|must|shall|should|may)\b/i;
-const ambiguousWording = /n['’]t\b|\b(?:cannot|regardless|irrespective|apart|even|despite|notwithstanding)\b/i;
+const compound = /\b(?:and|or|nor|either|unless|if|when|whenever|where|wherever|while|until|before|after|prior|following|during|once|then|otherwise|only|must|shall|should|may)\b/i;
+export const negativeWording = /n['‘’ʼʻ＇]t\b|\b(?:cannot|not|no|never|without)\b/i;
+const ambiguousWording = /\b(?:regardless|irrespective|apart|even|despite|notwithstanding|although|albeit|in\s+(?:spite|defiance|the\s+(?:face|teeth))\s+of)\b/i;
 const quantifier = /\b(?:all|any|both|each|every|few|many|most|none|several|some|multiple|numerous|half|percent|percentage|one|two|three|four|five|six|seven|eight|nine|ten|dozen|hundred|thousand|million|billion)\b/i;
+const proportion = /\b(?:minority|majority|plurality|handful|fraction|proportion|portion|share|subset|halves|quarters?|(?:third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|[a-z]+teenth|[a-z]+tieth)s?)\s+of\b/i;
 const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|she|him|her|his|i|me|my|this|that|these|those)\b/i;
 const unresolvedQuantity = /\b(?:above|below|over|under|at\s+(?:least|most)|(?:greater|more|less)\s+than|equal\s+to|exactly|roughly|approximately|about|around|nearly|almost|USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|NZD|INR|BRL|ZAR|HKD|SGD|KRW|dollars?|cents?|euros?|pounds?)\b/i;
-const thresholdModifier = /\b(?:well|far|just|much|little|way|very|too|quite|rather|barely|enough)\b|[\p{L}\p{M}]+ly$/iu;
+const thresholdModifier = /\b(?:well|far|just|much|little|way|very|too|quite|rather|barely|enough)\b|\ba\s+(?:shade|touch|bit|notch)\b|[\p{L}\p{M}]+ly$/iu;
 const articles = new Set(["a", "an", "the"]);
 const linkingVerbs = new Set(["be", "become", "appear", "feel", "look", "remain", "seem", "sound", "stay"]);
+const particles = new Set("about across ahead along apart around aside away back by down forward in off on out over past through together under up".split(" "));
+const stateComplements = new Set("active closed constant flat high idle level low open ready short stable steady still unchanged".split(" "));
 const embeddedPredicate = /\b(?:am|is|are|was|were|be|been|being|can|could|will|would|might)\b/i;
 
 const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
@@ -56,12 +60,14 @@ function span(source: string, start = 0, end = source.length): Span {
 
 function plain(text: string) {
   return /^[\p{L}\p{M}][\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'’-]*)*$/u.test(text)
-    && !compound.test(text) && !ambiguousWording.test(text) && !quantifier.test(text) && !unresolvedQuantity.test(text);
+    && !compound.test(text) && !negativeWording.test(text) && !ambiguousWording.test(text)
+    && !quantifier.test(text) && !proportion.test(text) && !unresolvedQuantity.test(text);
 }
 
 function hasImplicitObject(action: string) {
   const [verb, second, ...rest] = action.split(" ");
-  return !!verb && !!second && !linkingVerbs.has(verb) && (articles.has(second) ? rest.length === 1 : rest.length === 0);
+  return !!verb && !!second && !linkingVerbs.has(verb) && !particles.has(second) && !stateComplements.has(second)
+    && (articles.has(second) ? rest.length === 1 : rest.length === 0);
 }
 
 export function exceptionIn(text: string) {
@@ -187,7 +193,7 @@ function parse(source: string): Parsed {
       }
     } else {
       const subject = normalize(action.body.text);
-      if (plain(subject) && hasImplicitObject(subject) && !thresholdModifier.test(subject)) {
+      if (plain(prefix) && hasImplicitObject(subject) && !thresholdModifier.test(subject) && !thresholdModifier.test(prefix)) {
         condition = { mode, subject, value: "amount" };
       }
     }
@@ -246,7 +252,7 @@ function changedBoundaries(first: Interval, second: Interval, candidates: readon
 }
 
 export function compareRules(before: string, after: string) {
-  if ([before, after].some(text => typeof text !== "string" || text.length > maxPassageLength || !text.trim())) {
+  if ([before, after].some(text => typeof text !== "string" || text.length > maxRulePassageLength || !text.trim())) {
     throw new Error("Expected two nonempty rule passages of at most 8,192 characters.");
   }
   const a = parse(before);

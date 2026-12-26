@@ -27,7 +27,7 @@ import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-tru
 import { providerWarnings } from "../traceability/provider-warnings";
 import { applyTagInsert } from "../traceability/tag-edit";
 import type { TraceabilitySnapshot } from "../traceability/traceability-model";
-import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssociationConfirmation } from "./test-create-associations";
+import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssociationConfirmation, testCreateAssociationTargets } from "./test-create-associations";
 
 // Everything here is read at call time: the subsystem is wired and the board opened long after the
 // CommandManager builds this.
@@ -62,6 +62,7 @@ const STALE_ROW = "That link is out of date because the board changed. Try again
 const EXAMPLE_ROW =
   "Pushing text is not available for an example-row link. Link the outline itself to push its text.";
 const RESYNC = "Sync traceability, then try again.";
+const CONNECTION_CHANGED = "The tracker connection changed. Reopen the create action for the current connection.";
 
 function* bulkFailures(result: BulkCreateResult): IterableIterator<string> {
   for (const failure of result.failed) {yield failure.reason;}
@@ -120,6 +121,12 @@ export class TraceabilityAuthoringCommands {
       return;
     }
     const adapter = this.deps.adapter();
+    const site = this.deps.siteUrl();
+    let ownsConnection = true;
+    const connectionCurrent = (): boolean => {
+      ownsConnection = ownsConnection && this.deps.adapter() === adapter && this.deps.siteUrl() === site;
+      return ownsConnection;
+    };
     const authoring = adapter?.testAuthoring;
     if (!adapter || !authoring || !(await this.deps.credentialsPresent())) {
       vscode.window.showInformationMessage("Connect to your test tracker before creating tests from scenarios.");
@@ -136,23 +143,32 @@ export class TraceabilityAuthoringCommands {
       vscode.window.showWarningMessage("That selection is out of date because the board changed. Pick the scenarios again.");
       return;
     }
+    if (!connectionCurrent()) {vscode.window.showWarningMessage(CONNECTION_CHANGED); return;}
     const targets = await prepareTestCreateAssociations(adapter, project, this.logger);
     if (targets === undefined) {return;}
-    if (!(await this.confirm(project, scenarios.length, providerLabel, targets))) {
+    if (!(await this.confirm(project, scenarios.length, providerLabel, site, targets))) {
       return;
     }
+    if (!connectionCurrent()) {vscode.window.showWarningMessage(CONNECTION_CHANGED); return;}
     const controller = new AbortController();
-    const result = await this.runBatch(scenarios, project, adapter, authoring, providerLabel, controller);
+    const result = await this.runBatch(scenarios, project, adapter, authoring, connectionCurrent, controller);
+    const current = connectionCurrent();
+    const last = result.authored.at(-1);
+    const recovery = !current && last && !result.created.some(({ scenario }) => scenario === last.scenario)
+      ? ` ${last.test.key ?? `Issue id ${last.test.issueId ?? "unreadable"}`} was created${site ? ` on ${site}` : ""}. Check the feature file and reconnect to that site before linking again.`
+      : "";
+    const skipped = (result.uncertain || !current) && targets.length > 0
+      ? ` Association not attempted for ${testCreateAssociationTargets(targets)}.` : "";
     // Counted against the selection, not the resolved list, so the scenarios that dropped out above
     // are named in the summary instead of vanishing from it.
-    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length }, providerLabel);
+    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length }, providerLabel, recovery + skipped);
+    if (!current) {return;}
     if (!result.uncertain) {
       await associateCreatedTests(adapter, targets, result.authored.map(({ test }) => test), project, this.logger, this.deps.workspaceTrust, controller.signal);
     }
-    this.deps.scheduleProjectSync(
-      project,
-      result.authored.length > 0 ? undefined : bulkFailures(result)
-    );
+    if (connectionCurrent()) {
+      this.deps.scheduleProjectSync(project, result.authored.length > 0 ? undefined : bulkFailures(result));
+    }
   }
 
   /**
@@ -621,8 +637,8 @@ export class TraceabilityAuthoringCommands {
     return opensScenario(doc.getText().split("\n")[scenario.ref.line - 1], scenario.ref.name);
   }
 
-  private async confirm(project: string, count: number, providerLabel: string, targets: readonly TestContainerTarget[]): Promise<boolean> {
-    const target = projectTarget(this.deps.siteUrl(), project);
+  private async confirm(project: string, count: number, providerLabel: string, site: string, targets: readonly TestContainerTarget[]): Promise<boolean> {
+    const target = projectTarget(site, project);
     const choice = await vscode.window.showWarningMessage(
       `Create ${count} new ${providerLabel} ${plural(count, "test")} in ${target}, one per selected scenario?${testCreateAssociationConfirmation(targets)}`,
       { modal: true },
@@ -636,13 +652,20 @@ export class TraceabilityAuthoringCommands {
     project: string,
     adapter: TraceabilityAdapter,
     authoring: NonNullable<TraceabilityAdapter["testAuthoring"]>,
-    providerLabel: string,
+    connectionCurrent: () => boolean,
     controller: AbortController
   ): Thenable<BulkCreateResult> {
+    const requireConnection = (): true => {
+      if (!connectionCurrent()) {
+        controller.abort();
+        throw new Error(CONNECTION_CHANGED);
+      }
+      return true;
+    };
     return vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: `Creating ${providerLabel} tests in ${project}…`,
+        title: `Creating ${adapter.label} tests in ${project}…`,
         cancellable: true,
       },
       (progress, token) => {
@@ -653,14 +676,20 @@ export class TraceabilityAuthoringCommands {
           project,
           {
             locationHolds: (scenario) => this.locationHolds(scenario),
-            createTest: (spec, signal) => authoring.createTest(spec, signal),
-            insertTag: (scenario, key) => applyTagInsert(
-              scenario.ref,
-              key,
-              adapter.keyGrammar,
-              this.deps.workspaceTrust
-            ),
-            merge: (key) => this.deps.merge(key),
+            createTest: (spec, signal) => {
+              requireConnection();
+              return authoring.createTest(spec, signal);
+            },
+            insertTag: async (scenario, key) => {
+              try {
+                return await applyTagInsert(scenario.ref, key, adapter.keyGrammar, this.deps.workspaceTrust, { ownsConnection: connectionCurrent });
+              } finally {
+                if (!connectionCurrent()) {controller.abort();}
+              }
+            },
+            merge: (key) => {
+              if (connectionCurrent()) {this.deps.merge(key);}
+            },
             report: (scenario, index) => {
               progress.report({
                 message: `${index + 1}/${scenarios.length} ${scenario.ref.name}`,
@@ -682,7 +711,8 @@ export class TraceabilityAuthoringCommands {
   private report(
     result: BulkCreateResult,
     counts: { selected: number; dropped: number },
-    providerLabel: string
+    providerLabel: string,
+    recovery: string
   ): void {
     for (const failure of result.failed) {
       this.logger.warn("Creating a test from a scenario failed", {
@@ -719,8 +749,8 @@ export class TraceabilityAuthoringCommands {
     }
     const unknownNote = ambiguity
       ? ` The create outcome is unknown for “${ambiguity.scenario.ref.name}”. ${ambiguity.error.recoveryMessage}` : "";
-    const summary = `${parts.join(", ")}.${unknownNote}`;
-    if (parts.length === 1 && !ambiguity) {
+    const summary = `${parts.join(", ")}.${unknownNote}${recovery}`;
+    if (parts.length === 1 && !ambiguity && recovery === "") {
       vscode.window.showInformationMessage(summary);
       return;
     }

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withGeneratedRegistrations } from "./generated-spec";
 
 export function fakeMemento(): import("vscode").Memento {
   const store = new Map<string, unknown>();
@@ -40,15 +41,24 @@ export function makeFixture(): Fixture {
   fs.writeFileSync(featurePath, FEATURE);
   const genSpecPath = path.join(root, ".features-gen", "features", "test.feature.spec.js");
   fs.mkdirSync(path.dirname(genSpecPath), { recursive: true });
-  fs.writeFileSync(genSpecPath, [
+  writeFixtureSpec(genSpecPath);
+  return { root, featurePath, genSpecPath };
+}
+
+export function writeFixtureSpec(genSpecPath: string, skip?: "missing-step" | "tag"): void {
+  const scenario = {
+    pwTestLine: 6, pickleLine: 4,
+    ...(skip && { skipped: true }),
+    ...(skip === "tag" && { tags: ["@skip"] }),
+  };
+  fs.writeFileSync(genSpecPath, withGeneratedRegistrations([
     "// Generated from: features/test.feature",
     "const bddFileData = [ // bdd-data-start",
-    '  {"pwTestLine":6,"pickleLine":4},',
+    `  ${JSON.stringify(scenario)},`,
     '  {"pwTestLine":18,"pickleLine":12},',
     '  {"pwTestLine":24,"pickleLine":13},',
     "]; // bdd-data-end",
-  ].join("\n"));
-  return { root, featurePath, genSpecPath };
+  ].join("\n")));
 }
 
 export function reportJson(

@@ -122,7 +122,9 @@ export class TraceabilityLinkCommands {
 
   // Shared by the context-menu command and the preflight flow's repair outcome.
   public async linkScenarioForRef(scenario: ScenarioRef): Promise<void> {
-    const adapter = this.deps.activeAdapter() ?? this.deps.fallbackAdapter();
+    const owner = this.deps.activeAdapter();
+    const adapter = owner ?? this.deps.fallbackAdapter();
+    const connection = this.captureConnection(owner);
     const metadata = adapter.metadata;
     if (!metadata) {
       vscode.window.showInformationMessage(
@@ -163,8 +165,8 @@ export class TraceabilityLinkCommands {
         ? { createLabel: `Create new ${adapter.label} test from this scenario…` }
         : {}),
       ...(adapter.remoteSearch ? { remoteSearch: adapter.remoteSearch } : {}),
-      linkExisting: (key, synced) => this.linkExisting(target, key, synced, adapter),
-      createNew: () => this.createTestFromScenario(adapter, target),
+      linkExisting: (key, synced) => this.linkExisting(target, key, synced, adapter, connection),
+      createNew: () => this.createTestFromScenario(adapter, target, connection),
       openLinked: (key) => {
         this.browseIssue(adapter, key).catch((error) => {
           this.logger.warn("Opening the linked issue failed", { error: errMsg(error) });
@@ -188,18 +190,21 @@ export class TraceabilityLinkCommands {
     scenario: ScenarioRef,
     key: string,
     synced: boolean,
-    adapter: TraceabilityAdapter
+    adapter: TraceabilityAdapter,
+    { site, current: connectionCurrent }: ReturnType<TraceabilityLinkCommands["captureConnection"]>
   ): Promise<void> {
-    const outcome = await this.applyTagInsert(scenario, key, adapter.keyGrammar);
+    const outcome = await this.applyTagInsert(scenario, key, adapter.keyGrammar, { ownsConnection: connectionCurrent });
     if (outcome === "unchanged") {
       vscode.window.showInformationMessage(`Scenario already linked to ${key}.`);
       return;
     }
     if (outcome === "rejected") {
-      vscode.window.showErrorMessage(`Could not link ${key}: ${REJECTED_WRITE}.`);
+      const reason = connectionCurrent() ? `${REJECTED_WRITE}.`
+        : `the tracker connection changed${site ? ` from ${site}` : ""}. Check the feature file before linking again.`;
+      vscode.window.showErrorMessage(`Could not link ${key}: ${reason}`);
       return;
     }
-    if (!synced && adapter.remoteSearch) {
+    if (!synced && connectionCurrent() && adapter.remoteSearch) {
       adapter.remoteSearch.mergeKeys([key]).catch((error) => {
         this.logger.warn("Xray metadata merge for a newly linked test failed", {
           error: errMsg(error),
@@ -208,15 +213,24 @@ export class TraceabilityLinkCommands {
     }
   }
 
+  private captureConnection(owner = this.deps.activeAdapter()): { site: string; current: () => boolean } {
+    const site = this.deps.siteUrl();
+    let current = true;
+    return { site, current: () => {
+      current = current && this.deps.activeAdapter() === owner && this.deps.siteUrl() === site;
+      return current;
+    } };
+  }
+
   // These delegates are deliberate spy seams proving that every caller shares tag-edit.
   private applyTagInsert(
     scenario: ScenarioRef,
     key: string,
     grammar: KeyGrammar,
-    sourceCurrent?: () => boolean
+    guard?: Parameters<typeof insertTag>[4]
   ): Promise<TagWrite<"inserted">> {
     this.deps.workspaceTrust.require();
-    return insertTag(scenario, key, grammar, this.deps.workspaceTrust, sourceCurrent);
+    return insertTag(scenario, key, grammar, this.deps.workspaceTrust, guard);
   }
 
   private applyTagRemove(
@@ -231,12 +245,17 @@ export class TraceabilityLinkCommands {
 
   private async createTestFromScenario(
     adapter: TraceabilityAdapter,
-    scenario: ScenarioRef
+    scenario: ScenarioRef,
+    { site, current: connectionCurrent } = this.captureConnection()
   ): Promise<void> {
+    const connectionChanged = "The tracker connection changed. Reopen the Link tab for the current connection.";
+    if (!connectionCurrent()) {
+      vscode.window.showWarningMessage(connectionChanged);
+      return;
+    }
     const authoring = adapter.testAuthoring;
     if (!authoring) {return;}
     const providerLabel = adapter.label;
-    const site = this.deps.siteUrl();
     const project = await this.resolveProjectForCreate();
     if (project === undefined) {return;}
     const targets = await prepareTestCreateAssociations(adapter, project, this.logger);
@@ -252,7 +271,13 @@ export class TraceabilityLinkCommands {
         vscode.window.showErrorMessage(message);
       },
     };
-    const merge = (key: string): void => this.merge(adapter, key);
+    const merge = (key: string): void => {
+      if (connectionCurrent()) {this.merge(adapter, key);}
+    };
+    const linkRecovery = (test: AuthoredTest): string => {
+      const receipt = test.key ?? (test.issueId ? `Issue id ${test.issueId}` : "The test");
+      return `${receipt} was created${site ? ` on ${site}` : ""}. The tracker connection changed while linking. Check the feature file and reconnect to that site before linking again.`;
+    };
     let authored: AuthoredTest | undefined;
     let failure: string | undefined;
     try {
@@ -269,12 +294,14 @@ export class TraceabilityLinkCommands {
       };
       await authorScenarioTest(spec, providerLabel, ui, {
         createTest: async (input, signal) => {
+          if (!connectionCurrent()) {throw new Error(connectionChanged);}
           if (!sourceCurrent()) {throw new Error("The feature changed. Save it and reopen the Link tab.");}
           authored = await authoring.createTest(input, signal);
+          if (!connectionCurrent()) {throw new TagWriteRejected(linkRecovery(authored));}
           return authored;
         },
         insertTag: async (key) => {
-          if ((await this.applyTagInsert(scenario, key, adapter.keyGrammar, sourceCurrent)) === "rejected") {
+          if ((await this.applyTagInsert(scenario, key, adapter.keyGrammar, { sourceCurrent, ownsConnection: connectionCurrent })) === "rejected") {
             merge(key);
             throw new TagWriteRejected(
               `${key} was created, but ${REJECTED_WRITE}. Add ${buildTestTag(adapter.keyGrammar, key)} to the scenario by hand, or link it to ${key} from the picker.`
@@ -292,14 +319,16 @@ export class TraceabilityLinkCommands {
       }
       this.logger.error("Create test from scenario failed", { error: errMsg(error) });
       vscode.window.showErrorMessage(
-        error instanceof TagWriteRejected
+        authored !== undefined && !connectionCurrent()
+          ? linkRecovery(authored)
+          : error instanceof TagWriteRejected
           ? error.message
           : authored !== undefined
             ? `The ${providerLabel} test ${authored.key ?? authored.issueId ?? "with unreadable key and id"} was created, but linking the scenario failed: ${failure}`
             : `Could not create the ${providerLabel} test: ${failure}`
       );
     } finally {
-      if (authored !== undefined) {
+      if (authored !== undefined && connectionCurrent()) {
         await associateCreatedTests(adapter, targets, [authored], project, this.logger, this.deps.workspaceTrust);
       }
       const warnings = providerWarnings(authored?.warnings ?? []);
@@ -311,10 +340,9 @@ export class TraceabilityLinkCommands {
           warningsOmitted: warnings.omitted,
         });
       }
-      this.deps.scheduleProjectSync(
-        project,
-        authored === undefined ? createDiagnostics(authored, failure) : undefined
-      );
+      if (connectionCurrent()) {
+        this.deps.scheduleProjectSync(project, authored === undefined ? createDiagnostics(authored, failure) : undefined);
+      }
     }
   }
 
@@ -368,14 +396,18 @@ export class TraceabilityLinkCommands {
   public async applyBoardDrop(dropId: string, key: string): Promise<void> {
     const adapter = this.deps.activeAdapter();
     if (!adapter) {return;}
+    const { site, current } = this.captureConnection(adapter);
     await this.applyBoardMutation(
       resolveBoardDrop(this.deps.snapshot(), dropId, key),
       adapter.keyGrammar,
-      (ref, resolvedKey, grammar) => this.applyTagInsert(ref, resolvedKey, grammar),
+      (ref, resolvedKey, grammar) => this.applyTagInsert(ref, resolvedKey, grammar, { ownsConnection: current }),
       {
         stale: "That link is out of date because the board changed. Try the drag again.",
         failLog: "Board drag-to-link write failed",
-        failToast: (resolvedKey, error) => `Could not link ${resolvedKey}: ${error}`,
+        failToast: (resolvedKey, error) => {
+          return current() ? `Could not link ${resolvedKey}: ${error}`
+            : `The connection changed while linking ${resolvedKey}${site ? ` from ${site}` : ""}. Check the feature file before linking again.`;
+        },
       }
     );
   }

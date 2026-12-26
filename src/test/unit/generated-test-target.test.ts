@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import * as fileIO from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { withGeneratedRegistrations } from "./helpers/generated-spec";
 import {
   exactGeneratedTargets,
   missingStepSkipLines,
   needsGeneratedSpecs,
+  scopedGeneratedSpecFilter,
 } from "../../core/generated-test-target";
+
+vi.mock("node:fs/promises", { spy: true });
 
 describe("generated test targets", () => {
   let root: string;
@@ -25,13 +30,154 @@ describe("generated test targets", () => {
   function writeProject(project: string, pwTestLine: number): void {
     const spec = path.join(root, ".features-gen", project, "features/a.feature.spec.js");
     fs.mkdirSync(path.dirname(spec), { recursive: true });
-    fs.writeFileSync(spec, [
+    fs.writeFileSync(spec, withGeneratedRegistrations([
       "// Generated from: features/a.feature",
       "const bddFileData = [ // bdd-data-start",
       `  {"pwTestLine":${pwTestLine},"pickleLine":7,"steps":[]},`,
       "]; // bdd-data-end",
-    ].join("\n"));
+    ].join("\n")));
   }
+
+  it("rejects a stale line pointing at an ancestor suite, and accepts the current registration", () => {
+    const spec = path.join(root, "cards.feature.spec.js");
+    const content = [
+      "// Generated from: features/a.feature",
+      "",
+      "test.describe('Payments', () => {",
+      "  test('Visa checkout', async () => {});",
+      "  test('Shared checkout', async () => {});",
+      "});",
+      "// == technical section ==",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":4,"pickleLine":7,"steps":[]},',
+      '  {"pwTestLine":5,"pickleLine":11,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n");
+    fs.writeFileSync(spec, content);
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [spec])).toEqual({targets: ["cards.feature.spec.js:4"]});
+    fs.writeFileSync(spec, `// inserted\n${content}`);
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [spec])).toEqual({reason: expect.stringContaining("line 4 does not identify a generated test registration")});
+  });
+
+  it.each([
+    ["test.describe(`Cards`, () => {", "  test(`Pay // == technical section == \\`card\\``, async () => {});", "});", true],
+    ["test.describe(`Cards`, () => {", "  test(`Visa`, async () => {}); test(`Amex`, async () => {});", "});", false],
+    ["", "test.describe(`Cards`, () => { test(`Visa`, async () => {}); });", "", false],
+    ["", "test(`Pay ${card}`, async () => {});", "", false],
+  ] as const)("verifies an exact generated registration for %s %s", (before, test, after, valid) => {
+    const spec = path.join(root, "cards.feature.spec.js");
+    fs.writeFileSync(spec, [
+      "// Generated from: features/a.feature", before, test, after,
+      "// == technical section ==",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":3,"pickleLine":7},',
+      "]; // bdd-data-end",
+    ].join("\n"));
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [spec])).toEqual(valid
+      ? { targets: ["cards.feature.spec.js:3"] }
+      : { reason: expect.stringContaining("does not identify a generated test registration") });
+  });
+
+  it("matches the physical generated root and chooses the newest spec suffix", async () => {
+    const generated = path.join(root, ".features-gen", "cards");
+    fs.mkdirSync(generated, { recursive: true });
+    const old = path.join(generated, "a.feature.spec.js");
+    const recent = path.join(generated, "a.feature.spec.ts");
+    fs.writeFileSync(old, "// Generated from: features/a.feature\n");
+    fs.writeFileSync(recent, "// Generated from: features/a.feature\n");
+    fs.utimesSync(old, 1, 1);
+    const alias = path.join(root, "editor-link");
+    fs.symlinkSync(root, alias, "junction");
+    const filter = await scopedGeneratedSpecFilter(alias, ".features-gen", path.join(alias, "features", "a.feature"));
+    const regex = new RegExp(filter.slice(1, -1));
+    expect(regex.test(fs.realpathSync(recent))).toBe(true);
+    expect(regex.test(fs.realpathSync(old))).toBe(false);
+  });
+
+  it("reads fragmented generated headers and refuses a scope with an unidentified spec", async () => {
+    const generated = path.join(root, ".features-gen");
+    fs.mkdirSync(generated);
+    fs.writeFileSync(path.join(generated, "a.feature.spec.ts"), "// First comment\n// Generated from: features/a.feature\n");
+    const { open } = await vi.importActual<typeof fileIO>("node:fs/promises");
+    vi.spyOn(fileIO, "open").mockImplementation(async (file, flags, mode) => {
+      const handle = await open(file, flags, mode);
+      return new Proxy(handle, { get: (target, prop) => prop === "read"
+        ? (buffer: Buffer, offset: number, length: number, position: number) => target.read(buffer, offset, Math.min(9, length), position)
+        : Reflect.get(target, prop, target) });
+    });
+    await expect(scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature))).resolves.toContain("a\\.feature\\.spec\\.ts");
+    fs.writeFileSync(path.join(generated, "b.feature.spec.ts"), "// Source identity missing\n");
+    await expect(scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature))).rejects.toThrow(/b\.feature\.spec\.ts.*source identity/i);
+  });
+
+  it("checks duplicate titles only in projects that generated the selected row", () => {
+    const cards = path.join(root, "cards.feature.spec.js");
+    const cash = path.join(root, "cash.feature.spec.js");
+    const write = (file: string, first: number, title: string): void => fs.writeFileSync(file, [
+      "// Generated from: features/a.feature",
+      `test('${title}', async () => {});`,
+      "test('Shared checkout', async () => {});",
+      "const bddFileData = [ // bdd-data-start",
+      `  {"pwTestLine":2,"pickleLine":${first},"steps":[]},`,
+      '  {"pwTestLine":3,"pickleLine":11,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n"));
+    write(cards, 3, "Shared checkout");
+    write(cash, 7, "Cash register");
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [cards, cash])).toEqual({targets: ["cash.feature.spec.js:2"]});
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 11, [cards, cash])).toEqual({reason: expect.stringContaining("feature lines 3 and 11")});
+  });
+
+  it.each([
+    ["test.describe.only('First', () => {", "test.describe('Second', () => {", false],
+    ["test.describe.only('First', () => {", "test.describe('First', () => {", true],
+    ["test.describe(() => {", "test.describe(() => {", true],
+    ["test.describe(dynamic, () => {", "test.describe(dynamic, () => {", false],
+    ["custom invalid code {", "test.describe('First', () => {", false],
+  ] as const)("checks generated title paths in %s and %s", (first, second, duplicate) => {
+    const spec = path.join(root, "payments.spec.js");
+    fs.writeFileSync(spec, [
+      "// Generated from: features/a.feature",
+      first, "  test.skip('Pay online', async () => {});", "});",
+      second, "  test('Pay online', async () => {});", "});",
+      "// == technical section ==",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":3,"pickleLine":7,"steps":[]},',
+      '  {"pwTestLine":6,"pickleLine":11,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n"));
+    const result = exactGeneratedTargets(root, ".features-gen", feature, 7, [spec]);
+    if (duplicate) {
+      expect(result).toEqual({ reason: expect.stringContaining("feature lines 7 and 11") });
+    } else if (first.startsWith("custom invalid")) {
+      expect(result).toEqual({ reason: expect.stringContaining("does not identify a generated test registration") });
+    } else {
+      expect(result).toEqual({ targets: ["payments.spec.js:3"] });
+    }
+  });
+
+  it("bounds expanded rule titles and rechecks the verdict after a spec changes", () => {
+    const spec = path.join(root, "payments.spec.js");
+    const tests = Array.from({ length: 20 }, (_, i) => `  test('Pay ${Math.min(i, 18)}', async () => {});`);
+    const write = (rule: string) => fs.writeFileSync(spec, [
+      "// Generated from: features/a.feature",
+      `test.describe('${rule}', () => {`,
+      ...tests,
+      "});",
+      "// == technical section ==",
+      "const bddFileData = [ // bdd-data-start",
+      ...tests.map((_, i) => `  {"pwTestLine":${i + 3},"pickleLine":${i + 7},"steps":[]},`),
+      "]; // bdd-data-end",
+    ].join("\n"));
+    const target = () => exactGeneratedTargets(root, ".features-gen", feature, 7, [spec]);
+    write("x".repeat(128 * 1024));
+    expect(target()).toEqual({ targets: ["payments.spec.js:3"] });
+    write("Payments");
+    expect(target()).toEqual({ reason: expect.stringContaining("feature lines 25 and 26") });
+    expect(target()).toEqual({ reason: expect.stringContaining("feature lines 25 and 26") });
+    write("x".repeat(2 * 1024 * 1024));
+    expect(target()).toEqual({ reason: expect.stringContaining("does not identify a generated test registration") });
+  });
 
   it("matches a differently cased source identity on Windows", () => {
     writeProject("browser", 17);
@@ -64,18 +210,18 @@ describe("generated test targets", () => {
     const browser = path.join(root, ".features-gen", "browser/a.feature.spec.js");
     fs.mkdirSync(path.dirname(unnamed), { recursive: true });
     fs.mkdirSync(path.dirname(browser), { recursive: true });
-    fs.writeFileSync(unnamed, [
+    fs.writeFileSync(unnamed, withGeneratedRegistrations([
       "// Generated from: features/a.feature",
       "const bddFileData = [ // bdd-data-start",
       '  {"pwTestLine":11,"pickleLine":7,"steps":[]},',
       "]; // bdd-data-end",
-    ].join("\n"));
-    fs.writeFileSync(browser, [
+    ].join("\n")));
+    fs.writeFileSync(browser, withGeneratedRegistrations([
       "// Generated from: features/a.feature",
       "const bddFileData = [ // bdd-data-start",
       '  {"pwTestLine":17,"pickleLine":7,"steps":[]},',
       "]; // bdd-data-end",
-    ].join("\n"));
+    ].join("\n")));
 
     expect(exactGeneratedTargets(root, ".features-gen", feature, 7)).toEqual({
       targets: [
@@ -88,31 +234,37 @@ describe("generated test targets", () => {
   it("uses a case-sensitive anchored selector for batched paths with regex characters", () => {
     const special = path.join(root, ".features-gen/features/Foo (v1).feature.spec.js");
     fs.mkdirSync(path.dirname(special), { recursive: true });
-    fs.writeFileSync(special, [
+    fs.writeFileSync(special, withGeneratedRegistrations([
       "// Generated from: features/a.feature",
       "const bddFileData = [ // bdd-data-start",
       '  {"pwTestLine":11,"pickleLine":7,"steps":[]},',
       "]; // bdd-data-end",
-    ].join("\n"));
+    ].join("\n")));
 
-    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [special], true)).toEqual({
-      targets: ["/\\.features-gen/features/Foo \\(v1\\)\\.feature\\.spec\\.js$/:11"],
-    });
+    const result = exactGeneratedTargets(root, ".features-gen", feature, 7, [special], true);
+    if ("reason" in result) {throw new Error(result.reason);}
+    expect(result.targets).toEqual([expect.stringMatching(/^\/.*\/:11$/)]);
+    const filter = new RegExp(result.targets[0]!.slice(1, -4));
+    expect(filter.test(special)).toBe(true);
+    expect(filter.test(special.replace(".features-gen", "my.features-gen"))).toBe(false);
+    expect(filter.test(special.replace("Foo", "foo"))).toBe(false);
+    expect(filter.test(special.replace("(v1)", "v1"))).toBe(false);
   });
 
-  it("resolves every outline row in every project and rejects one missing mapping", () => {
+  it("resolves selected rows across projects and requires a mapping for each row", () => {
     const browser = path.join(root, ".features-gen", "browser/features/a.feature.spec.js");
     const mobile = path.join(root, ".features-gen", "mobile/features/a.feature.spec.js");
-    for (const [spec, first, second] of [[browser, 11, 15], [mobile, 21, 25]] as const) {
+    const writeRows = (spec: string, rows: ReadonlyArray<readonly [number, number]>): void => {
       fs.mkdirSync(path.dirname(spec), { recursive: true });
-      fs.writeFileSync(spec, [
+      fs.writeFileSync(spec, withGeneratedRegistrations([
         "// Generated from: features/a.feature",
         "const bddFileData = [ // bdd-data-start",
-        `  {"pwTestLine":${first},"pickleLine":7,"steps":[]},`,
-        `  {"pwTestLine":${second},"pickleLine":8,"steps":[]},`,
+        ...rows.map(([pwTestLine, pickleLine]) => `  ${JSON.stringify({ pwTestLine, pickleLine, steps: [] })},`),
         "]; // bdd-data-end",
-      ].join("\n"));
-    }
+      ].join("\n")));
+    };
+    writeRows(browser, [[11, 7], [15, 8]]);
+    writeRows(mobile, [[21, 7], [25, 8]]);
     expect(exactGeneratedTargets(root, ".features-gen", feature, [7, 8])).toEqual({
       targets: [
         ".features-gen/browser/features/a.feature.spec.js:11",
@@ -122,9 +274,52 @@ describe("generated test targets", () => {
       ],
     });
 
-    fs.writeFileSync(mobile, fs.readFileSync(mobile, "utf8").replace(/.*"pickleLine":8.*\n/u, ""));
+    writeRows(browser, [[15, 8]]);
+    writeRows(mobile, [[21, 7]]);
     expect(exactGeneratedTargets(root, ".features-gen", feature, [7, 8])).toEqual({
-      reason: expect.stringContaining(`line 8 has no bddFileData mapping in ${mobile}`),
+      targets: [
+        ".features-gen/browser/features/a.feature.spec.js:15",
+        ".features-gen/mobile/features/a.feature.spec.js:21",
+      ],
+    });
+    expect(needsGeneratedSpecs(root, ".features-gen", feature, [7, 8], "Outline", undefined, false)).toBe(false);
+    expect(exactGeneratedTargets(root, ".features-gen", feature, [7, 8, 9])).toEqual({
+      reason: expect.stringContaining("line 9 has no bddFileData mapping in any verified generated spec"),
+    });
+  });
+
+  it.each([
+    '"pwTestLine":',
+    'null',
+    '{"pwTestLine":0,"pickleLine":7}',
+    '{"pwTestLine":11,"pickleLine":"8"}',
+    '{"pwTestLine":11,"pickleLine":8},{"pwTestLine":12,"pickleLine":8}',
+    '{"pwTestLine":11,"pickleLine":8},{"pwTestLine":11,"pickleLine":9}',
+    '{"pwTestLine":11,"pickleLine":8,"steps":{}}',
+    '{"pwTestLine":11,"pickleLine":8,"steps":[null]}',
+    '{"pwTestLine":11,"pickleLine":8,"skipped":true,"tags":"@skip"}',
+  ])("rejects corrupt metadata %s even if another project maps the row", (entries) => {
+    writeProject("browser", 17);
+    writeProject("mobile", 23);
+    const mobile = path.join(root, ".features-gen/mobile/features/a.feature.spec.js");
+    fs.writeFileSync(mobile, [
+      "// Generated from: features/a.feature",
+      "const bddFileData = [ // bdd-data-start",
+      entries,
+      "]; // bdd-data-end",
+    ].join("\n"));
+
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7)).toEqual({
+      reason: expect.stringContaining(`invalid bddFileData mapping in ${mobile}`),
+    });
+  });
+
+  it("rejects an unreadable spec even if another project maps the row", () => {
+    writeProject("browser", 17);
+    const browser = path.join(root, ".features-gen/browser/features/a.feature.spec.js");
+    const mobile = path.join(root, ".features-gen/mobile/features/a.feature.spec.js");
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [browser, mobile])).toEqual({
+      reason: expect.stringContaining(`generated spec ${mobile} could not be read`),
     });
   });
 

@@ -4,6 +4,7 @@ import { makeFixture, reportJson, type Fixture } from "./helpers/test-provider-f
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
+import { parseExecutableCommand } from "../../core/bounded-command-runner";
 import { TestExecutor, ShellRunner } from "../../core/test-executor";
 import { Logger } from "../../utils/logger";
 import { normalizePathKey, PlaywrightJsonParser } from "../../utils/playwright-json-parser";
@@ -183,6 +184,11 @@ describe("TestExecutor tagged batch execution", () => {
 
 
 describe("TestExecutor temporary report lifetime", () => {
+  let fixture: Fixture;
+
+  beforeEach(() => {fixture = makeFixture();});
+  afterEach(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+
   type Mode = "normal" | "scenario";
   type Outcome = "success" | "runner failure" | "spawn failure" | "cancellation" | "parse failure";
 
@@ -203,12 +209,10 @@ describe("TestExecutor temporary report lifetime", () => {
     let jsonPath: string | undefined;
     let livePath: string | undefined;
     const controller = new AbortController();
-    if (outcome === "cancellation") {
-      controller.abort();
-    }
     const shell: ShellRunner = async (_command, _workingDir, env) => {
       jsonPath = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
       livePath = env?.[LIVE_REPORT_FILE_ENV];
+      if (outcome === "cancellation") {controller.abort();}
       if (outcome === "spawn failure") {
         throw new Error("spawn failed");
       }
@@ -219,8 +223,8 @@ describe("TestExecutor temporary report lifetime", () => {
         ? { success: false, output: "", error: "runner failed", returnCode: 1 }
         : { success: true, output: "", error: "", returnCode: 0 };
     };
-    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), shell);
-    const options = { filePath: "/tmp/x.feature", signal: controller.signal, progress: {} };
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: fixture.root }), shell);
+    const options = { filePath: fixture.featurePath, signal: controller.signal, progress: {} };
 
     const result = mode === "normal"
       ? await executor.runPathFilterWithOutput(options.filePath, options.signal, undefined, options.progress)
@@ -283,7 +287,7 @@ describe("TestExecutor temporary report lifetime", () => {
       }
       return { success: false, output: "", error: "process exited 1", returnCode: 1 };
     };
-    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), shell);
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: root }), shell);
 
     const result = await executor.runPathFilterWithOutput(featurePath, undefined, undefined, {});
 
@@ -322,11 +326,11 @@ describe("TestExecutor temporary report lifetime", () => {
       fs.writeFileSync(env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"] ?? "", "{}");
       return { success: true, output: "", error: "", returnCode: 0 };
     };
-    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), shell, {
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: fixture.root }), shell, {
       playwrightJsonParser: parser,
     });
 
-    const running = executor.runPathFilterWithOutput("/tmp/x.feature", controller.signal);
+    const running = executor.runPathFilterWithOutput(fixture.featurePath, controller.signal);
     await parseAdmitted;
     controller.abort(new Error("stop parsing"));
 
@@ -607,7 +611,12 @@ describe("TestExecutor runScenarioWithOutput bddgen-first", () => {
     // the grep to the generated file, so a same-titled outline elsewhere cannot join.
     expect(calls[0]!.command).toContain("--grep");
     expect(calls[0]!.command).toContain(".features-gen");
-    expect(calls[0]!.command).toContain("(?=[./]");
+    const { args } = parseExecutableCommand(calls[0]!.command);
+    const selector = args[args.indexOf("test") + 1]!;
+    expect(selector).toMatch(/^\/.*\/$/);
+    const filter = new RegExp(selector.slice(1, -1));
+    expect(filter.test(specPath)).toBe(true);
+    expect(filter.test(`${specPath}.backup.js`)).toBe(false);
     fs.rmSync(root, { recursive: true, force: true });
   });
 

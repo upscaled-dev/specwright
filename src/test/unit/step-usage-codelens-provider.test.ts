@@ -53,6 +53,7 @@ describe("StepUsageCodeLensProvider", () => {
     const source = `Given("I am never called", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
+    fake.setCount(filePath, 0, 0);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -60,6 +61,13 @@ describe("StepUsageCodeLensProvider", () => {
     expect(lenses).toHaveLength(1);
     const cmd = lenses[0]!.command as { title: string; command: string };
     expect(cmd.title).toBe("Unused");
+    provider.dispose();
+  });
+
+  it("omits lenses for definitions missing from the index", async () => {
+    const doc = new FakeDocument('Given("excluded from discovery", async () => {});', "/ws/steps/excluded.ts");
+    const provider = new StepUsageCodeLensProvider(makeFakeIndex().asIndex);
+    expect(await provider.provideCodeLenses(doc as unknown as vscode.TextDocument)).toEqual([]);
     provider.dispose();
   });
 

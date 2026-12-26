@@ -69,8 +69,9 @@ it.each([
   ["a fixture", "({ checkout }) => checkout.charge()", "", 1, 0, 0],
   ["a callback body", "() => { const callback = () => new Checkout().charge(); }", "", 0, 1, 0],
   ["an indirect method", "() => new Checkout().delegatedCharge()", "", 1, 0, 0],
-  ["a destructured method", "() => { const { charge } = new Checkout(); charge(); }", "", 1, 0, 0],
-  ["a namespace import", "() => new pages.Checkout().charge()", "import * as pages from './pages';", 1, 0, 0],
+  // Without a verified receiver, construction and the method call each contribute a gap.
+  ["a destructured method", "() => { const { charge } = new Checkout(); charge(); }", "", 2, 0, 0],
+  ["a namespace import", "() => new pages.Checkout().charge()", "import * as pages from './pages';", 2, 0, 0],
   ["an optional computed call", "({ checkout }) => checkout?.['charge']()", "", 1, 0, 0],
   ["an unverified named handler", "charge", "const charge = () => new Checkout().charge(); keep(charge);", 0, 0, 1],
 ] as const)("keeps actual removals and reports a possible surviving caller after refactoring through %s", async (

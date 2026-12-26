@@ -2,7 +2,7 @@ import MiniSearch, { type SearchResult } from "minisearch";
 import { projectPageLimit, projectQueryLimit } from "../webview/project-search-protocol";
 import { criterionTag, localCriterionId } from "../stories/criterion-id";
 import { contextSpans, criterionWording, maxIssues, maxProjectCriteria, type ProjectIssue } from "./project-input";
-import { identifiers, sourceTerms } from "./search-lexicon";
+import { firstSourceTermOffset, identifiers, sourceTerms } from "./search-lexicon";
 
 const boosts = { criterion: 5, summary: 4, components: 2, labels: 2, description: 1 };
 type Field = keyof typeof boosts;
@@ -38,11 +38,8 @@ type SearchRow = { issue: ClientIssue; exact: Candidate["exact"]; matches: Retur
 const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const stableScore = (score: number) => Number(score.toPrecision(12));
 
-function terms(text: string, select: Parameters<typeof sourceTerms>[1]): string[] {
-  return Array.from(sourceTerms(text, select), ({ term }) => term);
-}
-
 function queryTerms(query: string, knownKeys: ReadonlySet<string>, vocabulary: ReadonlyMap<string, number>) {
+  query = query.normalize("NFKC");
   const issueKeys = new Set<string>();
   const issueIds = new Set<string>();
   const criteria = new Set<string>();
@@ -68,7 +65,7 @@ function queryTerms(query: string, knownKeys: ReadonlySet<string>, vocabulary: R
     offset = match.index + match[0].length;
   }
   text.push(query.slice(offset));
-  const wording = [...new Set(terms(text.join(" "), term => vocabulary.has(term)))];
+  const wording = [...new Set(sourceTerms(text.join(" "), term => vocabulary.has(term)))];
   const querySize = wording.length + issueKeys.size + issueIds.size + criteria.size
     + [...tags.values()].reduce((total, ids) => total + ids.size, 0);
   if (querySize > maxQueryTerms) {throw new Error("Project search query exceeds the term limit.");}
@@ -97,8 +94,8 @@ function excerpt({ description, context }: IndexedIssue, matching: readonly stri
   if (matching.length) {
     const wanted = new Set(matching);
     for (const span of context) {
-      for (const { term, offset } of sourceTerms(description.slice(span.start, span.end), "all")) {
-        if (!wanted.has(term)) {continue;}
+      const offset = firstSourceTermOffset(description.slice(span.start, span.end), wanted);
+      if (offset !== undefined) {
         const start = span.start + Math.max(0, offset - 80);
         const end = Math.min(span.end, start + previewLength);
         return { text: description.slice(start, end), start, end };
@@ -132,7 +129,7 @@ export class ProjectSearch {
     let nextDocument = 0;
     let totalCriteria = 0;
     const field = (text: string, distinct = false) => {
-      const parsed = terms(text, "all");
+      const parsed = Array.from(sourceTerms(text, "all"));
       const unique = new Set(parsed);
       const tokens = distinct ? [...unique] : parsed;
       remaining -= tokens.length;

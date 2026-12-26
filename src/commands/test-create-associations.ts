@@ -15,7 +15,7 @@ function containerName(kind: TestContainerKind): string {
   return kind === "test-set" ? "Test Set" : "Test Plan";
 }
 
-function targetNames(targets: readonly TestContainerTarget[]): string {
+export function testCreateAssociationTargets(targets: readonly TestContainerTarget[]): string {
   return targets.map((target) => `${containerName(target.kind)} ${target.key}`).join(" and ");
 }
 
@@ -46,7 +46,7 @@ export async function prepareTestCreateAssociations(
 }
 
 export function testCreateAssociationConfirmation(targets: readonly TestContainerTarget[]): string {
-  return targets.length === 0 ? "" : ` Add the created tests to ${targetNames(targets)}.`;
+  return targets.length === 0 ? "" : ` Add the created tests to ${testCreateAssociationTargets(targets)}.`;
 }
 
 // Membership takes the create response's ids, including remote tests whose local tag could not be
@@ -71,7 +71,7 @@ export async function associateCreatedTests(
   }
   const reportUnattempted = (remaining: readonly TestContainerTarget[], reason = ""): void => {
     if (remaining.length > 0) {
-      vscode.window.showWarningMessage(`${prefix}${reason}Association not attempted for ${targetNames(remaining)}.`);
+      vscode.window.showWarningMessage(`${prefix}${reason}Association not attempted for ${testCreateAssociationTargets(remaining)}.`);
     }
   };
   const stopReason = (): string | undefined => {

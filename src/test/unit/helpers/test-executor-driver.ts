@@ -28,6 +28,7 @@ export function makeConfig(
     workingDirectory?: string;
     bddgenCommand?: string;
     playwrightCommand?: string;
+    featuresGenDir?: string;
     reuseGeneratedSpecs?: boolean;
     batchSelectedTests?: boolean;
     tags?: string;
@@ -47,6 +48,7 @@ export function makeConfig(
       if (key === "playwrightCommand" && values.playwrightCommand !== undefined) {
         return values.playwrightCommand as unknown as T;
       }
+      if (key === "featuresGenDir" && values.featuresGenDir !== undefined) {return values.featuresGenDir as unknown as T;}
       if (key === "batchSelectedTests" && values.batchSelectedTests !== undefined) {
         return values.batchSelectedTests as unknown as T;
       }

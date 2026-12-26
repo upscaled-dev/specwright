@@ -31,7 +31,7 @@ describe("addFrameworkCalls", () => {
     const steps = [
       "import { Checkout as CheckoutPage } from '../pages/checkout.page.js';",
       "const shared = new CheckoutPage();",
-      "class LocalCheckout {",
+      "class LocalCheckout { constructor() {}",
       "  finish() {}",
       "}",
       "When('I check out', async ({ request }) => {",
@@ -63,6 +63,8 @@ describe("addFrameworkCalls", () => {
       ["GET /orders", "API request", stepsFile, 11],
     ]);
     expect(outgoing(graph, then!)).toEqual([linked[0]]);
+    expect(when?.callGaps).toBeUndefined();
+    expect(then?.callGaps).toBeUndefined();
     expect(outgoing(graph, linked[0]!)).toMatchObject([{ title: "POST /payments", type: "API request", file: pageFile, line: 3 }]);
     expect(read.mock.calls.filter(([file]) => file === pageFile)).toHaveLength(1);
     expect(JSON.stringify(graph)).not.toMatch(/customer:password|service\.test|abc123|test-key/);

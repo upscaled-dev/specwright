@@ -79,6 +79,28 @@ it("omits exact review identifiers and retains complete operators and signed qua
   }
 });
 
+it("uses the same normalized groups for field evidence and length", () => {
+  const code = node("code", "Scenario", "Code");
+  const tooLong = node("long", "Scenario", `${"x".repeat(59)}ﬁCode`);
+  const fits = node("fits", "Scenario", `${"x".repeat(58)}ﬁCode`);
+  const equality = node("equal", "Scenario", "Balance = 5");
+  const inequality = node("different", "Scenario", "Balance ≠ 5");
+  const decomposed = node("decomposed", "Scenario", "Balance =\u0338 5");
+  const search = fieldSearch(impactGraph(graph([code, tooLong, fits, equality, inequality, decomposed])))!;
+  const scores = search.search("code")!.scores;
+  expect([...scores.keys()]).toEqual([code, fits]);
+  expect(scores.get(fits)).toBe(scores.get(code));
+  expect([...search.search("≠")!.scores.keys()]).toEqual([inequality, decomposed]);
+  expect([...search.search("=\u0338")!.scores.keys()]).toEqual([inequality, decomposed]);
+  expect([...search.search("=")!.scores.keys()]).toEqual([equality]);
+});
+
+it("omits a whole field token that crosses the length limit during case folding", () => {
+  const token = `${"x".repeat(63)}İ`;
+  expect([...fieldTerms(token, "all")]).toEqual([]);
+  expect([...fieldTerms("İ", "all")]).toEqual(["i\u0307"]);
+});
+
 it("keeps signs, currencies, decimals, group separators and units in a single match", () => {
   const quantities = [
     "5ms", "-5ms", "+5ms", "−5ms", "-5.5ms", "+5.5ms", "-5s", "-50ms", "-5.50USD", "$-5.50USD",

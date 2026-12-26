@@ -113,6 +113,16 @@ it.each([
   expect(search.search(variant)).toEqual(result);
 });
 
+it("anchors an excerpt at the original character when normalization expands a supplementary symbol", () => {
+  const before = "x ".repeat(100);
+  const issue = source(1, { context: `${before}\u{1F110} returned.` });
+  const start = before.length - 80;
+  expect(new ProjectSearch([issue]).search("a").results).toMatchObject([{
+    matches: [{ field: "description", terms: ["a"] }],
+    context: { text: issue.description.slice(start), start, end: issue.description.length },
+  }]);
+});
+
 it("distinguishes issue key, issue ID and AC aliases without attaching a missing criterion", () => {
   const search = new ProjectSearch([
     source(1, { key: "AC-123", blocks: ["AC2: Add approvals", "AC3: Verify"] }),

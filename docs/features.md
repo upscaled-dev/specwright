@@ -55,7 +55,7 @@ Use `Cmd+Click` on macOS or `Ctrl+Click` on Windows and Linux to open the matchi
 
 ### Find references and usage counts
 
-From a step definition, use VS Code's **Find All References** to list matching Gherkin steps in the workspace. A `Used N times` CodeLens above a definition opens the same result. Definitions with no matching feature steps receive an information diagnostic when unused-step diagnostics are enabled.
+From a step definition, use VS Code's **Find All References** to list matching Gherkin steps in the workspace. A `Used N times` CodeLens above a definition opens the same result. Both use `playwrightBddRunner.stepDefinitionPaths` for the workspace folder containing the definition. A file excluded by `playwrightBddRunner.stepDefinitionExcludePaths` has no usage count. `Unused` means Specwright indexed the definition and found no matching steps. Definitions with no matching feature steps receive an information diagnostic when unused-step diagnostics are enabled.
 
 ### Promote a literal to a parameter
 

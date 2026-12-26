@@ -89,7 +89,7 @@ function discoveryTarget(folder: vscode.WorkspaceFolder | undefined, settings: R
  * directories via `stepDefinitionExcludePaths`. Falls back to the caller-supplied
  * globs when there are no workspace folders (unit tests, loose-file windows).
  */
-function resolveDiscoveryTargets(fallbackGlobs: string[]): DiscoveryTarget[] {
+function resolveDiscoveryTargets(fallbackGlobs: readonly string[]): DiscoveryTarget[] {
   const folders = vscode.workspace.workspaceFolders;
   return (folders?.length ? folders : [undefined]).map((folder) => discoveryTarget(folder, discoverySettings(folder, fallbackGlobs)));
 }
@@ -276,8 +276,14 @@ export class StepResolver implements vscode.Disposable {
     return discoveryKey(resolveDiscoveryTargets(globs));
   }
 
+  public stepFileSelector(globs: readonly string[]): vscode.DocumentSelector {
+    return resolveDiscoveryTargets(globs).flatMap((target) =>
+      target.globs.map((glob) => ({ scheme: "file", pattern: stepPattern(target, glob) })),
+    );
+  }
+
   public watchStepFiles(globs: readonly string[], onChange: () => void, watchChanges = true): vscode.Disposable {
-    const watchers = watchTargets(resolveDiscoveryTargets([...globs]), membershipChanged => {
+    const watchers = watchTargets(resolveDiscoveryTargets(globs), membershipChanged => {
       // A diagnostics watcher can run before the resolver's own file-list watcher.
       if (membershipChanged) {this.invalidateFileList();}
       onChange();

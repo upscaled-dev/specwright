@@ -110,6 +110,9 @@ export class StepUsageIndex implements vscode.Disposable {
   public usageCountsForFile(filePath: string): Promise<ReadonlyMap<number, number>> {
     return this.query(() => {
       const counts = new Map<number, number>();
+      for (const def of this.defsByKey.values()) {
+        if (def.filePath === filePath) {counts.set(def.line, 0);}
+      }
       for (const entry of this.entries()) {
         const def = this.defsByKey.get(entry.defKey);
         if (def?.filePath === filePath) {counts.set(def.line, (counts.get(def.line) ?? 0) + 1);}

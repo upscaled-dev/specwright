@@ -110,7 +110,7 @@ function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: Im
 function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unknown) {
   const { graph, source, timeframe, revision, ranking, snapshot, linkedIds, mappedIds,
     suggestionIds, tiedIds, suggestionTie, comparisons } = prepared;
-  const { warnings, unresolved, sourceWarnings, warningEvidence, unresolvedChangedFiles } = ranking;
+  const { warnings, unresolved, unresolvedCalls, sourceWarnings, warningEvidence, unresolvedChangedFiles } = ranking;
   if (labels === undefined) {
     const laterDefects = timeframe ? [] : undefined;
     return { snapshot, source, relevant: [], irrelevant: [], missingTests: [], laterDefects };
@@ -186,7 +186,7 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
   }
   return {
     snapshot, source, revision, warnings: fielded?.status === "unavailable" ? [...warnings, fielded.warning] : warnings,
-    unresolved, missingTests,
+    unresolved, unresolvedCalls, missingTests,
     labels: { cases: cases.size, relevant: relevant.size, irrelevant: irrelevant.size,
       unreviewed: cases.size - relevant.size - irrelevant.size },
     links: measure(linkedIds),

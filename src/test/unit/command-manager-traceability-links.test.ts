@@ -325,6 +325,30 @@ describe("traceability linkScenario command", () => {
     expect(error.mock.calls[0]?.[0]).toBe("Could not link 5: the feature file edit was not applied.");
   });
 
+  it.each(["open", "apply"] as const)("does not retain a picked existing key after changing sites during %s", async (when) => {
+    const settings = { "xray.siteUrl": "north.atlassian.net" };
+    const source = "Feature: F\n\nScenario: A\n  Given x\n";
+    const { doc, apply, applyEdit } = stubEditableDocument(source);
+    if (when === "open") {
+      vi.mocked(vscode.workspace.openTextDocument).mockImplementation(() => {
+        settings["xray.siteUrl"] = "south.atlassian.net";
+        return Promise.resolve(doc as unknown as vscode.TextDocument);
+      });
+    } else {
+      apply.mockImplementationOnce(async (edit) => {
+        const applied = applyEdit(edit);
+        settings["xray.siteUrl"] = "south.atlassian.net";
+        return applied;
+      });
+    }
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const handlers = captureHandlers(makeContext({ traceabilityAdapter: await syncedAdapter(), config: configWith(settings) }));
+    await confirmLink(handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode), "5");
+    expect(apply).toHaveBeenCalledTimes(when === "open" ? 0 : 2);
+    expect(doc.getText()).toBe(source);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("the tracker connection changed"));
+  });
+
   it("reports an already linked scenario without writing the same tag twice", async () => {
     const adapter = await syncedAdapter();
     const { apply } = stubEditableDocument("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
@@ -644,26 +668,41 @@ describe("traceability linkScenario command", () => {
   it.each([
     "single create only", "single associated", "bulk associated", "single membership failed", "single tag rejected",
     "single missing receipt", "single empty issue receipt", "single mixed receipt", "bulk mixed receipt", "bulk mixed second receipt",
-    "single adapter disposed during confirmation",
+    "single adapter disposed during confirmation", "single site changed during tag open", "single site changed with a failed tag open",
+    "single site changed while picker open", "single site changed during confirmation", "bulk site changed during tag open",
+    "bulk adapter cleared during tag open",
+    "bulk site changed during scenario resolution", "bulk site changed during confirmation", "bulk adapter cleared during save",
+    "single site changed after issue id receipt", "bulk site changed after issue id receipt",
+    "bulk site changed during final association",
+    "bulk foreign-project receipt", "bulk padded foreign-project receipt", "bulk null error entry", "bulk missing error message",
   ])("creates Cucumber tests through the live Xray adapter: %s", async (mode) => {
     const bulk = mode.startsWith("bulk");
     const missingReceipt = mode === "single missing receipt";
     const emptyReceipt = mode === "single empty issue receipt";
-    const partialBulk = mode === "bulk mixed second receipt";
+    const malformed = mode === "bulk null error entry" ? [null] : mode === "bulk missing error message" ? [{}] : undefined;
+    const foreignReceipt = mode.includes("foreign-project receipt");
+    const partialBulk = mode === "bulk mixed second receipt" || malformed !== undefined;
     const mixedReceipt = mode.includes("mixed");
-    const ambiguous = missingReceipt || emptyReceipt || mixedReceipt;
+    const ambiguous = missingReceipt || emptyReceipt || mixedReceipt || foreignReceipt || malformed !== undefined;
     const disposedDuringConfirm = mode.includes("disposed");
+    const siteChanged = mode.includes("site changed");
+    const connectionLost = siteChanged || mode.includes("adapter cleared");
+    const beforeCreate = /picker open|scenario resolution|changed during confirmation/.test(mode);
+    const duringSave = mode.includes("during save");
+    const issueIdOnly = mode.includes("issue id receipt");
     const associated = mode !== "single create only";
     const membershipFailed = mode === "single membership failed";
     const tagRejected = mode === "single tag rejected";
-    const count = bulk ? 2 : 1;
-    const config = configWith({
+    const count = malformed !== undefined ? 3 : bulk ? 2 : 1;
+    const settings = {
       "xray.siteUrl": "acme.atlassian.net",
       "xray.apiRegion": "global",
       "xray.defaultProjectKey": "calc",
-    });
+    };
+    const config = configWith(settings);
     const { store: credentials } = mapCredentialStore();
     let adapter: TraceabilityAdapter | undefined;
+    let active: TraceabilityAdapter | undefined;
     let metadataSubscription: vscode.Disposable | undefined;
     let activitySubscription: vscode.Disposable | undefined;
     try {
@@ -681,6 +720,18 @@ describe("traceability linkScenario command", () => {
       const operationWarnings = vi.spyOn(logger, "warn");
       adapter = (await registry.activate("xray", { config, logger }))!;
       const metadata = adapter.metadata!;
+      if (issueIdOnly) {
+        const authoring = adapter.testAuthoring!;
+        adapter = {
+          ...adapter, testAuthoring: { ...authoring, createTest: async (spec, signal) => {
+            const receipt = await authoring.createTest(spec, signal);
+            settings["xray.siteUrl"] = "south.atlassian.net";
+            active = undefined;
+            return receipt;
+          } },
+        };
+      }
+      active = adapter;
       const metadataMerged = new Promise<void>((resolve) => {
         metadataSubscription = metadata.onDidChange(() => {
           if (metadata.snapshot().tests.has(`CALC-${8 + count}`)) {
@@ -698,6 +749,10 @@ describe("traceability linkScenario command", () => {
         const query = (JSON.parse(String(init.body)) as { query: string }).query;
         queries.push(query);
         if (query.includes("createTest(")) {
+          if (malformed !== undefined && created === 1) {
+            created++;
+            return Promise.resolve(Response.json({ errors: malformed }));
+          }
           const isB = query.includes('summary: "B"');
           remoteTests.push({
             issueId: String(45678 + created), gherkin: isB ? "Scenario: B\n  Given z" : "Scenario: A\n  Given x\n  Then y",
@@ -725,19 +780,44 @@ describe("traceability linkScenario command", () => {
             ? { data: { addTestsToTestPlan: { addedTests: Array.from({ length: count }, (_, index) => String(45678 + index)) } } }
           : query.includes("createTest(")
           ? {
-            data: { createTest: { test: { issueId: String(45678 + created), jira: { key: `calc-${9 + created++}` } }, warnings: [] } },
-            ...(mixedReceipt && (!partialBulk || created === 2)
+            data: { createTest: { test: {
+              issueId: String(45678 + created),
+              ...(!issueIdOnly ? { jira: { key: mode.includes("padded") ? " PAY-SG-22 " : `${foreignReceipt ? "other" : "calc"}-${9 + created}` } } : {}),
+            }, warnings: [] } },
+            ...(mixedReceipt && (!partialBulk || created === 1)
               ? { errors: [{ message: "Could not read back some test fields" }] } : {}),
           }
           : { data: { getTests: { total: tests.length, results: tests } } };
+        if (query.includes("createTest(")) {created++;}
+        if (query.includes("addTestsToTestPlan(") && mode.includes("final association")) {
+          settings["xray.siteUrl"] = "south.atlassian.net";
+          active = undefined;
+        }
         return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify(body)) } as Response);
       });
       const scenario = { filePath: "/ws/a.feature", line: 4, name: "A", kind: "scenario" } as const;
-      const feature = "Feature: F\n\n@smoke\nScenario: A\n  Given x\n  Then y\n" + (bulk ? "\nScenario: B\n  Given z\n" : "");
+      const feature = "Feature: F\n\n@smoke\nScenario: A\n  Given x\n  Then y\n" + (bulk ? "\nScenario: B\n  Given z\n" : "") + (count === 3 ? "\nScenario: C\n  Given zz\n" : "");
       const { doc, apply } = stubEditableDocument(feature);
+      if (mode.includes("tag open") || mode.includes("scenario resolution")) {
+        vi.mocked(vscode.workspace.openTextDocument).mockImplementation(() => {
+          if (created > 0 || mode.includes("scenario resolution")) {
+            if (siteChanged) {settings["xray.siteUrl"] = "south.atlassian.net";}
+            active = undefined;
+            if (mode.includes("failed tag open")) {return Promise.reject(new Error("feature closed"));}
+          }
+          return Promise.resolve(doc as unknown as vscode.TextDocument);
+        });
+      }
+      if (duringSave) {
+        const save = doc.save.getMockImplementation()!;
+        doc.save.mockImplementation(() => {
+          active = undefined;
+          return save();
+        });
+      }
       if (tagRejected) {apply.mockResolvedValueOnce(false);}
       vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (items) =>
-        (items as readonly vscode.QuickPickItem[])[associated ? 3 : 0] as never
+        (items as readonly vscode.QuickPickItem[])[associated && !mode.includes("during confirmation") ? 3 : 0] as never
       );
       vi.spyOn(vscode.window, "showInputBox").mockResolvedValueOnce("calc-111" as never).mockResolvedValueOnce("CALC-222" as never);
       const info = vi.spyOn(vscode.window, "showInformationMessage");
@@ -745,18 +825,23 @@ describe("traceability linkScenario command", () => {
       const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async (_message, options) => {
         if ((options as vscode.MessageOptions | undefined)?.modal) {
           if (disposedDuringConfirm) {await adapter?.dispose?.();}
+          if (mode.includes("changed during confirmation")) {
+            settings["xray.siteUrl"] = "south.atlassian.net";
+            active = undefined;
+          }
           return (bulk ? "Create tests" : "Create test") as never;
         }
         return undefined as never;
       });
       if (bulk) {
         const scenarios = [scenario, { ...scenario, line: 8, name: "B" }];
+        if (count === 3) {scenarios.push({ ...scenario, line: 11, name: "C" });}
         await metadata.sync({ projectKeys: ["CALC"], testKeys: [] });
         const manager = CommandManager.create(makeContext({ traceabilityAdapter: adapter, config }));
         manager.setCredentialStore(credentials);
         const scope = projectScopeStore(memento(), () => {});
         manager.setTraceabilitySubsystem({
-          traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => ({
+          traceabilityPanelActive: true, connected: true, getActiveAdapter: () => active, getSnapshot: () => ({
             links: [], untraced: scenarios.map((ref) => ({ scenario: ref, reqKeys: [] })), orphans: [],
             stale: false, completeProjects: ["CALC"], errors: [],
           }),
@@ -771,7 +856,7 @@ describe("traceability linkScenario command", () => {
           await receiveBoard(panel, "board", { type: "select", target: "scenario", id: scenarioDropId(ref), on: true });
         }
         expect(boardPosts(panel).filter((post) => post.type === "render").at(-1)).toMatchObject({
-          project: "CALC", createVerb: { enabled: true, label: "Create 2 tests in CALC" },
+          project: "CALC", createVerb: { enabled: true, label: `Create ${count} tests in CALC` },
           scenarios: expect.arrayContaining(scenarios.map((ref) => expect.objectContaining({ dropId: scenarioDropId(ref), selected: true }))),
         });
         const activity = traceabilityBoardDeps(manager);
@@ -786,12 +871,43 @@ describe("traceability linkScenario command", () => {
         await completed;
       } else {
         const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter, config }));
-        await confirmLink(
-          handlers.get("playwrightBddRunner.traceability.linkScenario")!({ kind: "untraced", item: { scenario } }),
-          " create"
-        );
+        const pending = handlers.get("playwrightBddRunner.traceability.linkScenario")!({ kind: "untraced", item: { scenario } });
+        if (mode.includes("picker open")) {settings["xray.siteUrl"] = "south.atlassian.net";}
+        await confirmLink(pending, " create");
       }
       const mutations = queries.filter((query) => query.includes("createTest("));
+      if (beforeCreate) {
+        expect(mutations).toHaveLength(0);
+        expect(doc.getText()).toBe(feature);
+        expect(apply).not.toHaveBeenCalled();
+        expect([...confirm.mock.calls, ...error.mock.calls].map(([message]) => String(message)).join("\n")).toMatch(/tracker connection changed/i);
+        return;
+      }
+      if (mode.includes("final association")) {
+        expect(mutations).toHaveLength(2);
+        expect(doc.getText()).toContain("@smoke @TEST_CALC-10\nScenario: A");
+        expect(doc.getText()).toContain("@TEST_CALC-9\nScenario: B");
+        expect(queries.filter((query) => query.includes("addTestsTo"))).toHaveLength(2);
+        return;
+      }
+      if (duringSave) {
+        expect(mutations).toHaveLength(1);
+        expect(doc.getText()).toBe(feature);
+        expect(apply).toHaveBeenCalledTimes(2);
+        expect(queries.some((query) => query.includes("addTestsTo"))).toBe(false);
+        expect(confirm.mock.calls.at(-1)?.[0]).toContain("Association not attempted for Test Set CALC-111 and Test Plan CALC-222.");
+        return;
+      }
+      if (connectionLost) {
+        expect(mutations).toHaveLength(1);
+        expect(queries.some((query) => query.includes("addTestsTo"))).toBe(false);
+        expect(doc.getText()).toBe(feature);
+        expect(apply).not.toHaveBeenCalled();
+        expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Created CALC-/));
+        const notices = [...confirm.mock.calls.slice(1), ...error.mock.calls].map(([message]) => String(message)).join("\n");
+        expect(notices).toMatch(issueIdOnly ? /Issue id 45678.*acme\.atlassian\.net/ : /CALC-9.*acme\.atlassian\.net/);
+        return;
+      }
       if (disposedDuringConfirm) {
         expect(mutations).toHaveLength(0);
         expect(apply).not.toHaveBeenCalled();
@@ -801,10 +917,11 @@ describe("traceability linkScenario command", () => {
       }
       if (ambiguous) {
         expect(mutations).toHaveLength(partialBulk ? 2 : 1);
-        expect(mutations.at(-1)).toContain(`summary: "${bulk && !partialBulk ? "B" : "A"}"`);
+        expect(mutations.at(-1)).toContain(`summary: "${bulk && (!partialBulk || count === 3) ? "B" : "A"}"`);
         expect(queries.some((query) => query.includes("addTestsTo"))).toBe(false);
         expect(apply).toHaveBeenCalledTimes(partialBulk ? 1 : 0);
-        expect(doc.getText()).toBe(partialBulk ? feature.replace("Scenario: B", "@TEST_CALC-9\nScenario: B") : feature);
+        const first = count === 3 ? "Scenario: C" : "Scenario: B";
+        expect(doc.getText()).toBe(partialBulk ? feature.replace(first, `@TEST_CALC-9\n${first}`) : feature);
         expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Created CALC-|test was created/));
         expect(error).not.toHaveBeenCalled();
         const createOperations = (calls: ReadonlyArray<Parameters<Logger["info"]>>): Array<Record<string, unknown>> =>
@@ -818,9 +935,13 @@ describe("traceability linkScenario command", () => {
         expect(warning).toMatch(/outcome is unknown/i);
         expect(warning).toContain(String(operation?.["operationId"]));
         expect(warning).toContain("Check the remote service before retrying.");
-        if (mixedReceipt) {expect(warning).toContain(`issue id ${partialBulk ? "45679" : "45678"}`);}
+        if (mixedReceipt || foreignReceipt) {expect(warning).toContain(`issue id ${partialBulk ? "45679" : "45678"}`);}
+        if (foreignReceipt) {expect(warning).toContain(mode.includes("padded") ? "PAY-SG-22" : "OTHER-9");}
         if (bulk && !partialBulk) {expect(warning).toContain("1 not attempted");}
-        if (partialBulk) {expect(warning).toContain("Confirmed creation of 1 Xray test");}
+        if (partialBulk) {
+          expect(warning).toContain("Confirmed creation of 1 Xray test");
+          expect(warning).toContain("Association not attempted for Test Set CALC-111 and Test Plan CALC-222.");
+        }
         return;
       }
 
@@ -2023,7 +2144,7 @@ describe("standalone execution creation through the board", () => {
     expect(deps.buildExecutions!().some((row) => row.key === "CALC-99")).toBe(!switchSite);
   });
 
-  it.each(["confirmed", "oversized warning", "HTTP conflict", "malformed errors", "refused"])(
+  it.each(["confirmed", "oversized warning", "HTTP conflict", "malformed errors", "refused", "foreign-project receipt", "foreign-project key without id"])(
     "reports the live Xray execution create outcome on the board (%s)", async (mode) => {
       const site = "acme.atlassian.net";
       const context = makeContext({ config: configWith({ "xray.siteUrl": site }) });
@@ -2046,7 +2167,10 @@ describe("standalone execution creation through the board", () => {
         }
         writes.push(query);
         const receipt = {
-          testExecution: { issueId: "9900", jira: { key: "CALC-99" } },
+          testExecution: {
+            ...(mode === "foreign-project key without id" ? {} : { issueId: "9900" }),
+            jira: { key: mode.startsWith("foreign-project") ? "OTHER-519" : "CALC-99" },
+          },
           warnings: mode === "oversized warning" ? ["w".repeat(INTEGRATION_ADAPTER_RESPONSE_LIMITS.stringLength + 1)] : [],
         };
         const errors = mode === "malformed errors" ? { message: "Partial result" } : [{ message: "Invalid field" }];
@@ -2096,7 +2220,8 @@ describe("standalone execution creation through the board", () => {
             const correlation = operation as Record<string, unknown>;
             const message = String(warn.mock.calls.at(-1)?.[0]);
             expect(message).toContain("outcome is unknown");
-            expect(message).toContain("issue id 9900");
+            if (mode !== "foreign-project key without id") {expect(message).toContain("issue id 9900");}
+            if (mode.startsWith("foreign-project")) {expect(message).toContain("OTHER-519");}
             expect(message).toContain(String(correlation["operationId"]));
           }
         }

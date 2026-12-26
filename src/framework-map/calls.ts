@@ -182,15 +182,47 @@ function moduleNamedHandlers(program: t.Program, definitions: ReadonlyMap<t.Node
   return namedStepHandlers(program, definitions, call => verifiedRegistration(call, module));
 }
 
-function callSites(body: t.Node) {
+function isInvocation(node: t.Node) {
+  return node.type === "CallExpression" || node.type === "OptionalCallExpression"
+    || node.type === "NewExpression" || node.type === "TaggedTemplateExpression";
+}
+
+function constructionMayInvoke(declaration: t.ClassDeclaration) {
+  if (declaration.superClass) {return true;}
+  function mayInvoke(root: t.Node): boolean {
+    for (const node of syntax(root, inCurrentBody)) {
+      if (isInvocation(node) || node.type === "ClassDeclaration" || node.type === "ClassExpression"
+        || node.type === "WithStatement" || node.type === "TSModuleDeclaration") {return true;}
+    }
+    return false;
+  }
+  return declaration.body.body.some(item => {
+    if (item.type === "ClassMethod" && item.kind === "constructor") {
+      return item.params.some(mayInvoke) || mayInvoke(item.body);
+    }
+    return (item.type === "ClassProperty" || item.type === "ClassPrivateProperty" || item.type === "ClassAccessorProperty")
+      && !item.static && !!item.value && mayInvoke(item.value);
+  });
+}
+
+function callSites({ body, params }: NamedHandler["callable"] | t.ClassMethod) {
   const calls: (t.CallExpression | t.OptionalCallExpression)[] = [];
+  const constructors = new Set<t.NewExpression>();
+  let unclassifiedCalls = 0;
   let skippedBodies = 0;
-  for (const node of syntax(body, inCurrentBody)) {
-    if (node.type === "CallExpression" || node.type === "OptionalCallExpression") {calls.push(node);}
-    if (!inCurrentBody(node)) {skippedBodies++;}
+  for (const root of [...params, body]) {
+    for (const node of syntax(root, inCurrentBody)) {
+      // Parameter expressions run before body bindings are available.
+      if (isInvocation(node)) {
+        if (node.type === "NewExpression") {constructors.add(node);}
+        else if (root !== body || node.type === "TaggedTemplateExpression") {unclassifiedCalls++;}
+        else {calls.push(node);}
+      }
+      if (!inCurrentBody(node)) {skippedBodies++;}
+    }
   }
   calls.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
-  return { calls, skippedBodies };
+  return { calls, constructors, unclassifiedCalls, skippedBodies };
 }
 
 function member(call: t.CallExpression): { object: t.Expression; name: string } | undefined {
@@ -282,10 +314,7 @@ export function frameworkSourceRegions(
       if (!handler) {continue;}
       const site = handlerNode(file, handler);
       if (current && !exportedHandlerFilter(site)) {continue;}
-      const declaration = handler.declaration;
-      const body = declaration.type === "FunctionDeclaration" ? declaration : declaration.init;
-      const methods = body && (body.type === "FunctionDeclaration" || body.type === "FunctionExpression"
-        || body.type === "ArrowFunctionExpression") ? sourceMethods(file, handlerBindings(body)) : [];
+      const methods = sourceMethods(file, handlerBindings(handler.callable));
       exportedHandlers.push({ handler, site, methods });
       handlerNodes.add(handler.declaration);
     }
@@ -457,7 +486,9 @@ async function enrichGraph(
   const definitions = graph.nodes.filter((node) => node.type === "Step definition");
   if (!definitions.length) {return;}
   const resolveHandler = importedHandlerResolver(async (file) => (await load(file))?.namedHandlers.exports, resolveFile);
-  const classes = new WeakMap<t.ClassDeclaration, { methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites> }>();
+  const classes = new WeakMap<t.ClassDeclaration, {
+    methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites>; constructionMayInvoke: boolean;
+  }>();
   const ids = new Set(graph.nodes.map((node) => node.id));
   const links = new Set(graph.edges.map((link) => `${link.from}\0${link.to}`));
   const inspectedHandlers = new Set<string>();
@@ -471,9 +502,9 @@ async function enrichGraph(
     links.add(link);
     graph.edges.push({ from: from.id, to: node.id });
   };
-  const addBodyCalls = async (from: MapNode, handler: InlineHandler | t.FunctionDeclaration, module: SourceBindings): Promise<void> => {
+  const addBodyCalls = async (from: MapNode, handler: NamedHandler["callable"], module: SourceBindings): Promise<void> => {
     const local = { bindings: handlerBindings(handler), writes: bodyWrites(handler.body) };
-    const { calls, skippedBodies } = callSites(handler.body);
+    const { calls, constructors, unclassifiedCalls, skippedBodies } = callSites(handler);
     let resolved = 0;
     for (const call of calls) {
       if (call.type !== "CallExpression") {continue;}
@@ -481,7 +512,9 @@ async function enrichGraph(
       if (request) {append(from, request); resolved++; continue;}
       const target = member(call);
       if (!target) {continue;}
-      let binding = newReceiver(target.object, target.name, local, module, call);
+      const receiver = newReceiver(target.object, target.name, local, module, call);
+      if (!receiver) {continue;}
+      let { binding } = receiver;
       let file = from.file;
       if (binding?.kind === "import") {
         const importedFile = await resolveFile(binding.source, file);
@@ -495,7 +528,7 @@ async function enrichGraph(
       const { declaration } = binding;
       let info = classes.get(declaration);
       if (!info) {
-        info = { methods: indexMethods(declaration), writes: classWrites(declaration) };
+        info = { methods: indexMethods(declaration), writes: classWrites(declaration), constructionMayInvoke: constructionMayInvoke(declaration) };
         classes.set(declaration, info);
       }
       if (info.writes.hasMember("this", target.name)) {continue;}
@@ -503,19 +536,21 @@ async function enrichGraph(
       const node = method && methodNode(file, declaration.id?.name, target.name, method);
       if (!method || !node) {continue;}
       append(from, node);
+      if (info.constructionMayInvoke) {constructors.add(receiver.initializer);}
+      else {constructors.delete(receiver.initializer);}
       resolved++;
       if (inspectedMethods.has(node.id)) {continue;}
       inspectedMethods.add(node.id);
-      const sites = callSites(method.body);
+      const sites = callSites(method);
       let requests = 0;
       for (const call of sites.calls) {
         if (call.type !== "CallExpression") {continue;}
         const request = requestNode(node.file, call, undefined, info.writes);
         if (request) {append(node, request); requests++;}
       }
-      recordCallGaps(node, sites.calls.length - requests, sites.skippedBodies);
+      recordCallGaps(node, sites.unclassifiedCalls + sites.constructors.size + sites.calls.length - requests, sites.skippedBodies);
     }
-    recordCallGaps(from, calls.length - resolved, skippedBodies);
+    recordCallGaps(from, unclassifiedCalls + constructors.size + calls.length - resolved, skippedBodies);
   };
 
   for (const definition of definitions) {
@@ -526,17 +561,13 @@ async function enrichGraph(
     }
     const local = module.localHandlers.get(definition.line);
     if (local) {
-      const declaration = local.declaration;
-      const handler = declaration.type === "FunctionDeclaration" ? declaration : declaration.init;
-      if (handler?.type === "FunctionDeclaration" || handler?.type === "FunctionExpression" || handler?.type === "ArrowFunctionExpression") {
-        const node = handlerNode(definition.file, local);
-        append(definition, node);
-        if (!inspectedHandlers.has(node.id)) {
-          inspectedHandlers.add(node.id);
-          await addBodyCalls(node, handler, module);
-        }
-        continue;
+      const node = handlerNode(definition.file, local);
+      append(definition, node);
+      if (!inspectedHandlers.has(node.id)) {
+        inspectedHandlers.add(node.id);
+        await addBodyCalls(node, local.callable, module);
       }
+      continue;
     }
     const imported = module.namedHandlers.imports.get(definition.line);
     if (imported) {

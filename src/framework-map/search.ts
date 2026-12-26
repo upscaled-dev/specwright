@@ -3,7 +3,10 @@ import type { MapNode } from "../webview/framework-map-protocol";
 const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 export const titleIndexLimits = { tokens: 500_000, vocabulary: 100_000 } as const;
 
-function* wordGroups(value: string): Iterable<[string, ...string[]]> {
+type WordGroup = [string, ...string[]];
+type WordSelection = "all" | ((whole: string) => boolean);
+
+export function* wordGroups(value: string): Iterable<WordGroup> {
   for (const token of value.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
     const whole = token.toLowerCase();
     const parts = /\p{N}/u.test(token) ? [token] : token.split(/(?=\p{Lu})(?<=\p{Ll}\p{M}*)/u);
@@ -11,17 +14,23 @@ function* wordGroups(value: string): Iterable<[string, ...string[]]> {
   }
 }
 
-export function words(value: string, select?: "all" | ((whole: string) => boolean)): string[] {
-  return Array.from(wordGroups(value)).flatMap(group => {
-    if (select === "all" || group.length === 1) {return group;}
-    return select?.(group[0]) ? [group[0]] : group.slice(1);
-  });
+export function* selectWords(groups: Iterable<WordGroup>, select?: WordSelection) {
+  for (const group of groups) {
+    if (select === "all" || group.length === 1) {yield* group;}
+    else if (select?.(group[0])) {yield group[0];}
+    else {yield* group.slice(1);}
+  }
+}
+
+export function words(value: string, select?: WordSelection): string[] {
+  return Array.from(selectWords(wordGroups(value), select));
 }
 
 // Index titles only. File names, node types and line numbers must not distort term statistics.
 function indexTitles(nodes: readonly MapNode[]) {
   const postings = new Map<string, Map<MapNode, number>>();
   const lengths = new Map<MapNode, number>();
+  const compoundAliases = new Set<string>();
   let count = 0;
   let positions = 0;
   for (const node of nodes) {
@@ -32,6 +41,9 @@ function indexTitles(nodes: readonly MapNode[]) {
     // A compact graph can still contain millions of distinct terms. Keep exact lookup available.
     if (positions > titleIndexLimits.tokens) {return undefined;}
     lengths.set(node, groups.length);
+    for (const group of groups) {
+      if (group.length > 1) {compoundAliases.add(group[0]);}
+    }
     for (const term of terms) {
       let matches = postings.get(term);
       if (!matches) {
@@ -42,7 +54,7 @@ function indexTitles(nodes: readonly MapNode[]) {
       matches.set(node, (matches.get(node) ?? 0) + 1);
     }
   }
-  return { postings, lengths, average: count / nodes.length || 1 };
+  return { postings, lengths, compoundAliases, average: count / nodes.length || 1 };
 }
 
 export function bm25Idf(documents: number, frequency: number): number {
@@ -78,7 +90,13 @@ export class TitleSearch {
 
   public vocabulary(): Iterable<string> {return this.index?.postings.keys() ?? [];}
 
+  public isCompoundAlias(term: string): boolean {return this.index?.compoundAliases.has(term) ?? false;}
+
   public hasTerm(term: string): boolean {return this.index?.postings.has(term) ?? false;}
+
+  public matchedTerms(node: MapNode, terms: readonly string[]): string[] {
+    return terms.filter(term => this.index?.postings.get(term)?.has(node));
+  }
 
   private locate(query: string, candidates: readonly MapNode[]): SearchHit[] | undefined {
     const location = /^(.*\.[a-z0-9]+|):(\d+)$/i.exec(query.trim());
@@ -133,7 +151,17 @@ export class TitleSearch {
     const locations = this.locate(query, candidates);
     if (locations) {return locations;}
 
-    const tokens = [...new Set(words(query, term => this.hasTerm(term)))];
+    let scope: Set<MapNode> | undefined;
+    const tokens = [...new Set(words(query, term => {
+      const matches = this.index?.postings.get(term);
+      if (!matches) {return false;}
+      if (candidates.length === this.titles.size) {return true;}
+      scope ??= new Set(candidates);
+      for (const node of matches.keys()) {
+        if (scope.has(node)) {return true;}
+      }
+      return false;
+    }))];
     const scores = this.termScores(tokens, evidence);
     const parts = phrase.split(" ");
     const hits: SearchHit[] = [];

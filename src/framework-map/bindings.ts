@@ -110,17 +110,17 @@ export function handlerBindings(handler: InlineHandler | t.FunctionDeclaration):
 
 export function newReceiver(
   object: t.Expression, method: string, local: SourceBindings, module: SourceBindings, call: t.CallExpression,
-): Binding {
+) {
   if (object.type === "NewExpression" && object.callee.type === "Identifier") {
-    return constructorBinding(object.callee.name, method, local, module);
+    return { initializer: object, binding: constructorBinding(object.callee.name, method, local, module) };
   }
-  if (object.type !== "Identifier") {return null;}
+  if (object.type !== "Identifier") {return undefined;}
   const fromLocal = local.bindings.has(object.name);
   const binding = (fromLocal ? local : module).bindings.get(object.name);
   if (binding?.kind !== "instance" || binding.initializer.callee.type !== "Identifier"
     || local.writes.hasMember(object.name, method) || (!fromLocal && module.writes.hasMember(object.name, method))
-    || (fromLocal && (binding.initializer.start ?? 0) > (call.start ?? 0))) {return null;}
-  return constructorBinding(binding.initializer.callee.name, method, local, module, fromLocal);
+    || (fromLocal && (binding.initializer.start ?? 0) > (call.start ?? 0))) {return undefined;}
+  return { initializer: binding.initializer, binding: constructorBinding(binding.initializer.callee.name, method, local, module, fromLocal) };
 }
 
 function constructorBinding(name: string, method: string, local: SourceBindings, module: SourceBindings, useLocal = true): Binding {

@@ -42,6 +42,26 @@ it("runs exact and ranked searches in a separate worker and recovers after an in
   } finally {index.dispose();}
 });
 
+it("searches canonical comparison symbols in original project text through the bundled worker", async () => {
+  const context = "🌏 ﬁ Cafe\u0301 ".repeat(90);
+  const description = `${context}Age =\u0338 21.`;
+  const { issues: records } = readProject({ ...project, issues: [
+    { ...project.issues[0], description: "AC1- Age = 21." },
+    { ...project.issues[1], description },
+  ] });
+  const index = await buildProjectIndex(records, new AbortController().signal, file);
+  try {
+    const inequality = await index.search("≠", 1);
+    expect(await index.search("=\u0338", 1)).toEqual(inequality);
+    expect((await index.search("=", 1)).results.map(({ issue }) => issue.key)).toEqual(["SHOP-142"]);
+    const start = context.length + "Age ".length - 80;
+    expect(inequality.results).toMatchObject([{
+      issue: { key: "SHOP-143" }, matches: [{ field: "description", terms: ["!="] }],
+      context: { text: description.slice(start), start, end: description.length },
+    }]);
+  } finally {index.dispose();}
+});
+
 it("downloads ordinary and incomplete Jira descriptions into the worker without treating a mentioned email as a secret", async () => {
   const credentials = { email: "reader@example.invalid", token: "private-token" };
   const updated = "2026-11-24T12:00:00Z";

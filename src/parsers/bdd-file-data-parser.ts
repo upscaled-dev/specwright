@@ -36,6 +36,10 @@ function deliberatelySkipped(tags: readonly string[] | undefined): boolean {
   return (tags ?? []).some((tag) => tag === "@skip" || tag === "@fixme");
 }
 
+function isLineNumber(line: unknown): line is number {
+  return typeof line === "number" && Number.isSafeInteger(line) && line > 0;
+}
+
 export interface BddSourceData {
   featurePath: string;
   lineNumbers: Map<number, number>;
@@ -62,7 +66,7 @@ export function bddOutlineName(
 /**
  * Extracts the `bddFileData` array playwright-bdd embeds in each generated spec between
  * `// bdd-data-start` and `// bdd-data-end` markers. Returns undefined (never throws) when
- * the markers are missing or the payload isn't valid JSON.
+ * the markers are missing or the payload has invalid or ambiguous line mappings.
  */
 export function parseBddFileData(specText: string): BddFileData | undefined {
   const start = specText.indexOf(START_MARKER);
@@ -97,12 +101,23 @@ export function parseBddFileData(specText: string): BddFileData | undefined {
   const pickleLines = new Map<number, number>();
   const missingStepPickleLines = new Set<number>();
   for (const entry of entries) {
+    if (
+      !entry || !isLineNumber(entry.pickleLine) || !isLineNumber(entry.pwTestLine) ||
+      testLines.has(entry.pickleLine) || pickleLines.has(entry.pwTestLine) ||
+      (entry.skipped === true && entry.tags !== undefined && !Array.isArray(entry.tags)) ||
+      (entry.steps !== undefined && !Array.isArray(entry.steps))
+    ) {
+      return undefined;
+    }
     testLines.set(entry.pickleLine, entry.pwTestLine);
     pickleLines.set(entry.pwTestLine, entry.pickleLine);
     if (entry.skipped === true && !deliberatelySkipped(entry.tags)) {
       missingStepPickleLines.add(entry.pickleLine);
     }
     for (const step of entry.steps ?? []) {
+      if (!step || !isLineNumber(step.gherkinStepLine) || !isLineNumber(step.pwStepLine)) {
+        return undefined;
+      }
       let set = stepLineSets.get(step.gherkinStepLine);
       if (!set) {
         set = new Set<number>();
@@ -119,18 +134,17 @@ export function parseBddFileData(specText: string): BddFileData | undefined {
   return { stepLines, testLines, pickleLines, missingStepPickleLines };
 }
 
-/** Parse the source feature and the complete generated-test line map once for reuse. */
-export function parseBddSourceData(
-  specText: string,
-  projectDir: string
-): BddSourceData | undefined {
+/** Resolve the source identity without decoding the generated test mapping. */
+export function parseBddSourcePath(specText: string, projectDir: string): string | undefined {
   const generatedFrom = /^\s*\/\/\s*Generated from:\s*(.+?\.feature)\s*$/m.exec(specText)?.[1];
-  if (!generatedFrom) {
-    return undefined;
-  }
+  return generatedFrom ? path.resolve(projectDir, generatedFrom) : undefined;
+}
 
+/** Parse the source feature and the complete generated-test line map once for reuse. */
+export function parseBddSourceData(specText: string, projectDir: string): BddSourceData | undefined {
+  const featurePath = parseBddSourcePath(specText, projectDir);
+  if (featurePath === undefined) {return undefined;}
   const lineNumbers = parseBddFileData(specText)?.pickleLines ?? looseSourceLineMap(specText);
-  const featurePath = path.resolve(projectDir, generatedFrom);
   let rows: Set<number> | undefined;
   return {
     featurePath,
@@ -176,7 +190,7 @@ interface SpecCandidate {
  * (a stale .js left over from before a v9 upgrade), the newer mtime wins. Undefined when
  * neither file exists.
  */
-function existingSpecFor(base: string): SpecCandidate | undefined {
+export function newestGeneratedSpecPath(base: string): string | undefined {
   let newest: SpecCandidate | undefined;
   for (const specPath of [`${base}.spec.js`, `${base}.spec.ts`]) {
     let mtimeMs: number;
@@ -189,7 +203,7 @@ function existingSpecFor(base: string): SpecCandidate | undefined {
       newest = { specPath, mtimeMs };
     }
   }
-  return newest;
+  return newest?.specPath;
 }
 
 function directSubdirsOf(dir: string): string[] {
@@ -238,14 +252,14 @@ export function resolveGeneratedSpecPaths(
   const seen = new Set<string>();
   for (const root of roots) {
     for (let i = 0; i < segments.length; i++) {
-      const match = existingSpecFor(path.join(root, segments.slice(i).join(path.sep)));
+      const match = newestGeneratedSpecPath(path.join(root, segments.slice(i).join(path.sep)));
       if (!match) {continue;}
       const identity = process.platform === "win32"
-        ? match.specPath.toLowerCase()
-        : match.specPath;
+        ? match.toLowerCase()
+        : match;
       if (!seen.has(identity)) {
         seen.add(identity);
-        matches.push(match.specPath);
+        matches.push(match);
       }
       break;
     }

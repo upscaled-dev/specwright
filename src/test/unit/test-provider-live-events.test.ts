@@ -582,7 +582,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       outputStreamed: true,
     });
     const { controller } = buildProvider(shell);
-    const featurePath = "/repo/features/a.feature";
+    const { featurePath } = fixture;
     const featureItem = controller.createTestItem(featurePath, "A feature", { fsPath: featurePath });
     controller.items.add(featureItem);
 

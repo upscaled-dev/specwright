@@ -15,6 +15,56 @@ const scenarioAt = (line: number): ScenarioRef => ({ filePath: "/ws/a.feature", 
 describe("tag-edit", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it.each(["apply", "autosave", "save", "other edit", "trust revoked"] as const)("does not retain an old-site link after %s", async (when) => {
+    const original = when === "save" ? TAGGED.replaceAll("\n", "\r\n") : UNTAGGED;
+    const { doc, apply, applyEdit, setText } = stubEditableDocument(original);
+    let current = true;
+    let trusted = true;
+    let saved = original;
+    const save = async (): Promise<true> => {
+      saved = doc.getText();
+      doc.isDirty = false;
+      if (when === "save") {current = false;}
+      return true;
+    };
+    doc.save.mockImplementation(save);
+    apply.mockImplementationOnce(async (edit) => {
+      applyEdit(edit);
+      if (when === "autosave") {await save();}
+      if (when === "other edit") {setText(doc.getText() + "# concurrent draft\n");}
+      if (when === "trust revoked") {trusted = false;}
+      if (when !== "save") {current = false;}
+      return true;
+    });
+
+    await expect(applyTagInsert(scenarioAt(when === "save" ? 4 : 3), "5", GRAMMAR,
+      new WorkspaceTrust(() => trusted), { ownsConnection: () => current })).resolves.toBe("rejected");
+    expect(saved).toBe(original);
+    if (when === "other edit" || when === "trust revoked") {
+      expect(apply).toHaveBeenCalledOnce();
+      expect(doc.save).not.toHaveBeenCalled();
+      if (when === "other edit") {expect(doc.getText()).toContain("# concurrent draft");}
+    } else {
+      expect(doc.getText()).toBe(original);
+      expect(apply).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it.each(["refusal", "error"] as const)("preserves the same tag inserted by another command after an edit %s", async (failure) => {
+    const { doc, apply, applyEdit } = stubEditableDocument(UNTAGGED);
+    let current = true;
+    apply.mockImplementationOnce(async (edit) => {
+      current = false;
+      applyEdit(edit); // Another command independently applied the same text and advanced the version.
+      if (failure === "error") {throw new Error("edit failed");}
+      return false;
+    });
+    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace(), { ownsConnection: () => current })).resolves.toBe("rejected");
+    expect(doc.getText()).toBe("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
   it("inserts a tag line above an untagged scenario and saves", async () => {
     const { doc, apply } = stubEditableDocument(UNTAGGED);
 

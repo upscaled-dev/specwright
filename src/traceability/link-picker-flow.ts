@@ -125,7 +125,11 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
       if (picks.length > slots - (hint === undefined ? 0 : 1)) {
         hint = `Showing ${slots - 1} of ${picks.length} tests. Narrow your search for more.`;
       }
-      rows.push(...picks.slice(0, slots - (hint === undefined ? 0 : 1)).map(toRow));
+      const limit = slots - (hint === undefined ? 0 : 1);
+      const needle = query.toLowerCase();
+      const exact = query === "" ? undefined : picks.find((pick) => pick.key.toLowerCase() === needle);
+      const visible = exact === undefined ? picks.slice(0, limit) : [exact, ...picks.filter((pick) => pick !== exact).slice(0, limit - 1)];
+      rows.push(...visible.map(toRow));
       if (hint !== undefined) {rows.push({ id: HINT_ROW_ID, key: hint, kind: "hint" });}
       ui.setRows(rows);
     };

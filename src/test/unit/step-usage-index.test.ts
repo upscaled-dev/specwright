@@ -497,7 +497,7 @@ describe("StepUsageIndex", () => {
     expect(before).toEqual(new Map([[0, 2], [2, 2], [5, 1]]));
     featureContents.set(uri.fsPath, "Feature: Shop\nScenario: Order\nGiven a basket");
     watchers[0]!.triggerChange(uri);
-    expect(await index.usageCountsForFile(file)).toEqual(new Map([[0, 1], [2, 1]]));
+    expect(await index.usageCountsForFile(file)).toEqual(new Map([[0, 1], [2, 1], [5, 0]]));
     expect(before.get(5)).toBe(1);
     index.dispose();
   });

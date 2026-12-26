@@ -10,43 +10,92 @@ import {
 } from "../../utils/working-dir";
 
 describe("toPathFilterRegex", () => {
+  function matcher(workingDir: string, target: string, kind?: "spec"): RegExp {
+    const filter = toPathFilterRegex(workingDir, target, kind);
+    expect(filter).toMatch(/^\/.*\/$/);
+    return new RegExp(filter.slice(1, -1));
+  }
+
   it("relativizes a feature file against the workspace-root working dir (non-monorepo)", () => {
-    expect(toPathFilterRegex("/ws", "/ws/features/a.feature")).toBe("features/a\\.feature(?=[./]|$)");
+    expect(toPathFilterRegex("/ws", "/ws/features/a.feature")).toBe(String.raw`/(?:^|/)features/a\.feature\.spec\.[jt]s$/`);
   });
 
   it("relativizes against the PACKAGE working dir so a monorepo path filter matches its generated specs", () => {
     // The Playwright config lives in packages/ui; relativizing against it (not /ws) yields the short
     // path that appears inside <pkg>/.features-gen/features/a.feature.
-    expect(toPathFilterRegex("/ws/packages/ui", "/ws/packages/ui/features/a.feature")).toBe("features/a\\.feature(?=[./]|$)");
+    const filter = matcher("/ws/packages/ui", "/ws/packages/ui/features/a.feature");
+    expect(filter.test("/ws/packages/ui/.features-gen/features/a.feature.spec.js")).toBe(true);
   });
 
   it("relativizes a folder target the same way", () => {
-    expect(toPathFilterRegex("/ws/packages/ui", "/ws/packages/ui/features/sub")).toBe("features/sub(?=[./]|$)");
+    expect(toPathFilterRegex("/ws/packages/ui", "/ws/packages/ui/features/sub")).toBe("/(?:^|/)features/sub//");
   });
 
   it("escapes every regex metacharacter so Playwright reads a literal path, not a pattern", () => {
-    expect(toPathFilterRegex("/ws", "/ws/a.b+c(1).feature")).toBe("a\\.b\\+c\\(1\\)\\.feature(?=[./]|$)");
+    expect(toPathFilterRegex("/ws", "/ws/a.b+c(1).feature")).toBe(String.raw`/(?:^|/)a\.b\+c\(1\)\.feature\.spec\.[jt]s$/`);
   });
 
   it("falls back to the (forward-slashed, escaped) target when it is outside the working dir", () => {
-    expect(toPathFilterRegex("/ws/pkg", "/other/features/a.feature")).toBe("/other/features/a\\.feature(?=[./]|$)");
+    expect(toPathFilterRegex("/ws/pkg", "/other/features/a.feature")).toBe(String.raw`/^/other/features/a\.feature\.spec\.[jt]s$/`);
   });
 
-  it("forward-slashes a backslash-separator target and regex-escapes it (v0.3.9 gotcha)", () => {
-    // A Windows-separator path outside the working dir falls back to the target as-is: backslashes
-    // become forward slashes (a backslash path reads as regex poison, matching nothing) and every
-    // regex metacharacter (the dots) is escaped, so Playwright reads a literal path.
-    expect(toPathFilterRegex("/ws/pkg", "C:\\repo\\features\\a.b.feature")).toBe("C:/repo/features/a\\.b\\.feature(?=[./]|$)");
+  it("supports normalized Windows paths outside the working directory", () => {
+    const feature = matcher("D:\\pkg", "c:\\repo\\features\\a.b.feature");
+    expect(feature.test("C:/repo/features/a.b.feature.spec.js")).toBe(true);
+    expect(feature.test("C:/repo/features/axb.feature.spec.js")).toBe(false);
   });
 
   it("stops a filter at its own boundary so sibling names sharing the prefix cannot match", () => {
-    const file = new RegExp(toPathFilterRegex("/ws", "/ws/features/a.feature"));
+    const file = matcher("/ws", "/ws/features/a.feature");
     expect(file.test(".features-gen/features/a.feature.spec.js")).toBe(true);
     expect(file.test(".features-gen/features/a.feature2.feature.spec.js")).toBe(false);
 
-    const folder = new RegExp(toPathFilterRegex("/ws", "/ws/features/sub"));
+    const folder = matcher("/ws", "/ws/features/sub");
     expect(folder.test(".features-gen/features/sub/x.feature.spec.js")).toBe(true);
     expect(folder.test(".features-gen/features/subdir/x.feature.spec.js")).toBe(false);
+  });
+
+  it("uses exact folder components when a feature or generated extension shares the name", () => {
+    const folder = matcher("/ws", "/ws/features/login");
+    expect(folder.test("/ws/.features-gen/features/login/child.feature.spec.js")).toBe(true);
+    expect(folder.test("/ws/.features-gen/features/login.feature.spec.js")).toBe(false);
+    expect(folder.test("/ws/.features-gen/myfeatures/login/child.feature.spec.js")).toBe(false);
+    expect(folder.test("/ws/.features-gen/features/Login/child.feature.spec.js")).toBe(false);
+
+    const specFolder = matcher("/ws", "/ws/spec");
+    expect(specFolder.test("/ws/.features-gen/spec/child.feature.spec.ts")).toBe(true);
+    expect(specFolder.test("/ws/.features-gen/features/child.feature.spec.ts")).toBe(false);
+  });
+
+  it("matches both generated suffixes and requires the exact feature name", () => {
+    const feature = matcher("/ws", "/ws/features/pay (card).feature");
+    for (const extension of ["js", "ts"]) {
+      expect(feature.test(`/ws/.features-gen/mobile/features/pay (card).feature.spec.${extension}`)).toBe(true);
+    }
+    for (const wrong of ["Pay (card).feature.spec.js", "pay (card).feature.extra.spec.js", "pay (card).feature.spec.ts.js"]) {
+      expect(feature.test(`/ws/.features-gen/features/${wrong}`)).toBe(false);
+    }
+  });
+
+  it("treats a real directory named like a feature as a folder", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-path-filter-"));
+    try {
+      const target = path.join(root, "payments.feature");
+      fs.mkdirSync(target);
+      const folder = matcher(root, target);
+      expect(folder.test(path.join(root, ".features-gen/payments.feature/child.feature.spec.js"))).toBe(true);
+      expect(folder.test(path.join(root, ".features-gen/payments.feature.spec.js"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("matches only the exact generated file on Windows, with either separator form", () => {
+    const spec = matcher("C:\\repo", "C:\\repo\\.features-gen\\a [1].feature.spec.ts", "spec");
+    expect(spec.test("C:\\repo\\.features-gen\\a [1].feature.spec.ts")).toBe(true);
+    expect(spec.test("C:/repo/.features-gen/a [1].feature.spec.ts")).toBe(true);
+    expect(spec.test("C:\\repo\\wrong.features-gen\\a [1].feature.spec.ts")).toBe(false);
+    expect(spec.test("C:\\repo\\.features-gen\\a [1].feature.spec.ts.js")).toBe(false);
   });
 });
 

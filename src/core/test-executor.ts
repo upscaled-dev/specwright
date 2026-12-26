@@ -43,6 +43,7 @@ import type { TerminationLease } from "./execution-admission";
 import {
   exactGeneratedTargets,
   needsGeneratedSpecs,
+  scopedGeneratedSpecFilter,
   verifiedGeneratedSpecPaths,
 } from "./generated-test-target";
 import {
@@ -360,7 +361,7 @@ export class TestExecutor {
         enriched.specLineTargets !== undefined
           ? enriched
           : { ...enriched, specFileFilters: specPaths.map((specPath) =>
-            toPathFilterRegex(workingDir, specPath)) }
+            toPathFilterRegex(workingDir, specPath, "spec")) }
       );
 
       const folder =
@@ -604,7 +605,7 @@ export class TestExecutor {
         }
         enriched = {
           ...enriched,
-          specFileFilters: specPaths.map((specPath) => toPathFilterRegex(workingDir, specPath)),
+          specFileFilters: specPaths.map((specPath) => toPathFilterRegex(workingDir, specPath, "spec")),
         };
       }
     } catch (error) {
@@ -911,12 +912,7 @@ export class TestExecutor {
     );
   }
 
-  // Batch feature/folder/all-mapped scopes: run every generated spec matching a positional path filter,
-  // capturing the shard into the open artifact. `target` is the source feature file or folder; the
-  // working dir is resolved from it the same way as every run (the owning Playwright-config package,
-  // monorepo-aware), and the filter is relativized against that dir so it matches the generated specs
-  // even when the config lives in a subdirectory. Relativizing off the pre-canonical dir keeps the
-  // drive-letter case aligned with `target`; the spawn cwd is canonicalized separately downstream.
+  // Resolve a source feature or folder against the generated projects after bddgen completes.
   public async runPathFilterWithOutput(
     target: string,
     signal?: AbortSignal,
@@ -925,9 +921,14 @@ export class TestExecutor {
     tagExpression?: string,
     titles?: readonly string[]
   ): Promise<RunOutputResult> {
-    const pathFilter = toPathFilterRegex(this.resolveWorkingDirectory(target), target);
+    const builder = this.commandBuilder();
     return this.runWithJsonReport(
-      () => this.commandBuilder().buildPathFilterCommandParts(pathFilter, tagExpression, titles),
+      () => ({
+        bddgenCommand: builder.buildBddgen(tagExpression),
+        playwrightCommand: async (workingDir) => builder.buildPathFilterPlaywrightCommand(
+          await scopedGeneratedSpecFilter(workingDir, this.config.featuresGenDir, path.resolve(workingDir, target), signal), titles ?? []
+        ),
+      }),
       target,
       signal,
       artifactBatch,
@@ -1157,7 +1158,7 @@ export class TestExecutor {
   }
 
   private async runWithJsonReport(
-    buildCommand: () => { bddgenCommand: string | undefined; playwrightCommand: string },
+    buildCommand: () => { bddgenCommand: string | undefined; playwrightCommand: string | ((workingDir: string) => Promise<string>) },
     forFile?: string,
     signal?: AbortSignal,
     artifactBatch?: number,
@@ -1237,17 +1238,18 @@ export class TestExecutor {
         );
       }
     }
-    const baseCommand = commands.playwrightCommand;
-    // Normally we force `--reporter=json` for result mapping. With useConfigReporters the user's
-    // config owns the reporter list (so a custom reporter survives); a `--reporter` here would
-    // override it. We still set PLAYWRIGHT_JSON_OUTPUT_NAME below, which steers a bare `['json']`
-    // reporter in their config to our temp file.
-    const command = this.config.useConfigReporters ? baseCommand : withJsonReporter(baseCommand);
     // Created inside the try so a tmpdir failure becomes a failed result, not a rejection.
+    let command = this.config.playwrightCommand;
     let report: TemporaryReport | undefined;
     let live: LiveRunHandle | undefined;
 
     try {
+      const baseCommand = typeof commands.playwrightCommand === "string" ? commands.playwrightCommand : await commands.playwrightCommand(workingDir);
+      // Keep the configured reporters when requested. The environment still routes any JSON reporter.
+      command = this.config.useConfigReporters ? baseCommand : withJsonReporter(baseCommand);
+      if (typeof commands.playwrightCommand !== "string" && selectedBatchCommandTooLarge(command)) {
+        throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
+      }
       report = this.createTemporaryReport();
       reportRunProgress(progress, { phase: "running" });
       live = this.openLiveRun(report.livePath, progress, signal);

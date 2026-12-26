@@ -182,6 +182,11 @@ it.each([
 it.each([
   ["be at least USD 10", "be more than USD 5,000"],
   ["be at least USD 100", "be less than USD 50"],
+  ["end up at least USD 10", "end up above USD 5,000"],
+  ["level off at least USD 10", "level off above USD 5,000"],
+  ["close daily in December above EUR 10", "close daily in December above EUR 5,000"],
+  ["hold steady above GBP 20", "hold steady above GBP 4,000"],
+  ["stay level above GBP 20", "stay level above GBP 4,000"],
 ])("does not infer an implicit threshold for %s versus %s", (before, after) => {
   const report = compareRules(`The fee must ${before}.`, `The fee must not ${after}.`);
   expect(report.evidence).toEqual({ overlap: "unknown" });
@@ -189,13 +194,44 @@ it.each([
 });
 
 it.each([
-  "if the amount isn't above GBP 19", "if the amount isn’t above GBP 19", "if the amount cannot be above GBP 19",
+  "if the amount isn't above GBP 19", "if the amount isn’t above GBP 19", "if the amount isnʼt above GBP 19",
+  "if the amount cannot be above GBP 19",
   "if the amount could be > GBP 19",
   "much above GBP 19", "ten percent above GBP 19", "a little above GBP 19", "slightly above GBP 19",
   "by a fraction above GBP 19", "two hundred percent above GBP 19", "if the amount is markedly above GBP 19",
   "regardless of amounts above GBP 19", "even if the amount is above GBP 19", "apart from amounts above GBP 19",
+  "for amounts well above GBP 19", "for amounts slightly above GBP 19", "in spite of balances above GBP 19",
+  "for amounts a shade above GBP 19", "for amounts a touch above GBP 19", "in the face of balances above GBP 19",
 ])("does not infer a financial boundary from %s", suffix => {
   const report = compareRules(`The processor must flag invoices ${suffix}.`, `The processor must not flag invoices ${suffix}.`);
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
+});
+
+it.each(["A third of", "A quarter of", "A fifth of", "A ninth of", "A twentieth of", "A minority of", "A majority of"])
+("keeps %s out of a mandatory conflict", quantifier => {
+  const before = `${quantifier} clerks must sign refunds.`;
+  const after = `${quantifier} clerks must not sign refunds.`;
+  expect(compareRules(before, after)).toMatchObject({
+    changes: expect.arrayContaining([{ field: "passage", before: { start: 0, end: before.length, text: before },
+      after: { start: 0, end: after.length, text: after } }]),
+    evidence: { overlap: "unknown" }, questions: expect.arrayContaining([expect.objectContaining({ kind: "unsupported" })]),
+  });
+  expect(compareRules(before, after).evidence).toEqual({ overlap: "unknown" });
+});
+
+it("accepts an unquantified measurement in a supported guard", () => {
+  const before = "The bank must flag claims if the length of pipe > GBP 19.";
+  const after = before.replace(">", "≥");
+  expect(compareRules(before, after).evidence).toMatchObject({
+    boundary: { value: "19.00", unit: "GBP", beforeApplies: false, afterApplies: true },
+  });
+});
+
+it.each(["ʼ", "ʻ"])("withholds applicability for a negated symbolic comparison with the modifier letter %s", mark => {
+  const before = `The processor must flag claims if the amount isn${mark}t > EUR 90.`;
+  const after = before.replace(">", "≥");
+  const report = compareRules(before, after);
   expect(report.evidence).toEqual({ overlap: "unknown" });
   expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
 });

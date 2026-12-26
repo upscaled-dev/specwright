@@ -101,6 +101,50 @@ it("uses an explicit glossary, supports Unicode and never guesses from control w
 });
 
 it.each([
+  "Authorization: token reimbursemnt", "Authorization: TOKEN 'reimbursemnt'", "Authorization: Bearer reimbursemnt",
+  "Authorization: Basic reimbursemnt", "Authorization: ApiKey reimbursemnt", "Authorization: OAuth reimbursemnt",
+  "Authorization: Digest username=someone, response=reimbursemnt", '"Authorization": "Custom reimbursemnt"', "token=reimbursemnt",
+  "Authorization: Bearer\n reimbursemnt", "Authorization: Basic\r\n  reimbursemnt", "Authorization: Token\r\n\treimbursemnt",
+  "Authorization:   \n Token reimbursemnt", "Authorization: Custom other\r\n reimbursemnt",
+  "Authorization: -----BEGIN PRIVATE KEY-----\nreimbursemnt\n-----END PRIVATE KEY-----",
+  'Authorization "reimbursemnt"', "Authorization: Bearer\nreimbursemnt", "Authorization: Basic\r\nreimbursemnt",
+  "Authorization: Token\nreimbursemnt", "Authorization: \nreimbursemnt",
+])("withholds credential values from serialized typo evidence for %s", text => {
+  const data: MapGraph = { schemaVersion: 1, scope: "full", nodes: [node("refund", "reimbursement")], edges: [] };
+  const report = analyzeImpact(data, { requirements: [{ id: "AC", text }] });
+  expect(report.total).toBe(0);
+  expect(JSON.stringify(report)).not.toContain("reimbursemnt");
+});
+
+it("still repairs ordinary wording after an authorization value", () => {
+  const data: MapGraph = { schemaVersion: 1, scope: "full", nodes: [node("refund", "reimbursement")], edges: [] };
+  for (const text of [
+    '"Authorization": "Custom paylod" reimbursemnt', "Authorization: Custom paylod\nreimbursemnt",
+    "Authorization: Custom paylod\r\n \r\n reimbursemnt", "Authorization:\n\nreimbursemnt",
+    "Authorization: Bearer\n\nreimbursemnt",
+    "Authorization: -----BEGIN PRIVATE KEY-----\npaylod\n-----END PRIVATE KEY-----\nreimbursemnt",
+  ]) {
+    const report = analyzeImpact(data, { requirements: [{ id: "AC", text }] });
+    expect(report.results[0]?.evidence[0]?.signals[0]).toMatchObject({
+      method: "trigram", correction: { source: "reimbursemnt", term: "reimbursement" },
+    });
+    expect(JSON.stringify(report)).not.toContain("paylod");
+  }
+});
+
+it("matches a whole method identifier exactly without suggesting it as an opposite identifier", () => {
+  const data = graph();
+  data.nodes.find(({ id }) => id === "method")!.title = "Form.isValid";
+  const run = (text: string) => analyzeImpact(data, { requirements: [{ id: "AC", text }] });
+  for (const text of ["isValid", "isvalid"]) {
+    const { results } = run(text);
+    expect(results.map(({ scenario }) => scenario.id)).toEqual(["visa", "amex"]);
+    expect(results[0]?.evidence[0]?.signals).toEqual([expect.objectContaining({ method: "bm25", terms: ["isvalid"] })]);
+  }
+  for (const text of ["isInvalid", "isinvalid"]) {expect(run(text).total).toBe(0);}
+});
+
+it.each([
   ["authorized", "unauthorized"], ["unauthorized", "authorized"],
   ["valid", "invalid"], ["invalid", "valid"], ["e10045", "e10046"], ["payment9", "paymnts"],
 ])("does not interpret %s as a typo for %s", (title, text) => {

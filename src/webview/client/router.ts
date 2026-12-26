@@ -2,10 +2,15 @@ import {
   hasValidHostBody,
   isHostEnvelopeHeader,
   WEBVIEW_PROTOCOL_VERSION,
+  type BoardClientMessage,
   type HostMessage,
   type HostMessageBySurface,
   type SurfaceName,
 } from "../protocol";
+
+const boardRefreshActions = new Set<BoardClientMessage["type"]>([
+  "search", "columnSearch", "page", "pageSize", "scope", "sync", "selectSyncProjects",
+]);
 
 export function installRouter(): void {
   const vscode = acquireVsCodeApi();
@@ -13,9 +18,11 @@ export function installRouter(): void {
   const handlers = new Map<SurfaceName, (message: HostMessage) => void>();
   let shellHandler: ((message: HostMessageBySurface["shell"]) => void) | undefined;
   let revision = 0;
+  let boardPainted = false;
   let warned = false;
 
   const post = (surface: SurfaceName | "shell", body: Record<string, unknown>): void => {
+    if (surface === "board" && !boardPainted && !boardRefreshActions.has(body["type"] as BoardClientMessage["type"])) {return;}
     vscode.postMessage({ version: WEBVIEW_PROTOCOL_VERSION, session, revision, surface, body });
   };
 
@@ -30,9 +37,11 @@ export function installRouter(): void {
 
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (!isHostEnvelopeHeader(event.data, session, revision)) {return;}
-    // The host checks input against its latest revision even when that message cannot be painted.
+    // Keep shell and other tabs current independently of whether the board's rows can be painted.
     revision = event.data.revision;
     if (!hasValidHostBody(event.data)) {
+      const body = event.data.body as { type?: unknown } | null | undefined;
+      if (event.data.surface === "board" && body?.type !== "syncProgress") {boardPainted = false;}
       if (!warned) {
         warned = true;
         window.console.warn("Coverage Board rejected a host message body.", { surface: event.data.surface, revision });
@@ -40,6 +49,9 @@ export function installRouter(): void {
       return;
     }
     if (event.data.surface === "shell") {shellHandler?.(event.data.body as HostMessageBySurface["shell"]);}
-    else {handlers.get(event.data.surface)?.(event.data.body);}
+    else {
+      handlers.get(event.data.surface)?.(event.data.body);
+      if (event.data.surface === "board" && event.data.body.type === "render") {boardPainted = true;}
+    }
   });
 }

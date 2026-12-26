@@ -7,6 +7,7 @@ type HandlerSite = { name: string; line: number; column: number };
 
 export interface NamedHandler extends HandlerSite {
   declaration: t.FunctionDeclaration | t.VariableDeclarator;
+  callable: t.FunctionDeclaration | t.FunctionExpression | t.ArrowFunctionExpression;
   verified: boolean;
 }
 
@@ -67,10 +68,12 @@ export function namedStepHandlers(
   const addExport = (name: string, target: string | NamedImport): void => {
     if (name !== "default") {exportNames.set(name, exportNames.has(name) ? undefined : target);}
   };
-  const addDeclaration = (id: t.Identifier, declaration: NamedHandler["declaration"], exported: boolean): void => {
+  const addDeclaration = (
+    id: t.Identifier, declaration: NamedHandler["declaration"], callable: NamedHandler["callable"], exported: boolean,
+  ): void => {
     const loc = id.loc?.start;
     if (!loc) {return;}
-    declarations.set(id.name, { name: id.name, declaration, line: loc.line, column: loc.column, verified: !declarations.has(id.name) });
+    declarations.set(id.name, { name: id.name, declaration, callable, line: loc.line, column: loc.column, verified: !declarations.has(id.name) });
     references.add(id);
     if (exported) {addExport(id.name, id.name);}
   };
@@ -99,13 +102,13 @@ export function namedStepHandlers(
     const exported = statement.type === "ExportNamedDeclaration" && statement.exportKind !== "type";
     const declaration = exported ? statement.declaration : statement;
     if (declaration?.type === "FunctionDeclaration" && declaration.id) {
-      addDeclaration(declaration.id, declaration, exported);
+      addDeclaration(declaration.id, declaration, declaration, exported);
     }
     if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") {continue;}
     for (const declarator of declaration.declarations) {
       const { id, init } = declarator;
       if (id.type !== "Identifier" || (init?.type !== "ArrowFunctionExpression" && init?.type !== "FunctionExpression")) {continue;}
-      addDeclaration(id, declarator, exported);
+      addDeclaration(id, declarator, init, exported);
       if (init.type === "FunctionExpression" && init.id) {references.add(init.id);}
     }
   }
@@ -147,10 +150,9 @@ export function namedStepHandlers(
       const binding = declarations.get(target) ?? imported.get(target);
       if (!binding?.verified) {continue;}
       if ("declaration" in binding) {
-        const { name: local, line, column, declaration } = binding;
-        const body = declaration.type === "FunctionDeclaration" ? declaration : declaration.init;
-        if (typeof body?.start !== "number" || typeof body.end !== "number" || !body.loc) {continue;}
-        const span = { start: body.start, end: body.end, line: body.loc.start.line, column: body.loc.start.column };
+        const { name: local, line, column, callable } = binding;
+        if (typeof callable.start !== "number" || typeof callable.end !== "number" || !callable.loc) {continue;}
+        const span = { start: callable.start, end: callable.end, line: callable.loc.start.line, column: callable.loc.start.column };
         exports.set(name, { name: local, line, column, span });
         exportedDeclarations.add(binding);
       } else {

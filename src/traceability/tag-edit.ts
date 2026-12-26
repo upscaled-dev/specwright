@@ -46,6 +46,22 @@ interface PreparedTagEdit {
   readonly edit: vscode.WorkspaceEdit;
   readonly next: ScenarioRef;
   stillApplied(lines: readonly string[]): boolean;
+  readonly restore?: { readonly original: string; readonly applied: string; readonly edit: vscode.WorkspaceEdit };
+}
+
+async function restoreOwnTagEdit(
+  doc: vscode.TextDocument, version: number, restore: NonNullable<PreparedTagEdit["restore"]>, trust: WorkspaceTrust
+): Promise<void> {
+  // The inverse is only safe while the document still contains exactly our edit.
+  if (doc.isClosed || doc.version !== version + 1 || doc.getText() !== restore.applied || !trust.available) {return;}
+  try {
+    if (!(await vscode.workspace.applyEdit(restore.edit))) {return;}
+    if (doc.isDirty && !doc.isClosed && doc.version === version + 2 && doc.getText() === restore.original && trust.available) {
+      await doc.save();
+    }
+  } catch {
+    // The caller asks the user to inspect the feature when its connection has changed.
+  }
 }
 
 // A planner returns undefined when the requested tag state already holds, or rejects a stale source.
@@ -54,7 +70,8 @@ async function writeTagEdit<Written extends string>(
   written: Written,
   build: (doc: vscode.TextDocument, uri: vscode.Uri, lines: readonly string[]) => PreparedTagEdit | "rejected" | undefined,
   workspaceTrust: WorkspaceTrust,
-  reviewCurrent?: () => boolean
+  reviewCurrent?: () => boolean,
+  ownsConnection?: () => boolean
 ): Promise<TagWrite<Written>> {
   const uri = vscode.Uri.file(scenario.filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
@@ -64,29 +81,35 @@ async function writeTagEdit<Written extends string>(
     return "rejected";
   }
   if (reviewCurrent && !reviewCurrent()) {throw new Error("Stale scenario");}
+  if (ownsConnection && !ownsConnection()) {return "rejected";}
   const version = doc.version;
   const change = build(doc, uri, target.lines);
   if (change === "rejected") {return change;}
   if (!change) {return "unchanged";}
   workspaceTrust.require();
-  if (!(await vscode.workspace.applyEdit(change.edit))) {
-    return "rejected";
+  let applied = false;
+  try {
+    applied = await vscode.workspace.applyEdit(change.edit);
+    if (!applied || (ownsConnection && !ownsConnection())) {return "rejected";}
+    // The edit should advance the version once. Concurrent edits and undo can also leave a clean buffer.
+    if (doc.isClosed || doc.version !== version + 1) {return "rejected";}
+    // Autosave can finish while the edit is pending.
+    if (!doc.isDirty) {return written;}
+    if (reviewCurrent && !reviewCurrent()) {return "rejected";}
+    workspaceTrust.require();
+    if (!(await doc.save()) || doc.isClosed || (ownsConnection && !ownsConnection())) {return "rejected";}
+    if (doc.version === version + 1) {return written;}
+    // Save participants can change the version. Check the declaration and tag in the saved text.
+    const saved = tagTarget(doc, change.next);
+    return "lines" in saved && change.stillApplied(saved.lines) ? written : "rejected";
+  } catch (error) {
+    if (ownsConnection && !ownsConnection()) {return "rejected";}
+    throw error;
+  } finally {
+    if (applied && change.restore && ownsConnection && !ownsConnection()) {
+      await restoreOwnTagEdit(doc, version, change.restore, workspaceTrust);
+    }
   }
-  // The edit should advance the version once. Concurrent edits and undo can also leave a clean buffer.
-  if (doc.isClosed || doc.version !== version + 1) {return "rejected";}
-  // save() also answers false for a document that is no longer dirty (autosave, or an external save
-  // between the edit and here), which is a written file rather than a refusal.
-  if (!doc.isDirty) {
-    return written;
-  }
-  // Never save a concurrent user edit as part of a reviewed form submission.
-  if (reviewCurrent && !reviewCurrent()) {return "rejected";}
-  workspaceTrust.require();
-  if (!(await doc.save()) || doc.isClosed) {return "rejected";}
-  if (doc.version === version + 1) {return written;}
-  // Save participants can change the version. Check the declaration and tag in the saved text.
-  const saved = tagTarget(doc, change.next);
-  return "lines" in saved && change.stillApplied(saved.lines) ? written : "rejected";
 }
 
 // The idempotent `@TEST_<key>` insert, shared by linking an existing test and authoring a new one.
@@ -95,12 +118,12 @@ export function applyTagInsert(
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  sourceCurrent?: () => boolean
+  { sourceCurrent, ownsConnection }: { readonly sourceCurrent?: () => boolean; readonly ownsConnection?: () => boolean } = {}
 ): Promise<TagWrite<"inserted">> {
   return insertTags(scenario, workspaceTrust, (lines) => {
     if (sourceCurrent && !sourceCurrent()) {return "rejected";}
     return computeLinkEdit(lines, scenario.line, key, grammar);
-  });
+  }, undefined, ownsConnection);
 }
 
 // A story may cover several requirements. Add the reviewed tags together without remapping any.
@@ -112,7 +135,8 @@ export function addStoryTags(
 
 function insertTags(
   scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (lines: readonly string[]) => LinkEdit | "rejected",
-  reviewCurrent?: () => boolean
+  reviewCurrent?: () => boolean,
+  ownsConnection?: () => boolean
 ): Promise<TagWrite<"inserted">> {
   return writeTagEdit(scenario, "inserted", (doc, uri, lines) => {
     const edit = plan(lines);
@@ -121,21 +145,36 @@ function insertTags(
       return undefined;
     }
     const wsEdit = new vscode.WorkspaceEdit();
+    const line = doc.lineAt(edit.line);
     if (edit.kind === "insertLine") {
       const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
       wsEdit.insert(uri, new vscode.Position(edit.line, 0), `${edit.text}${eol}`);
     } else {
       // Range from the document's own line length (EOL-excluded), never the "\n"-split string, so a
       // CRLF line's trailing "\r" is never dragged into the replacement.
-      const lineLength = doc.lineAt(edit.line).text.length;
-      wsEdit.replace(uri, new vscode.Range(edit.line, 0, edit.line, lineLength), edit.text);
+      wsEdit.replace(uri, new vscode.Range(edit.line, 0, edit.line, line.text.length), edit.text);
     }
+    const restore = ownsConnection ? prepareTagRestore(uri, lines, edit, line.text, doc.eol) : undefined;
     return {
       edit: wsEdit,
       next: edit.kind === "insertLine" ? { ...scenario, line: scenario.line + 1 } : scenario,
       stillApplied: (saved) => saved[edit.line]?.trim() === edit.text.trim(),
+      ...(restore ? { restore } : {}),
     };
-  }, workspaceTrust, reviewCurrent);
+  }, workspaceTrust, reviewCurrent, ownsConnection);
+}
+
+function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Exclude<LinkEdit, { kind: "unchanged" }>, originalLine: string, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
+  const edit = new vscode.WorkspaceEdit();
+  const applied = [...lines];
+  if (change.kind === "insertLine") {
+    edit.delete(uri, new vscode.Range(change.line, 0, change.line + 1, 0));
+    applied.splice(change.line, 0, change.text + (documentEol === vscode.EndOfLine.CRLF ? "\r" : ""));
+  } else {
+    edit.replace(uri, new vscode.Range(change.line, 0, change.line, change.text.length), originalLine);
+    applied[change.line] = change.text + (lines[change.line]?.endsWith("\r") ? "\r" : "");
+  }
+  return { original: lines.join("\n"), applied: applied.join("\n"), edit };
 }
 
 // The removal twin of applyTagInsert: drops the `@TEST_<key>` tag from the scenario's tag lines as

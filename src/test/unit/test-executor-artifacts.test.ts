@@ -178,7 +178,7 @@ describe("TestExecutor run events", () => {
       }));
       return { success: false, output: "", error: "process exited 1", returnCode: 1 };
     };
-    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), shell);
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: root }), shell);
 
     const result = await executor.runPathFilterWithOutput(featurePath, undefined, undefined, {});
 
