@@ -1,9 +1,10 @@
 import { words, type TitleSearch } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
-import { stepOrder } from "./order";
+import { stepOrder, workflowOrder } from "./order";
 
 const common = new Set(("a an and are as at be been by can do does for from given had has have i if in is it must of on or "
   + "should that the then to was when will with would").split(" "));
+export const isContentTerm = (term: string) => !common.has(term);
 
 function trigrams(word: string): Set<string> {
   const letters = [" ", ...word, " "];
@@ -42,6 +43,7 @@ export function termSearch(index: TitleSearch, synonyms: string[][]) {
   let remainingChecks = 20_000_000;
   const groups = synonyms.map((group) => group.map((word) => word.toLowerCase()));
   const glossary = new Map(groups.flatMap((group) => group.map((word) => [word, group[0] ?? word] as const)));
+  const workflow = workflowOrder(glossary);
   const hits = (terms: string[], similarity?: Map<string, number>) => {
     const selected = new Set(terms);
     const matches: { node: MapNode; terms: string[]; score: number }[] = [];
@@ -53,7 +55,7 @@ export function termSearch(index: TitleSearch, synonyms: string[][]) {
     return matches;
   };
   return (text: string) => {
-    const tokens = new Set(words(text).filter((word) => !common.has(word)));
+    const tokens = new Set(words(text).filter(isContentTerm));
     const expanded = groups.filter((group) => group.some((word) => tokens.has(word))).flat();
     const known = new Set(expanded);
     const unknown = [...tokens].filter((word) => word.length >= 5 && word.length <= 64 && !vocabulary.has(word) && !known.has(word));
@@ -63,7 +65,8 @@ export function termSearch(index: TitleSearch, synonyms: string[][]) {
     if (!limited) {remainingChecks -= checks;}
     const fuzzy = limited ? new Map<string, number>() : corrections(unknown, vocabulary);
     return {
-      limited, order: stepOrder(text, glossary), bm25: hits([...tokens]),
+      limited, ...(text.includes("->") ? { workflow: workflow(text) } : { order: stepOrder(text, glossary) }),
+      bm25: hits([...tokens]),
       synonym: hits(expanded.filter((word) => !tokens.has(word))),
       trigram: hits([...fuzzy.keys()], fuzzy),
     };

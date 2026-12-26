@@ -1,7 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { graphJson, maxGraphBytes } from "../framework-map/storage";
+import { graphJson, maxGraphBytes, tryGraphJson } from "../framework-map/storage";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { record } from "../webview/protocol-validation";
+import { bm25fLimitWarning } from "./bm25f";
+import { booleanLimitWarning } from "./boolean";
 import { reviewHistory } from "./defect-history";
 import { historyTarget, readHistory } from "./defect-input";
 import { readProject } from "./project-input";
@@ -11,6 +13,7 @@ import { gitChanges } from "./git";
 import { analyzeImpact, bindImpactGraph, reviewCallers, reviewExampleMoves, type ImpactGraph } from "./index";
 import { maxObservationBytes } from "./input";
 import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayCutoff, replayImpact } from "./replay";
+import { wordingBudgetWarning } from "./wording-groups";
 
 function readJson(file: string, limit: number, csv = false): unknown {
   try {
@@ -34,6 +37,75 @@ function readJson(file: string, limit: number, csv = false): unknown {
     if (error instanceof RangeError) {throw new Error(`Input exceeds the ${limit} byte file size limit.`);}
     throw new Error(csv ? "Expected a readable, size-limited UTF-8 CSV file." : "Expected a readable, size-limited UTF-8 JSON file.");
   }
+}
+
+type ReplayReport = ReturnType<typeof replayImpact> | ReturnType<typeof datedReplayImpact> | ReturnType<typeof pilotImpact>;
+
+function replayJson(report: ReplayReport) {
+  const comparison = "comparison" in report ? report.comparison : undefined;
+  if (!comparison?.bm25f && !comparison?.boolean) {return graphJson(report);}
+  const text = tryGraphJson(report);
+  if (text !== undefined) {return text;}
+  const warnings = "warnings" in report ? report.warnings ?? [] : [];
+  function checkBaseline() {
+    const baseline = { ...comparison };
+    delete baseline.bm25f;
+    delete baseline.boolean;
+    graphJson({ ...report, comparison: baseline, warnings: warnings.filter(warning =>
+      warning !== bm25fLimitWarning && warning !== booleanLimitWarning) });
+  }
+  if (comparison.boolean) {
+    checkBaseline();
+    const compact = tryGraphJson(report, 0);
+    if (compact !== undefined) {return compact;}
+  }
+
+  const fielded = comparison.bm25f?.status === "available";
+  const unavailable = { status: "unavailable" as const };
+  const fieldWarnings = fielded ? [...warnings, "BM25F comparison exceeds the report size limit."] : warnings;
+  const withoutFields = fielded ? {
+    ...report,
+    warnings: fieldWarnings,
+    comparison: { ...comparison, bm25f: unavailable },
+  } : report;
+  if (fielded) {
+    const fallback = tryGraphJson(withoutFields) ?? (comparison.boolean && tryGraphJson(withoutFields, 0));
+    if (fallback !== undefined) {return fallback;}
+  }
+
+  // A baseline within the formatted limit may leave too little room for the warning and status.
+  if (!comparison.boolean) {checkBaseline();}
+  const reduced = comparison.boolean?.status === "available" ? {
+    ...report,
+    warnings: [...fieldWarnings, "Boolean comparison exceeds the report size limit."],
+    comparison: { ...comparison, ...(fielded && { bm25f: unavailable }), boolean: unavailable },
+  } : withoutFields;
+  return tryGraphJson(reduced, 0) ?? graphJson(reduced);
+}
+
+function impactJson(report: ReturnType<typeof analyzeImpact>) {
+  const { wordingGroups } = report;
+  if (!wordingGroups) {
+    return (report.boolean && (tryGraphJson(report) ?? tryGraphJson(report, 0))) ?? graphJson(report);
+  }
+  const text = tryGraphJson(report) ?? tryGraphJson(report, 0);
+  if (text !== undefined) {return text;}
+
+  const warning = wordingGroups.status === "unavailable" ? wordingBudgetWarning : "Wording grouping exceeds the report size limit.";
+  const baseline = {
+    ...report, wordingGroups: undefined,
+    warnings: report.warnings.filter((message) => message !== wordingBudgetWarning),
+    results: report.results.map((row) => ({ ...row, wordingGroup: undefined })),
+  };
+  if (wordingGroups.status === "available") {
+    const fallback = tryGraphJson({ ...baseline, wordingGroups: { status: "unavailable" }, warnings: [...baseline.warnings, warning] }, 0);
+    if (fallback !== undefined) {return fallback;}
+  }
+
+  const compact = graphJson(baseline, 0);
+  // The primary report can fill the entire output allowance.
+  process.stderr.write(`${warning}\n`);
+  return compact;
 }
 
 export function run(args: string[]) {
@@ -110,11 +182,13 @@ export function run(args: string[]) {
   const dated = options[0] === "--as-of";
   const [, asOf] = dated ? options.splice(0, 2) : [];
   const [flag, labels, observations] = options;
-  const validMode = !options.length || ((flag === "--replay" || flag === "--pilot") && options.length <= 2 && labels !== "")
+  const groupWording = options.includes("--group-wording");
+  const validMode = groupWording ? !dated && flag === "--group-wording" && options.length === 1
+    : !options.length || ((flag === "--replay" || flag === "--pilot") && options.length <= 2 && labels !== "")
     || (flag === "--benchmark" && labels && options.length <= 3 && observations !== "");
   if (!map || !input || (git && (!base || !head)) || (dated && (!asOf || !flag)) || !validMode) {
     throw new Error("Usage: node impact.cjs graph.json request.json [--git BASE_COMMIT HEAD_COMMIT]"
-      + " [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]");
+      + " [--group-wording | [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]]");
   }
   const graph = readJson(map, maxGraphBytes) as ImpactGraph;
   const request = readJson(input, 8 * 1024 * 1024);
@@ -125,22 +199,22 @@ export function run(args: string[]) {
   }
   const revision = base && head ? { base, head } : undefined;
   if (flag === "--pilot") {
-    return graphJson(pilotImpact(graph, request, labels ? readJson(labels, maxGraphBytes) : undefined, revision, asOf));
+    return replayJson(pilotImpact(graph, request, labels ? readJson(labels, maxGraphBytes) : undefined, revision, asOf));
   }
   if (flag === "--benchmark" && labels) {
     const review = readJson(labels, maxGraphBytes);
     const observed = observations ? readJson(observations, maxObservationBytes) : undefined;
-    return graphJson(asOf === undefined
+    return replayJson(asOf === undefined
       ? benchmarkImpact(graph, request, review, revision, observed)
       : datedBenchmarkImpact(graph, request, asOf, review, revision, observed));
   }
   if (flag === "--replay") {
     const review = labels ? readJson(labels, maxGraphBytes) : undefined;
-    return graphJson(asOf === undefined
+    return replayJson(asOf === undefined
       ? replayImpact(graph, request, review, revision)
       : datedReplayImpact(graph, request, asOf, review, revision));
   }
-  return graphJson(analyzeImpact(graph, request, revision));
+  return impactJson(analyzeImpact(graph, request, revision, groupWording));
 }
 
 if (typeof require !== "undefined" && require.main === module) {

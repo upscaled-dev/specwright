@@ -70,9 +70,13 @@ it("validates immutable pilot metadata, case order, and editable judgments", () 
   }
 });
 
-it.each(["comparison", "warning"] as const)("rejects changed %s predictions on the same inputs after one ranking", (drift) => {
+it.each(["comparison", "warning", "bm25f"] as const)("rejects changed %s predictions on the same inputs after one ranking", (drift) => {
   const original = ranking.rankImpact;
-  const form = JSON.parse(run([...input, "--pilot"]));
+  const query = drift === "bm25f"
+    ? { ...request, requirements: [{ id: "checkout", before: "receipt", after: "refund" }] }
+    : request;
+  const form = pilotImpact(graph, query);
+  expect(form).not.toHaveProperty("comparison");
   let changed = false;
   const compared = vi.fn();
   const ranked = vi.spyOn(ranking, "rankImpact").mockImplementation((...args) => {
@@ -90,18 +94,22 @@ it.each(["comparison", "warning"] as const)("rejects changed %s predictions on t
         if (changed && drift === "comparison") {
           return { ...methods, changedPaths: [...methods.changedPaths].reverse() };
         }
+        const fielded = methods.bm25f;
+        if (changed && drift === "bm25f" && fielded?.status === "available") {
+          return { ...methods, bm25f: { ...fielded, results: fielded.results.slice(1) } };
+        }
         return methods;
       },
     };
   });
   try {
-    expect(pilotImpact(graph, request, form)).toMatchObject({ snapshot: form.snapshot, mapped: { total: 2 } });
+    expect(pilotImpact(graph, query, form)).toMatchObject({ snapshot: form.snapshot, mapped: { total: 2 } });
     expect(ranked).toHaveBeenCalledTimes(1);
     expect(compared).toHaveBeenCalledTimes(1);
     changed = true;
     ranked.mockClear();
     compared.mockClear();
-    expect(() => pilotImpact(graph, request, form)).toThrow(/same graph, change and predictions/);
+    expect(() => pilotImpact(graph, query, form)).toThrow(/same graph, change and predictions/);
     expect(ranked).toHaveBeenCalledTimes(1);
     expect(compared).toHaveBeenCalledTimes(1);
   } finally {
@@ -164,6 +172,29 @@ it("scores the checkout callers separately from the unrelated refund suggestion 
   });
   expect(() => run([...args, "", "extra"])).toThrow(/Usage/);
   expect(() => run([...args, ""])).toThrow(/Usage/);
+});
+
+it("grades exact phrases and their marginal ranking effect against the same dated labels", () => {
+  const data: MapGraph = { ...graph, edges: [], nodes: [
+    { id: "shuffled", type: "Scenario", file: "payout.feature", line: 1, title: "funds release" },
+    { id: "exact", type: "Scenario", file: "payout.feature", line: 2, title: "release funds" },
+  ] };
+  const query = { requirements: [{ id: "AC-1", before: "release funds", after: "view receipt" }] };
+  const labels = { ...datedReplayImpact(data, query, cutoff), relevant: ["exact"], irrelevant: ["shuffled"] };
+  const report = datedReplayImpact(data, query, cutoff, labels);
+  const exact = { id: "exact", outcome: "relevant" };
+  const shuffled = { id: "shuffled", outcome: "irrelevant" };
+  expect(report).toMatchObject({ asOf: cutoff, laterDefects: { total: 0 }, comparison: {
+    phrase: { results: [exact], precision: 1, recall: 1, additional: { results: [exact] } },
+    withoutPhrase: { results: [shuffled, exact] }, combined: { results: [exact, shuffled] },
+  } });
+  const legacy = { requirements: [{ id: "AC-1", text: "release funds" }] };
+  const baseline = datedReplayImpact(data, legacy, cutoff, { ...labels, snapshot: datedReplayImpact(data, legacy, cutoff).snapshot });
+  expect(report.comparison?.bm25).toEqual(baseline.comparison?.bm25);
+  expect(report.comparison?.graph).toEqual(baseline.comparison?.graph);
+  expect(baseline.comparison).not.toHaveProperty("phrase");
+  expect(baseline.comparison).not.toHaveProperty("withoutPhrase");
+  expect(baseline.comparison).not.toHaveProperty("bm25f");
 });
 
 function payoutFixture() {

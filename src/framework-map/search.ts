@@ -1,6 +1,7 @@
 import type { MapNode } from "../webview/framework-map-protocol";
 
 const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+export const titleIndexLimits = { tokens: 500_000, vocabulary: 100_000 } as const;
 
 export function words(value: string): string[] {
   return value.replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2").toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
@@ -15,12 +16,12 @@ function indexTitles(nodes: readonly MapNode[]) {
     const terms = words(node.title);
     count += terms.length;
     // A compact graph can still contain millions of distinct terms. Keep exact lookup available.
-    if (count > 500_000) {return undefined;}
+    if (count > titleIndexLimits.tokens) {return undefined;}
     lengths.set(node, terms.length);
     for (const term of terms) {
       let matches = postings.get(term);
       if (!matches) {
-        if (postings.size >= 100_000) {return undefined;}
+        if (postings.size >= titleIndexLimits.vocabulary) {return undefined;}
         matches = new Map();
         postings.set(term, matches);
       }
@@ -30,10 +31,18 @@ function indexTitles(nodes: readonly MapNode[]) {
   return { postings, lengths, average: count / nodes.length || 1 };
 }
 
-function bm25(frequency: number, length: number, average: number, idf: number): number {
-  const k1 = 1.2;
+export function bm25Idf(documents: number, frequency: number): number {
+  return Math.log(1 + (documents - frequency + 0.5) / (frequency + 0.5));
+}
+
+export function bm25Normalization(length: number, average: number): number {
   const b = 0.75;
-  return idf * (frequency * (k1 + 1)) / (frequency + k1 * (1 - b + b * length / average));
+  return 1 - b + b * length / average;
+}
+
+export function bm25TermScore(frequency: number, idf: number, normalization = 1): number {
+  const k1 = 1.2;
+  return idf * (frequency * (k1 + 1)) / (frequency + k1 * normalization);
 }
 
 export interface SearchHit {
@@ -77,7 +86,7 @@ export class TitleSearch {
     const terms = tokens.map((token) => {
       const matches = index?.postings.get(token);
       const frequency = matches?.size ?? 0;
-      const idf = Math.log(1 + (this.titles.size - frequency + 0.5) / (frequency + 0.5));
+      const idf = bm25Idf(this.titles.size, frequency);
       return { matches, idf };
     }).sort((a, b) => (a.matches?.size ?? 0) - (b.matches?.size ?? 0));
     // Intersect from the rarest posting for pickers. Evidence also admits partial text matches.
@@ -93,7 +102,7 @@ export class TitleSearch {
           const frequency = matches.get(node);
           if (!frequency) {scores.delete(node); continue;}
           const sum = scores.get(node) ?? { value: 0, count: 0 };
-          sum.value += bm25(frequency, index.lengths.get(node) ?? 0, index.average, idf);
+          sum.value += bm25TermScore(frequency, idf, bm25Normalization(index.lengths.get(node) ?? 0, index.average));
           sum.count++;
           scores.set(node, sum);
         }

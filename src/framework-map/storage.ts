@@ -27,10 +27,15 @@ export interface Snapshot {
   version?: string;
 }
 
-export function graphJson(value: object): string {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
-  if (Buffer.byteLength(text) > maxGraphBytes) {throw new Error("Framework Map exceeds the snapshot size limit.");}
+export function graphJson(value: object, spaces = 2): string {
+  const text = tryGraphJson(value, spaces);
+  if (text === undefined) {throw new Error("Framework Map exceeds the snapshot size limit.");}
   return text;
+}
+
+export function tryGraphJson(value: object, spaces = 2): string | undefined {
+  const text = `${JSON.stringify(value, null, spaces)}\n`;
+  return Buffer.byteLength(text) <= maxGraphBytes ? text : undefined;
 }
 
 export function portablePath(file: string): boolean {

@@ -5,7 +5,7 @@ import type { MapGraph } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
 import { sourceWarningRules } from "./changes";
 import { rankImpact, type ImpactRequest } from "./index";
-import { maxObservationBytes, utcTimestamp } from "./input";
+import { constraintGroups, maxObservationBytes, utcTimestamp } from "./input";
 import { sameImpactSource, type ImpactGraph, type ImpactRevision } from "./snapshot";
 
 const replayLimit = 10;
@@ -79,7 +79,7 @@ function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: Im
   const timeframe = asOf === undefined ? undefined : { asOf, cutoff: replayCutoff(asOf) };
   const ranking = rankImpact(input, request, revision);
   const { graph, source } = ranking;
-  const { requirements, changes, changedNodeIds, synonyms } = request;
+  const { requirements, changes, changedNodeIds, synonyms, constraints } = request;
   const mapped = ranking.candidates.filter(row => row.mapped);
   const ids = (rows: typeof ranking.candidates) => rows.map(({ node }) => node.id);
   const suggestions = ranking.candidates.filter(row => !row.mapped).slice(0, replayLimit);
@@ -89,6 +89,7 @@ function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: Im
   const dated = timeframe ? [timeframe.asOf, mappedIds, suggestionIds] : [];
   const snapshot = createHash("sha256").update(JSON.stringify([
     graph, requirements, changes, changedNodeIds, synonyms, revision, ...dated, ...(source ? [source] : []),
+    ...(constraints ? [constraintGroups.map((group) => constraints[group])] : []),
   ])).digest("hex");
   let methods: ReturnType<typeof ranking.comparison> | undefined;
   return {
@@ -161,8 +162,20 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
 
   const shortlist = measure([...mappedIds, ...suggestionIds]);
   const methods = comparisons();
+  const fielded = methods.bm25f;
+  function compareFields(fielded: NonNullable<typeof methods.bm25f>) {
+    if (fielded.status === "unavailable") {return { status: fielded.status };}
+    const { status, results, additional } = fielded;
+    const ids = (rows: typeof results) => rows.map(({ id }) => id);
+    const reviewed = (rows: typeof results) => rows.map(({ id, evidence }) => ({ id, outcome: outcome(id), evidence }));
+    return {
+      status, ...measure(ids(results), replayLimit), results: reviewed(results),
+      additional: { ...counts(ids(additional)), results: reviewed(additional) },
+    };
+  }
   return {
-    snapshot, source, revision, warnings, unresolved, missingTests,
+    snapshot, source, revision, warnings: fielded?.status === "unavailable" ? [...warnings, fielded.warning] : warnings,
+    unresolved, missingTests,
     links: measure(linkedIds),
     mapped: measure(mappedIds), suggestions: measure(suggestionIds), shortlist,
     missedIds: shortlist.missedIds,
@@ -171,11 +184,17 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
       changedPaths: compare(methods.changedPaths),
       titles: compareText(methods.titles),
       bm25: compareText(methods.bm25),
+      ...(fielded && { bm25f: compareFields(fielded) }),
       glossary: compareText(methods.glossary),
       trigram: compareText(methods.trigram),
       graph: compareText(methods.graph),
       withoutOrder: compareText(methods.withoutOrder),
       combined: compareText(methods.combined),
+      ...(methods.boolean && { boolean: methods.boolean.status === "unavailable" ? { status: methods.boolean.status }
+        : { status: methods.boolean.status, ...compareText(methods.boolean) } }),
+      ...(methods.phrase && methods.withoutPhrase && {
+        phrase: compareText(methods.phrase), withoutPhrase: compareText(methods.withoutPhrase),
+      }),
     },
     laterDefects,
     metrics: { sourceWarnings, warningEvidence, unresolvedChangedFiles, caseCount: cases.size },

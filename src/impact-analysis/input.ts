@@ -2,18 +2,22 @@ import { portablePath } from "../framework-map/storage";
 import { words } from "../framework-map/search";
 import { exact, record } from "../webview/protocol-validation";
 import type { SourceChange } from "./changes";
+import { phraseTerms } from "./search-lexicon";
 import { isImpactSource, type ImpactSource } from "./snapshot";
 
-export interface Requirement {
+export type Requirement = {
   id: string;
-  text: string;
   linked?: string[];
-}
+} & ({ text: string } | { before: string; after: string | null } | { before: null; after: string });
+
+export const constraintGroups = ["all", "any", "none"] as const;
+type Constraints = Partial<Record<typeof constraintGroups[number], string[]>>;
 
 export interface ImpactRequest {
   source?: ImpactSource;
   requirements?: Requirement[];
   synonyms?: string[][];
+  constraints?: Constraints;
   changedNodeIds?: string[];
   changes?: SourceChange[];
   page?: number;
@@ -76,16 +80,32 @@ function validChanges(value: unknown): value is SourceChange[] {
   return true;
 }
 
+function validText(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 2048 && !!value.trim() && words(value).length <= 100;
+}
+
+function validClause(value: unknown): boolean {
+  if (value === null) {return true;}
+  if (!validText(value)) {return false;}
+  const length = Array.from(phraseTerms(value)).length;
+  return length > 0 && length <= 100;
+}
+
 function validRequirements(value: unknown): value is Requirement[] {
   if (!Array.isArray(value) || value.length > 8) {return false;}
   const seen = new Set<string>();
   for (const item of value) {
-    if (!record(item) || !exact(item, "linked" in item ? ["id", "text", "linked"] : ["id", "text"])) {return false;}
+    if (!record(item)) {return false;}
+    const keys = "text" in item ? ["id", "text"] : ["id", "before", "after"];
+    if ("linked" in item) {keys.push("linked");}
+    if (!exact(item, keys)) {return false;}
     const id = item["id"];
-    const text = item["text"];
     if (typeof id !== "string" || !/^[\w.:-]{1,100}$/.test(id) || seen.has(id)
-      || typeof text !== "string" || text.length > 2048 || !text.trim() || words(text).length > 100
       || ("linked" in item && !validNodeIds(item["linked"]))) {return false;}
+    if ("text" in item ? !validText(item["text"])
+      : (item["before"] === null && item["after"] === null) || !validClause(item["before"]) || !validClause(item["after"])) {
+      return false;
+    }
     seen.add(id);
   }
   return true;
@@ -105,15 +125,37 @@ function validGlossary(value: unknown): value is string[][] {
   return true;
 }
 
+function validConstraints(value: unknown): value is Constraints {
+  if (!record(value) || constraintGroups.some((key) => key in value && !Object.prototype.propertyIsEnumerable.call(value, key))) {
+    return false;
+  }
+  let remaining = 16;
+  for (const [group, literals] of Object.entries(value)) {
+    if (!constraintGroups.some((key) => key === group) || !Array.isArray(literals)
+      || !literals.length || literals.length > remaining) {return false;}
+    remaining -= literals.length;
+    for (const literal of literals) {
+      if (typeof literal !== "string" || !literal.trim() || literal.length > 2048
+        || /[\x00-\x08\x0b-\x1f]/.test(literal)) {return false;}
+      const terms = Array.from(phraseTerms(literal));
+      if (!terms.length || terms.length > 100 || terms.includes(undefined)) {return false;}
+    }
+  }
+  return remaining < 16;
+}
+
 export function impactRequest(value: unknown) {
   if (!record(value) || Object.keys(value).some((key) =>
-    !["source", "requirements", "synonyms", "changedNodeIds", "changes", "page", "pageSize"].includes(key))) {
+    !["source", "requirements", "synonyms", "constraints", "changedNodeIds", "changes", "page", "pageSize"].includes(key))) {
     throw new Error("Expected an impact request with known fields.");
   }
-  const { source, requirements = [], synonyms = [], changedNodeIds = [], changes = [], page = 1, pageSize = 50 } = value;
+  const { source, requirements = [], synonyms = [], constraints, changedNodeIds = [], changes = [], page = 1, pageSize = 50 } = value;
   if (source !== undefined && !isImpactSource(source)) {throw new Error("Invalid impact source proof.");}
   if (!validRequirements(requirements)) {throw new Error("Invalid or oversized requirements.");}
   if (!validGlossary(synonyms)) {throw new Error("Use disjoint groups of single-word synonyms.");}
+  if (constraints !== undefined && (!requirements.length || !validConstraints(constraints))) {
+    throw new Error("Constraints require text requirements and up to 16 valid phrases in nonempty all, any, or none groups.");
+  }
   if (!validNodeIds(changedNodeIds) || !validChanges(changes)) {throw new Error("Invalid or oversized set of changes.");}
   if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1 || page > 50000
     || typeof pageSize !== "number" || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
@@ -122,5 +164,5 @@ export function impactRequest(value: unknown) {
   if (!requirements.length && !changedNodeIds.length && !Array.isArray(value["changes"])) {
     throw new Error("Supply at least one requirement or change.");
   }
-  return { source, requirements, synonyms, changedNodeIds, changes, page, pageSize };
+  return { source, requirements, synonyms, constraints, changedNodeIds, changes, page, pageSize };
 }

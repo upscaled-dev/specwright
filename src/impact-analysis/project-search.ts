@@ -1,20 +1,17 @@
 import MiniSearch, { type SearchResult } from "minisearch";
 import { projectPageLimit, projectQueryLimit } from "../webview/project-search-protocol";
-import { words } from "../framework-map/search";
 import { criterionTag, localCriterionId } from "../stories/criterion-id";
 import { contextSpans, criterionWording, maxIssues, maxProjectCriteria, type ProjectIssue } from "./project-input";
+import { identifiers, sourceTerms } from "./search-lexicon";
 
 const boosts = { criterion: 5, summary: 4, components: 2, labels: 2, description: 1 };
 type Field = keyof typeof boosts;
 const fields = Object.keys(boosts) as Field[];
 const pageSize = 50;
 const maxQueryTerms = 100;
-const maxTokenLength = 64;
 const maxPostings = 1_000_000;
 const maxVocabulary = 100_000;
 const previewLength = 384;
-const identifiers = /(?<![\p{L}\p{M}\p{N}_-])(?:@?AC_[A-Z][A-Z0-9_-]*-\d+_[A-Z0-9_]{1,48}|id:\d+|AC-[A-Z0-9_]{1,48}|AC[ \t]?\d{1,48}|[A-Z][A-Z0-9_-]*-\d+)(?=-[ \t]|-$|[^\p{L}\p{M}\p{N}_-]|$)/giu;
-const lexical = /([<>!=]=|[><=≥≤≠%$€£¥]|(?<![\p{L}\p{M}\p{N}_.])[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\p{L}\p{M}\p{N}_]|\.\d))|[\p{L}\p{M}\p{N}]+/gu;
 
 type Span = { start: number; end: number };
 type ClientIssue = Pick<ProjectIssue, "id" | "key" | "summary" | "updated">;
@@ -40,36 +37,6 @@ type SearchRow = { issue: ClientIssue; exact: Candidate["exact"]; matches: Retur
 
 const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const stableScore = (score: number) => Number(score.toPrecision(12));
-
-function canonicalQuantity(value: string): string {
-  switch (value) {
-    case "≥": return ">=";
-    case "≤": return "<=";
-    case "≠": return "!=";
-    case "==": return "=";
-  }
-  if (!/\d/.test(value)) {return value;}
-  const negative = value.startsWith("-") || value.startsWith("−");
-  const [integer = "", fraction = ""] = value.replace(/[+,−-]/g, "").split(".");
-  const whole = integer.replace(/^0+(?=\d)/, "");
-  const decimal = fraction.replace(/0+$/, "");
-  const sign = negative && (whole !== "0" || decimal) ? "-" : "";
-  return decimal ? `${sign}${whole}.${decimal}` : `${sign}${whole}`;
-}
-
-function* sourceTerms(text: string) {
-  for (const match of text.matchAll(lexical)) {
-    const quantity = match[1];
-    const offset = match.index;
-    if (quantity !== undefined) {
-      if (quantity.length <= maxTokenLength) {yield { term: canonicalQuantity(quantity), offset };}
-      continue;
-    }
-    for (const term of words(match[0].normalize("NFKC"))) {
-      if (term.length <= maxTokenLength) {yield { term, offset };}
-    }
-  }
-}
 
 function terms(text: string): string[] {
   return Array.from(sourceTerms(text), ({ term }) => term);

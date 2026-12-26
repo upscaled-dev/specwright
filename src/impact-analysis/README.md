@@ -14,6 +14,94 @@ npm test -- src/impact-analysis
 
 The [request](example/request.json) changes the body of `Checkout.submit`. Visa and Amex appear as mapped callers. The refund example appears separately because the glossary links “reimbursement” to “refund”. The typo “paymnts” finds “payments”. Biometric authentication has no match. [The checkout test](checkout.test.ts) rebuilds the [sample map](example/graph.json) from Gherkin and TypeScript and checks every line of the Visa path.
 
+## Search both versions of a requirement
+
+Save this as `wording.json` and run it against the [checkout map](example/graph.json).
+
+```json
+{
+  "requirements": [
+    { "id": "SHOP-142.1", "before": "I see a receipt", "after": "request a refund" }
+  ]
+}
+```
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json wording.json
+```
+
+Supply one complete clause per side. Keep both keys and use `null` for the missing side when a clause is added or removed. The optional `linked` list applies to the requirement ID once. Other requirements in the same request can still use `{ "id": "...", "text": "..." }`.
+
+The report shows Visa and Amex under `before` and Return an order under `after`. Both versions search the supplied map. Each result gives the requirement ID and side alongside the signals. The `phrase` signal lists the ordered terms, zero-based `tokenStart` within the matched title and a path ending at the matching node. Here the receipt phrase ends at `checkout.feature` line 4, and the refund phrase ends at line 10. These wording suggestions have `mapped: false`.
+
+Each requirement reports the count of distinct explicit links and the number of scenarios and examples found across its supplied sides. `sides` reports text counts and statuses for `before` and `after` separately. When an index limit, comparison budget or overlong token prevents phrase lookup, a side with no text candidates shows `unavailable` and a `null` count. The report still counts candidates found through other text methods and reports the skipped work in `warnings`.
+
+## Review an ordered workflow
+
+Save this as `workflow.json` and run it against the [checkout map](example/graph.json).
+
+```json
+{
+  "requirements": [{ "id": "checkout", "text": "pay with \"Visa\" -> see a receipt" }]
+}
+```
+
+```sh
+node out/impact.cjs src/impact-analysis/example/graph.json workflow.json
+```
+
+In `Order with Visa`, `workflow.requested` is 2 and `workflow.matches` lists action 1 at `checkout.feature` line 3 and action 2 at line 4. `Order with Amex` matches action 2 at line 4 and keeps its original text score. Read the file from `scenario.file`. Action positions and source lines are one-based.
+
+Supply between 2 and 16 complete actions in `text` or in either `before` or `after`. Put whitespace on both sides of each ASCII `->`. Repeated actions such as `verify identity -> retry -> verify identity -> release funds` each need their own step. Matching considers only same-file Gherkin step nodes attached to a scenario or example already found by text retrieval. Supported steps can be skipped between actions. The longest common subsequence picks the earliest source lines, then the earliest requested positions. A full match earns the usual `1 / 61` order contribution. A partial match supplies evidence and keeps the text score. Use `comparison.withoutOrder` in [labelled replay](#compare-methods) to measure the contribution.
+
+Actions use the [step-order wording rules](#how-the-ranking-works). Double-quoted values match exactly as written in the exported step label, where Framework Map collapses whitespace. Glossary matching applies outside quotes. A quoted arrow, blank action, operator, redaction or unsupported clause leaves the workflow evidence absent. The matcher skips common negations, compound or conditional actions and exception phrases such as `except`, `unless` and `subject to`. In a scenario, steps with unsupported labels, including `But` steps and truncated labels, break the alignment. Duplicate same-file step lines suppress evidence for that case. Review the cited steps to establish what they assert.
+
+## Filter text suggestions with exact phrases
+
+Save this as `constraints.json` and run `node out/impact.cjs src/impact-analysis/example/graph.json constraints.json`.
+
+```json
+{
+  "requirements": [{ "id": "SHOP-142.1", "text": "receipt refund" }],
+  "constraints": {
+    "all": ["see a receipt"],
+    "any": ["pay with visa", "pay with amex"],
+    "none": ["request a refund"]
+  }
+}
+```
+
+Visa and Amex remain suggestions and the return is excluded. Supply at least one requirement and one nonempty group. All supplied groups must pass. Each `all` phrase must be present, at least one `any` phrase must be present, and every `none` phrase must be absent. The request accepts at most 16 phrases across the groups. Each phrase must contain 1 to 100 tokens, fit within 2,048 characters, and have no token longer than 64 characters.
+
+Each phrase matches consecutive tokens within one title, ignoring case. Different phrases may match different titles that the same scenario or example reaches. Identifiers, operators and signed units keep their exact tokens. Lookup uses the [phrase rules](#how-the-ranking-works), including the same caller paths and exclusion of ambiguous step links. Synonyms and typo corrections can supply earlier ranking evidence.
+
+`boolean.excluded` counts suggestions removed before paging while scores, order, explicit links and proven paths are retained. Requirement and side counts still describe the original text matches. Each retained suggestion has `constraintEvidence` with one location per `all` operand and the first matching `any` operand when supplied. `operand` and `tokenStart` are zero-based. The source line is one-based. In this example the receipt evidence points to `checkout.feature` line 4, and the card evidence points to line 3.
+
+The constraints have their own 20 million estimated comparison budget and share the positional index with versioned phrase lookup. If an index or that budget prevents evaluation, the report keeps mapped rows, withholds text suggestions and shows `boolean.status: "unavailable"` with a warning. Reduce `pageSize` if an analysis page exceeds the 16 MiB report limit.
+
+## Group similar scenario titles
+
+Add `--group-wording` to an impact report. This example lengthens the two example titles in a temporary copy of the [checkout map](example/graph.json) so their shared payment wording forms a group.
+
+```sh
+example_dir=$(mktemp -d)
+node - "$example_dir/graph.json" <<'JS'
+const { writeFileSync } = require("node:fs");
+const graph = require("./src/impact-analysis/example/graph.json");
+for (const node of graph.nodes) {
+  if (node.type === "Example") node.title = `Submit the checkout payment and save a receipt for ${node.title}`;
+}
+writeFileSync(process.argv[2], JSON.stringify(graph));
+JS
+node out/impact.cjs "$example_dir/graph.json" src/impact-analysis/example/request.json --group-wording
+```
+
+Visa and Amex keep their individual result rows and caller paths. Their `wordingGroup` gives the 1-based `leaderRank` across all pages, the group `size` and `similarity` to the leader. The first qualifying leader in rank order takes the match. Each title must match its leader directly. The CLI groups the full ranked list after any Boolean filters and before paging. Scores, mappings, order and source locations stay the same.
+
+Similarity divides the number of shared adjacent token pairs by the number of distinct pairs in either title. A match requires 0.75 or higher and uses the same case folding and tokens as phrase lookup. Single-token titles require an exact token match. Empty titles and titles with an overlong token are skipped. The `wordingGroups` summary counts groups with at least two rows, Jaccard comparisons and skipped titles across the full list. Exact normalized title matches reuse the first occurrence's assignment.
+
+The flag works with `--git BASE_COMMIT HEAD_COMMIT` when placed after the revisions. Replay, pilot and benchmark commands do not accept it. Grouping has a budget of 20 million work units and retains up to 500,000 tokens across distinct normalized titles. If grouping would exceed either limit or make the report exceed 16 MiB, the CLI keeps the primary report and warns that wording groups are unavailable. When the primary report fills the JSON budget, the warning goes to stderr.
+
 ## Search an offline Jira project
 
 Build the CLI as above. Use a project file that you are authorized to read. The following commands retrieve a specific rule and then search for wording.
@@ -92,6 +180,8 @@ Between the commands, review the full population independently. Set each case's 
 
 Preserve every case, its order and identity, the review scope, and the fingerprint fields. Keep the `source` field when the form includes one. `snapshot` binds the graph and change inputs. `predictionFingerprint` also binds the selection order, comparison windows and warning outputs from the engine that prepared the form. The command rejects a form that no longer matches. A form and report each have a 16 MiB limit, and embedded review duration and warning judgments use the same 4 MiB observation limit as benchmarks.
 
+Regenerate blind pilot forms for versioned requirements prepared before the BM25F trial. The fingerprint includes the new comparison and its evidence. Complete the regenerated form before opening the rankings.
+
 The second command reveals the benchmark, including the method comparisons, missed cases, unreviewed suggestions and false warnings. Replay timing includes pilot form validation and fingerprinting. Notifications remain disabled.
 
 ## Measure a historical change
@@ -120,15 +210,27 @@ The labelled report's `comparison` uses one snapshot and the same labels for eve
 | `changedPaths` | Caller paths from source changes or supplied changed node IDs. |
 | `titles` | Direct BM25 hits on scenario and example titles, using the production title index statistics. |
 | `bm25` | Direct query terms matched across graph node titles, propagated to scenarios and examples along caller paths. |
+| `bm25f` | Trial field weights applied to case titles and the titles of reachable steps, definitions, handlers, methods and API requests. Available in labelled reports with versioned requirements. |
 | `glossary` | Glossary expansions only, propagated along caller paths. |
 | `trigram` | Typo corrections only, propagated along caller paths. |
 | `graph` | PageRank from the production direct, glossary and typo seeds. |
 | `withoutOrder` | The fused text ranking with the step-order bonus omitted. |
-| `combined` | The fused text ranking including the step-order bonus. |
+| `combined` | The fused text ranking including the step-order and any phrase bonuses. |
+| `boolean` | The `combined` text ranking filtered by the supplied `constraints` before taking either window. |
+| `phrase` | Exact phrase hits propagated along caller paths. Available for versioned requirements. |
+| `withoutPhrase` | The fused text ranking with the phrase bonus omitted. Available for versioned requirements. |
 
 Each text method also reports `additional`, its first ten after excluding all mapped tests. `additional.found` counts relevant suggestions beyond those mapped tests. `additional.results` identifies the relevant, irrelevant and unreviewed cases. Compare `withoutOrder` and `combined` to see which cases the bonus moves into or out of either window. The main report's `mapped` and `shortlist` still include every mapped caller.
 
-A request with only code changes has empty text windows. A title index limit warning means the text methods were unavailable. A typo budget warning means the named criterion contributes no typo evidence. Methods with available inputs can also return empty windows when they find no match. In the checkout example, `changedPaths`, `bm25` and `trigram` each find Visa and Amex. `titles` misses both because their titles omit the query terms. Only the irrelevant refund appears in `glossary.additional`.
+With constraints, the main `suggestions` and `shortlist` use the filtered suggestions. In `comparison.boolean`, the first window includes only text-ranked cases that meet the constraints, and its `additional` window also excludes mapped tests. Compare it with the original `comparison.combined` windows on the same labels. A `status` of `unavailable` leaves the Boolean comparison unmeasured. Replay labels and blind pilot forms bind the supplied constraints even when a wording edit leaves the shortlist unchanged.
+
+For versioned requirements, compare `withoutPhrase` with `combined` to measure the effect of the phrase bonus on the same labels. The `phrase` window shows what exact wording finds by itself. BM25 and PageRank use the same seeds with or without the phrase bonus.
+
+Compare `bm25f` with `bm25` on those same labels, including the additional windows. The trial searches each supplied `before` and `after` side and any legacy `text` clauses in the same request. A legacy-only request has the original comparison methods. Normal analysis and the main shortlist use their existing ranking. The trial supplies text evidence for review.
+
+Each `bm25f` result shows the criterion ID, the side when supplied, and matching fields with source files and lines. Each field shows its first matching source witness and up to four distinct terms present at that location. An example's `title` is its substituted scenario outline title. The reported line is the Examples row, and static words may come from the outline title. For the checkout wording above, the two payment examples have `before` evidence on `checkout.feature` line 4. The return case has `after` evidence on line 10.
+
+A request with only code changes has empty text windows. A title index limit warning means the original text methods were unavailable. Omit those windows from comparisons of recall. BM25F uses its own index and may still return results. A typo budget warning means the named criterion contributes no typo evidence. Methods with available inputs can also return empty windows when they find no match. In the checkout example, `changedPaths`, `bm25` and `trigram` each find Visa and Amex. `titles` misses both because their titles omit the query terms. Only the irrelevant refund appears in `glossary.additional`.
 
 ### Grade defects reported after a cutoff
 
@@ -273,11 +375,20 @@ Unknown target IDs, invalid proofs and mismatched repositories fail before writi
 
 [Step order](order.ts) adds a signal for one explicit `before` or `after` between two distinct actions. Each action must match exactly one complete step label in that scenario's file. The steps can have other steps between them. Matching drops the Gherkin keyword and the words “I”, “the”, “must” and “should”, folds case and uses the supplied glossary. It accepts plain words, double quotes and a final period. Quoted values must match exactly. A connector inside a quoted value cannot establish order. It skips common negations, conditionals and compound actions. Titles, typo correction and code hits cannot supply an ordered pair. See the [workflow tests](workflow.test.ts) for examples and limits.
 
-For each requirement, rank scenarios separately by the strongest BM25, synonym and trigram evidence and by graph score. Ties share rank. Each matching step pair earns one more first-place contribution. Sum `1 / (60 + rank)` over the available lists and requirements. Graph rank uses the same seeds and supplies no independent proof. The constants are starting values for evaluation. Test negation, process order and domain vocabulary against historical changes before using rankings for selection.
+[Phrase lookup](phrases.ts) matches a complete versioned clause at any token offset within one graph node title. It folds case and retains word order, repetitions, stopwords, identifiers, operators and signed quantities. A leading currency symbol stays with the signed amount. Each title contributes its earliest contiguous match. Glossary terms and typo corrections do not supply phrase evidence. An overlong title token occupies its position and prevents a match across that token. Phrase routes use the same caller paths as other text signals.
+
+[BM25F](bm25f.ts) treats each scenario or example and its reachable titles as one document. It counts each reachable node once and stops at ambiguous step links. The trial weights the case title at 4, steps and API requests at 3 each, and step definitions, handlers and methods at 2.5 each. For each term it normalizes frequency in each field by that field's average length across all cases, including cases without the field. It adds the weighted frequencies before applying BM25 saturation with `k1 = 1.2` and `b = 0.75`. Rarity counts the cases containing the term in any field once. It sums scores across terms, ranks each side and uses the existing reciprocal rank and tie rules to combine sides.
+
+BM25F folds case, splits camel-case words and dotted member names, and keeps other compounds together. It omits recognized review identifiers and tags, including identifiers following a dot, and removes common English function words from the query. Operators and signed quantities stay whole and can match as individual terms. Signs, separators and units remain part of quantities such as `-5ms` and `$-5.50USD`. Use the source wording to interpret relationships, word order and negation. Exact phrase lookup and explicit links retain their own evidence.
+
+Rank scenarios separately by the strongest BM25, synonym and trigram evidence and by graph score. Ties share rank. A matching step pair, a complete arrow workflow and an exact phrase each earn one first-place contribution. Sum `1 / (60 + rank)` over the available lists and requirement sides. Graph rank uses the same seeds and supplies no independent proof. The constants are starting values for evaluation. Test negation, process order and domain vocabulary against historical changes before using rankings for selection.
 
 ## Review boundaries
 
-- [Input validation](input.ts) limits a request to eight requirements of up to 2,048 characters and 100 tokens each, up to 100 glossary groups of two to eight words, and up to 1,000 explicit IDs per list. The CLI accepts requests up to 8 MiB. It uses the Framework Map limits of 16 MiB for the serialized graph, 50,000 nodes and 100,000 edges. If the title index fills up, the engine retains explicit links and code paths. Text counts become `null` and criteria without links show `unavailable`. Code-only analysis works without that index.
+- [Input validation](input.ts) limits a request to eight requirements. Legacy wording and each supplied versioned clause allow up to 2,048 characters and 100 tokens. A request can contain up to 100 glossary groups of two to eight words and up to 1,000 explicit IDs per list. The CLI accepts requests up to 8 MiB. It uses the Framework Map limits of 16 MiB for the serialized graph, 50,000 nodes and 100,000 edges. If the title index fills up, the engine retains explicit links and code paths. Text counts become `null` and criteria without links show `unavailable`. Code-only analysis works without that index.
+- The positional index allows 500,000 token positions and 100,000 distinct terms across the map. Distinct versioned clauses share a budget of 20 million estimated token comparisons across the request. Identical clauses reuse the lookup and ranking while each side keeps its own evidence and score contribution. When a clause exceeds the remaining budget or contains a token longer than 64 characters, phrase lookup skips that clause and the other text comparisons continue.
+- Workflow ranking checks at most 100,000 case-to-step edges per clause. It caches the normalized step order across clauses. The paged report computes subsequences for displayed rows using one temporary table at a time, up to 850,017 bytes with 16 actions and the map's node limit. Each witness lists at most 16 action and line pairs. The existing report size limit applies.
+- The BM25F trial allows 500,000 token positions and 100,000 distinct terms. A shared node contributes positions for each case that reaches it. Tokens longer than 64 characters are skipped. Distinct clauses share 20 million estimated units of traversal, posting, ranking and evidence work. Compact evidence across both windows is limited to 512 KiB. If a trial limit is reached, or if the new window would push an otherwise valid CLI report over 16 MiB, `bm25f` reports `status: "unavailable"` and the report includes a warning. The other methods still report their results.
 - [Git input](git.ts) accepts regular UTF-8 text files and a maximum of 50 changed paths. Binary files, links, submodules and unavailable objects stop the comparison. The [command](cli.ts) emits a single report up to 16 MiB. Method comparisons and warning reviews can push a previously valid labelled replay over the cap and cause an error. For an oversized paged analysis, reduce the page size or narrow the inputs. For an oversized replay, narrow the inputs and complete a new label form for the smaller snapshot. No report files are written automatically.
 - Reports contain plaintext graph labels, IDs, relative paths and matched terms. They omit the submitted source bodies and raw requirement text. Inspect both inputs and outputs for private data before sharing. Keep real source files local.
 - For independent review, start with [exhaustive small graphs](paths.test.ts), [the tests for ranking and invalid inputs](rank.test.ts), [source comparison](changes.test.ts) and [the local Git replay](cli.test.ts). Check the shared [parser](../framework-map/calls.ts), [graph validator](../framework-map/storage.ts) and [retrieval index](../framework-map/retrieval.ts) in this working tree. The stand-alone folder uses those shared sources during bundling.

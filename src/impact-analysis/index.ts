@@ -1,10 +1,14 @@
 import { isScenario } from "../framework-map/browser";
 import type { MapNode } from "../webview/framework-map-protocol";
+import { fieldComparison } from "./bm25f";
+import { booleanFilter, booleanLimitWarning } from "./boolean";
 import { inspectSourceChanges } from "./changes";
 import { impactRequest, type ImpactRequest } from "./input";
+import { phraseIndex } from "./phrases";
 import { impactGraph, ranks } from "./rank";
 import { resolveImpactGraph, type ImpactGraph, type ImpactRevision } from "./snapshot";
 import { termSearch } from "./terms";
+import { groupByWording, wordingBudgetWarning } from "./wording-groups";
 
 export type { ImpactRequest } from "./input";
 export { bindImpactGraph, type ImpactGraph, type ImpactSource } from "./snapshot";
@@ -12,10 +16,11 @@ export { reviewExampleMoves } from "./example-moves";
 export { reviewCallers } from "./caller-review";
 
 export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
-  const { source: proof, requirements, synonyms, changedNodeIds, changes, page, pageSize } = impactRequest(request);
+  const { source: proof, requirements, synonyms, constraints, changedNodeIds, changes, page, pageSize } = impactRequest(request);
   const hasNodeIds = changedNodeIds.length > 0 || requirements.some(({ linked }) => linked?.length);
   const { graph, source } = resolveImpactGraph(input, proof, hasNodeIds, revision);
-  const { index, scenarios, unresolved, callers, rank } = impactGraph(graph);
+  const indexed = impactGraph(graph);
+  const { index, scenarios, unresolved, callers, rank } = indexed;
   const nodeFor = (id: string) => {
     const node = index.nodes.get(id);
     if (!node) {throw new Error("Unknown node ID in the impact graph.");}
@@ -25,92 +30,175 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   const warnings = [...diff.warnings];
   const changed = [...new Set([...changedNodeIds, ...diff.ids])].map(nodeFor);
   const routes = callers(changed.map((node) => ({ node, score: 1, terms: [] })));
+  const versioned = requirements.some((requirement) => "before" in requirement);
   const search = requirements.length ? termSearch(index.titles, synonyms) : undefined;
   if (requirements.length && !search) {warnings.push("Title index limit reached. Text analysis is unavailable. Narrow the map and retry.");}
-  const criteria = requirements.map(({ id, text, linked = [] }) => {
+  const newPhraseSearch = search && (versioned || constraints) ? phraseIndex(graph.nodes) : undefined;
+  const phrases = versioned ? newPhraseSearch?.() : undefined;
+  if (search && versioned && !phrases) {warnings.push("Phrase index limit reached. Exact phrase matching is unavailable. Narrow the map and retry.");}
+  function rankClause(text: string, positional: boolean) {
+    const matches = search?.(text);
+    const phrase = positional ? phrases?.(text) : undefined;
+    const ranked = matches && rank(phrase ? { ...matches, phrase: phrase.hits } : matches);
+    const count = ranked?.scores.size ?? null;
+    const textMatches = count === 0 && positional && (!phrase || phrase.skipped) ? null : count;
+    return { ranked, textMatches, typoLimited: matches?.limited, phraseSkipped: phrase?.skipped };
+  }
+  const versionedClauses = new Map<string, ReturnType<typeof rankClause>>();
+  const comparisonSides: Parameters<typeof fieldComparison>[1] = [];
+  const criteria = requirements.map((requirement) => {
+    const { id, linked = [] } = requirement;
     const links = new Set(linked.map(nodeFor));
     for (const node of links) {
       if (!isScenario(node)) {throw new Error("Requirement links must point to a scenario or example.");}
     }
-    const matches = search?.(text);
-    if (matches?.limited) {warnings.push(`Skipped typo matching for ${id} because the request exceeded its comparison budget.`);}
-    return { id, links, ranked: matches && rank(matches) };
+    function searchSide(text: string, side?: "before" | "after") {
+      if (versioned) {comparisonSides.push({ id, side, text });}
+      const cached = side ? versionedClauses.get(text) : undefined;
+      const clause = cached ?? rankClause(text, side !== undefined);
+      if (side && !cached) {versionedClauses.set(text, clause);}
+      const { ranked, textMatches, typoLimited, phraseSkipped } = clause;
+      const label = side ? `${id} (${side})` : id;
+      if (typoLimited) {warnings.push(`Skipped typo matching for ${label} because the request exceeded its comparison budget.`);}
+      if (phraseSkipped === "budget") {
+        warnings.push(`Skipped phrase matching for ${label} because the request exceeded its comparison budget.`);
+      }
+      if (phraseSkipped === "token") {
+        warnings.push(`Skipped phrase matching for ${label} because it contains a token longer than the index allows.`);
+      }
+      return { side, ranked, textMatches };
+    }
+    const sides = "text" in requirement ? [searchSide(requirement.text)] : (["before", "after"] as const).flatMap((side) => {
+      const text = requirement[side];
+      return text === null ? [] : [searchSide(text, side)];
+    });
+    return { id, links, sides };
   });
 
-  const candidates = scenarios.flatMap((node) => {
+  const rankings = criteria.flatMap(({ sides }) => sides.flatMap(({ ranked }) => (ranked ? [ranked] : [])));
+  const rankedCandidates = scenarios.flatMap((node) => {
     const linked = criteria.filter(({ links }) => links.has(node)).map(({ id }) => id);
-    const score = criteria.reduce((sum, { ranked }) => sum + (ranked?.scores.get(node) ?? 0), 0);
+    const score = rankings.reduce((sum, ranked) => sum + (ranked.scores.get(node) ?? 0), 0);
     const path = routes.get(node)?.path;
     if (!path && !linked.length && !score) {return [];}
     return [{ node, linked, path, score, mapped: !!path || linked.length > 0 }];
   });
   if (criteria.length) {
-    const positions = ranks(new Map(candidates.map(({ node, score }) => [node, score])));
-    candidates.sort((a, b) => Number(b.mapped) - Number(a.mapped)
+    const positions = ranks(new Map(rankedCandidates.map(({ node, score }) => [node, score])));
+    rankedCandidates.sort((a, b) => Number(b.mapped) - Number(a.mapped)
       || (positions.get(a.node) ?? 0) - (positions.get(b.node) ?? 0));
   }
+  const filter = constraints && newPhraseSearch && booleanFilter(constraints, newPhraseSearch(), callers,
+    new Set(rankedCandidates.filter(({ score }) => score).map(({ node }) => node)));
+  const candidates = constraints ? rankedCandidates.filter(({ mapped, node }) => mapped || filter?.allows(node)) : rankedCandidates;
+  const boolean = filter ? { status: "available" as const, excluded: rankedCandidates.length - candidates.length }
+    : constraints && { status: "unavailable" as const };
+  if (boolean?.status === "unavailable") {warnings.push(booleanLimitWarning);}
   if (unresolved.ambiguous) {warnings.push("Ambiguous step links were excluded from all paths.");}
   if (unresolved.missing) {warnings.push("Steps with missing definitions have incomplete paths.");}
 
   function comparison(limit: number) {
     const links = new Set(criteria.flatMap(({ links }) => [...links]));
     const mapped = new Set(candidates.filter((row) => row.mapped).map(({ node }) => node));
-    const text = criteria.flatMap(({ ranked }) => (ranked ? [ranked.comparisonScores()] : []));
+    const text = rankings.map((ranked) => ranked.comparisonScores());
     function first(nodes: MapNode[], eligible = (_node: MapNode) => true) {
-      const ids: string[] = [];
+      const selected: MapNode[] = [];
       for (const node of nodes) {
-        if (ids.length >= limit) {break;}
-        if (eligible(node)) {ids.push(node.id);}
+        if (selected.length >= limit) {break;}
+        if (eligible(node)) {selected.push(node);}
       }
-      return ids;
+      return selected;
     }
 
-    function window(method: keyof (typeof text)[number]) {
+    function order(scoreFor: (node: MapNode) => number) {
       const scores = new Map<MapNode, number>();
-      if (text.length) {
-        for (const node of scenarios) {
-          const score = text.reduce((total, criterion) => total + criterion[method](node), 0);
-          if (score) {scores.set(node, score);}
-        }
+      for (const node of scenarios) {
+        const score = scoreFor(node);
+        if (score) {scores.set(node, score);}
       }
       const positions = ranks(scores);
-      const ordered = [...scores.keys()].sort((a, b) => (positions.get(a) ?? 0) - (positions.get(b) ?? 0));
-      return { ids: first(ordered), additional: first(ordered, (node) => !mapped.has(node)) };
+      return [...scores.keys()].sort((a, b) => (positions.get(a) ?? 0) - (positions.get(b) ?? 0));
     }
+    function windows(ordered: MapNode[], eligible = (_node: MapNode) => true) {
+      return { top: first(ordered, eligible), additional: first(ordered, (node) => !mapped.has(node) && eligible(node)) };
+    }
+    const ids = (nodes: MapNode[]) => nodes.map(({ id }) => id);
+    const textOrder = (method: keyof (typeof text)[number]) => (text.length
+      ? order((node) => text.reduce((total, criterion) => total + criterion[method](node), 0)) : []);
+    function textWindows(ordered: MapNode[], eligible?: (node: MapNode) => boolean) {
+      const { top, additional } = windows(ordered, eligible);
+      return { ids: ids(top), additional: ids(additional) };
+    }
+    const textWindow = (method: keyof (typeof text)[number]) => textWindows(textOrder(method));
+    const combined = textOrder("combined");
 
     return {
-      links: first(scenarios, (node) => links.has(node)),
-      changedPaths: first(scenarios, (node) => routes.has(node)),
-      titles: window("titles"),
-      bm25: window("bm25"),
-      glossary: window("glossary"),
-      trigram: window("trigram"),
-      graph: window("graph"),
-      withoutOrder: window("withoutOrder"),
-      combined: window("combined"),
+      links: ids(first(scenarios, (node) => links.has(node))),
+      changedPaths: ids(first(scenarios, (node) => routes.has(node))),
+      titles: textWindow("titles"),
+      bm25: textWindow("bm25"),
+      glossary: textWindow("glossary"),
+      trigram: textWindow("trigram"),
+      graph: textWindow("graph"),
+      withoutOrder: textWindow("withoutOrder"),
+      combined: textWindows(combined),
+      ...(boolean && {
+        boolean: filter ? { ...textWindows(combined, filter.allows), status: "available" as const }
+          : { status: "unavailable" as const },
+      }),
+      ...(versioned && {
+        phrase: textWindow("phrase"),
+        withoutPhrase: textWindow("withoutPhrase"),
+        bm25f: fieldComparison(indexed, comparisonSides, (scoreFor) => windows(order(scoreFor))),
+      }),
     };
   }
 
   return {
     graph, source, candidates, criteria, changed, handlers: diff.handlers, warnings, unresolved, page, pageSize, comparison,
+    boolean, constraintEvidence: filter?.explain,
     sourceWarnings: diff.warnings, warningEvidence, unresolvedChangedFiles: diff.unresolvedChangedFiles,
   };
 }
 
-export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
-  const { source, candidates, criteria, changed, handlers, warnings, unresolved, page, pageSize } = rankImpact(graph, request, revision);
+export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, groupWording = false) {
+  const {
+    source, candidates, criteria, changed, handlers, warnings, unresolved, page, pageSize, boolean, constraintEvidence,
+  } = rankImpact(graph, request, revision);
+  const wording = groupWording ? groupByWording(candidates) : undefined;
+  if (groupWording && !wording) {warnings.push(wordingBudgetWarning);}
   const start = (page - 1) * pageSize;
-  const results = candidates.slice(start, start + pageSize).map(({ node, linked, path, score, mapped }) => ({
-    scenario: node, linked, changePath: path, score, mapped,
-    evidence: criteria.flatMap(({ id, ranked }) => (ranked?.scores.has(node) ? [{ id, ...ranked.explain(node) }] : [])),
-  }));
+  const results = candidates.slice(start, start + pageSize).map(({ node, linked, path, score, mapped }, index) => {
+    const wordingGroup = wording?.at(start + index);
+    return {
+      scenario: node, linked, changePath: path, score, mapped,
+      evidence: criteria.flatMap(({ id, sides }) => sides.flatMap(({ side, ranked }) =>
+        (ranked?.scores.has(node) ? [{ id, ...(side && { side }), ...ranked.explain(node) }] : []))),
+      ...(!mapped && constraintEvidence && { constraintEvidence: constraintEvidence(node) }),
+      ...(wordingGroup && { wordingGroup }),
+    };
+  });
+  const requirements = criteria.map(({ id, links, sides }) => {
+    const first = sides[0]?.ranked;
+    const second = sides[1]?.ranked;
+    let count = 0;
+    if (first) {
+      count = first.scores.size;
+      for (const node of second?.scores.keys() ?? []) {if (!first.scores.has(node)) {count++;}}
+    }
+    const textMatches = count || (sides.some((side) => side.textMatches === null) ? null : 0);
+    const status = (matches: number | null) => (matches === null ? "unavailable" : matches ? "unlinked" : "no-match");
+    return {
+      id, linked: links.size, textMatches, status: links.size ? "linked" : status(textMatches),
+      ...(sides[0]?.side && { sides: sides.map(({ side, textMatches }) => ({ side, textMatches, status: status(textMatches) })) }),
+    };
+  });
   return {
     schemaVersion: 1, scope: "impact", ...(source && { source }), ...(revision && { revision }),
     changed, ...(handlers && { handlers }), warnings, unresolved,
-    requirements: criteria.map(({ id, links, ranked }) => ({
-      id, linked: links.size, textMatches: ranked?.scores.size ?? null,
-      status: links.size ? "linked" : !ranked ? "unavailable" : ranked.scores.size ? "unlinked" : "no-match",
-    })),
+    requirements,
+    ...(boolean && { boolean }),
+    ...(groupWording && { wordingGroups: wording?.summary ?? { status: "unavailable" as const } }),
     total: candidates.length, mapped: candidates.filter((candidate) => candidate.mapped).length,
     page, pageSize, pages: Math.ceil(candidates.length / pageSize), results,
   };

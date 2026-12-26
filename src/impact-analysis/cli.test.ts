@@ -676,6 +676,305 @@ it("rejects oversized blank and scored pilot output without writing a partial re
   }
 }, 20000);
 
+it("keeps a valid labelled report when the optional BM25F window would push it over the output limit", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-bm25f-limit-"));
+  try {
+    const map = path.join(cwd, "graph.json");
+    const input = path.join(cwd, "request.json");
+    const labels = path.join(cwd, "labels.json");
+    const formFile = path.join(cwd, "form.json");
+    const run = (...args: string[]) => runImpact([map, input, ...args]);
+    const requirements = Array.from({ length: 8 }, (_, i) => ({ id: `case${i}`, before: "refund", after: "refund" }));
+    writeFileSync(input, JSON.stringify({ requirements }));
+    function populate(count: number, finalIdLength = 1024, pathPrefix = "", idLength = 1024) {
+      const nodes = Array.from({ length: count }, (_, i) => ({
+        id: `id${String(i).padStart((i === count - 1 ? finalIdLength : idLength) - 2, "0")}`, type: "Scenario",
+        title: "refund", file: (i < 10 ? pathPrefix : "") + "checkout.feature", line: i + 1,
+      }));
+      writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
+      writeFileSync(labels, JSON.stringify({ ...JSON.parse(run("--replay")), relevant: nodes.map(({ id }) => id) }));
+      return nodes;
+    }
+    const nodes = populate(3194);
+    const form = JSON.parse(run("--pilot"));
+    expect(form.comparison).toBeUndefined();
+    writeFileSync(formFile, JSON.stringify({ ...form, cases: form.cases.map((row: object) => ({ ...row, relevant: true })) }));
+    for (const args of [["--replay", labels], ["--benchmark", labels], ["--pilot", formFile]]) {
+      const output = run(...args);
+      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(maxGraphBytes);
+      const report = JSON.parse(output);
+      expect(report.warnings).toEqual(["BM25F comparison exceeds the report size limit."]);
+      expect(report.comparison.bm25f).toEqual({ status: "unavailable" });
+      expect(report.comparison.bm25.results.map(({ id }: { id: string }) => id)).toEqual(nodes.slice(0, 10).map(({ id }) => id));
+      expect(report.shortlist).toMatchObject({ found: 10, missed: 3184 });
+    }
+    for (const [prefix, warning] of [
+      ["", "BM25F comparison exceeds the report size limit."],
+      ["倉".repeat(1900), "BM25F comparison limit reached. Narrow the map or requirements and retry."],
+    ] as const) {
+      populate(3198, 2631, prefix);
+      const output = run("--replay", labels);
+      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(maxGraphBytes);
+      const report = JSON.parse(output);
+      expect(report.warnings).toEqual([warning]);
+      expect(report.comparison.bm25f).toEqual({ status: "unavailable" });
+      expect(report.shortlist).toMatchObject({ found: 10, missed: 3188 });
+      expect(output.startsWith('{"snapshot"')).toBe(true);
+    }
+    populate(3300);
+    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
+
+    writeFileSync(input, JSON.stringify({ requirements, constraints: { all: ["refund"] } }));
+    const constrained = populate(3198, 2631);
+    const compact = run("--replay", labels);
+    expect(Buffer.byteLength(compact)).toBeLessThanOrEqual(maxGraphBytes);
+    expect(JSON.parse(compact)).toMatchObject({
+      shortlist: { found: 10, missed: 3188 },
+      comparison: {
+        bm25f: { status: "available" },
+        boolean: { status: "available", found: 10,
+          results: constrained.slice(0, 10).map(({ id }) => ({ id, outcome: "relevant" })) },
+      },
+    });
+    populate(3198, 2631, "x".repeat(1000) + "/");
+    const reduced = run("--replay", labels);
+    expect(Buffer.byteLength(reduced)).toBeLessThanOrEqual(maxGraphBytes);
+    expect(JSON.parse(reduced)).toMatchObject({
+      warnings: ["BM25F comparison exceeds the report size limit."],
+      shortlist: { found: 10, missed: 3188 },
+      comparison: { bm25f: { status: "unavailable" }, boolean: { status: "available", found: 10 } },
+    });
+    populate(3200);
+    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
+
+    for (const [count, versioned] of [[1043, true], [1056, false]] as const) {
+      writeFileSync(input, JSON.stringify({
+        requirements: versioned ? requirements : requirements.map(({ id }) => ({ id, text: "refund" })),
+        constraints: { all: ["refund"] },
+      }));
+      populate(count, 3072, "", 3072);
+      const output = run("--replay", labels);
+      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(maxGraphBytes);
+      const report = JSON.parse(output);
+      expect(report.warnings).toEqual([
+        ...(versioned ? ["BM25F comparison exceeds the report size limit."] : []),
+        "Boolean comparison exceeds the report size limit.",
+      ]);
+      expect(report.comparison.boolean).toEqual({ status: "unavailable" });
+      expect(report.comparison.bm25f).toEqual(versioned ? { status: "unavailable" } : undefined);
+      expect(report.shortlist).toMatchObject({ found: 10, missed: count - 10 });
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("filters the bound checkout through the CLI and compares it on the same labels", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-boolean-"));
+  try {
+    const graphFile = path.join(__dirname, "example/graph.json");
+    const map = path.join(cwd, "bound.json");
+    const input = path.join(cwd, "request.json");
+    const labels = path.join(cwd, "labels.json");
+    const run = (...args: string[]) => runImpact([map, input, ...args]);
+    const revision = "a".repeat(40);
+    for (const args of [[], [graphFile], [graphFile, "checkout"], [graphFile, "checkout", revision, "extra"]]) {
+      expect(() => runImpact(["--bind-graph", ...args])).toThrow(/Usage/);
+    }
+    const binding = runImpact(["--bind-graph", graphFile, "checkout", revision]);
+    writeFileSync(map, binding);
+    writeFileSync(input, "null");
+    expect(() => run()).toThrow(/Expected a JSON request object/);
+    const visa = "scenario:checkout.feature:7";
+    const amex = "scenario:checkout.feature:8";
+    const refund = "scenario:checkout.feature:9";
+    writeFileSync(input, JSON.stringify({
+      source: JSON.parse(binding).source,
+      requirements: [{ id: "AC1", before: "refund", after: "receipt", linked: [refund] }],
+      constraints: { all: ["see a receipt", "pay with visa"] },
+    }));
+    expect(JSON.parse(run())).toMatchObject({
+      boolean: { status: "available", excluded: 1 },
+      results: [
+        { scenario: { id: refund }, mapped: true },
+        { scenario: { id: visa }, mapped: false, constraintEvidence: [
+          { group: "all", operand: 0, file: "checkout.feature", line: 4, tokenStart: 2 },
+          { group: "all", operand: 1, file: "checkout.feature", line: 3, tokenStart: 2 },
+        ] },
+      ],
+    });
+    writeFileSync(labels, JSON.stringify({ ...JSON.parse(run("--replay")), relevant: [refund, visa], irrelevant: [amex] }));
+    const added = { results: [{ id: visa, outcome: "relevant" }] };
+    expect(JSON.parse(run("--replay", labels))).toMatchObject({
+      shortlist: { found: 2, missed: 0 },
+      comparison: {
+        combined: { total: 3 },
+        boolean: { status: "available", total: 1, ...added, additional: added },
+      },
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("groups two checkout examples on adjacent pages without changing their source paths", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-wording-"));
+  try {
+    const cli = buildCli(cwd);
+    const graphFile = path.join(cwd, "graph.json");
+    const boundFile = path.join(cwd, "bound.json");
+    const requestFile = path.join(cwd, "request.json");
+    const feature = "checkout.feature";
+    const steps = "steps.ts";
+    const featureText = [
+      "Feature: Checkout", "Scenario Outline: Send a checkout receipt after payment with <card>",
+      '  When I pay with "<card>"', "  Examples:", "    | card |", "    | Visa |", "    | Amex |",
+    ].join("\n");
+    const stepText = "When('I pay with {string}', () => {});";
+    writeFileSync(path.join(cwd, feature), featureText);
+    writeFileSync(path.join(cwd, steps), stepText);
+    const { scenarios } = FeatureParser.create().parseFeatureContent(featureText, {
+      captureStepLocations: true, deferExampleSubstitution: true,
+    })!;
+    const inspector = frameworkSourceInspector(async (file) => file === steps ? stepText : undefined);
+    const definitions = await inspector.registrations(steps, extractStepDefsFromSource(stepText));
+    const graph = buildFrameworkGraph(cwd,
+      scenarios.map((scenario) => ({ ...scenario, filePath: path.join(cwd, feature) })),
+      definitions.map((definition) => ({ ...definition, filePath: path.join(cwd, steps) })));
+    writeFileSync(graphFile, serializeGraph(graph));
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd, encoding: "utf8", timeout: 10000 });
+    const binding = run("--bind-graph", graphFile, "checkout", "a".repeat(40));
+    expect(binding).toMatchObject({ status: 0, stderr: "" });
+    writeFileSync(boundFile, binding.stdout);
+    const source = JSON.parse(binding.stdout).source;
+    const changedNodeIds = graph.nodes.filter((node) => node.type === "Step definition").map(({ id }) => id);
+    expect(changedNodeIds).toHaveLength(1);
+
+    for (const [page, card, line, similarity] of [[1, "Visa", 6, 1], [2, "Amex", 7, 0.75]] as const) {
+      writeFileSync(requestFile, JSON.stringify({
+        source, changedNodeIds, page, pageSize: 1, requirements: [{ id: "AC1", text: "checkout receipt" }],
+      }));
+      const baseline = run(boundFile, requestFile);
+      const grouped = run(boundFile, requestFile, "--group-wording");
+      expect(baseline).toMatchObject({ status: 0, stderr: "" });
+      expect(grouped).toMatchObject({ status: 0, stderr: "" });
+      const primary = JSON.parse(baseline.stdout);
+      expect(primary).toMatchObject({ total: 2, mapped: 2, page, pages: 2, results: [{
+        scenario: { title: `Send a checkout receipt after payment with ${card}`, type: "Example", file: feature, line },
+        changePath: [{ file: feature, line }, { file: feature, line: 3 }, { file: steps, line: 1 }],
+      }] });
+      expect(primary.results[0].score).toBeGreaterThan(0);
+      expect(JSON.parse(grouped.stdout)).toEqual({
+        ...primary, wordingGroups: { status: "available", groups: 1, comparisons: 1, skipped: { empty: 0, overlong: 0 } },
+        results: [{ ...primary.results[0], wordingGroup: { leaderRank: 1, size: 2, similarity } }],
+      });
+    }
+
+    writeFileSync(requestFile, JSON.stringify({
+      source, requirements: [{ id: "AC1", text: "checkout receipt" }], constraints: { all: ["pay with visa"] },
+    }));
+    const baseline = run(boundFile, requestFile);
+    const filtered = run(boundFile, requestFile, "--group-wording");
+    expect(baseline).toMatchObject({ status: 0, stderr: "" });
+    expect(filtered).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(baseline.stdout)).toMatchObject({
+      boolean: { status: "available", excluded: 1 }, results: [
+        { scenario: { title: "Send a checkout receipt after payment with Visa", file: feature, line: 6 } },
+      ],
+    });
+    expect(JSON.parse(filtered.stdout)).toEqual({
+      ...JSON.parse(baseline.stdout), wordingGroups: { status: "available", groups: 0, comparisons: 0, skipped: { empty: 0, overlong: 0 } },
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("accepts wording grouping only on the normal impact report", () => {
+  for (const args of [
+    ["--replay", "--group-wording"], ["--group-wording", "--replay", "labels.json"],
+    ["--pilot", "form.json", "--group-wording"], ["--pilot", "--group-wording"],
+    ["--benchmark", "--group-wording"], ["--benchmark", "labels.json", "--group-wording"],
+    ["--as-of", "2026-12-01T12:00:00.000Z", "--group-wording"], ["--group-wording", "--group-wording"],
+  ]) {
+    expect(() => runImpact(["graph.json", "request.json", ...args])).toThrow(/Usage:.*--group-wording/);
+  }
+});
+
+it("keeps the primary page when common shingles exhaust the wording comparison budget", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-wording-budget-"));
+  try {
+    const map = path.join(cwd, "graph.json");
+    const input = path.join(cwd, "request.json");
+    const titles = ["refund", "refund", ...Array.from({ length: 180 * 180 }, (_, i) =>
+      `refund the original card order site${Math.floor(i / 180)} from merchant${i % 180} today`)];
+    const nodes = titles.map((title, i) => ({ id: `row${i}`, type: "Scenario", title, file: "orders.feature", line: i + 1 }));
+    writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
+    writeFileSync(input, JSON.stringify({ pageSize: 2, requirements: [{ id: "AC1", text: "refund" }] }));
+    const baseline = JSON.parse(runImpact([map, input]));
+    expect(baseline).toMatchObject({ total: titles.length, results: [{ scenario: { id: "row0" } }, { scenario: { id: "row1" } }] });
+    expect(JSON.parse(runImpact([map, input, "--group-wording"]))).toEqual({
+      ...baseline, wordingGroups: { status: "unavailable" },
+      warnings: ["Wording grouping limit reached. Narrow the map or request and retry."],
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("uses the report size limit without discarding any primary wording-grouped rows", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-wording-size-"));
+  try {
+    const cli = buildCli(cwd);
+    const map = path.join(cwd, "graph.json");
+    const input = path.join(cwd, "request.json");
+    const title = "refund invoice" + " ".repeat(1350);
+    const requirements = Array.from({ length: 8 }, (_, i) => ({ id: `AC${i}`, before: "refund", after: "refund" }));
+    writeFileSync(input, JSON.stringify({ pageSize: 100, requirements, constraints: { all: ["refund"] } }));
+    function populate(padding: number) {
+      const nodes = Array.from({ length: 100 }, (_, i) => ({
+        id: `row${i}` + "x".repeat(Math.floor(padding / 100) + Number(i < padding % 100)),
+        type: "Scenario", title, file: "orders.feature", line: i + 1,
+      }));
+      writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
+    }
+    const run = () => spawnSync(process.execPath, [cli, map, input, "--group-wording"], {
+      cwd, encoding: "utf8", maxBuffer: maxGraphBytes + 1024, timeout: 10000,
+    });
+    populate(0);
+    const compact = `${JSON.stringify(JSON.parse(runImpact([map, input])))}\n`;
+    const appearances = compact.split('"row0"').length - 1;
+    const padding = Math.floor((maxGraphBytes - Buffer.byteLength(compact)) / appearances);
+
+    populate(padding - 300);
+    const available = run();
+    expect(available).toMatchObject({ status: 0, stderr: "" });
+    expect(available.stdout.startsWith('{"schemaVersion"')).toBe(true);
+    expect(Buffer.byteLength(available.stdout)).toBeLessThanOrEqual(maxGraphBytes);
+    const primary = JSON.parse(runImpact([map, input]));
+    expect(JSON.parse(available.stdout)).toEqual({
+      ...primary, wordingGroups: { status: "available", groups: 1, comparisons: 0, skipped: { empty: 0, overlong: 0 } },
+      results: primary.results.map((row: object) => ({ ...row, wordingGroup: { leaderRank: 1, size: 100, similarity: 1 } })),
+    });
+
+    const warning = "Wording grouping exceeds the report size limit.";
+    populate(padding - 50);
+    const fallback = run();
+    expect(fallback).toMatchObject({ status: 0, stderr: "" });
+    expect(Buffer.byteLength(fallback.stdout)).toBeLessThanOrEqual(maxGraphBytes);
+    expect(JSON.parse(fallback.stdout)).toEqual({
+      ...JSON.parse(runImpact([map, input])), wordingGroups: { status: "unavailable" }, warnings: [warning],
+    });
+
+    populate(padding);
+    const full = run();
+    expect(full).toMatchObject({ status: 0, stderr: `${warning}\n` });
+    expect(full.stdout).toBe(runImpact([map, input]));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
+
 it("reviews emitted and silent warnings by rule and keeps notifications disabled", () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-warning-quality-"));
   try {

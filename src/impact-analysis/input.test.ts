@@ -88,6 +88,38 @@ it("stops on a malformed change or glossary instead of treating it as an empty c
   }
 });
 
+it("requires complete versioned requirement entries and keeps existing request bounds", () => {
+  const changed = { id: "SHOP-142.1", before: "prior", after: "next" };
+  const legacy = { id: "SHOP-142.2", text: "legacy" };
+  expect(impactRequest({ requirements: [legacy, changed] }).requirements).toEqual([legacy, changed]);
+  for (const requirements of [
+    [null], [{ ...changed, id: 1 }], [{ ...changed, id: "contains spaces" }], [{ ...changed, id: "x".repeat(101) }],
+    [changed, { ...legacy, id: changed.id }], [{ ...changed, linked: [1] }], [{ ...changed, text: "mixed" }],
+    [{ id: changed.id, before: "prior" }], [{ id: changed.id, after: "next" }],
+    [{ ...changed, before: null, after: null }], [{ ...changed, before: undefined }], [{ ...changed, after: false }],
+    [{ ...changed, before: "   " }], [{ ...changed, after: "..." }], [{ ...changed, before: "x".repeat(2049) }],
+    [{ ...changed, after: "word ".repeat(101) }], [{ ...changed, before: "> ".repeat(101) }],
+    Array.from({ length: 9 }, (_, i) => ({ ...changed, id: `AC-${i}` })),
+  ]) {expect(() => impactRequest({ requirements })).toThrow(/Invalid or oversized requirements/);}
+  expect(impactRequest({ requirements: [{ ...changed, before: "word ".repeat(100), after: null }] }).requirements).toHaveLength(1);
+});
+
+it("accepts bounded literal groups only with requirements", () => {
+  const requirements = [{ id: "AC1", text: "refund" }];
+  const constraints = { all: Array(15).fill("pay SHOP-142 >= -12.50USD"), none: ["word ".repeat(100)] };
+  expect(impactRequest({ requirements, constraints }).constraints).toEqual(constraints);
+  expect(() => impactRequest({ changes: [], constraints })).toThrow(/Constraints require text requirements/);
+  for (const invalid of [
+    null, [], {}, Object.assign(Object.create({ all: ["pay"] }), { any: ["refund"] }),
+    { all: [] }, { all: "pay" }, { any: [null] }, { any: Array(1) }, { all: ["pay"], other: ["refund"] },
+    { all: ["pay"], none: undefined }, { all: Array(15).fill("pay"), any: ["pay", "refund"] },
+    { none: ["  "] }, { none: ["..."] }, { any: ["pay\x00"] }, { all: ["x".repeat(2049)] },
+    { any: ["x".repeat(65)] }, { any: ["word ".repeat(101)] },
+  ]) {
+    expect(() => impactRequest({ requirements, constraints: invalid })).toThrow(/Constraints require text requirements/);
+  }
+});
+
 it("compares new, unchanged and ambiguous registrations without assigning an arbitrary ID", () => {
   const file = "steps.ts";
   const added = "When('I pay with {string}', async () => {});";
