@@ -7,6 +7,7 @@ export interface MapNode {
   title: string;
   file: string;
   line: number;
+  caseIdentity?: { id: string; outlineLine?: number; example?: string };
 }
 export interface MapGraph {
   schemaVersion: 1;

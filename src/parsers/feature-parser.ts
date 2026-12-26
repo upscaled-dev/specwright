@@ -7,6 +7,7 @@ import { STEP_KEYWORDS } from "../providers/step-keywords";
 import {
   docStringFenceState,
   docStringMask,
+  EXAMPLES_KEYWORDS,
   SCENARIO_KEYWORDS,
   scenarioGherkinSlice,
   scenarioScope,
@@ -329,19 +330,24 @@ export class FeatureParser {
         continue;
       }
 
-      if (trimmed.startsWith("Examples:") && currentOutline) {
-        if (currentExamplesBlock) {
-          currentOutline.examplesBlocks.push(currentExamplesBlock);
+      const examplesKeyword = EXAMPLES_KEYWORDS.find((keyword) => trimmed.startsWith(keyword));
+      if (examplesKeyword) {
+        const tags = consumeTags();
+        if (currentOutline) {
+          if (currentExamplesBlock) {
+            currentOutline.examplesBlocks.push(currentExamplesBlock);
+          }
+          const name = trimmed.slice(examplesKeyword.length).trim();
+          currentExamplesBlock = {
+            ...(name ? { name } : {}),
+            tags,
+            headers: [],
+            data: [],
+            lineNumbers: [],
+            blockLineNumber: lineNumber,
+          };
         }
-        const blockName = trimmed.substring(9).trim() || undefined;
-        currentExamplesBlock = {
-          ...(blockName ? { name: blockName } : {}),
-          tags: consumeTags(),
-          headers: [],
-          data: [],
-          lineNumbers: [],
-          blockLineNumber: lineNumber,
-        };
+        backgroundTarget = null;
         lineNumber++;
         continue;
       }

@@ -5,65 +5,37 @@ import { scenarioRefFromScenario, type ScenarioRef } from "../traceability/scena
 import { normalizePathKey } from "../utils/playwright-json-parser";
 import type { DefectCase } from "../webview/defects-protocol";
 import { captureDefectFile, readDefectFile } from "./defect-evidence";
-import { trackingId } from "./defect-tracking-scope";
+import { CASE_TAG, ExecutionCaseIndex, executionCase, scenarioCaseId } from "./execution-case";
 
-const CASE_TAG = "@SW_CASE_";
-const EXAMPLE_COLUMN = "sw_example_id";
 const FILE_LIMIT = 2_000;
 const FILE_BYTES = 256 * 1024;
 const TOTAL_BYTES = 24 * 1024 * 1024;
 
 export type NamedDefectCase = { readonly identity: DefectCase; readonly name: string };
-
-function scenarioId(scenario: Scenario): string | undefined {
-  const tags = scenario.scenarioTags?.filter((tag) => tag.startsWith(CASE_TAG)) ?? [];
-  const [tag] = tags;
-  return tags.length === 1 && tag ? trackingId(tag.slice(CASE_TAG.length)) : undefined;
-}
-
-export function executionCase(scenario: Scenario): DefectCase | undefined {
-  const id = scenarioId(scenario);
-  if (!id) {return undefined;}
-  if (!scenario.isScenarioOutline) {return { id };}
-  const values = "exampleValues" in scenario ? scenario.exampleValues : undefined;
-  const column = values?.headers.indexOf(EXAMPLE_COLUMN) ?? -1;
-  if (!values || column === -1 || values.headers.lastIndexOf(EXAMPLE_COLUMN) !== column) {return undefined;}
-  const example = trackingId(values.values[column] ?? "");
-  return example ? { id, example } : undefined;
-}
-
-function caseKey(identity: DefectCase): string {
-  return identity.example ? `${identity.id}.${identity.example}` : identity.id;
-}
+export { executionCase } from "./execution-case";
 
 export class DefectCases {
-  private readonly cases = new Map<string, { scenario: ScenarioRef; sourceVersion?: string | undefined }>();
-  private readonly owners = new Map<string, { source: string; name: string }>();
-  private readonly ambiguous = new Set<string>();
-  private readonly duplicateRows = new Set<string>();
+  private readonly cases = new ExecutionCaseIndex<{ scenario: ScenarioRef; sourceVersion?: string | undefined }>();
+  private readonly names = new Map<string, string>();
 
   public add(filePath: string, feature: ParsedFeature, sourceVersion?: string): void {
     const file = normalizePathKey(filePath);
     for (const scenario of feature.scenarios) {
-      const id = scenarioId(scenario);
+      const id = scenarioCaseId(scenario);
       if (!id) {continue;}
       const line = scenario.isScenarioOutline ? scenario.outlineLineNumber : scenario.lineNumber;
-      const owner = `${file}:${line}`;
       const name = (scenario.isScenarioOutline ? scenario.outlineName : scenario.name).slice(0, 255);
-      const previous = this.owners.get(id);
-      if (previous && previous.source !== owner) {this.ambiguous.add(id);}
-      this.owners.set(id, { source: owner, name });
+      this.cases.addOwner(id, file, line);
+      this.names.set(id, name);
       const identity = executionCase(scenario);
       if (!identity) {continue;}
-      const key = caseKey(identity);
-      if (this.cases.has(key)) {this.duplicateRows.add(key);}
-      this.cases.set(key, { scenario: { ...scenarioRefFromScenario(scenario), filePath: file }, sourceVersion });
+      this.cases.addCase(identity, { scenario: { ...scenarioRefFromScenario(scenario), filePath: file }, sourceVersion });
     }
   }
 
   public exact(identity: DefectCase) {
-    const key = caseKey(identity);
-    return this.ambiguous.has(identity.id) || this.duplicateRows.has(key) ? undefined : this.cases.get(key);
+    const match = this.cases.resolve(identity);
+    return match.status === "found" ? match.value : undefined;
   }
 
   public at(file: string, scenario: Scenario): DefectCase | undefined {
@@ -74,8 +46,8 @@ export class DefectCases {
 
   public named(identities: readonly DefectCase[]): NamedDefectCase[] {
     return identities.flatMap((identity) => {
-      if (this.ambiguous.has(identity.id)) {return [];}
-      const name = (identity.example ? this.exact(identity)?.scenario.name : this.owners.get(identity.id)?.name)?.slice(0, 255);
+      if (this.cases.hasDuplicateOwner(identity.id)) {return [];}
+      const name = (identity.example ? this.exact(identity)?.scenario.name : this.names.get(identity.id))?.slice(0, 255);
       return name ? [{ identity, name }] : [];
     });
   }

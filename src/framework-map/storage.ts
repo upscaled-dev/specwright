@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { trackingId } from "../defects/execution-case";
 import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { fileVersion } from "../traceability/file-version";
 import { MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
@@ -37,6 +38,17 @@ export function portablePath(file: string): boolean {
     && file.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
+function validCaseIdentity(value: unknown, type: MapNode["type"], line: number): boolean {
+  if (!record(value) || !trackingId(value["id"])) {return false;}
+  if (type === "Scenario") {return exact(value, ["id"]);}
+  if (type !== "Example") {return false;}
+  const outlineLine = value["outlineLine"];
+  const hasExample = "example" in value;
+  return exact(value, hasExample ? ["id", "outlineLine", "example"] : ["id", "outlineLine"])
+    && typeof outlineLine === "number" && Number.isSafeInteger(outlineLine) && outlineLine > 0 && outlineLine < line
+    && (!hasExample || trackingId(value["example"]) !== undefined);
+}
+
 function validGraph(value: unknown): value is MapGraph {
   if (!record(value) || !exact(value, ["schemaVersion", "scope", "nodes", "edges"])
     || value["schemaVersion"] !== 1 || value["scope"] !== "full") {return false;}
@@ -45,7 +57,10 @@ function validGraph(value: unknown): value is MapGraph {
   if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > 50000 || edges.length > 100000) {return false;}
   const types = new Map<string, MapNode["type"]>();
   for (const node of nodes) {
-    if (!record(node) || !exact(node, ["id", "type", "title", "file", "line"])) {return false;}
+    if (!record(node)) {return false;}
+    const hasIdentity = "caseIdentity" in node;
+    if (!exact(node, hasIdentity ? ["id", "type", "title", "file", "line", "caseIdentity"]
+      : ["id", "type", "title", "file", "line"])) {return false;}
     const id = node["id"];
     const title = node["title"];
     const file = node["file"];
@@ -53,7 +68,8 @@ function validGraph(value: unknown): value is MapGraph {
     const type = MAP_TYPES.find((kind) => kind === node["type"]);
     if (!type || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
       || typeof file !== "string" || !portablePath(file) || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
-      || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)) {return false;}
+      || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)
+      || (hasIdentity && !validCaseIdentity(node["caseIdentity"], type, line))) {return false;}
     types.set(id, type);
   }
   const seen = new Set<string>();

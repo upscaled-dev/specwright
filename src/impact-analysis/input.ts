@@ -32,9 +32,27 @@ export function utcTimestamp(value: unknown): number | undefined {
   return Number.isFinite(timestamp) && date.toISOString() === value ? timestamp : undefined;
 }
 
-function ids(value: unknown): value is string[] {
+export function validNodeIds(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 1000
     && value.every((item) => typeof item === "string" && item.length > 0 && item.length <= 4096);
+}
+
+function validReviewedNodeIds(value: unknown): value is string[] {
+  if (!validNodeIds(value)) {return false;}
+  const ids: Set<unknown> = new Set(value);
+  return ids.size === value.length && !ids.has(undefined);
+}
+
+export function readReviewedNodes(value: unknown, allowEmpty = false) {
+  if (!record(value) || !exact(value, ["source", "nodeIds"])) {
+    throw new Error("Expected a review selection with source and nodeIds.");
+  }
+  const { source, nodeIds } = value;
+  if (!isImpactSource(source)) {throw new Error("Invalid impact source proof.");}
+  if (!validReviewedNodeIds(nodeIds) || (!allowEmpty && !nodeIds.length)) {
+    throw new Error(`Supply ${allowEmpty ? 0 : 1} to 1000 unique reviewed node IDs.`);
+  }
+  return { source, nodeIds };
 }
 
 function validChanges(value: unknown): value is SourceChange[] {
@@ -67,7 +85,7 @@ function validRequirements(value: unknown): value is Requirement[] {
     const text = item["text"];
     if (typeof id !== "string" || !/^[\w.:-]{1,100}$/.test(id) || seen.has(id)
       || typeof text !== "string" || text.length > 2048 || !text.trim() || words(text).length > 100
-      || ("linked" in item && !ids(item["linked"]))) {return false;}
+      || ("linked" in item && !validNodeIds(item["linked"]))) {return false;}
     seen.add(id);
   }
   return true;
@@ -96,7 +114,7 @@ export function impactRequest(value: unknown) {
   if (source !== undefined && !isImpactSource(source)) {throw new Error("Invalid impact source proof.");}
   if (!validRequirements(requirements)) {throw new Error("Invalid or oversized requirements.");}
   if (!validGlossary(synonyms)) {throw new Error("Use disjoint groups of single-word synonyms.");}
-  if (!ids(changedNodeIds) || !validChanges(changes)) {throw new Error("Invalid or oversized set of changes.");}
+  if (!validNodeIds(changedNodeIds) || !validChanges(changes)) {throw new Error("Invalid or oversized set of changes.");}
   if (typeof page !== "number" || !Number.isSafeInteger(page) || page < 1 || page > 50000
     || typeof pageSize !== "number" || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) {
     throw new Error("Expected a positive page and a page size between 1 and 100.");

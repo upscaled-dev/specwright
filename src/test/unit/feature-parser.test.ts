@@ -326,7 +326,7 @@ describe("FeatureParser.parseFeatureContent: Scenario Outline (multiple Examples
 });
 
 describe("FeatureParser.parseFeatureContent: Named Examples blocks", () => {
-  it("surfaces the Examples block name on each expanded scenario via examplesBlockName", () => {
+  it("preserves the names and tags of Examples and Scenarios blocks", () => {
     const parser = FeatureParser.create();
     const content = lines(
       "Feature: Named",
@@ -338,7 +338,8 @@ describe("FeatureParser.parseFeatureContent: Named Examples blocks", () => {
       "      | start |",
       "      | 0     |",
       "",
-      "    Examples: edge cases",
+      "    @edge",
+      "    Scenarios: edge cases",
       "      | start |",
       "      | 99    |"
     );
@@ -348,7 +349,9 @@ describe("FeatureParser.parseFeatureContent: Named Examples blocks", () => {
     const s0 = parsed!.scenarios[0]!;
     const s1 = parsed!.scenarios[1]!;
     expect(isOutlineExampleRow(s0) ? s0.examplesBlockName : undefined).toBe("happy path");
-    expect(isOutlineExampleRow(s1) ? s1.examplesBlockName : undefined).toBe("edge cases");
+    expect(s1).toMatchObject({ examplesBlockName: "edge cases", examplesBlockTags: ["@edge"] });
+    expect(s1.scenarioTags).toBeUndefined();
+    expect(s1.gherkin).toContain("@edge\n    Scenarios: edge cases");
   });
 });
 

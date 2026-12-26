@@ -37,6 +37,8 @@ Graph files are plain text. They include labels, example values, relative paths,
 
 Full JSON uses `schemaVersion` 1 and `scope` of `full`. Each node has an ID, type, title, file and line. Edges link node IDs using `from` and `to`. Line changes can change IDs. View exports use `scenario-flow` or `usage-preview` and cannot replace a full snapshot.
 
+Nodes with a valid direct `@SW_CASE_` tag include a `caseIdentity.id`. Example nodes with that tag also include the one-based `caseIdentity.outlineLine` and, when declared in a single `sw_example_id` column with a valid value, `caseIdentity.example`. The [offline example move review](../src/impact-analysis/README.md#review-moved-examples) uses this metadata to reconnect a reviewed outline row across two exports.
+
 Use **Check again** before replacing a different graph. Replacement requires confirmation and a fresh scan. Specwright checks the previous file version and verifies the published file. Incompatible, linked or hand-edited files can be protected from replacement. Coordinate edits by other tools because they can bypass the Specwright write lock. If a crash leaves `.specwright/.graph.lock`, close all writers and inspect the file before moving it aside. It may contain graph data. Retry the operation after resolving the lock.
 
 ## What the map can show

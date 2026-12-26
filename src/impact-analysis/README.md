@@ -217,6 +217,46 @@ For library callers, `bindImpactGraph(graph, repositoryId, revision)` in [index.
 
 The binding checks the supplied repository ID and revision against the request and verifies the fingerprint of the serialized full graph. Preserve the exported graph and its order. The caller is responsible for verifying which checkout produced the export. Binding does not query Git or verify the declared origin. Invalid or missing proof for explicit IDs stops analysis before it can return any mapped cases or suggestions.
 
+### Review moved examples
+
+Use one [`@SW_CASE_` tag and `sw_example_id` column](../../docs/defects.md#enable-team-tracking) to identify each Scenario Outline row across revisions. Keep the case tag on the outline and use a distinct example ID for every row across its Examples tables. A move can change the file, title, row order and line while keeping the two IDs.
+
+Refresh and export **Full JSON** from both revisions of the same folder. Bind both exports with the same repository ID and their respective full commit IDs. Set `REVIEWED_EXAMPLE_ID` to the node ID you reviewed in the before export.
+
+```sh
+node out/impact.cjs --bind-graph before.json checkout "$BEFORE_REVISION" > before-bound.json
+node out/impact.cjs --bind-graph after.json checkout "$AFTER_REVISION" > after-bound.json
+node -e 'const { source } = require("./before-bound.json"); console.log(JSON.stringify({ source, nodeIds: process.argv.slice(1) }, null, 2));' \
+  "$REVIEWED_EXAMPLE_ID" > review.json
+node out/impact.cjs --review-moves before-bound.json after-bound.json review.json > moves.json
+```
+
+The request takes the exact before `source` and between 1 and 1,000 distinct `nodeIds`. The report lists results in request order and includes `beforeSource` and the after `source`. A resolved row shows the title, file, one-based line and node ID on each side. Check that the after file and line name the intended example. To use a resolved row, put its `after.id` in a requirement's `linked` array, use the report's `source` as the new impact request proof, and analyze the after bound graph. Library callers can import `reviewExampleMoves(beforeBound, afterBound, request)` from [index.ts](index.ts).
+
+Only pairs with one owning scenario or outline and one matching example on each side can resolve. An unresolved row includes its reason and side, with no destination. This covers unknown IDs, IDs for other node types, missing or malformed Gherkin identities, duplicate owners or example IDs, and pairs absent from the after export. Older plain exports still support text and source comparisons. Older bound exports still support their original links and yield unresolved example moves when their identity data is absent. Example rows without case metadata appear with the label `Example` and their original location.
+
+Move review checks the same source proof and fingerprints as explicit impact links. Invalid requests or maps fail before a report is written. The CLI reads bound files up to 16 MiB each and requests up to 8 MiB. It serializes reports up to 16 MiB. Review uses only the case and example IDs as matching evidence and leaves code change seeds and test execution to their existing workflows.
+
+### Review removed caller relationships
+
+Export and [bind](#bind-explicit-node-ids-to-an-export) full maps from the same repository and workspace scope, one for each revision. In each bound map, find the node IDs for the code you want to compare. Set `BEFORE_TARGET_ID` and `AFTER_TARGET_ID` to the IDs you reviewed in each export. Each side has its own `source` proof and accepts up to 1,000 distinct IDs. The before side needs at least one target. If you verified that the reviewed target was deleted, use an empty after `nodeIds` array.
+
+```sh
+node -e 'const [oldId, newId] = process.argv.slice(1); console.log(JSON.stringify({ before: { source: require("./before-bound.json").source, nodeIds: [oldId] }, after: { source: require("./after-bound.json").source, nodeIds: [newId] } }, null, 2));' \
+  "$BEFORE_TARGET_ID" "$AFTER_TARGET_ID" > caller-review.json
+node out/impact.cjs --review-callers before-bound.json after-bound.json caller-review.json
+```
+
+When the before export is unavailable, set `before` in the request to `null` and run `node out/impact.cjs --review-callers - after-bound.json caller-review.json`. The report gives the current callers with `status: "incomplete"` and a `missing-before` reason.
+
+- `current` lists all scenarios and examples with a resolved path to any reviewed after target, including new callers. Each row gives the caller's title, file and one-based line and one path of node IDs from that export.
+- `removed` gives the corresponding evidence from the before map for relationships that no longer appear. A test can keep its identity and stop calling the reviewed code. Use the before map to follow these paths and check the source change to establish whether a test file or row was physically deleted.
+- `unresolved` lists former callers with uncertain identity or after paths. A path with a missing or ambiguous step definition can also make a snapshot incomplete. Check `reasons` for gaps on either side.
+
+Use [team tracking](../../docs/defects.md#enable-team-tracking) to identify callers across revisions. A regular scenario needs a unique case tag. An example needs a unique outline owner and a distinct `sw_example_id` within that outline. File names, titles and line numbers can change or be reused. When a former caller's identity is absent, every scenario and example in the after export must have a unique identity before the report can count that relationship as removed.
+
+Unknown target IDs, invalid proofs and mismatched repositories fail before writing a report. The CLI reads maps up to 16 MiB each, requests up to 8 MiB and reports up to 16 MiB. Use `reviewCallers(beforeBound, afterBound, request)` from [index.ts](index.ts) for in-memory review. Pass `undefined` for the before map when it is unavailable.
+
 ## Reading the report
 
 - `mapped` counts the union of explicit links and proven paths in the supplied graph. Each row records its explicit criterion IDs and one shortest `changePath` when available. `changed` lists all seeds. A path through a [statically imported step handler](changes.md#source-changes) includes the step registration and the handler's original declaration. It ends at the changed node, which can be the handler, a mapped method it calls or a request identified by node ID. Paths describe static relationships and cannot establish runtime behavior.

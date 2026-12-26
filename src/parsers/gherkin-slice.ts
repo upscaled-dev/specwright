@@ -6,12 +6,12 @@ export const SCENARIO_KEYWORDS = [
   "Scenario:",
   "Example:",
 ] as const;
+export const EXAMPLES_KEYWORDS = ["Examples:", "Scenarios:"] as const;
 
 // `Example` is a scenario keyword the parser accepts, so a slice must stop at one or it would run to
 // the end of the file. The trailing `\b` is what keeps `Examples:` out of this set: the `s` blocks the
 // word boundary, so an outline's tables stay inside their outline.
 const NEXT_SCENARIO_BLOCK = /^(Feature|Rule|Background|Scenario Outline|Scenario Template|Scenario|Example)\b/;
-const EXAMPLES_BLOCK = /^(Examples|Scenarios)\b/;
 
 // A line split off a CRLF document keeps its trailing "\r"; every caller that compares or rewrites
 // such a line wants it gone first.
@@ -43,7 +43,8 @@ function tagsLeadIntoExamples(lines: readonly string[], from: number): boolean {
     }
     break;
   }
-  return EXAMPLES_BLOCK.test(stripCr(lines[j] ?? "").trim());
+  const next = stripCr(lines[j] ?? "").trim();
+  return EXAMPLES_KEYWORDS.some((keyword) => next.startsWith(keyword));
 }
 
 /**

@@ -7,6 +7,7 @@ import { expect, it } from "vitest";
 import { frameworkSourceInspector } from "../framework-map/calls";
 import { buildFrameworkGraph } from "../framework-map/graph";
 import { maxGraphBytes, serializeGraph } from "../framework-map/storage";
+import { graphInWorker } from "../framework-map/worker-client";
 import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
 import type { MapGraph } from "../webview/framework-map-protocol";
@@ -66,6 +67,147 @@ it("links the parsed case from its bound export and rejects a new case at the sa
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+it("reconnects the reviewed Visa row through a full Framework Map export after it swaps with Amex", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-moves-"));
+  try {
+    const cli = buildCli(cwd);
+    const worker = path.join(cwd, "framework-map-worker.cjs");
+    buildSync({ entryPoints: [path.join(__dirname, "../framework-map/worker.ts")], outfile: worker, platform: "node", bundle: true });
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd, encoding: "utf8", timeout: 10000 });
+    const jsonFile = (name: string, content: string) => {
+      const file = path.join(cwd, name + ".json");
+      writeFileSync(file, content);
+      return file;
+    };
+    const exportMap = async (revision: string, file: string, rows: string[], outlineTitle = "Authorise <card>") => {
+      const parsed = FeatureParser.create().parseFeatureContent([
+        "Feature: Checkout", "  @SW_CASE_pay-card", `  Scenario Outline: ${outlineTitle}`,
+        "    Given a <card> payment", "    Examples:", "      | card | sw_example_id | pin |",
+        ...rows,
+      ].join("\n"), {
+        captureStepLocations: true, deferExampleSubstitution: true, playwrightBddTags: true,
+        expansionBudget: { remaining: maxGraphBytes },
+      })!;
+      const scenarios = parsed.scenarios.map(scenario => ({ ...scenario, filePath: path.join(cwd, file) }));
+      const graph = await graphInWorker({ root: cwd, scenarios, definitions: [] }, new AbortController().signal, worker);
+      const json = serializeGraph(graph);
+      expect(json).not.toContain("private-marker");
+      const binding = run("--bind-graph", jsonFile(revision, json), "checkout", revision.repeat(40));
+      expect(binding).toMatchObject({ status: 0, stderr: "" });
+      return { bound: jsonFile(revision + "-bound", binding.stdout), source: JSON.parse(binding.stdout).source };
+    };
+    const visa = "      | Visa | visa | private-marker-visa |";
+    const amex = "      | Amex | amex | private-marker-amex |";
+    const beforeFile = "checkout.feature";
+    const before = await exportMap("a", beforeFile, [visa, amex]);
+    const swapped = await exportMap("b", beforeFile, [amex, visa]);
+    const movedFile = "features/cards.feature";
+    const moved = await exportMap("c", movedFile, [amex, visa]);
+    const oldVisa = { id: "scenario:checkout.feature:7", title: "Authorise Visa", file: beforeFile, line: 7 };
+    const request = jsonFile("review", JSON.stringify({ source: before.source, nodeIds: [oldVisa.id] }));
+    const oldLink = jsonFile("original-impact", JSON.stringify({
+      source: before.source, requirements: [{ id: "PAY-1", text: "authorise card", linked: [oldVisa.id] }],
+    }));
+    expect(run(swapped.bound, oldLink)).toMatchObject({
+      status: 1, stdout: "", stderr: expect.stringContaining("request source does not match"),
+    });
+    for (const [after, file] of [[swapped, beforeFile], [moved, movedFile]] as const) {
+      const afterVisa = { id: `scenario:${file}:8`, title: "Authorise Visa", file, line: 8 };
+      const review = run("--review-moves", before.bound, after.bound, request);
+      expect(review).toMatchObject({ status: 0, stderr: "" });
+      const report = JSON.parse(review.stdout);
+      expect(report).toEqual({
+        schemaVersion: 1, scope: "example-moves", beforeSource: before.source, source: after.source,
+        results: [{ status: "resolved", before: oldVisa, after: afterVisa }],
+      });
+      expect(run("--review-moves", before.bound, after.bound, request).stdout).toBe(review.stdout);
+      const impactRequest = jsonFile("new-impact", JSON.stringify({
+        source: report.source,
+        requirements: [{ id: "PAY-1", text: "authorise card", linked: [report.results[0].after.id] }],
+      }));
+      const impact = run(after.bound, impactRequest);
+      expect(impact).toMatchObject({ status: 0, stderr: "" });
+      expect(JSON.parse(impact.stdout)).toMatchObject({ mapped: 1, results: [
+        { scenario: afterVisa, linked: ["PAY-1"], mapped: true },
+        { scenario: { id: `scenario:${file}:7`, title: "Authorise Amex", file, line: 7 }, linked: [], mapped: false },
+      ] });
+    }
+    expect(run("--review-moves", moved.bound, swapped.bound, request)).toMatchObject({
+      status: 1, stdout: "", stderr: expect.stringContaining("request source does not match"),
+    });
+    expect(run("--review-moves", before.bound, swapped.bound)).toMatchObject({
+      status: 1, stdout: "", stderr: expect.stringContaining("Usage:"),
+    });
+    const titleWithoutPlaceholders = await exportMap("d", movedFile, [amex, visa], "Authorise");
+    const projected = run("--review-moves", before.bound, titleWithoutPlaceholders.bound, request);
+    expect(projected).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(projected.stdout).results).toEqual([{
+      status: "resolved", before: oldVisa, after: { id: `scenario:${movedFile}:8`, title: "Authorise", file: movedFile, line: 8 },
+    }]);
+    expect(projected.stdout).not.toContain("private-marker");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("reports a deleted caller separately from surviving and new callers in two full exports", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-callers-"));
+  try {
+    const cli = buildCli(cwd);
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd, encoding: "utf8", timeout: 10000 });
+    const file = "checkout.feature";
+    const stepFile = "steps.ts";
+    const source = "Given('a card payment', () => {});";
+    const inspector = frameworkSourceInspector(async name => name === stepFile ? source : undefined);
+    const definitions = (await inspector.registrations(stepFile, extractStepDefsFromSource(source)))
+      .map(definition => ({ ...definition, filePath: path.join(cwd, stepFile) }));
+    const jsonFile = (name: string, value: string) => {
+      const destination = path.join(cwd, name + ".json");
+      writeFileSync(destination, value);
+      return destination;
+    };
+    const exportMap = (revision: string, rows: readonly (readonly [string, string])[]) => {
+      const feature = ["Feature: Checkout", ...rows.flatMap(([id, name]) => [
+        `  @SW_CASE_${id}`, `  Scenario: ${name}`, "    Given a card payment",
+      ])].join("\n");
+      const { scenarios } = FeatureParser.create().parseFeatureContent(feature, { captureStepLocations: true })!;
+      const graph = buildFrameworkGraph(cwd, scenarios.map(scenario => ({ ...scenario, filePath: path.join(cwd, file) })), definitions);
+      const binding = run("--bind-graph", jsonFile(revision, serializeGraph(graph)), "checkout", revision.repeat(40));
+      expect(binding).toMatchObject({ status: 0, stderr: "" });
+      const { source } = JSON.parse(binding.stdout);
+      const nodeIds = graph.nodes.filter(node => node.type === "Step definition").map(node => node.id);
+      expect(nodeIds).toHaveLength(1);
+      return { file: jsonFile(revision + "-bound", binding.stdout), reviewed: { source, nodeIds } };
+    };
+    const before = exportMap("a", [["visa", "Pay by Visa"], ["amex", "Pay by Amex"]]);
+    const after = exportMap("b", [["maestro", "Pay by Maestro"], ["amex", "Pay by Amex"]]);
+    const input = jsonFile("review", JSON.stringify({ before: before.reviewed, after: after.reviewed }));
+    const result = run("--review-callers", before.file, after.file, input);
+    expect(result).toMatchObject({ status: 0, stderr: "" });
+    const report = JSON.parse(result.stdout);
+    expect(report).toMatchObject({
+      status: "complete", beforeSource: before.reviewed.source, source: after.reviewed.source, unresolved: [],
+      current: [
+        { caller: { title: "Pay by Maestro", file, line: 3 }, path: ["scenario:checkout.feature:3", "step:checkout.feature:3:4", ...after.reviewed.nodeIds] },
+        { caller: { title: "Pay by Amex", file, line: 6 }, path: ["scenario:checkout.feature:6", "step:checkout.feature:6:7", ...after.reviewed.nodeIds] },
+      ],
+      removed: [
+        { caller: { title: "Pay by Visa", file, line: 3 }, path: ["scenario:checkout.feature:3", "step:checkout.feature:3:4", ...before.reviewed.nodeIds] },
+      ],
+    });
+    expect(run("--review-callers", before.file, after.file, input).stdout).toBe(result.stdout);
+
+    const missing = jsonFile("missing", JSON.stringify({ before: null, after: after.reviewed }));
+    const afterOnly = run("--review-callers", "-", after.file, missing);
+    expect(afterOnly).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(afterOnly.stdout)).toMatchObject({
+      status: "incomplete", reasons: ["missing-before"], current: report.current, removed: [], unresolved: [],
+    });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
 
 it.each([
   "export function fulfil() { return 1; }",

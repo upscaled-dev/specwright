@@ -31,22 +31,28 @@ export function matchingDefinitionSize(definitions: readonly FrameworkStepDefini
 export function matchingInput(job: GraphJob): GraphJob {
   let remaining = MAX_MATCHING_INPUT - matchingDefinitionSize(job.definitions);
   const backgrounds = new Set<string[]>();
+  const scenarioTagLists = new Set<string[]>();
   const charge = (length: number) => {
     remaining -= length;
     if (remaining < 0) {throw new Error("Framework Map exceeds the matching input limit.");}
   };
+  const chargeTags = (tags: string[]) => {
+    charge(tags.length * 8);
+    for (const tag of tags) {charge(tag.length);}
+  };
   const scenarios = job.scenarios.map((scenario): Scenario => {
-    const { name, filePath, line, lineNumber, range, steps, stepLines, tags, backgroundSteps, backgroundStepLines } = scenario;
+    const { name, filePath, line, lineNumber, range, steps, stepLines, tags, scenarioTags, backgroundSteps, backgroundStepLines } = scenario;
     charge(filePath.length);
-    if (tags) {
-      charge(tags.length * 8);
-      for (const tag of tags) {charge(tag.length);}
+    if (tags) {chargeTags(tags);}
+    if (scenarioTags && !scenarioTagLists.has(scenarioTags)) {
+      scenarioTagLists.add(scenarioTags);
+      chargeTags(scenarioTags);
     }
     if (backgroundSteps && !backgrounds.has(backgroundSteps)) {
       backgrounds.add(backgroundSteps);
       for (const step of backgroundSteps) {charge(step.length);}
     }
-    const fields = { name, filePath, line, lineNumber, range, steps, stepLines, tags, backgroundSteps, backgroundStepLines };
+    const fields = { name, filePath, line, lineNumber, range, steps, stepLines, tags, scenarioTags, backgroundSteps, backgroundStepLines };
     if (!scenario.isScenarioOutline) {return { ...fields, isScenarioOutline: false };}
     const { outlineLineNumber, outlineName } = scenario;
     const outline = { ...fields, isScenarioOutline: true as const, outlineLineNumber, outlineName };

@@ -212,6 +212,24 @@ describe("framework-map matching worker", () => {
     expect(serialize(job).byteLength).toBeLessThan(3_000_000);
   });
 
+  it("charges shared direct tags once when sending a large tagged outline", () => {
+    const tags = ["@SW_CASE_pay-card", ...Array.from({ length: 15 }, (_, index) => "@" + "x".repeat(50) + index)];
+    const feature = FeatureParser.create().parseFeatureContent([
+      "Feature: Payments", tags.join(" "), "  Scenario Outline: Pay <id>", "    Given transaction <id>",
+      "    Examples:", "      | id | sw_example_id |",
+      ...Array.from({ length: 10_000 }, (_, index) => `      | ${index} | p${index} |`),
+    ].join("\n"), {
+      captureStepLocations: true, deferExampleSubstitution: true, playwrightBddTags: true,
+      expansionBudget: { remaining: 16 * 1024 * 1024 },
+    })!;
+    const scenarios = feature.scenarios.map(scenario => ({ ...scenario, filePath: path.join(temporary, "checkout.feature") }));
+    const job = matchingInput({ root: temporary, scenarios, definitions: [] });
+    expect(job.scenarios).toHaveLength(10_000);
+    expect(job.scenarios[0]?.scenarioTags).toEqual(tags);
+    expect(job.scenarios[9999]?.scenarioTags).toBe(job.scenarios[0]?.scenarioTags);
+    expect(serialize(job).byteLength).toBeLessThan(16 * 1024 * 1024);
+  });
+
   it("terminates the worker on timeout or cancellation", async () => {
     const job = { root: temporary, scenarios: [], definitions: [] };
     const active = new AbortController();

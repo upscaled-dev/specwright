@@ -1,7 +1,8 @@
 import { CucumberExpression, ParameterTypeRegistry } from "@cucumber/cucumber-expressions";
 import { parse as parseTags } from "@cucumber/tag-expressions";
 import * as path from "node:path";
-import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/scenario-display";
+import { scenarioCaseId, scenarioExampleId } from "../defects/execution-case";
+import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { OutlineExampleRow, Scenario } from "../types";
 import { replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
@@ -137,13 +138,17 @@ export function buildFrameworkGraph(
     seenScenarios.add(id);
 
     const projection = example?.exampleValues && exampleProjection(example.exampleValues, headerIndexes);
-    const substituted = projection && example
-      ? { ...example, substitutedName: projection.substitute(example.outlineName, true) }
-      : scenario;
-    const name = scenarioDisplayName(substituted);
+    const name = example ? projection?.substitute(example.outlineName, true) ?? example.outlineName : scenario.name;
     const title = frameworkMapLabel(projection?.redact(name) ?? name) || type;
+    const caseId = scenarioCaseId(scenario);
+    const exampleId = caseId && scenarioExampleId(example?.exampleValues);
+    const caseIdentity = caseId && {
+      id: caseId,
+      ...(example && { outlineLine: example.outlineLineNumber }),
+      ...(exampleId && { example: exampleId }),
+    };
     ensureFrameworkGraphRoom(graph, 1, 0);
-    graph.nodes.push({ id, type, title, file, line });
+    graph.nodes.push({ id, type, title, file, line, ...(caseIdentity && { caseIdentity }) });
 
     const tags = requiresTags ? [...new Set([...pathTags(file), ...(scenario.tags ?? [])])].sort() : [];
     const tagKey = JSON.stringify(tags);

@@ -8,7 +8,7 @@ import { readProject } from "./project-input";
 import { checkProjectRules, compareProjectRules } from "./project-comparison";
 import { ProjectSearch } from "./project-search";
 import { gitChanges } from "./git";
-import { analyzeImpact, bindImpactGraph, type ImpactGraph } from "./index";
+import { analyzeImpact, bindImpactGraph, reviewCallers, reviewExampleMoves, type ImpactGraph } from "./index";
 import { maxObservationBytes } from "./input";
 import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayCutoff, replayImpact } from "./replay";
 
@@ -44,6 +44,28 @@ export function run(args: string[]) {
       throw new Error("Usage: node impact.cjs --bind-graph graph.json REPOSITORY_ID FULL_REVISION");
     }
     return graphJson(bindImpactGraph(readJson(input, maxGraphBytes) as MapGraph, repositoryId, revision));
+  }
+  if (map === "--review-moves") {
+    const [after, request] = options;
+    if (!input || !after || !request || options.length !== 2) {
+      throw new Error("Usage: node impact.cjs --review-moves BEFORE_BOUND.json AFTER_BOUND.json REVIEW.json");
+    }
+    return graphJson(reviewExampleMoves(
+      readJson(input, maxGraphBytes) as ImpactGraph,
+      readJson(after, maxGraphBytes) as ImpactGraph,
+      readJson(request, 8 * 1024 * 1024),
+    ));
+  }
+  if (map === "--review-callers") {
+    const [after, request] = options;
+    if (!input || !after || !request || options.length !== 2) {
+      throw new Error("Usage: node impact.cjs --review-callers BEFORE_BOUND.json|- AFTER_BOUND.json REVIEW.json");
+    }
+    return graphJson(reviewCallers(
+      input === "-" ? undefined : readJson(input, maxGraphBytes) as ImpactGraph,
+      readJson(after, maxGraphBytes) as ImpactGraph,
+      readJson(request, 8 * 1024 * 1024),
+    ));
   }
   if (map === "--history") {
     const flag = options.indexOf("--query");

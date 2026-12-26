@@ -8,6 +8,8 @@ import { termSearch } from "./terms";
 
 export type { ImpactRequest } from "./input";
 export { bindImpactGraph, type ImpactGraph, type ImpactSource } from "./snapshot";
+export { reviewExampleMoves } from "./example-moves";
+export { reviewCallers } from "./caller-review";
 
 export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
   const { source: proof, requirements, synonyms, changedNodeIds, changes, page, pageSize } = impactRequest(request);

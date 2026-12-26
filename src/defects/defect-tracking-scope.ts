@@ -1,16 +1,13 @@
 import { JIRA_PROJECT_KEY_SHAPE } from "../xray/xray-adapter";
 import type { DefectCase, TrackedDefect } from "../webview/defects-protocol";
+import { trackingId } from "./execution-case";
 
-const ID = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const MAX_PROJECTS = 12;
+export { trackingId } from "./execution-case";
 
 export interface DefectTrackingScope {
   readonly suite: string;
   readonly projects: readonly string[];
-}
-
-export function trackingId(value: string): string | undefined {
-  return ID.test(value) ? value : undefined;
 }
 
 export function trackingScope(suite: string, projects: readonly string[]): DefectTrackingScope | undefined {
