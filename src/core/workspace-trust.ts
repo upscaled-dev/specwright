@@ -29,6 +29,21 @@ export class RemoteOutcomeUnknownError extends Error {
       : `${action} may have reached the remote service. ${reason} Check the remote service before retrying.`);
     this.name = "RemoteOutcomeUnknownError";
   }
+
+  public get recoveryMessage(): string {
+    return `${this.message} Operation ID ${this.operationId}.`;
+  }
+}
+
+export function remoteOutcomeUnknown(error: unknown): RemoteOutcomeUnknownError | undefined {
+  let current: unknown = error;
+  const seen = new Set<Error>();
+  while (current instanceof Error && !seen.has(current)) {
+    if (current instanceof RemoteOutcomeUnknownError) {return current;}
+    seen.add(current);
+    current = current.cause;
+  }
+  return undefined;
 }
 
 export function isTrustRevocation(signal: AbortSignal | undefined): boolean {

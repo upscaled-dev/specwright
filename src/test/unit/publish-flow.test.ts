@@ -23,6 +23,11 @@ import { ScenarioRef } from "../../traceability/scenario-ref";
 import { UNKNOWN_EXECUTION } from "../../traceability/publish-core";
 import { projectFromKey } from "../../xray/xray-adapter";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
+import { ExtensionConfig } from "../../core/extension-config";
+import { currentAdapterVersions, IntegrationAdapterError } from "../../traceability/adapter-contract";
+import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
+import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
+import { Logger } from "../../utils/logger";
 
 const CREATED_AT = Date.UTC(2026, 6, 22, 9, 0, 0);
 
@@ -68,6 +73,19 @@ function spyPublishing(outcome: PublishOutcome = OUTCOME): {
   const publish = vi.fn<(a: RunArtifact, r: PublishRequest) => Promise<PublishOutcome>>(() => Promise.resolve(outcome));
   const searchTargets = vi.fn(() => Promise.resolve([]));
   return { capability: { publish, searchTargets }, publish, searchTargets };
+}
+
+async function registeredPublishing(publish: ResultPublishingCapability["publish"]): Promise<ResultPublishingCapability> {
+  const source = new InMemoryTraceabilityAdapter({ connected: true });
+  vi.spyOn(source.resultPublishing, "publish").mockImplementation(publish);
+  const registry = new TraceabilityAdapterRegistry();
+  registry.register({
+    id: source.id,
+    ...currentAdapterVersions("connection", "metadata", "resultPublishing"),
+    create: () => source,
+  });
+  const adapter = await registry.activate(source.id, { config: ExtensionConfig.create(), logger: Logger.create() });
+  return adapter!.resultPublishing!;
 }
 
 const CREATE_REQUEST: PublishRequest = { mode: "create-new", project: "CALC", summary: "s" };
@@ -681,14 +699,15 @@ describe("runPublishFlow: publish", () => {
 
   // A failed import leaves the dialog unfinished: the retry comes back on the run the user picked, so
   // they never re-pick it, and the confirm it sends publishes that same run.
-  it("comes back to the picked run after a failure and publishes it on the retry", async () => {
+  it("comes back to the picked run after a definite adapter rejection and publishes it on the retry", async () => {
+    const rejection = new Error("HTTP 400");
     const publish = vi
       .fn<(a: RunArtifact, r: PublishRequest) => Promise<PublishOutcome>>()
-      .mockRejectedValueOnce(new Error("HTTP 500"))
+      .mockRejectedValueOnce(rejection)
       .mockResolvedValueOnce(OUTCOME);
     const retryRunIds: string[] = [];
     const d = deps([artifact({ id: "run-2", createdAt: CREATED_AT + 1000 }), artifact({ id: "run-1" })], {
-      publishing: { publish },
+      publishing: await registeredPublishing(publish),
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, [], "run-1"))),
       presentRetry: vi.fn((selectedRunId: string) => {
         retryRunIds.push(selectedRunId);
@@ -699,11 +718,14 @@ describe("runPublishFlow: publish", () => {
     await runPublishFlow(d);
 
     expect(d.reportFailure).toHaveBeenCalledTimes(1);
+    expect(d.reportFailure).toHaveBeenCalledWith(expect.objectContaining({
+      name: "IntegrationAdapterError", code: "provider-failed", cause: rejection,
+    }));
     expect(retryRunIds).toEqual(["run-1"]);
     expect(publish).toHaveBeenCalledTimes(2);
     expect(publish.mock.calls[1]![0].id).toBe("run-1");
-    expect(d.reportSuccess).toHaveBeenCalledTimes(1);
-    expect(d.recordPublish).toHaveBeenCalledTimes(1);
+    expect(d.reportSuccess).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 0);
+    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionRef: "XNP-100" }));
   });
 
   it("ends the flow when the retry is cancelled, recording nothing", async () => {
@@ -1121,19 +1143,22 @@ describe("runPublishFlow: attachments", () => {
 });
 
 describe("runPublishFlow: cancellation", () => {
-  it("does not offer retry when a publish mutation has an unknown remote outcome", async () => {
-    const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown");
-    const publish = vi.fn(() => Promise.reject(unknown));
-    const d = deps([artifact()], {
-      publishing: { publish },
+  it("records an unknown remote outcome through the adapter registry and makes no second import", async () => {
+    const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown", "Response was interrupted.");
+    const rejection = new Error("The provider could not read the import response", { cause: unknown });
+    const publish = vi.fn<ResultPublishingCapability["publish"]>()
+      .mockRejectedValueOnce(rejection)
+      .mockResolvedValueOnce(OUTCOME);
+    const run = artifact({ results: [mapped("checkout", "42")] });
+    const d = deps([run], {
+      publishing: await registeredPublishing(publish),
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      presentRetry: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
     });
 
     await runPublishFlow(d);
 
-    expect(d.reportFailure).toHaveBeenCalledWith(unknown);
-    expect(d.presentRetry).not.toHaveBeenCalled();
-    expect(d.recordPublish).toHaveBeenCalledWith({
+    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith({
       kind: "outcome-unknown",
       artifactId: "run-1",
       site: "acme.atlassian.net",
@@ -1143,6 +1168,12 @@ describe("runPublishFlow: cancellation", () => {
       operationId: "publish-unknown",
       mode: "create-new",
     });
+    expect(publish).toHaveBeenCalledExactlyOnceWith(run, CREATE_REQUEST, expect.any(AbortSignal));
+    expect(d.presentRetry).not.toHaveBeenCalled();
+    expect(d.reportSuccess).not.toHaveBeenCalled();
+    const reported = vi.mocked(d.reportFailure).mock.calls[0]?.[0];
+    expect(reported).toBeInstanceOf(IntegrationAdapterError);
+    expect(reported).toMatchObject({ code: "provider-failed", cause: rejection });
   });
 
   it("reports persistence failure instead of losing an ambiguous publish record", async () => {

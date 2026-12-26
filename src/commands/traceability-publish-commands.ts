@@ -65,7 +65,7 @@ import type { XrayCredentials, XrayJiraCredentials } from "../xray/xray-credenti
 import { treeBatchSelection } from "./run-publish-selection";
 import { runPublishBatch } from "./run-publish-execution";
 import { logCapturedRunOutput } from "./captured-run-progress";
-import { RemoteOutcomeUnknownError, type WorkspaceTrust } from "../core/workspace-trust";
+import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
 
 const PREFLIGHT_STATE_LABEL: Record<PreflightState, string> = {
@@ -79,6 +79,10 @@ const PREFLIGHT_STATE_LABEL: Record<PreflightState, string> = {
 };
 
 const NO_PUBLISHABLE_RUNS_MESSAGE = "No local runs to publish yet. Run mapped scenarios first.";
+
+class PublishSiteChangedError extends Error {
+  constructor() {super("The Jira site changed. Reopen Publish for the current connection.");}
+}
 
 function clearedHistoryMessage(runs: number, entries: number): string {
   const parts: string[] = [];
@@ -95,9 +99,9 @@ export interface TraceabilityPublishCommandDeps {
   readonly projectUniverse: (adapter: TraceabilityAdapter | undefined) => string[];
   readonly rebuild: (what: string) => Promise<boolean>;
   readonly linkScenarioForRef: (scenario: ScenarioRef) => Promise<void>;
-  readonly credentials: () => Promise<XrayCredentials | undefined>;
-  readonly jiraCredentials: () => Promise<XrayJiraCredentials | undefined>;
-  readonly hasJiraCredentials: () => Promise<boolean>;
+  readonly credentials: (site: string) => Promise<XrayCredentials | undefined>;
+  readonly jiraCredentials: (site: string) => Promise<XrayJiraCredentials | undefined>;
+  readonly hasJiraCredentials: (site: string) => Promise<boolean>;
   readonly publishLedger: () => PublishLedger | undefined;
   readonly siteUrl: () => string;
   readonly idleEvent: vscode.Event<void>;
@@ -239,6 +243,7 @@ export class TraceabilityPublishCommands {
   }
 
   private async runPublishOnce(preselectId?: string, signal?: AbortSignal): Promise<void> {
+    const site = this.deps.siteUrl();
     const subsystem = this.deps.subsystem();
     const adapter = subsystem?.getActiveAdapter();
     const publishing = adapter?.resultPublishing;
@@ -269,9 +274,9 @@ export class TraceabilityPublishCommands {
     let published = false;
     let succeeded = false;
     try {
-      const site = this.deps.siteUrl();
-      const credentials = await this.deps.credentials();
-      const jiraSearchAvailable = await this.deps.hasJiraCredentials();
+      const credentials = await this.deps.credentials(site);
+      const jiraSearchAvailable = await this.deps.hasJiraCredentials(site);
+      this.requireSite(site);
       await runPublishFlow({
         ...this.publishRunSources(),
         publishing: {
@@ -280,7 +285,7 @@ export class TraceabilityPublishCommands {
         ...(preselectId !== undefined ? { preselectId } : {}),
         jiraSearchAvailable,
         knownProjectKeys: this.deps.projectUniverse(adapter),
-        attachments: () => this.buildPublishAttachments(controller.signal),
+        attachments: () => this.buildPublishAttachments(controller.signal, site),
         presentDialog: (model) => flow.present(model),
         presentRetry: (selectedRunId) => flow.presentRetry(selectedRunId),
         attachFiles: (executionKey, files, flowSignal, operationId, policy, reserveRetry) =>
@@ -313,7 +318,7 @@ export class TraceabilityPublishCommands {
         },
         reportSuccess: (outcome, request, attachedCount) => {
           succeeded = true;
-          this.reportPublishSuccess(outcome, request, attachedCount);
+          this.reportPublishSuccess(outcome, request, attachedCount, site);
         },
         reportPartialAttachments: (outcome, request, attachedCount, upload, artifactId, publicationId) =>
           this.reportPartialAttachments(
@@ -338,7 +343,8 @@ export class TraceabilityPublishCommands {
           this.showBrowseToast(
             [publishOutcomeLead(landed.outcome, landed.request), note, ...landed.outcome.warnings].join(" · "),
             landed.outcome,
-            "info"
+            "info",
+            site
           );
         },
         site,
@@ -346,12 +352,15 @@ export class TraceabilityPublishCommands {
         now: () => Date.now(),
         signal: controller.signal,
       });
+    } catch (error) {
+      if (!(error instanceof PublishSiteChangedError)) {throw error;}
+      vscode.window.showWarningMessage(error.message);
     } finally {
       cancelOnClose.dispose();
       signal?.removeEventListener("abort", onAbort);
       const settled = flow.markSettled();
       const refreshed = published && (await this.deps.rebuild("publishing"));
-      if (succeeded && settled && refreshed && flow.isLatest()) {
+      if (succeeded && settled && refreshed && flow.isLatest() && site === this.deps.siteUrl()) {
         board.showExecutions();
       }
     }
@@ -421,10 +430,12 @@ export class TraceabilityPublishCommands {
         operationId: entry.operationId, reserveRetry,
       }),
     });
+    const siteCurrent = site === this.deps.siteUrl();
+    if (!siteCurrent) {notes.unshift("The Jira site changed. Check attachments on the original site.");}
     if (remaining === 0 && notes.length === 0) {
       vscode.window.showInformationMessage(`${execution}: ${uploaded} pending attachment(s) uploaded.`);
     } else {
-      const buttons = offerRetry && retryable > 0 ? ["Retry"] : [];
+      const buttons = siteCurrent && offerRetry && retryable > 0 ? ["Retry"] : [];
       const messages = retryable > 0
         ? [`${execution}: ${retryable} attachment(s) still pending.`, ...notes]
         : [execution, ...notes];
@@ -447,9 +458,15 @@ export class TraceabilityPublishCommands {
     );
   }
 
-  private async buildPublishAttachments(signal: AbortSignal): Promise<PublishAttachmentsModel> {
-    const credentials = await this.deps.jiraCredentials();
-    return buildAttachmentsModel({
+  private requireSite(site: string): void {
+    if (site !== this.deps.siteUrl()) {throw new PublishSiteChangedError();}
+  }
+
+  private async buildPublishAttachments(signal: AbortSignal, site: string): Promise<PublishAttachmentsModel> {
+    this.requireSite(site);
+    const credentials = await this.deps.jiraCredentials(site);
+    this.requireSite(site);
+    const model = await buildAttachmentsModel({
       reportGlobs: this.deps.config.xrayReportGlob,
       attachTo: this.deps.config.xrayAttachTo,
       jiraAvailable: credentials !== undefined,
@@ -462,12 +479,14 @@ export class TraceabilityPublishCommands {
         (credentials === undefined
           ? Promise.resolve({ enabled: true })
           : fetchJiraAttachmentMeta({
-              site: this.deps.siteUrl(),
+              site,
               credentials,
               logger: this.logger,
               signal,
             })),
     });
+    this.requireSite(site);
+    return model;
   }
 
   private fileSizeOrUndefined(filePath: string): number | undefined {
@@ -504,14 +523,20 @@ export class TraceabilityPublishCommands {
     },
   ): Promise<AttachmentUploadResult> {
     return this.deps.workspaceTrust.run(async (trustedSignal) => {
-      const credentials = await this.deps.jiraCredentials();
-      if (credentials === undefined || site !== this.deps.siteUrl()) {
-        const reason = "Connect Jira access for the original site to upload these files.";
-        return { failed: [], cancelled: [], blocked: files.map((file) => ({ file, reason })) };
+      const isSiteCurrent = (): boolean => site === this.deps.siteUrl();
+      const blocked = (): AttachmentUploadResult => ({
+        failed: [], cancelled: [],
+        blocked: files.map((file) => ({ file, reason: "Connect Jira access for the original site to upload these files." })),
+      });
+      if (!isSiteCurrent()) {return blocked();}
+      const credentials = await this.deps.jiraCredentials(site);
+      if (credentials === undefined || !isSiteCurrent()) {
+        return blocked();
       }
       const meta = policy === undefined
         ? await fetchJiraAttachmentMeta({ site, credentials, logger: this.logger, signal: trustedSignal })
         : { enabled: policy.available, uploadLimit: policy.uploadLimitBytes };
+      if (!isSiteCurrent()) {return blocked();}
       return uploadJiraAttachmentsWithProgress({
         site,
         meta,
@@ -520,6 +545,7 @@ export class TraceabilityPublishCommands {
         files,
         logger: this.logger,
         signal: trustedSignal,
+        isSiteCurrent,
         spool: this.attachmentSpool,
         operationId,
         reserveRetry,
@@ -546,7 +572,8 @@ export class TraceabilityPublishCommands {
   private reportPublishSuccess(
     outcome: PublishOutcome,
     request: PublishRequest,
-    attachedCount: number
+    attachedCount: number,
+    site: string
   ): void {
     const base = publishOutcomeLead(outcome, request);
     const notes = [...outcome.warnings];
@@ -556,7 +583,8 @@ export class TraceabilityPublishCommands {
     this.showBrowseToast(
       notes.length > 0 ? `${base} · ${notes.join(" · ")}` : base,
       outcome,
-      "info"
+      "info",
+      site
     );
   }
 
@@ -578,8 +606,7 @@ export class TraceabilityPublishCommands {
     const undispatched = upload.unknown?.undispatched.length ?? 0;
     if (undispatched > 0) {notes.push(`${undispatched} ${plural(undispatched, "attachment")} still pending`);}
     const message = [...notes, ...outcome.warnings].join(" · ");
-    const adapter = this.deps.subsystem()?.getActiveAdapter() ?? this.deps.fallbackAdapter();
-    const url = adapter.browseUrl(outcome.ref);
+    const url = this.executionUrl(outcome, site);
     const buttons = pendingAttachmentRetry(upload).length > 0 ? ["Retry"] : [];
     if (url) {buttons.push("Open in Jira");}
     Promise.resolve(vscode.window.showWarningMessage(message, ...buttons))
@@ -596,10 +623,10 @@ export class TraceabilityPublishCommands {
   private showBrowseToast(
     message: string,
     outcome: PublishOutcome,
-    level: "info" | "warn"
+    level: "info" | "warn",
+    site: string
   ): void {
-    const adapter = this.deps.subsystem()?.getActiveAdapter() ?? this.deps.fallbackAdapter();
-    const url = adapter.browseUrl(outcome.ref);
+    const url = this.executionUrl(outcome, site);
     const buttons = url ? ["Open in Jira"] : [];
     const show =
       level === "info"
@@ -614,6 +641,12 @@ export class TraceabilityPublishCommands {
       .catch(() => undefined);
   }
 
+  private executionUrl(outcome: PublishOutcome, site: string): string | undefined {
+    if (site !== this.deps.siteUrl()) {return undefined;}
+    const adapter = this.deps.subsystem()?.getActiveAdapter() ?? this.deps.fallbackAdapter();
+    return adapter.browseUrl(outcome.ref);
+  }
+
   private reportPublishFailure(error: unknown): void {
     if (error instanceof OutcomeUnknownRecoveryPersistenceError) {
       this.logger.warn("Publish outcome unknown; local recovery record was not saved", {
@@ -622,17 +655,18 @@ export class TraceabilityPublishCommands {
       });
       vscode.window.showWarningMessage(
         `Publish outcome unknown: it possibly succeeded. Correlation: ${error.operationId}. `
-        + `The local recovery record could not be saved: ${error.persistenceCause}`
+        + `The local recovery record could not be saved: ${error.persistenceCause}. Check the remote service before retrying.`
       );
       return;
     }
-    if (error instanceof RemoteOutcomeUnknownError) {
+    const ambiguity = remoteOutcomeUnknown(error);
+    if (ambiguity) {
       this.logger.warn("Publish outcome unknown; the remote operation possibly succeeded", {
-        operationId: error.operationId,
-        message: error.message,
+        operationId: ambiguity.operationId,
+        message: ambiguity.message,
       });
       vscode.window.showWarningMessage(
-        `Publish outcome unknown: ${error.message} Correlation: ${error.operationId}.`
+        `Publish outcome unknown: ${ambiguity.message} Correlation: ${ambiguity.operationId}.`
       );
       return;
     }
@@ -726,14 +760,15 @@ export class TraceabilityPublishCommands {
       },
       browseFiles: () => this.browsePublishFiles(),
       attachPending: (runId: string, publicationId?: string) => this.deps.mutation(async () => {
+        const site = this.deps.siteUrl();
         try {
-          return await this.retryOnce(runId, this.deps.siteUrl(), publicationId);
+          return await this.retryOnce(runId, site, publicationId);
         } catch (error) {
           if (!(await explainWorkspaceTrust(error))) {throw error;}
           const ledger = this.deps.publishLedger();
           const entry = publicationId === undefined
-            ? ledger?.find(runId, this.deps.siteUrl())
-            : ledger?.findPublication(runId, this.deps.siteUrl(), publicationId);
+            ? ledger?.find(runId, site)
+            : ledger?.findPublication(runId, site, publicationId);
           const remaining = entry?.pendingAttachments.length ?? 0;
           return { remaining };
         }

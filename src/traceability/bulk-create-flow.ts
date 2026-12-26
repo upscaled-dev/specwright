@@ -1,4 +1,5 @@
 import type { AuthoredTest, NewTestSpec } from "./contracts";
+import { remoteOutcomeUnknown, type RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg } from "../utils/text";
 import { createAndTagTest } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
@@ -29,6 +30,7 @@ export interface BulkCreateResult {
   readonly created: ReadonlyArray<{ scenario: BulkCreateScenario; key: string }>;
   readonly failed: ReadonlyArray<{ scenario: BulkCreateScenario; reason: string }>;
   readonly authored: ReadonlyArray<{ scenario: BulkCreateScenario; test: AuthoredTest }>;
+  readonly uncertain?: { readonly scenario: BulkCreateScenario; readonly error: RemoteOutcomeUnknownError };
 }
 
 const FILE_CHANGED = "the feature file changed during the batch";
@@ -89,6 +91,8 @@ export async function runBulkCreate(
         created.push({ scenario, key: test.key });
       }
     } catch (error) {
+      const ambiguity = remoteOutcomeUnknown(error);
+      if (ambiguity) {return { created, failed, authored, uncertain: { scenario, error: ambiguity } };}
       failed.push({ scenario, reason: errMsg(error) });
     }
   }

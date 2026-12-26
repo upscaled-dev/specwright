@@ -46,6 +46,8 @@ The connection test authenticates with Xray and, when the workspace already cont
 
 Later, use **Specwright: Manage Xray Connection** to update credentials, test the connection, disconnect, or open the relevant settings.
 
+Changing the site setting switches to the credentials saved for that site and uses its own test and Test Set caches. A pending Xray action may close or show a connection error during the switch. Reopen it after the new site appears. If an in-flight write reports an unknown outcome, check the previous site before retrying. Changing only the spelling of the same host, such as adding a trailing slash, keeps the current connection.
+
 ![Xray connection setup](../images/setup-xray.png)
 
 ## A safe first pass for a trial
@@ -160,6 +162,8 @@ There are two local-linking workflows:
 
 Confirming an existing test inserts its `@TEST_…` tag into the local feature file. **Unlink** removes only that local test tag. Neither action edits the remote Xray test.
 
+Save pending feature edits before linking or unlinking. If the declaration moved, reopen the picker or repeat the drag from the current scenario row. To create a test for a scenario with Examples, start from the outline. The Examples row supports links to existing tests. If Xray created a test and the local link failed, use the reported key to link that test.
+
 For an unlinked scenario, the same picker can offer **Create new Xray test from this scenario**. Choose **Create only**, or optionally add the new test to an existing Test Set, Test Plan, or both. Enter exact keys in the same project; Specwright resolves every chosen target before the final confirmation names the project, site, scenario, and targets. Confirmation creates one Cucumber test with the scenario name and current Gherkin, then Specwright inserts the returned `@TEST_…` tag and refreshes its metadata. Cancelling setup or confirmation creates nothing. If Xray creates the test but does not return a key, or the local tag cannot be written, Specwright reports the remote test without claiming it linked the scenario.
 
 ### Create tests and containers
@@ -169,6 +173,8 @@ These actions make remote changes and always ask for confirmation:
 - **Create tests** creates one Xray Cucumber test for each selected untraced scenario. The scenario name and its current Gherkin are sent to Xray, then Specwright adds the returned test tag locally. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for what is left out of the text that is sent.
 - The Test Set and Test Plan icon pairs create a new container or add the selected tests to an existing one. Hover an icon to see its current action and state. A new Test Set defaults to the project and `Test Set` without a member count. Its confirmation still names the selected count, while its success message reports only the created key. Adding to an existing container asks for its exact key, verifies that it is the expected container type in the selected project, and names the key, project, site, and selected count before writing.
 - **Create Execution** creates an empty remote Test Execution in the selected project. It has no results until you publish a run to it later.
+
+If Xray returns no usable receipt or returns both a result and errors, Specwright warns that the outcome is unknown. Check the original site before trying again. Look for the issue ID in the warning, or search the project for the name you entered. Keep the operation ID for troubleshooting. A bulk create stops at the uncertain test and keeps the tests it already confirmed.
 
 **Create tests** offers the same optional existing Test Set and Test Plan choices as single-scenario creation. Each chosen target receives one membership request containing the issue IDs returned by the successful creates. Membership does not wait for sync. An association failure keeps the created tests and local tags and reports the failed target separately. Missing returned IDs are named; unreadable added counts and cancellation after a request starts require inspecting the target before retrying. Cancellation or an unknown membership outcome stops further association requests and names targets that were not attempted. Specwright never retries creation or membership automatically. Adapters without existing-container support keep the create-only flow.
 
@@ -216,6 +222,8 @@ In the **Publish** tab:
 ![The Publish tab shows five mapped scenarios ready for a new execution and excludes the three untraced scenarios in Workspace](../images/publish-xray.png)
 
 Creating a new execution imports results as a new Xray Test Execution. Appending imports results into the execution you selected. Publishing does not launch a remote test run.
+
+If Specwright cannot confirm whether the import reached Xray, it records the outcome as unknown and shows a warning with the operation ID. Check Xray for the results before publishing again. If the local record cannot be saved, the warning still gives you the operation ID.
 
 If you enter an optional Test Plan key, Specwright checks that your Xray account can read it as a Test Plan before importing results. This check uses your Xray credentials and does not require Jira credentials. A missing plan, wrong issue type, or failed lookup leaves the form open so you can correct the key, clear the field, or retry. No results are imported until the check succeeds.
 

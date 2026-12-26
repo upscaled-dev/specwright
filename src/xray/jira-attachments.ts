@@ -111,6 +111,9 @@ export interface JiraAttachmentUploadDeps {
   sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
   random?: (() => number) | undefined;
   signal?: AbortSignal | undefined;
+  // The site may change while a snapshot or reservation is being prepared. Let a dispatched POST
+  // settle on its original site and stop before starting another request.
+  isSiteCurrent?: (() => boolean) | undefined;
   spool?: Pick<AttachmentSpool, "openSnapshot" | "discard"> | undefined;
   operationId?: string | undefined;
   meta?: JiraAttachmentMeta | undefined;
@@ -223,7 +226,7 @@ class JiraAttachmentUpload {
   }
 
   private aborted(): boolean {
-    return this.deps.signal?.aborted ?? false;
+    return this.deps.signal?.aborted === true || this.deps.isSiteCurrent?.() === false;
   }
 
   private async uploadOne(
@@ -245,6 +248,10 @@ class JiraAttachmentUpload {
         return { outcome: "failed", streamedBytes: 0 };
       }
       const reservation = await this.deps.reserveRetry?.(file);
+      if (this.aborted()) {
+        await reservation?.restore();
+        return { outcome: "cancelled", streamedBytes: 0 };
+      }
       await reservation?.unrecoverable();
       spool?.discard([file]);
       this.deps.logger.warn("Attachment skipped: local copy missing or corrupt");

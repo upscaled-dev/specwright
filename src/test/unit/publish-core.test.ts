@@ -14,8 +14,13 @@ import {
   type PublishableResult,
   type PublishableSummary,
 } from "../../traceability/publish-core";
-import { projectFromKey } from "../../xray/xray-adapter";
-import { buildArtifactResults } from "../../traceability/run-artifact-store";
+import { projectFromKey, XrayAdapter } from "../../xray/xray-adapter";
+import { ArtifactBuilder, buildArtifactResults } from "../../traceability/run-artifact-store";
+import { ExtensionConfig } from "../../core/extension-config";
+import { FeatureParser, isOutlineExampleRow } from "../../parsers/feature-parser";
+import { resolveBatchSelection } from "../../traceability/batch-selection";
+import { runPreflightFlow } from "../../traceability/preflight-flow";
+import { artifactKeyResolver, buildTraceabilitySnapshot } from "../../traceability/traceability-model";
 import { sameScenario } from "../../traceability/scenario-ref";
 import type {
   BatchSelection,
@@ -205,6 +210,80 @@ describe("publishableResults", () => {
 });
 
 describe("publishableResults: outline exclusion (capture-path faithful)", () => {
+  it.each([
+    { mappedFirst: true, state: "unmapped", testKey: undefined },
+    { mappedFirst: false, state: "unmapped", testKey: undefined },
+    { mappedFirst: true, state: "duplicate-mapping", testKey: "PAY-11" },
+    { mappedFirst: false, state: "duplicate-mapping", testKey: "PAY-11" },
+  ] as const)(
+    "publishes the mapped outline after excluding a same-title $state sibling (mapped first: $mappedFirst)",
+    async ({ mappedFirst, state, testKey }) => {
+      const filePath = "/repo/features/payments.feature";
+      const outline = (method: string) => [
+        "Scenario Outline: Pay with <method>",
+        "  Given a purchase by <method>",
+        "  Examples:",
+        "    | method |",
+        `    | ${method} |`,
+      ].join("\n");
+      const card = `@TEST_PAY-5\n${outline("card")}`;
+      const cash = (testKey ? `@TEST_${testKey} @TEST_PAY-12\n` : "") + outline("cash");
+      const cases = mappedFirst ? [card, cash] : [cash, card];
+      const parsed = FeatureParser.create().parseFeatureContent(["Feature: Payments", ...cases].join("\n\n"))!;
+      const rows = parsed.scenarios.filter(isOutlineExampleRow);
+      const adapter = new XrayAdapter(ExtensionConfig.create(undefined, false));
+      const snapshot = buildTraceabilitySnapshot(
+        [{ filePath, scenarios: parsed.scenarios }], {}, adapter.keyGrammar
+      );
+      const selection: BatchSelection = { kind: "feature", filePath };
+
+      await expect(runPreflightFlow(selection, {
+        snapshot: () => snapshot,
+        resolve: resolveBatchSelection,
+        ui: {
+          choose: async (items) => {
+            expect(items).toHaveLength(2);
+            expect(items).toContainEqual(expect.objectContaining({
+              scenario: expect.objectContaining({ kind: "outline", name: "Pay with <method>" }),
+              state: "ready", testKey: "PAY-5",
+            }));
+            const excluded = items.find((item) => item.state === state);
+            expect(excluded?.scenario).toMatchObject({ kind: "outline", name: "Pay with <method>" });
+            expect(excluded?.testKey).toBe(testKey);
+            return { kind: "run", outcome: "exclude" };
+          },
+          repair: async () => undefined,
+        },
+        runner: {
+          run: async (selection, invocations, decisions, reviewed) => {
+            expect(invocations).toEqual([{ kind: "path-filter", target: filePath }]);
+            expect(decisions).toMatchObject([{ state, outcome: "exclude" }]);
+            expect(decisions[0]?.testKey).toBe(testKey);
+            const run = new ArtifactBuilder(selection, artifactKeyResolver(reviewed), decisions);
+            run.addShard({
+              workingDir: "/repo",
+              command: "playwright test",
+              success: true,
+              exitCode: 0,
+              details: rows.map((row) => ({
+                featurePath: filePath, lineNumber: row.lineNumber,
+                scenarioName: row.substitutedName ?? row.name, outlineName: row.outlineName, status: "passed",
+              })),
+            });
+            const captured = run.seal("complete");
+            expect(captured.results).toHaveLength(2);
+            const excluded = captured.results.find((result) => result.testKey === undefined);
+            expect(excluded?.scenario.line).toBe(rows.find((row) => row.substitutedName === "Pay with cash")?.lineNumber);
+            expect(excluded?.scenario.line).not.toBe(decisions[0]?.scenario.line);
+            const result = publishableResults(captured);
+            expect(result.publishable).toMatchObject([{ testKey: "PAY-5", iterations: [{ name: "Pay with card" }] }]);
+            expect(summarizePublishable(result)).toMatchObject({ passed: 1, total: 1, excludedCount: 1, unmappedCount: 0 });
+          },
+        },
+      })).resolves.toBe(true);
+    }
+  );
+
   it("drops an excluded outline whose captured rows resolve to the same declaration as preflight", () => {
     const feature = "/repo/features/math.feature";
     const declLine = 5;

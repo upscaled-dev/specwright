@@ -72,15 +72,7 @@ export function addTestsToContainerMutation(
   return `mutation { ${mutation}(issueId: ${JSON.stringify(issueId)}, testIssueIds: [${members}]) { addedTests warning } }`;
 }
 
-export function parseAddTestsToContainer(
-  body: unknown,
-  kind: TestContainerKind
-): AddTestsToContainerResult {
-  const { mutation } = xrayContainerShape(kind);
-  const data = body !== null && typeof body === "object"
-    ? (body as { data?: Record<string, Record<string, unknown> | null> | null }).data
-    : undefined;
-  const result = data?.[mutation];
+export function parseAddTestsToContainer(result: Record<string, unknown> | undefined): AddTestsToContainerResult {
   const addedTests = Array.isArray(result?.["addedTests"])
     && result["addedTests"].every((value) => typeof value === "string")
     ? result["addedTests"] as string[]

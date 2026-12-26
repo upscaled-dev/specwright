@@ -12,7 +12,7 @@ import {
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import type { TraceabilitySnapshot } from "../../traceability/traceability-model";
 import { Logger } from "../../utils/logger";
-import { applyWsEdit, EditEntry } from "./helpers/workspace-edit";
+import { editableDocument, EditEntry } from "./helpers/workspace-edit";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
 
 const FEATURE = "/ws/a.feature";
@@ -73,38 +73,26 @@ interface FakeWorkspace {
   text(filePath?: string): string;
 }
 
-function docFor(filePath: string, text: string): vscode.TextDocument {
-  const lines = text.split("\n");
-  return {
-    uri: vscode.Uri.file(filePath),
-    eol: vscode.EndOfLine.LF,
-    getText: () => text,
-    lineAt: (n: number) => ({ text: lines[n] ?? "", rangeIncludingLineBreak: new vscode.Range(n, 0, n + 1, 0) }),
-    save: () => Promise.resolve(true),
-  } as unknown as vscode.TextDocument;
-}
-
 // A workspace whose documents actually change: every applied edit is replayed into the file's text, so
 // a later write in the same batch reads the lines the earlier one shifted. A path with no entry here is
 // a file that no longer exists and refuses to open.
 function fakeWorkspace(files: Record<string, string> = { [FEATURE]: SOURCE }): FakeWorkspace {
-  const contents = new Map(Object.entries(files));
+  const documents = new Map(Object.entries(files).map(([path, text]) => [path, editableDocument(text, path)]));
   vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation((uri: unknown) => {
     const filePath = (uri as vscode.Uri).fsPath;
-    const text = contents.get(filePath);
-    return text === undefined
+    const editor = documents.get(filePath);
+    return editor === undefined
       ? Promise.reject(new Error(`cannot open ${filePath}`))
-      : Promise.resolve(docFor(filePath, text));
+      : Promise.resolve(editor.doc as unknown as vscode.TextDocument);
   });
   const applied: Recorded[][] = [];
   vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
     const entries = (edit as unknown as { __entries: Recorded[] }).__entries;
     applied.push(entries);
     const filePath = entries[0]!.uri.fsPath;
-    contents.set(filePath, applyWsEdit(contents.get(filePath) ?? "", entries));
-    return Promise.resolve(true);
+    return Promise.resolve(documents.get(filePath)!.applyEdit(edit));
   });
-  return { applied, text: (filePath = FEATURE) => contents.get(filePath) ?? "" };
+  return { applied, text: (filePath = FEATURE) => documents.get(filePath)?.doc.getText() ?? "" };
 }
 
 interface Rig {
@@ -462,8 +450,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
   });
 
   it("releases the bulk guard before an optional warning summary settles", async () => {
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(docFor(FEATURE, SOURCE));
-    vi.spyOn(vscode.workspace, "applyEdit").mockResolvedValue(true);
+    fakeWorkspace({ [FEATURE]: SOURCE.replace("\n\nScenario: Log in", "\n@smoke\nScenario: Log in") });
     const never = new Promise<never>(() => undefined);
     const warning = "Project CALC may require administrator reindexing";
     const toast = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation((_message, options) => (

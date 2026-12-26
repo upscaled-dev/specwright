@@ -118,17 +118,8 @@ export async function runRemoteOperation<T>(
       });
       return result;
     } catch (error) {
-      if (!(error instanceof RetryableRemoteError)) {
-        deps.logger?.warn("Remote operation failed", {
-          operationId: deps.identity.id,
-          operation: deps.identity.name,
-          operationClass: policy.class,
-          attempt,
-          outcomeCertainty: "failed" satisfies OutcomeCertainty,
-        });
-        throw error;
-      }
-      if (policy.class !== "read" && !policy.idempotencyKey) {
+      const retryable = error instanceof RetryableRemoteError;
+      if (error instanceof RemoteOutcomeUnknownError || (retryable && policy.class !== "read" && !policy.idempotencyKey)) {
         deps.logger?.warn("Remote operation outcome is unknown", {
           operationId: deps.identity.id,
           operation: deps.identity.name,
@@ -136,13 +127,13 @@ export async function runRemoteOperation<T>(
           attempt,
           outcomeCertainty: "unknown" satisfies OutcomeCertainty,
         });
-        throw new RemoteOutcomeUnknownError(
+        throw error instanceof RemoteOutcomeUnknownError ? error : new RemoteOutcomeUnknownError(
           deps.identity.name,
           deps.identity.id,
           "The response did not prove whether the operation committed."
         );
       }
-      if (attempt >= policy.attempts || deps.signal?.aborted) {
+      if (!retryable || attempt >= policy.attempts || deps.signal?.aborted) {
         deps.logger?.warn("Remote operation failed", {
           operationId: deps.identity.id,
           operation: deps.identity.name,

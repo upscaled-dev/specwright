@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import * as vscode from "vscode";
 import { AuthoringCommandDeps, TraceabilityAuthoringCommands } from "../../commands/traceability-authoring-commands";
+import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { scenarioDropId } from "../../traceability/board-data";
 import {
@@ -490,6 +491,25 @@ describe("TraceabilityAuthoringCommands.pushScenarioText", () => {
 
     expect(String(error.mock.calls[0]?.[0])).toBe("Could not push this scenario's text to CALC-1: permission denied");
     expect(logged.mock.calls[0]?.[1]).toMatchObject({ key: "CALC-1" });
+  });
+
+  it("reports a mixed push receipt as unknown and skips updating the baseline", async () => {
+    fakeWorkspace();
+    const warning = acceptPush();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const ambiguity = new RemoteOutcomeUnknownError("The Xray write", "push-op", "Xray returned data and errors for issue id 45678.");
+    const { commands, pushes, merged } = pushRig({
+      snapshot: linkSnapshot({ meta: { key: "CALC-1", issueId: "45678", gherkin: "Scenario: Log in\n  Given an old step" } }),
+      remote: { key: "CALC-1", issueId: "45678", gherkin: "Scenario: Log in\n  Given an old step" },
+      pushGherkin: () => Promise.reject(new Error("Adapter request failed", { cause: ambiguity })),
+    });
+
+    await commands.pushScenarioText(scenarioDropId(LOGIN), "CALC-1");
+
+    expect(pushes).toHaveLength(1);
+    expect(merged).toEqual([]);
+    expect(error).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenLastCalledWith(`The outcome of pushing text to CALC-1 is unknown. ${ambiguity.recoveryMessage}`);
   });
 
   it("runs one push at a time, so a second door cannot double-write the same test", async () => {

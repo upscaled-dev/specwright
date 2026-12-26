@@ -23,11 +23,12 @@ import {
 import {
   applyTagInsert as insertTag,
   applyTagRemove as removeTag,
+  tagTarget,
   TagWrite,
 } from "../traceability/tag-edit";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
-import type { WorkspaceTrust } from "../core/workspace-trust";
+import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { providerWarnings } from "../traceability/provider-warnings";
 import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssociationConfirmation } from "./test-create-associations";
 
@@ -148,6 +149,7 @@ export class TraceabilityLinkCommands {
       title: `Link scenario to ${adapter.label} test`,
       searchPlaceholder: `Search ${adapter.label} tests`,
     });
+    let target = scenario;
     await runLinkPickerFlow({
       ui,
       linkedTests,
@@ -161,15 +163,15 @@ export class TraceabilityLinkCommands {
         ? { createLabel: `Create new ${adapter.label} test from this scenario…` }
         : {}),
       ...(adapter.remoteSearch ? { remoteSearch: adapter.remoteSearch } : {}),
-      linkExisting: (key, synced) => this.linkExisting(scenario, key, synced, adapter),
-      createNew: () => this.createTestFromScenario(adapter, scenario),
+      linkExisting: (key, synced) => this.linkExisting(target, key, synced, adapter),
+      createNew: () => this.createTestFromScenario(adapter, target),
       openLinked: (key) => {
         this.browseIssue(adapter, key).catch((error) => {
           this.logger.warn("Opening the linked issue failed", { error: errMsg(error) });
         });
       },
       unlink: async (key) => {
-        if ((await this.applyTagRemove(scenario, key, adapter.keyGrammar)) === "rejected") {
+        if ((await this.applyTagRemove(target, key, adapter.keyGrammar, (ref) => {target = ref;})) === "rejected") {
           throw new Error(REJECTED_WRITE);
         }
       },
@@ -210,19 +212,21 @@ export class TraceabilityLinkCommands {
   private applyTagInsert(
     scenario: ScenarioRef,
     key: string,
-    grammar: KeyGrammar
+    grammar: KeyGrammar,
+    sourceCurrent?: () => boolean
   ): Promise<TagWrite<"inserted">> {
     this.deps.workspaceTrust.require();
-    return insertTag(scenario, key, grammar, this.deps.workspaceTrust);
+    return insertTag(scenario, key, grammar, this.deps.workspaceTrust, sourceCurrent);
   }
 
   private applyTagRemove(
     scenario: ScenarioRef,
     key: string,
-    grammar: KeyGrammar
+    grammar: KeyGrammar,
+    onRemoved?: (ref: ScenarioRef) => void
   ): Promise<TagWrite<"removed">> {
     this.deps.workspaceTrust.require();
-    return removeTag(scenario, key, grammar, this.deps.workspaceTrust);
+    return removeTag(scenario, key, grammar, this.deps.workspaceTrust, onRemoved);
   }
 
   private async createTestFromScenario(
@@ -231,20 +235,16 @@ export class TraceabilityLinkCommands {
   ): Promise<void> {
     const authoring = adapter.testAuthoring;
     if (!authoring) {return;}
+    const providerLabel = adapter.label;
+    const site = this.deps.siteUrl();
     const project = await this.resolveProjectForCreate();
     if (project === undefined) {return;}
     const targets = await prepareTestCreateAssociations(adapter, project, this.logger);
     if (targets === undefined) {return;}
 
-    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
-    const spec: NewTestSpec = {
-      project,
-      summary: scenario.name,
-      gherkin: scenarioGherkinSlice(doc.getText().split("\n"), scenario.line),
-    };
     const ui: AuthorScenarioTestUi = {
       confirm: () =>
-        this.confirmCreateTest(project, this.deps.siteUrl(), scenario.name, adapter.label, targets),
+        this.confirmCreateTest(project, site, scenario.name, providerLabel, targets),
       info: (message) => {
         vscode.window.showInformationMessage(message);
       },
@@ -256,13 +256,25 @@ export class TraceabilityLinkCommands {
     let authored: AuthoredTest | undefined;
     let failure: string | undefined;
     try {
-      await authorScenarioTest(spec, adapter.label, ui, {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
+      const target = tagTarget(doc, scenario);
+      if ("error" in target) {throw new Error(target.error);}
+      if (scenario.kind === "examplesBlock") {throw new Error("Create the test from the scenario outline.");}
+      const version = doc.version;
+      const sourceCurrent = (): boolean => !doc.isClosed && !doc.isDirty && doc.version === version;
+      const spec: NewTestSpec = {
+        project,
+        summary: scenario.name,
+        gherkin: scenarioGherkinSlice(target.lines, scenario.line),
+      };
+      await authorScenarioTest(spec, providerLabel, ui, {
         createTest: async (input, signal) => {
+          if (!sourceCurrent()) {throw new Error("The feature changed. Save it and reopen the Link tab.");}
           authored = await authoring.createTest(input, signal);
           return authored;
         },
         insertTag: async (key) => {
-          if ((await this.applyTagInsert(scenario, key, adapter.keyGrammar)) === "rejected") {
+          if ((await this.applyTagInsert(scenario, key, adapter.keyGrammar, sourceCurrent)) === "rejected") {
             merge(key);
             throw new TagWriteRejected(
               `${key} was created, but ${REJECTED_WRITE}. Add ${buildTestTag(adapter.keyGrammar, key)} to the scenario by hand, or link it to ${key} from the picker.`
@@ -273,13 +285,18 @@ export class TraceabilityLinkCommands {
       });
     } catch (error) {
       failure = errMsg(error);
+      const ambiguity = remoteOutcomeUnknown(error);
+      if (ambiguity) {
+        vscode.window.showWarningMessage(`The create outcome is unknown. ${ambiguity.recoveryMessage}`);
+        return;
+      }
       this.logger.error("Create test from scenario failed", { error: errMsg(error) });
       vscode.window.showErrorMessage(
         error instanceof TagWriteRejected
           ? error.message
           : authored !== undefined
-            ? `The ${adapter.label} test ${authored.key ?? authored.issueId ?? "with unreadable key and id"} was created, but linking the scenario failed: ${errMsg(error)}`
-            : `Could not create the ${adapter.label} test: ${errMsg(error)}`
+            ? `The ${providerLabel} test ${authored.key ?? authored.issueId ?? "with unreadable key and id"} was created, but linking the scenario failed: ${failure}`
+            : `Could not create the ${providerLabel} test: ${failure}`
       );
     } finally {
       if (authored !== undefined) {
@@ -287,7 +304,7 @@ export class TraceabilityLinkCommands {
       }
       const warnings = providerWarnings(authored?.warnings ?? []);
       if (warnings.count > 0) {
-        this.logger.warn(`${adapter.label} returned warnings creating a test`, {
+        this.logger.warn(`${providerLabel} returned warnings creating a test`, {
           scenario: scenario.name,
           ...(authored?.key !== undefined ? { key: authored.key } : {}),
           warnings: warnings.detail,

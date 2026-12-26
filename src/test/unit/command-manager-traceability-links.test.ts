@@ -10,6 +10,8 @@ import { ExtensionConfig } from "../../core/extension-config";
 import { ExternalRef, SyncProgress, SyncScope, TraceabilityAdapter } from "../../traceability/contracts";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
 import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
+import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
+import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../../traceability/adapter-contract";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import { PublishLedger } from "../../traceability/publish-ledger";
 import { BoardPanel, BoardPanelDeps } from "../../traceability/board-panel";
@@ -19,8 +21,8 @@ import { NO_PROJECT_SCOPE, ProjectScopeStore, projectScopeStore } from "../../tr
 import { BoardViewModel, scenarioDropId } from "../../traceability/board-data";
 import { buildTraceabilitySnapshot, type TraceabilitySnapshot } from "../../traceability/traceability-model";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import { applyWsEdit, EditEntry } from "./helpers/workspace-edit";
-import { captureHandlers, fakeDoc, makeContext, memento } from "./helpers/command-manager-harness";
+import { stubEditableDocument } from "./helpers/workspace-edit";
+import { captureHandlers, makeContext, memento } from "./helpers/command-manager-harness";
 import { connectBrowserClient, fakeScope, type StubPanel } from "./helpers/board-panel-driver";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { connected, configWith, mapCredentialStore } from "./helpers/xray-setup-driver";
@@ -301,36 +303,20 @@ describe("traceability linkScenario command", () => {
 
   it("inserts the grammar-built test tag above the untraced scenario via a WorkspaceEdit", async () => {
     const adapter = await syncedAdapter();
-    const feature = "Feature: F\n\nScenario: A\n  Given x\n";
-    const doc = {
-      uri: vscode.Uri.file("/ws/a.feature"),
-      getText: () => feature,
-      save: () => Promise.resolve(true),
-    };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
-    const applied: Array<{ __entries: Array<{ op: string; text: string }> }> = [];
-    vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-      applied.push(edit as unknown as { __entries: Array<{ op: string; text: string }> });
-      return Promise.resolve(true);
-    });
+    const { doc, apply } = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
 
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
     await confirmLink(handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode), "5");
 
-    expect(applied).toHaveLength(1);
-    expect(applied[0]!.__entries).toHaveLength(1);
-    expect(applied[0]!.__entries[0]).toMatchObject({ op: "insert", text: "@TC-5\n" });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.getText()).toBe("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
+    expect(doc.save).toHaveBeenCalledOnce();
   });
 
   it("reports an error rather than a link when the workspace refuses the tag edit", async () => {
     const adapter = await syncedAdapter();
-    const doc = {
-      uri: vscode.Uri.file("/ws/a.feature"),
-      getText: () => "Feature: F\n\nScenario: A\n  Given x\n",
-      save: () => Promise.resolve(true),
-    };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
-    vi.spyOn(vscode.workspace, "applyEdit").mockResolvedValue(false);
+    const { apply } = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
+    apply.mockResolvedValue(false);
     const error = vi.spyOn(vscode.window, "showErrorMessage");
 
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
@@ -341,10 +327,7 @@ describe("traceability linkScenario command", () => {
 
   it("reports an already linked scenario without writing the same tag twice", async () => {
     const adapter = await syncedAdapter();
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(
-      fakeDoc("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n")
-    );
-    const apply = vi.spyOn(vscode.workspace, "applyEdit");
+    const { apply } = stubEditableDocument("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
 
@@ -360,6 +343,7 @@ describe("traceability linkScenario command", () => {
 
   it("opens the Coverage Board and reveals the contextual Link tab", async () => {
     const adapter = await syncedAdapter();
+    stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
     const pending = handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode);
 
@@ -395,11 +379,8 @@ describe("traceability linkScenario command", () => {
       });
       vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
       vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
-      vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(fakeDoc("Feature: F\n\nScenario: A\n  Given x\n"));
-      const apply = vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(async () => {
-        if (mode === "tag threw") { throw new Error("editor closed"); }
-        return true;
-      });
+      const { apply } = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
+      if (mode === "tag threw") {apply.mockRejectedValueOnce(new Error("editor closed"));}
       const error = vi.spyOn(vscode.window, "showErrorMessage");
       const logger = Logger.create();
       const warning = vi.spyOn(logger, "warn");
@@ -431,13 +412,8 @@ describe("traceability linkScenario command", () => {
   it.each(["linked", "missing", "rejected"] as const)("shows and unlinks an existing picker row when %s", async (mode) => {
     const adapter = await syncedAdapter();
     const scenario: ScenarioRef = { filePath: "/ws/a.feature", line: 4, name: "A", kind: "scenario" };
-    let source = "Feature: F\n\n@TC-5\nScenario: A\n  Given x\n";
-    vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async () => fakeDoc(source));
-    const apply = vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(async (edit) => {
-      if (mode === "rejected") { return false; }
-      source = applyWsEdit(source, (edit as unknown as { __entries: EditEntry[] }).__entries);
-      return true;
-    });
+    const { doc, apply } = stubEditableDocument("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
+    if (mode === "rejected") {apply.mockResolvedValueOnce(false);}
     const errors = vi.spyOn(vscode.window, "showErrorMessage");
     const changed = new vscode.EventEmitter<void>();
     const manager = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
@@ -461,11 +437,113 @@ describe("traceability linkScenario command", () => {
       else { expect(boardPosts(panel).filter((post) => post.type === "linked").at(-1)).toMatchObject({ rows: [] }); }
     });
     expect(apply).toHaveBeenCalledOnce();
-    expect(source.includes("@TC-5")).toBe(mode === "rejected");
+    expect(doc.getText().includes("@TC-5")).toBe(mode === "rejected");
     await receiveBoard(panel, "link", { type: "cancel" });
     await pending;
     manager.dispose(); changed.dispose(); adapter.dispose();
   });
+
+  it.each(["link", "create", "same-line unlink"] as const)(
+    "uses the live scenario after an unlink and %s within one picker session", async (action) => {
+      const base = new InMemoryTraceabilityAdapter();
+      base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "9", summary: "Nine" }], []);
+      await base.metadata.sync({ testKeys: ["5", "9"] });
+      const createTest = vi.fn().mockResolvedValue({ key: "9", warnings: [] });
+      const adapter: TraceabilityAdapter = {
+        id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
+        browseUrl: () => undefined, testAuthoring: { createTest },
+      };
+      const targetTags = action === "same-line unlink" ? "@smoke @TC-5" : "@TC-5";
+      const source = `Feature: F\n\n${targetTags}\nScenario: A\n  Given x\n\n@TC-11\nScenario: B\n  Given y\n`;
+      const { doc, apply } = stubEditableDocument(source);
+      vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+      const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
+      const manager = CommandManager.create(ctx);
+      const changed = new vscode.EventEmitter<void>();
+      const snapshot = () => buildTraceabilitySnapshot(
+        [{ filePath: doc.uri.fsPath, scenarios: ctx.featureParser.parseFeatureContent(doc.getText())!.scenarios }],
+        {}, adapter.keyGrammar, adapter.metadata!.snapshot()
+      );
+      manager.setTraceabilitySubsystem({
+        traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: snapshot,
+        knownTestKeys: () => ["5", "9"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
+      } as unknown as TraceabilitySubsystem);
+      try {
+        const original = snapshot().links.find((link) => link.testKey === "5")!;
+        const pending = traceabilityCommands(manager).linkScenario({ kind: "link", link: original });
+        const panel = win.__webviewPanels.at(-1)!;
+        await receiveBoard(panel, "shell", { type: "ready" });
+        expect(boardPosts(panel).filter((post) => post.type === "linked").at(-1)).toMatchObject({ rows: [{ key: "5" }] });
+        await receiveBoard(panel, "link", { type: "unlink", key: "5" });
+        await vi.waitFor(() => expect(boardPosts(panel).filter((post) => post.type === "linked").at(-1))
+          .toMatchObject({ rows: [] }));
+        await confirmLink(pending, action === "create" ? " create" : "9");
+
+        const newTags = action === "same-line unlink" ? "@smoke @TC-9" : "@TC-9";
+        expect(doc.getText()).toBe(source.replace(targetTags, newTags));
+        expect(snapshot().links.map((link) => [link.testKey, link.scenario.name])).toEqual([["9", "A"], ["11", "B"]]);
+        expect(apply).toHaveBeenCalledTimes(2);
+        expect(doc.save).toHaveBeenCalledTimes(2);
+        if (action === "create") {
+          expect(createTest).toHaveBeenCalledExactlyOnceWith({
+            project: "CALC", summary: "A", gherkin: "Scenario: A\n  Given x",
+          }, undefined);
+        } else {
+          expect(createTest).not.toHaveBeenCalled();
+        }
+      } finally {
+        manager.dispose(); changed.dispose(); base.dispose();
+      }
+    }
+  );
+
+  it.each(["before confirmation", "during confirmation", "during creation"] as const)(
+    "refuses stale single-create source %s even if the changes were saved", async (when) => {
+      const base = await syncedAdapter();
+      const source = "Feature: F\n\nScenario: A\n  Given x\n\nScenario: B\n  Given y\n";
+      const { doc, apply, setText } = stubEditableDocument(when === "before confirmation"
+        ? source.replace("Scenario: A", "Scenario: Different") : source);
+      const saveCorrection = async (): Promise<void> => {
+        setText(doc.getText().replace("Given x", "Given a corrected step"));
+        await doc.save();
+      };
+      const createTest = vi.fn(async () => {
+        if (when === "during creation") {await saveCorrection();}
+        return { key: "9", warnings: [] };
+      });
+      const mergeKeys = vi.fn().mockResolvedValue(undefined);
+      const adapter: TraceabilityAdapter = {
+        id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
+        browseUrl: () => undefined, testAuthoring: { createTest },
+        remoteSearch: { search: async () => ({ tests: [], complete: true }), mergeKeys },
+      };
+      vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async () => {
+        if (when === "during confirmation") {await saveCorrection();}
+        return "Create test" as never;
+      });
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      const handlers = captureHandlers(makeContext({
+        traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }),
+      }));
+      await confirmLink(handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode), " create");
+
+      if (when === "during creation") {
+        expect(createTest).toHaveBeenCalledExactlyOnceWith({
+          project: "CALC", summary: "A", gherkin: "Scenario: A\n  Given x",
+        }, undefined);
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("9 was created, but the feature file edit was not applied"));
+        await vi.waitFor(() => expect(mergeKeys).toHaveBeenCalledExactlyOnceWith(["9"]));
+      } else {
+        expect(createTest).not.toHaveBeenCalled();
+        expect(mergeKeys).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("Could not create"));
+      }
+      expect(apply).not.toHaveBeenCalled();
+      expect(doc.getText()).not.toContain("@TC-9");
+      base.dispose();
+    }
+  );
 
   it("merges a newly linked remote search result without repeating its tag write", async () => {
     vi.useFakeTimers();
@@ -477,8 +555,7 @@ describe("traceability linkScenario command", () => {
       browseUrl: () => undefined,
       remoteSearch: { search: async () => ({ tests: [{ key: "9", summary: "Remote checkout" }], complete: true }), mergeKeys },
     };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(fakeDoc("Feature: F\n\nScenario: A\n  Given x\n"));
-    const apply = vi.spyOn(vscode.workspace, "applyEdit").mockResolvedValue(true);
+    const { apply } = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
     try {
       const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter, logger }));
       const pending = handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode);
@@ -527,10 +604,7 @@ describe("traceability linkScenario command", () => {
       testAuthoring: { createTest: created },
     } as TraceabilityAdapter;
     const scenario = untracedNode.item.scenario as ScenarioRef;
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(
-      fakeDoc("Feature: F\n\nScenario: A\n  Given x\n")
-    );
-    vi.spyOn(vscode.workspace, "applyEdit").mockResolvedValue(true);
+    stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
     vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("CALC" as never);
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
 
@@ -567,8 +641,18 @@ describe("traceability linkScenario command", () => {
     changed.dispose();
   });
 
-  it.each(["single create only", "single associated", "bulk associated", "single membership failed", "single tag rejected"])("creates Cucumber tests through the live Xray adapter: %s", async (mode) => {
-    const bulk = mode === "bulk associated";
+  it.each([
+    "single create only", "single associated", "bulk associated", "single membership failed", "single tag rejected",
+    "single missing receipt", "single empty issue receipt", "single mixed receipt", "bulk mixed receipt", "bulk mixed second receipt",
+    "single adapter disposed during confirmation",
+  ])("creates Cucumber tests through the live Xray adapter: %s", async (mode) => {
+    const bulk = mode.startsWith("bulk");
+    const missingReceipt = mode === "single missing receipt";
+    const emptyReceipt = mode === "single empty issue receipt";
+    const partialBulk = mode === "bulk mixed second receipt";
+    const mixedReceipt = mode.includes("mixed");
+    const ambiguous = missingReceipt || emptyReceipt || mixedReceipt;
+    const disposedDuringConfirm = mode.includes("disposed");
     const associated = mode !== "single create only";
     const membershipFailed = mode === "single membership failed";
     const tagRejected = mode === "single tag rejected";
@@ -584,13 +668,18 @@ describe("traceability linkScenario command", () => {
     let activitySubscription: vscode.Disposable | undefined;
     try {
       await credentials.setCredentials("acme.atlassian.net", "client", "secret");
-      adapter = createXrayAdapterFactory(
+      const registry = new TraceabilityAdapterRegistry();
+      registry.register(createXrayAdapterFactory(
         credentials,
         () => Promise.resolve(connected("acme.atlassian.net")),
         memento(),
         { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined },
         trustedWorkspace()
-      ).create({ config, logger: Logger.create() });
+      ));
+      const logger = Logger.create();
+      const operations = vi.spyOn(logger, "info");
+      const operationWarnings = vi.spyOn(logger, "warn");
+      adapter = (await registry.activate("xray", { config, logger }))!;
       const metadata = adapter.metadata!;
       const metadataMerged = new Promise<void>((resolve) => {
         metadataSubscription = metadata.onDidChange(() => {
@@ -616,6 +705,12 @@ describe("traceability linkScenario command", () => {
           });
         }
         const tests = query.includes("key in") ? remoteTests.filter((test) => query.includes(test.jira.key)) : remoteTests;
+        if (query.includes("createTest(") && missingReceipt) {
+          return Promise.resolve(new Response("<html>Proxy status page</html>", { status: 200 }));
+        }
+        if (query.includes("createTest(") && emptyReceipt) {
+          return Promise.resolve(Response.json({ data: { createTest: { test: {}, warnings: [] } } }));
+        }
         const body = query.includes("getTestSets(")
           ? { data: { getTestSets: query.includes("CALC-111")
             ? { results: [{ issueId: "set-111", jira: { key: "CALC-111" } }] }
@@ -629,27 +724,31 @@ describe("traceability linkScenario command", () => {
           : query.includes("addTestsToTestPlan(")
             ? { data: { addTestsToTestPlan: { addedTests: Array.from({ length: count }, (_, index) => String(45678 + index)) } } }
           : query.includes("createTest(")
-          ? { data: { createTest: { test: { issueId: String(45678 + created), jira: { key: `calc-${9 + created++}` } }, warnings: [] } } }
+          ? {
+            data: { createTest: { test: { issueId: String(45678 + created), jira: { key: `calc-${9 + created++}` } }, warnings: [] } },
+            ...(mixedReceipt && (!partialBulk || created === 2)
+              ? { errors: [{ message: "Could not read back some test fields" }] } : {}),
+          }
           : { data: { getTests: { total: tests.length, results: tests } } };
         return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify(body)) } as Response);
       });
       const scenario = { filePath: "/ws/a.feature", line: 4, name: "A", kind: "scenario" } as const;
       const feature = "Feature: F\n\n@smoke\nScenario: A\n  Given x\n  Then y\n" + (bulk ? "\nScenario: B\n  Given z\n" : "");
-      let text = feature;
-      vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(() => Promise.resolve(fakeDoc(text)));
-      const applied: EditEntry[][] = [];
-      vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-        applied.push((edit as unknown as { __entries: EditEntry[] }).__entries);
-        if (!tagRejected) {text = applyWsEdit(text, applied.at(-1)!);}
-        return Promise.resolve(!tagRejected);
-      });
+      const { doc, apply } = stubEditableDocument(feature);
+      if (tagRejected) {apply.mockResolvedValueOnce(false);}
       vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (items) =>
         (items as readonly vscode.QuickPickItem[])[associated ? 3 : 0] as never
       );
       vi.spyOn(vscode.window, "showInputBox").mockResolvedValueOnce("calc-111" as never).mockResolvedValueOnce("CALC-222" as never);
       const info = vi.spyOn(vscode.window, "showInformationMessage");
       const error = vi.spyOn(vscode.window, "showErrorMessage");
-      const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue((bulk ? "Create tests" : "Create test") as never);
+      const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async (_message, options) => {
+        if ((options as vscode.MessageOptions | undefined)?.modal) {
+          if (disposedDuringConfirm) {await adapter?.dispose?.();}
+          return (bulk ? "Create tests" : "Create test") as never;
+        }
+        return undefined as never;
+      });
       if (bulk) {
         const scenarios = [scenario, { ...scenario, line: 8, name: "B" }];
         await metadata.sync({ projectKeys: ["CALC"], testKeys: [] });
@@ -692,9 +791,40 @@ describe("traceability linkScenario command", () => {
           " create"
         );
       }
-      await metadataMerged;
-
       const mutations = queries.filter((query) => query.includes("createTest("));
+      if (disposedDuringConfirm) {
+        expect(mutations).toHaveLength(0);
+        expect(apply).not.toHaveBeenCalled();
+        expect(doc.getText()).toBe(feature);
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("Could not create the Xray test"));
+        return;
+      }
+      if (ambiguous) {
+        expect(mutations).toHaveLength(partialBulk ? 2 : 1);
+        expect(mutations.at(-1)).toContain(`summary: "${bulk && !partialBulk ? "B" : "A"}"`);
+        expect(queries.some((query) => query.includes("addTestsTo"))).toBe(false);
+        expect(apply).toHaveBeenCalledTimes(partialBulk ? 1 : 0);
+        expect(doc.getText()).toBe(partialBulk ? feature.replace("Scenario: B", "@TEST_CALC-9\nScenario: B") : feature);
+        expect(info).not.toHaveBeenCalledWith(expect.stringMatching(/Created CALC-|test was created/));
+        expect(error).not.toHaveBeenCalled();
+        const createOperations = (calls: ReadonlyArray<Parameters<Logger["info"]>>): Array<Record<string, unknown>> =>
+          calls.flatMap(([, data]) =>
+            data && typeof data === "object" && !Array.isArray(data) && data["operation"] === "xray.test.create" ? [data] : []
+          );
+        const [operation] = createOperations(operationWarnings.mock.calls);
+        expect(operation).toMatchObject({ operationId: expect.any(String), outcomeCertainty: "unknown" });
+        expect(createOperations(operations.mock.calls)).toHaveLength(partialBulk ? 1 : 0);
+        const warning = String(confirm.mock.calls.at(-1)?.[0]);
+        expect(warning).toMatch(/outcome is unknown/i);
+        expect(warning).toContain(String(operation?.["operationId"]));
+        expect(warning).toContain("Check the remote service before retrying.");
+        if (mixedReceipt) {expect(warning).toContain(`issue id ${partialBulk ? "45679" : "45678"}`);}
+        if (bulk && !partialBulk) {expect(warning).toContain("1 not attempted");}
+        if (partialBulk) {expect(warning).toContain("Confirmed creation of 1 Xray test");}
+        return;
+      }
+
+      await metadataMerged;
       expect(mutations).toHaveLength(count);
       const mutation = mutations.at(-1)!;
       expect(mutation).toContain('testType: { name: "Cucumber" }');
@@ -706,12 +836,12 @@ describe("traceability linkScenario command", () => {
         { modal: true },
         bulk ? "Create tests" : "Create test"
       );
-      expect(applied).toHaveLength(count);
+      expect(apply).toHaveBeenCalledTimes(count);
       if (tagRejected) {
-        expect(text).toBe(feature);
+        expect(doc.getText()).toBe(feature);
         expect(error).toHaveBeenCalledWith(expect.stringContaining("CALC-9 was created, but the feature file edit was not applied"));
-      } else {expect(text).toContain(`@smoke @TEST_CALC-${8 + count}\nScenario: A`);}
-      if (bulk) {expect(text).toContain("@TEST_CALC-9\nScenario: B");}
+      } else {expect(doc.getText()).toContain(`@smoke @TEST_CALC-${8 + count}\nScenario: A`);}
+      if (bulk) {expect(doc.getText()).toContain("@TEST_CALC-9\nScenario: B");}
       if (associated) {
         expect(String(confirm.mock.calls[0]?.[0])).toContain("Test Set CALC-111 and Test Plan CALC-222");
         const ids = bulk ? '"45678", "45679"' : '"45678"';
@@ -747,12 +877,7 @@ describe("traceability linkScenario command", () => {
     const adapter = new InMemoryTraceabilityAdapter();
     adapter.seedCatalogue([{ key: "9", summary: "Nine" }], []);
     await adapter.metadata.sync({ testKeys: ["9"] });
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(fakeDoc(feature));
-    const applied: EditEntry[][] = [];
-    vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-      applied.push((edit as unknown as { __entries: EditEntry[] }).__entries);
-      return Promise.resolve(true);
-    });
+    const { doc, apply } = stubEditableDocument(feature);
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
     await confirmLink(
       handlers.get("playwrightBddRunner.traceability.linkScenario")!({
@@ -761,8 +886,8 @@ describe("traceability linkScenario command", () => {
       }),
       "9"
     );
-    expect(applied).toHaveLength(1);
-    return applyWsEdit(feature, applied[0]!);
+    expect(apply).toHaveBeenCalledOnce();
+    return doc.getText();
   }
 
   it("re-maps an already-linked LF document to the picked key, byte-exact", async () => {
@@ -1502,17 +1627,7 @@ describe("traceability board drag-to-link drop handler", () => {
 
   function harness(snapshot: TraceabilitySnapshot) {
     const adapter = new InMemoryTraceabilityAdapter();
-    const doc = {
-      uri: vscode.Uri.file("/ws/a.feature"),
-      getText: () => "Feature: F\n\nScenario: A\n  Given x\n",
-      save: () => Promise.resolve(true),
-    };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
-    const applied: Array<{ __entries: Array<{ op: string; text: string }> }> = [];
-    vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-      applied.push(edit as unknown as { __entries: Array<{ op: string; text: string }> });
-      return Promise.resolve(true);
-    });
+    const editor = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
     const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
     const subsystem = {
       getActiveAdapter: () => adapter,
@@ -1521,31 +1636,31 @@ describe("traceability board drag-to-link drop handler", () => {
       mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
     } as unknown as TraceabilitySubsystem;
     mgr.setTraceabilitySubsystem(subsystem);
-    return { mgr, applied };
+    return { mgr, ...editor };
   }
 
   const drop = (mgr: CommandManager, dropId: string, key: string): Promise<void> =>
     traceabilityBoardDeps(mgr).applyDrop!(dropId, key);
 
   it.each(["applyDrop", "applyUnlink"] as const)("ignores %s after the active adapter disconnects", async (method) => {
-    const { mgr, applied } = harness(dropSnapshot());
+    const { mgr, apply } = harness(dropSnapshot());
     const commands = traceabilityBoardDeps(mgr);
     mgr.setTraceabilitySubsystem({ getActiveAdapter: () => undefined } as unknown as TraceabilitySubsystem);
     await commands[method]!(scenarioDropId(A), "5");
-    expect(applied).toEqual([]);
+    expect(apply).not.toHaveBeenCalled();
     mgr.dispose();
   });
 
   it("writes the tag via a single WorkspaceEdit inserting the grammar-built tag", async () => {
-    const { mgr, applied } = harness(dropSnapshot());
+    const { mgr, apply, doc } = harness(dropSnapshot());
     await drop(mgr, scenarioDropId(A), "5");
-    expect(applied).toHaveLength(1);
-    expect(applied[0]!.__entries).toHaveLength(1);
-    expect(applied[0]!.__entries[0]).toMatchObject({ op: "insert", text: "@TC-5\n" });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.getText()).toBe("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
+    expect(doc.save).toHaveBeenCalledOnce();
   });
 
   it("routes through the shared applyTagInsert rather than duplicating the insert", async () => {
-    const { mgr, applied } = harness(dropSnapshot());
+    const { mgr, apply } = harness(dropSnapshot());
     const insert = vi.spyOn(
       linkCommands(mgr) as unknown as { applyTagInsert: (...a: unknown[]) => Promise<unknown> },
       "applyTagInsert"
@@ -1554,55 +1669,58 @@ describe("traceability board drag-to-link drop handler", () => {
     expect(insert).toHaveBeenCalledOnce();
     expect(insert.mock.calls[0]![0]).toMatchObject({ filePath: "/ws/a.feature", line: 3 });
     expect(insert.mock.calls[0]![1]).toBe("5");
-    expect(applied).toHaveLength(1);
+    expect(apply).toHaveBeenCalledOnce();
   });
 
   it("rejects a stale drop with a toast and no edit when the scenario is gone from the snapshot", async () => {
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
-    const { mgr, applied } = harness(dropSnapshot());
+    const { mgr, apply } = harness(dropSnapshot());
     await drop(mgr, scenarioDropId({ ...A, line: 999 }), "5");
-    expect(applied).toHaveLength(0);
+    expect(apply).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledOnce();
   });
 
   it("rejects a drop naming a key the snapshot no longer knows", async () => {
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
-    const { mgr, applied } = harness(dropSnapshot());
+    const { mgr, apply } = harness(dropSnapshot());
     await drop(mgr, scenarioDropId(A), "NOPE-1");
-    expect(applied).toHaveLength(0);
+    expect(apply).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledOnce();
   });
 
   it("surfaces a failed write as an error toast without crashing", async () => {
-    const adapter = new InMemoryTraceabilityAdapter();
-    const doc = {
-      uri: vscode.Uri.file("/ws/a.feature"),
-      getText: () => "Feature: F\n\nScenario: A\n  Given x\n",
-      save: () => Promise.resolve(true),
-    };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
-    vi.spyOn(vscode.workspace, "applyEdit").mockRejectedValue(new Error("disk full"));
+    const { mgr, apply } = harness(dropSnapshot());
+    apply.mockRejectedValue(new Error("disk full"));
     const error = vi.spyOn(vscode.window, "showErrorMessage");
-    const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
-    mgr.setTraceabilitySubsystem({
-      getActiveAdapter: () => adapter,
-      getSnapshot: () => dropSnapshot(),
-      projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
-    } as unknown as TraceabilitySubsystem);
 
     await expect(drop(mgr, scenarioDropId(A), "5")).resolves.toBeUndefined();
     expect(error).toHaveBeenCalledOnce();
   });
 
   it("surfaces a refused write, which resolves rather than throwing, as an error toast", async () => {
-    const { mgr } = harness(dropSnapshot());
-    vi.spyOn(vscode.workspace, "applyEdit").mockResolvedValue(false);
+    const { mgr, apply } = harness(dropSnapshot());
+    apply.mockResolvedValue(false);
     const error = vi.spyOn(vscode.window, "showErrorMessage");
 
     await drop(mgr, scenarioDropId(A), "5");
 
     expect(error.mock.calls[0]?.[0]).toBe("Could not link 5: the feature file edit was not applied");
+  });
+
+  it("refuses a stale source line even when the board still offers the drop target", async () => {
+    const { mgr, apply, doc, setText } = harness(dropSnapshot());
+    const moved = doc.getText().replace("Scenario: A", "Scenario: B\n  Given y\n\nScenario: A");
+    setText(moved);
+    await doc.save();
+    doc.save.mockClear();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+
+    await drop(mgr, scenarioDropId(A), "5");
+
+    expect(error).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.getText()).toBe(moved);
+    expect(doc.save).not.toHaveBeenCalled();
   });
 });
 
@@ -1716,20 +1834,7 @@ describe("traceability board unlink handler", () => {
 
   function harness(snapshot: TraceabilitySnapshot) {
     const adapter = new InMemoryTraceabilityAdapter();
-    const lines = SOURCE.split("\n");
-    const doc = {
-      uri: vscode.Uri.file("/ws/a.feature"),
-      eol: vscode.EndOfLine.LF,
-      getText: () => SOURCE,
-      lineAt: (n: number) => ({ text: lines[n] ?? "", rangeIncludingLineBreak: new vscode.Range(n, 0, n + 1, 0) }),
-      save: () => Promise.resolve(true),
-    };
-    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(doc as unknown as vscode.TextDocument);
-    const applied: Array<{ __entries: Array<{ op: string; text: string }> }> = [];
-    vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-      applied.push(edit as unknown as { __entries: Array<{ op: string; text: string }> });
-      return Promise.resolve(true);
-    });
+    const editor = stubEditableDocument(SOURCE);
     const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
     mgr.setTraceabilitySubsystem({
       getActiveAdapter: () => adapter,
@@ -1737,7 +1842,7 @@ describe("traceability board unlink handler", () => {
       projectScope: () => NO_PROJECT_SCOPE,
       mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
     } as unknown as TraceabilitySubsystem);
-    return { mgr, applied };
+    return { mgr, ...editor };
   }
 
   const unlink = (mgr: CommandManager, dropId: string, key: string): Promise<void> =>
@@ -1756,18 +1861,18 @@ describe("traceability board unlink handler", () => {
   });
 
   it("removes only the named key from a two-link scenario, leaving the other tag", async () => {
-    const { mgr, applied } = harness(unlinkSnapshot());
+    const { mgr, apply, doc } = harness(unlinkSnapshot());
     await unlink(mgr, scenarioDropId(A), "1");
-    expect(applied).toHaveLength(1);
-    expect(applied[0]!.__entries).toHaveLength(1);
-    expect(applied[0]!.__entries[0]).toMatchObject({ op: "replace", text: "@TC-2" });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.getText()).toBe(SOURCE.replace("@TC-1 @TC-2", "@TC-2"));
+    expect(doc.save).toHaveBeenCalledOnce();
   });
 
   it("rejects a stale pair with a toast and no edit when no live link matches", async () => {
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
-    const { mgr, applied } = harness(unlinkSnapshot());
+    const { mgr, apply } = harness(unlinkSnapshot());
     await unlink(mgr, scenarioDropId({ ...A, line: 999 }), "1");
-    expect(applied).toHaveLength(0);
+    expect(apply).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledOnce();
   });
 });
@@ -1876,12 +1981,23 @@ describe("board authoring entry-point prerequisites", () => {
 describe("standalone execution creation through the board", () => {
   afterEach(() => { win.__resetWebviewPanels(); vi.restoreAllMocks(); });
 
-  it("records a created execution in the ledger and exposes it in the board rows", async () => {
-    const context = makeContext({ config: configWith({ "xray.siteUrl": "acme.atlassian.net", "xray.defaultProject": "CALC" }) });
+  it.each([false, true])("records a created execution under its confirmed site (switch during ledger lookup: %s)", async (switchSite) => {
+    const site = "acme.atlassian.net";
+    const otherSite = "other.atlassian.net";
+    const values = { "xray.siteUrl": site, "xray.defaultProject": "CALC" };
+    const context = makeContext({ config: configWith(values) });
     const { store } = mapCredentialStore();
-    await store.setCredentials("acme.atlassian.net", "account", "secret");
-    const ledger = new PublishLedger(memento(), context.logger);
+    await store.setCredentials(site, "account", "secret");
+    await store.setCredentials(otherSite, "other-account", "other-secret");
+    const memory = memento();
+    const ledger = new PublishLedger(memory, context.logger);
     const create = vi.fn().mockResolvedValue({ key: "CALC-99", warnings: [] });
+    const getCredentials = store.getCredentials.bind(store);
+    vi.spyOn(store, "getCredentials").mockImplementation(async (host) => {
+      const credentials = await getCredentials(host);
+      if (switchSite && create.mock.calls.length) {values["xray.siteUrl"] = otherSite;}
+      return credentials;
+    });
     const adapter = { ...stubAdapter(() => undefined), testAuthoring: { createTest: vi.fn(), createTestExecution: create } };
     const manager = CommandManager.create(context);
     manager.setCredentialStore(store);
@@ -1896,13 +2012,98 @@ describe("standalone execution creation through the board", () => {
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create Test Execution" as never);
     const deps = traceabilityBoardDeps(manager);
     deps.createTestExecution!();
-    await vi.waitFor(() => expect(ledger.entriesForSite("acme.atlassian.net")).toHaveLength(1));
     await vi.waitFor(() => expect(deps.mutationActive?.()).toBe(false));
+    const reloaded = new PublishLedger(memory, context.logger);
     expect(create).toHaveBeenCalledWith({ project: "CALC", summary: "Nightly checkout" }, expect.any(AbortSignal));
-    expect(ledger.entriesForSite("acme.atlassian.net")[0]).toMatchObject({
+    expect(reloaded.entriesForSite(site)).toMatchObject([{
       artifactId: "standalone:CALC-99", executionRef: "CALC-99", account: "account",
       summary: "Nightly checkout", mode: "created-empty", pendingAttachments: [],
-    });
-    expect(deps.buildExecutions!()).toEqual(expect.arrayContaining([expect.objectContaining({ key: "CALC-99" })]));
+    }]);
+    expect(reloaded.entriesForSite(otherSite)).toEqual([]);
+    expect(deps.buildExecutions!().some((row) => row.key === "CALC-99")).toBe(!switchSite);
   });
+
+  it.each(["confirmed", "oversized warning", "HTTP conflict", "malformed errors", "refused"])(
+    "reports the live Xray execution create outcome on the board (%s)", async (mode) => {
+      const site = "acme.atlassian.net";
+      const context = makeContext({ config: configWith({ "xray.siteUrl": site }) });
+      const { store } = mapCredentialStore();
+      await store.setCredentials(site, "account", "secret");
+      const memory = memento();
+      const ledger = new PublishLedger(memory, context.logger);
+      const registry = new TraceabilityAdapterRegistry();
+      registry.register(createXrayAdapterFactory(
+        store, () => Promise.resolve(connected(site)), memento(),
+        { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined }, context.workspaceTrust
+      ));
+      const adapter = (await registry.activate("xray", { config: context.config, logger: context.logger }))!;
+      const writes: string[] = [];
+      vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+        if (url.endsWith("/authenticate")) {return Promise.resolve(Response.json("token"));}
+        const { query } = JSON.parse(String(init.body)) as { query: string };
+        if (!query.startsWith("mutation")) {
+          return Promise.resolve(Response.json({ data: { getTests: { total: 0, results: [] } } }));
+        }
+        writes.push(query);
+        const receipt = {
+          testExecution: { issueId: "9900", jira: { key: "CALC-99" } },
+          warnings: mode === "oversized warning" ? ["w".repeat(INTEGRATION_ADAPTER_RESPONSE_LIMITS.stringLength + 1)] : [],
+        };
+        const errors = mode === "malformed errors" ? { message: "Partial result" } : [{ message: "Invalid field" }];
+        return Promise.resolve(Response.json({
+          data: { createTestExecution: mode === "refused" ? null : receipt },
+          ...(mode === "malformed errors" || mode === "HTTP conflict" || mode === "refused" ? { errors } : {}),
+        }, { status: mode === "HTTP conflict" ? 400 : 200 }));
+      });
+      const manager = CommandManager.create(context);
+      manager.setCredentialStore(store);
+      manager.setPublishLedger(ledger);
+      manager.setTraceabilitySubsystem({
+        getActiveAdapter: () => adapter, getSnapshot: () => undefined,
+        projectScope: () => ({ get: () => "CALC", set: () => Promise.resolve() }),
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, tagDerivedProjectKeys: () => [], knownTestKeys: () => [],
+        rebuildNow: () => Promise.resolve(),
+      } as unknown as TraceabilitySubsystem);
+      vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("Nightly checkout");
+      const warn = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create Test Execution" as never);
+      const info = vi.spyOn(vscode.window, "showInformationMessage");
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      const logged = vi.spyOn(context.logger, "warn");
+      const deps = traceabilityBoardDeps(manager);
+      try {
+        deps.createTestExecution!();
+        await vi.waitFor(() => {
+          expect(writes).toHaveLength(1);
+          expect(deps.mutationActive?.()).toBe(false);
+        });
+        expect(writes[0]).toContain('createTestExecution(jira: { fields: { project: { key: "CALC" }, summary: "Nightly checkout" } })');
+        const reloaded = new PublishLedger(memory, context.logger);
+        await reloaded.ready();
+        const entries = reloaded.entriesForSite(site);
+        if (mode === "confirmed" || mode === "oversized warning") {
+          expect(entries).toMatchObject([{ executionRef: "CALC-99", account: "account", summary: "Nightly checkout" }]);
+          expect(deps.buildExecutions!()).toEqual(expect.arrayContaining([expect.objectContaining({ key: "CALC-99" })]));
+          expect(info).toHaveBeenCalledWith(expect.stringContaining("Created Test Execution CALC-99"));
+        } else {
+          expect(entries).toEqual([]);
+          expect(info).not.toHaveBeenCalled();
+          if (mode === "refused") {
+            expect(error).toHaveBeenCalledWith(expect.stringContaining("Invalid field"));
+          } else {
+            expect(error).not.toHaveBeenCalled();
+            const [, operation] = logged.mock.calls.find(([message]) => message === "Remote operation outcome is unknown") ?? [];
+            expect(operation).toMatchObject({ operationId: expect.any(String), operation: "xray.execution.create" });
+            const correlation = operation as Record<string, unknown>;
+            const message = String(warn.mock.calls.at(-1)?.[0]);
+            expect(message).toContain("outcome is unknown");
+            expect(message).toContain("issue id 9900");
+            expect(message).toContain(String(correlation["operationId"]));
+          }
+        }
+      } finally {
+        vi.unstubAllGlobals();
+        await adapter.dispose?.();
+        store.dispose();
+      }
+    });
 });

@@ -26,7 +26,7 @@ export interface CachedMetadata {
 }
 
 export interface XrayCacheIdentity {
-  // Region host (e.g. xray.cloud.getxray.app), the `{endpoint}` segment.
+  // The Xray region host and, for live adapters, the normalized Jira site.
   readonly endpoint: string;
   // A non-secret account identifier (the Xray client id). Never derived by hashing a secret.
   readonly account: () => Promise<string | undefined>;
@@ -36,13 +36,15 @@ export interface XrayCacheIdentity {
 /** One cache identity shape for both the live adapter and read-only connection status. */
 export function xrayMetadataCacheIdentity(
   region: XrayRegion,
+  site: string,
   account: () => Promise<string | undefined>,
 ): XrayCacheIdentity {
-  return { endpoint: new URL(xrayBaseUrl(region)).host, account, workspaceId: currentWorkspaceId() };
+  const endpoint = `${new URL(xrayBaseUrl(region)).host}/${encodeURIComponent(site)}`;
+  return { endpoint, account, workspaceId: currentWorkspaceId() };
 }
 
 // §7 identity: traceability:{namespace}:{endpoint}:{account}:{workspace}:{schemaVersion}. Keying on
-// account + endpoint is what stops one account's cache from surfacing under another's credentials, so
+// site, account and region keeps each connection's cache separate, so
 // no account means no key at all: the caller stores and reads nothing. Each namespace carries its own
 // schema version, since the payloads version independently.
 export function cacheStorageKey(

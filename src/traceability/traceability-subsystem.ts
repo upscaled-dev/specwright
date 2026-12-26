@@ -27,6 +27,7 @@ import { MappingPageSizeStore, mappingPageSizeStore } from "./mapping-page-size"
 import { ProjectScopeStore, projectScopeStore } from "./project-scope";
 import { resolveTraceabilityPanelEnabled } from "../core/onboarding";
 import { parseXrayRegion } from "../xray/xray-region";
+import { normalizeSiteUrl } from "../xray/xray-adapter";
 
 const FALLBACK_PROVIDER_ID = "xray";
 const CONNECTED_CONTEXT_KEY = "playwrightBddRunner.traceability.connected";
@@ -52,6 +53,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   private tagDecorations: TagDecorationProvider | undefined;
   private activeAdapter: TraceabilityAdapter | undefined;
   private activeAdapterId: string | undefined;
+  private activeXraySite: string | undefined;
   private watcherDisposables: vscode.Disposable[] = [];
   private evidenceWatcherDisposables: vscode.Disposable[] = [];
   private evidenceWatcherSignature: string | undefined;
@@ -116,6 +118,14 @@ export class TraceabilitySubsystem implements vscode.Disposable {
 
   public applyCurrent(): Promise<void> {
     if (this.disposed) {return this.reconcileTail;}
+    if (this.connectionRefreshActive && !this.connectionMatchesConfig()) {
+      this.connectionRefreshActive = false;
+      this.connectionEpoch += 1;
+      this.connectionAbort?.abort();
+      this.commitConnectedContext(false);
+      this.traceabilityView?.setConnected(false);
+      this._onDidChangeSnapshot.fire();
+    }
     this.activationAbort?.abort();
     const activation = new AbortController();
     this.activationAbort = activation;
@@ -140,7 +150,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // and the view-title sync on. False until the first probe lands, so a machine-initiated load never
   // fires at a tracker nobody has reached yet.
   public get connected(): boolean {
-    return this.connectedState;
+    return this.connectedState && this.connectionMatchesConfig();
   }
 
   // Flip the tree between the by-test and by-file layouts. The provider persists the choice through
@@ -189,18 +199,18 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // The linkScenario command reads the live adapter's metadata snapshot from here; the browse-URL
   // adapter the command context holds is a separate instance and is never synced.
   public getActiveAdapter(): TraceabilityAdapter | undefined {
-    return this.activeAdapter;
+    return this.connectionMatchesConfig() ? this.activeAdapter : undefined;
   }
 
   // The current joined snapshot (undefined when the panel is off or still building). The batch
   // preflight flow resolves scopes and classifies against it.
   public getSnapshot(): TraceabilitySnapshot | undefined {
-    return this.model?.snapshot;
+    return this.connectionMatchesConfig() ? this.model?.snapshot : undefined;
   }
 
   // A resolver frozen over the current snapshot's exact source ownership.
   public captureKeyResolver(): ArtifactKeyResolver {
-    return artifactKeyResolver(this.model?.snapshot);
+    return artifactKeyResolver(this.getSnapshot());
   }
 
   // A synchronous, awaitable rebuild; the debounced watcher path can't be awaited, so the preflight
@@ -214,7 +224,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // still building). Feeds the connection test's workspace-derived probes so it never prompts.
   public knownTestKeys(): string[] {
     const seen = new Set<string>();
-    for (const link of this.model?.snapshot.links ?? []) {
+    for (const link of this.getSnapshot()?.links ?? []) {
       seen.add(link.testKey);
     }
     return [...seen];
@@ -224,8 +234,8 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // requirements-first workspace tags coverage before it has a single test key, and it must not come up
   // empty. Empty when the grammar derives no project from a key.
   public tagDerivedProjectKeys(): string[] {
-    const projectOf = this.activeAdapter?.keyGrammar.projectOf;
-    const snapshot = this.model?.snapshot;
+    const projectOf = this.getActiveAdapter()?.keyGrammar.projectOf;
+    const snapshot = this.getSnapshot();
     if (!projectOf || !snapshot) {
       return [];
     }
@@ -297,6 +307,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     await this.commitEnabledContext(false);
     await this.teardown();
     if (this.disposed || signal.aborted || epoch !== this.activationEpoch) {return;}
+    const xraySite = this.xraySite(id);
     const adapter = await this.registry.activate(
       id,
       { config: this.config, logger: this.logger },
@@ -306,13 +317,14 @@ export class TraceabilitySubsystem implements vscode.Disposable {
       await this.commitEnabledContext(false);
       return;
     }
-    if (this.disposed || signal.aborted || epoch !== this.activationEpoch) {
+    if (this.disposed || signal.aborted || epoch !== this.activationEpoch || xraySite !== this.xraySite(id)) {
       await adapter.dispose?.();
       return;
     }
     try {
       this.activeAdapter = adapter;
       this.activeAdapterId = id;
+      this.activeXraySite = xraySite;
       const model = new TraceabilityModel(
         this.featureParser,
         this.discoveryManager,
@@ -424,7 +436,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // info is omitted until the first sync produces a `syncedAt`, so a connection with no metadata
   // capability commits the bare `{state, label, message}` row.
   private commitConnectionIndicator(): void {
-    if (!this.panelAttached || !this.lastConnection) {
+    if (!this.panelAttached || !this.lastConnection || !this.connectionMatchesConfig()) {
       return;
     }
     let snapshot: ReturnType<NonNullable<TraceabilityAdapter["metadata"]>["snapshot"]> | undefined;
@@ -459,9 +471,15 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     });
   }
 
-  // The active provider id joins the signature so switching traceability.provider forces a rebuild.
-  // The browse URL is read live and stays excluded. Xray's API region is captured when its client
-  // is constructed, so changing that input must replace the adapter and its endpoint-bound cache.
+  private xraySite(id: string | undefined): string | undefined {
+    return id === "xray" ? normalizeSiteUrl(this.config.xraySiteUrl) : undefined;
+  }
+
+  private connectionMatchesConfig(): boolean {
+    return this.activeXraySite === this.xraySite(this.activeAdapterId);
+  }
+
+  // The live Xray client and cache belong to the site and region captured at activation.
   private signature(id: string, adapter: TraceabilityAdapter): string {
     return [
       id,
@@ -469,6 +487,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
       adapter.keyGrammar.testPrefix,
       adapter.keyGrammar.reqPrefix,
       id === "xray" ? parseXrayRegion(this.config.xrayApiRegion) : "",
+      this.xraySite(id) ?? "",
     ].join("|");
   }
 
@@ -585,6 +604,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     const adapter = this.activeAdapter;
     this.activeAdapter = undefined;
     this.activeAdapterId = undefined;
+    this.activeXraySite = undefined;
     await Promise.allSettled([
       this.rebuildTask,
       ...this.connectionTasks,

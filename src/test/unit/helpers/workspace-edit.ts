@@ -1,3 +1,6 @@
+import * as vscode from "vscode";
+import { vi } from "vitest";
+
 export interface EditEntry {
   op: string;
   range?: { start: { line: number }; end?: { line: number } };
@@ -21,4 +24,45 @@ export function applyWsEdit(text: string, entries: EditEntry[]): string {
     }
   }
   return parts.join(eol);
+}
+
+export function editableDocument(initial: string, filePath = "/ws/a.feature") {
+  let text = initial;
+  const eol = initial.includes("\r\n") ? "\r\n" : "\n";
+  const doc = {
+    uri: vscode.Uri.file(filePath),
+    version: 1,
+    isDirty: false,
+    isClosed: false,
+    eol: eol === "\r\n" ? vscode.EndOfLine.CRLF : vscode.EndOfLine.LF,
+    getText: () => text,
+    lineAt: (line: number) => ({
+      text: text.split(eol)[line] ?? "",
+      rangeIncludingLineBreak: new vscode.Range(line, 0, line + 1, 0),
+    }),
+    save: vi.fn(async () => {
+      doc.isDirty = false;
+      return true;
+    }),
+  };
+  const setText = (value: string): void => {
+    text = value;
+    doc.version++;
+    doc.isDirty = true;
+  };
+  return {
+    doc,
+    setText,
+    applyEdit: (edit: vscode.WorkspaceEdit): boolean => {
+      setText(applyWsEdit(text, (edit as unknown as { __entries: EditEntry[] }).__entries));
+      return true;
+    },
+  };
+}
+
+export function stubEditableDocument(initial: string, filePath?: string) {
+  const editor = editableDocument(initial, filePath);
+  vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(editor.doc as unknown as vscode.TextDocument);
+  const apply = vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(async (edit) => editor.applyEdit(edit));
+  return { ...editor, apply };
 }

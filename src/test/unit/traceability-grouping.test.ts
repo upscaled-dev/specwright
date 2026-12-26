@@ -214,9 +214,9 @@ describe("switchDefaultProject: Jira project QuickPick branch", () => {
     __resetQuickPicks: () => void;
   };
 
-  function withJira(): Map<string, (...a: unknown[]) => Promise<void>> {
+  function withJira(getJiraCredentials = () => Promise.resolve({ email: "e@x", token: "t" })): Map<string, (...a: unknown[]) => Promise<void>> {
     const store = {
-      getJiraCredentials: () => Promise.resolve({ email: "e@x", token: "t" }),
+      getJiraCredentials,
     } as unknown as XrayCredentialStore;
     const handlers = new Map<string, (...a: unknown[]) => Promise<void>>();
     const commandsApi = vscode.commands as unknown as { registerCommand: unknown };
@@ -243,8 +243,8 @@ describe("switchDefaultProject: Jira project QuickPick branch", () => {
     win.__resetQuickPicks();
   });
 
-  it("preselects the current default and writes the uppercased picked key", async () => {
-    const updates = stubConfig(SITE);
+  it.each(["CALC", "OLD"])("preselects a listed default (%s) and writes the uppercased picked key", async (current) => {
+    const updates = stubConfig({ ...SITE, "xray.defaultProjectKey": current });
     mockSearch.mockResolvedValue({
       projects: [{ key: "CALC", name: "Calc" }, { key: "pay", name: "Pay" }],
       truncated: false,
@@ -253,8 +253,9 @@ describe("switchDefaultProject: Jira project QuickPick branch", () => {
 
     const pending = handlers.get(CMD)!();
     await vi.waitFor(() => expect(win.__quickPicks.length).toBeGreaterThan(0));
+    expect(mockSearch.mock.calls[0]?.[0].site).toBe("acme.atlassian.net");
     const picker = win.__quickPicks.at(-1)!;
-    expect((picker.activeItems[0] as { key: string }).key).toBe("CALC");
+    expect(picker.activeItems).toEqual(current === "CALC" ? [expect.objectContaining({ key: "CALC" })] : []);
     picker.__accept([picker.items.find((i) => (i as { key: string }).key === "pay")!]);
     await pending;
 
@@ -262,6 +263,51 @@ describe("switchDefaultProject: Jira project QuickPick branch", () => {
       { key: "xray.defaultProjectKey", value: "PAY", target: vscode.ConfigurationTarget.Global },
     ]);
   });
+
+  it("drops a project lookup if the Jira site changes while reading credentials", async () => {
+    const values = { ...SITE };
+    const updates = stubConfig(values);
+    mockSearch.mockResolvedValue({ projects: [], truncated: false });
+    const pendingCredentials = vi.fn(async () => {
+      values["xray.siteUrl"] = "other.atlassian.net";
+      return { email: "e@x", token: "t" };
+    });
+    const warn = vi.spyOn(vscode.window, "showWarningMessage");
+
+    await withJira(pendingCredentials).get(CMD)!();
+
+    expect(pendingCredentials).toHaveBeenCalledExactlyOnceWith("acme.atlassian.net");
+    expect(mockSearch).not.toHaveBeenCalled();
+    expect(updates).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("The Jira site changed"));
+  });
+
+  it.each(["before dispatch", "during a successful request", "during a failed request"])(
+    "discards the old site project search when the connection changes %s", async (step) => {
+      const values = { ...SITE };
+      const updates = stubConfig(values);
+      const runProgress = vscode.window.withProgress.bind(vscode.window);
+      vi.spyOn(vscode.window, "withProgress").mockImplementation((options, task) => {
+        if (step === "before dispatch") {values["xray.siteUrl"] = "other.atlassian.net";}
+        return runProgress(options, task);
+      });
+      mockSearch.mockImplementation(async () => {
+        values["xray.siteUrl"] = "other.atlassian.net";
+        if (step === "during a failed request") {throw new JiraAccessError("forbidden");}
+        return { projects: [{ key: "PAY", name: "Payments" }], truncated: false };
+      });
+      const warn = vi.spyOn(vscode.window, "showWarningMessage");
+      const input = vi.spyOn(vscode.window, "showInputBox");
+
+      await withJira().get(CMD)!();
+
+      expect(mockSearch).toHaveBeenCalledTimes(step === "before dispatch" ? 0 : 1);
+      if (step !== "before dispatch") {expect(mockSearch.mock.calls[0]?.[0].site).toBe(SITE["xray.siteUrl"]);}
+      expect(updates).toEqual([]);
+      expect(input).not.toHaveBeenCalled();
+      expect(win.__quickPicks).toEqual([]);
+      expect(warn).toHaveBeenCalledExactlyOnceWith("The Jira site changed. Reopen Switch Default Project.");
+    });
 
   it("writes nothing when the QuickPick is dismissed", async () => {
     const updates = stubConfig(SITE);

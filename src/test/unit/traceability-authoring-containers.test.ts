@@ -95,6 +95,30 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     expect(plans).toEqual([]);
   });
 
+  it.each(["name prompt", "confirmation"])("blocks a create when the site changes during the %s", async (step) => {
+    let site = "https://acme.atlassian.net";
+    vi.spyOn(vscode.window, "showInputBox").mockImplementation(async () => {
+      if (step === "name prompt") {site = "https://other.atlassian.net";}
+      return "Regression suite";
+    });
+    const warn = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async (_message, options) => {
+      if ((options as vscode.MessageOptions | undefined)?.modal) {
+        site = "https://other.atlassian.net";
+        return "Create Test Set" as never;
+      }
+      return undefined as never;
+    });
+    const { commands, sets, recoveries } = containerRig({ siteUrl: () => site });
+
+    await commands.createTestSet();
+
+    if (step === "name prompt") {expect(modalCall(warn)).toBeUndefined();}
+    else {expect(modalCall(warn)?.[0]).toContain("https://acme.atlassian.net");}
+    expect(warn).toHaveBeenLastCalledWith("The Xray site changed. Reopen the create action for the current connection.");
+    expect(sets).toEqual([]);
+    expect(recoveries).toEqual([]);
+  });
+
   it("sends one Test Set holding the checked tests' issue ids and reports only the created key", async () => {
     nameAndConfirm("Test Set");
     const info = vi.spyOn(vscode.window, "showInformationMessage");
@@ -153,6 +177,24 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe(
       "The Test Set was created (issue id 9000) but its key could not be read back, so it could not be named here."
     );
+  });
+
+  it.each([true, false])("reports a keyless execution and its warnings (issue id supplied: %s)", async (hasIssueId) => {
+    const warn = nameAndConfirm("Test Execution");
+    const { commands, executions, recorded, logger } = containerRig({
+      created: { ...(hasIssueId ? { issueId: "9000" } : {}), warnings: ["Summary was trimmed"] },
+    });
+    const logged = vi.spyOn(logger, "warn");
+
+    await commands.createTestExecution();
+
+    expect(executions).toHaveLength(1);
+    expect(recorded).toEqual([]);
+    const issue = hasIssueId ? " (issue id 9000)" : "";
+    expect(warn.mock.calls.at(-1)?.[0]).toBe(
+      `The Test Execution was created${issue} but its key could not be read back, so it could not be named here. 1 provider warning logged.`
+    );
+    expect(logged.mock.calls[0]?.[1]).toMatchObject({ warnings: "Summary was trimmed" });
   });
 
   it("counts the tracker's warnings in the toast and logs bounded detail", async () => {
@@ -245,6 +287,30 @@ describe("TraceabilityAuthoringCommands container creates", () => {
       "Cancelled while waiting for Xray. The Test Set may still have been created; check in Jira before retrying."
     );
     expect(error).not.toHaveBeenCalled();
+  });
+
+  it("preserves an uncertain execution receipt after cancellation without recording it", async () => {
+    const warn = nameAndConfirm("Test Execution");
+    const cancel = captureProgressCancel();
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const ambiguity = new RemoteOutcomeUnknownError("The Xray write", "execution-op", "Xray returned data and errors for issue id 9000.");
+    const { commands, executions, recorded } = containerRig({
+      create: (signal) => new Promise<AuthoredTest>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("Adapter request failed", { cause: ambiguity })), { once: true });
+      }),
+    });
+
+    const pending = commands.createTestExecution();
+    await vi.waitFor(() => expect(executions).toHaveLength(1));
+    cancel();
+    await pending;
+
+    expect(executions).toHaveLength(1);
+    expect(recorded).toEqual([]);
+    expect(info).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenLastCalledWith(`The Test Execution create outcome is unknown. ${ambiguity.recoveryMessage}`);
   });
 
   it("runs one container create at a time, so a second click cannot author a duplicate", async () => {
@@ -536,7 +602,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
 
     expect(add).toHaveBeenCalledOnce();
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe(
-      "The request outcome is unknown. Tests may have been added to Test Set CALC-90; inspect CALC-90 before retrying."
+      "The request outcome is unknown. Tests may have been added to Test Set CALC-90. Inspect CALC-90 before retrying. Operation ID op-1."
     );
   });
 

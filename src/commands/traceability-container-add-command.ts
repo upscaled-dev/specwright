@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { remoteOutcomeUnknown } from "../core/workspace-trust";
 import { describeContainerAdd, validateContainerTargetKey } from "../traceability/container-add-flow";
 import { containerMemberIssueId, resolveContainerMembers } from "../traceability/container-create-flow";
 import type {
@@ -63,7 +63,7 @@ export function runContainerWrite<T>(
         if (controller.signal.aborted) {throw new RemoteWriteCancellation(true);}
         return result;
       } catch (error) {
-        if (error instanceof RemoteWriteCancellation) {throw error;}
+        if (error instanceof RemoteWriteCancellation || remoteOutcomeUnknown(error)) {throw error;}
         if (controller.signal.aborted) {throw new RemoteWriteCancellation(true);}
         throw error;
       } finally {
@@ -76,17 +76,6 @@ export function runContainerWrite<T>(
 
 function projectTarget(site: string, project: string): string {
   return site !== "" ? `project ${project} on ${site}` : `project ${project}`;
-}
-
-export function remoteOutcomeUnknown(error: unknown): RemoteOutcomeUnknownError | undefined {
-  let current: unknown = error;
-  const seen = new Set<unknown>();
-  while (current instanceof Error && !seen.has(current)) {
-    if (current instanceof RemoteOutcomeUnknownError) {return current;}
-    seen.add(current);
-    current = current.cause;
-  }
-  return undefined;
 }
 
 async function commandTarget(
@@ -185,7 +174,7 @@ export function reportContainerAddFailure(
       operationId: ambiguity.operationId,
     });
     vscode.window.showWarningMessage(
-      `${prefix}The request outcome is unknown. Tests may have been added to ${noun} ${key}; inspect ${key} before retrying.`
+      `${prefix}The request outcome is unknown. Tests may have been added to ${noun} ${key}. Inspect ${key} before retrying. Operation ID ${ambiguity.operationId}.`
     );
     return;
   }

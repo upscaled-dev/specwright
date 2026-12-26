@@ -1,6 +1,7 @@
 import { Logger } from "../utils/logger";
-import { isTrustRevocation } from "../core/workspace-trust";
+import { isTrustRevocation, RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
+import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../traceability/adapter-contract";
 import { AddTestsToContainerResult, NormalizedStatus, TestContainerKind, TestContainerTarget } from "../traceability/contracts";
 import { JIRA_KEY_SHAPE } from "./xray-adapter";
 import { XrayCredentials } from "./xray-credential-store";
@@ -89,6 +90,7 @@ export interface XrayClientDeps {
   region: XrayRegion;
   logger: Logger;
   credentials: () => Promise<XrayCredentials | undefined>;
+  requireCurrent?: (() => void) | undefined;
   fetchImpl?: FetchLike | undefined;
   now?: (() => number) | undefined;
   sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
@@ -112,8 +114,7 @@ export class XrayAuthError extends Error {
   }
 }
 
-// A GraphQL mutation that came back 200 but with a non-empty `errors` array (e.g. a bad project key
-// or a permission denial). Carries the value-free, JWT-scrubbed error summaries for the toast.
+// A definite GraphQL write refusal, such as an invalid project or a permission denial.
 export class XrayMutationError extends Error {
   constructor(message: string) {
     super(message);
@@ -220,6 +221,11 @@ function normalizeXrayStatus(name: string, color: string | undefined): Normalize
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function responseRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
 }
 
 interface RawTest {
@@ -383,30 +389,28 @@ function createContainerMutation(
   return `mutation { ${mutation}(${members}jira: { fields: { project: { key: ${JSON.stringify(project)} }, summary: ${JSON.stringify(summary)} } }) { ${field} { issueId jira(fields: ["key"]) } warnings } }`;
 }
 
-// One parser for every create mutation: `mutation` names the field under `data`, `field` the created
-// issue under it (test/testSet/testPlan/testExecution). The containers expose the same `issueId` +
-// `jira(fields)` pair as Test, so only those two names differ.
-function parseCreated(body: unknown, mutation: string, field: string): XrayCreatedTest {
-  const data =
-    body !== null && typeof body === "object"
-      ? (body as { data?: Record<string, Record<string, unknown> | null> | null }).data
-      : undefined;
-  const result = data?.[mutation] ?? undefined;
-  const issue = result?.[field] as { issueId?: unknown; jira?: { key?: unknown } | null } | null | undefined;
-  const key = readString(issue?.jira?.key)?.toUpperCase();
-  const issueId = readString(issue?.issueId);
+function receiptIssueId(value: unknown): string | undefined {
+  const id = readString(value);
+  return id !== undefined && id.length <= 24 && !/\D/.test(id) ? id : undefined;
+}
+
+function parseCreated(result: Record<string, unknown> | undefined, field: string): XrayCreatedTest | undefined {
+  const issue = responseRecord(result?.[field]);
+  const { collectionItems, stringLength } = INTEGRATION_ADAPTER_RESPONSE_LIMITS;
+  const rawKey = readString(responseRecord(issue?.["jira"])?.["key"]);
+  const key = rawKey !== undefined && rawKey.length <= stringLength ? rawKey.toUpperCase() : undefined;
+  const issueId = receiptIssueId(issue?.["issueId"]);
+  const record: { key?: string; issueId?: string } = {};
+  if (key !== undefined && key.length <= stringLength && JIRA_KEY_SHAPE.test(key)) {record.key = key;}
+  if (issueId !== undefined) {record.issueId = issueId;}
+  if (record.key === undefined && record.issueId === undefined) {return undefined;}
   const rawWarnings = result?.["warnings"];
   const warnings = Array.isArray(rawWarnings)
-    ? rawWarnings.filter((warning): warning is string => typeof warning === "string" && warning !== "")
+    ? rawWarnings.slice(0, collectionItems)
+      .filter((warning): warning is string => typeof warning === "string" && warning !== "")
+      .map((warning) => (warning.length <= stringLength ? warning : "Xray omitted an oversized warning."))
     : [];
-  const record: { key?: string; issueId?: string; warnings: string[] } = { warnings };
-  if (key !== undefined) {
-    record.key = key;
-  }
-  if (issueId !== undefined) {
-    record.issueId = issueId;
-  }
-  return record;
+  return { ...record, warnings };
 }
 
 // `updateGherkinTestDefinition(issueId: String!, versionId: Int, gherkin: String!): Test`: addressed
@@ -414,14 +418,6 @@ function parseCreated(body: unknown, mutation: string, field: string): XrayCreat
 // `versionId` argument is omitted so the write lands on the default version.
 function updateGherkinMutation(issueId: string, gherkin: string): string {
   return `mutation { updateGherkinTestDefinition(issueId: ${JSON.stringify(issueId)}, gherkin: ${JSON.stringify(gherkin)}) { issueId gherkin } }`;
-}
-
-function parseUpdatedGherkin(body: unknown): string | undefined {
-  const updated =
-    body !== null && typeof body === "object"
-      ? (body as { data?: { updateGherkinTestDefinition?: { gherkin?: unknown } | null } }).data?.updateGherkinTestDefinition
-      : undefined;
-  return readString(updated?.gherkin);
 }
 
 /**
@@ -479,7 +475,7 @@ export class XrayClient {
   // Focused provider extensions can share the authenticated, retried, timeout-bounded read path
   // without growing this transport with their query and parser details.
   public readGraphql(query: string, signal?: AbortSignal): Promise<unknown> {
-    return this.graphql(query, operationIdentity("xray.graphql.read"), signal);
+    return this.graphql(query, operationIdentity("xray.graphql.read"), signal, (body) => body);
   }
 
   public fetchProjectCatalogue(
@@ -587,44 +583,36 @@ export class XrayClient {
 
   // Shared Bearer authorization for reads and mutations. Reads refresh once after a 401; mutations do
   // not replay because the response alone cannot prove the first request had no remote effect.
-  private async sendAuthorized(
+  private async sendAuthorized<T>(
     url: string,
     buildInit: (jwt: string) => RequestInit,
     signal: AbortSignal | undefined,
-    identity: OperationIdentity
-  ): Promise<TimedResponse> {
+    identity: OperationIdentity,
+    receive: (response: TimedResponse) => T,
+    inspectRejection?: (response: TimedResponse) => void
+  ): Promise<T> {
     let refreshed = false;
     for (;;) {
       const jwt = await this.getJwt(signal, refreshed);
-      const response = await this.sendWithRetry(url, buildInit(jwt), signal, identity);
-      if (response.status === 401) {
+      const received = await this.sendWithRetry(url, buildInit(jwt), signal, identity, (response) => {
+        if (response.status !== 401) {return { value: receive(response) };}
         const policy = REMOTE_OPERATION_POLICY[identity.name];
-        if (policy.class === "read" && !refreshed) {
-          this.jwt = undefined;
-          refreshed = true;
-          continue;
-        }
+        if (policy.class === "read" && !refreshed) {return undefined;}
         this.deps.logger.error(`${url} → 401; response body:\n${serverText(response.bodyText)}`);
         throw new XrayAuthError("Authentication failed: check your client ID and secret.");
-      }
-      return response;
+      }, inspectRejection);
+      if (received !== undefined) {return received.value;}
+      this.jwt = undefined;
+      refreshed = true;
     }
   }
 
-  // Author a new Cucumber test and read its key/issueId back in the same response (no follow-up
-  // fetch). A 200 with no readable key is NOT an error here (the create succeeded), so it returns a
-  // keyless record the caller surfaces (never a silent orphan).
-  public async createTest(spec: XrayCreateTestSpec, signal?: AbortSignal): Promise<XrayCreatedTest> {
-    return parseCreated(
-      await this.mutate("createTest", "xray.test.create", createTestMutation(spec), signal),
-      "createTest",
-      "test"
-    );
+  // Read the Cucumber Test receipt inline. A returned issue can still be missing its Jira key.
+  public createTest(spec: XrayCreateTestSpec, signal?: AbortSignal): Promise<XrayCreatedTest> {
+    return this.mutate("createTest", "xray.test.create", createTestMutation(spec), signal, "test");
   }
 
-  // Author a Test Set / Test Plan holding the given tests, addressed by their remote issue ids (never
-  // keys). Same honest reading as createTest: a 200 with no readable key means the container exists but
-  // could not be named back, which is never a failure.
+  // Author a Test Set / Test Plan holding tests addressed by their remote issue ids.
   public createTestSet(
     project: string,
     summary: string,
@@ -678,8 +666,7 @@ export class XrayClient {
   ): Promise<AddTestsToContainerResult> {
     const { mutation, operation } = xrayContainerShape(kind);
     return parseAddTestsToContainer(
-      await this.mutate(mutation, operation, addTestsToContainerMutation(kind, issueId, testIssueIds), signal),
-      kind
+      await this.mutate(mutation, operation, addTestsToContainerMutation(kind, issueId, testIssueIds), signal)
     );
   }
 
@@ -689,7 +676,7 @@ export class XrayClient {
     return this.createContainer("createTestExecution", "testExecution", "xray.execution.create", project, summary, undefined, signal);
   }
 
-  private async createContainer(
+  private createContainer(
     mutation: string,
     field: string,
     operation: RemoteOperationName,
@@ -699,7 +686,7 @@ export class XrayClient {
     signal: AbortSignal | undefined
   ): Promise<XrayCreatedTest> {
     const query = createContainerMutation(mutation, field, project, summary, testIssueIds);
-    return parseCreated(await this.mutate(mutation, operation, query, signal), mutation, field);
+    return this.mutate(mutation, operation, query, signal, field);
   }
 
   // Replace an existing test's Gherkin body and read the stored text back from the SAME response. An
@@ -711,36 +698,65 @@ export class XrayClient {
     signal?: AbortSignal
   ): Promise<string | undefined> {
     const query = updateGherkinMutation(issueId, gherkin);
-    return parseUpdatedGherkin(
-      await this.mutate("updateGherkinTestDefinition", "xray.gherkin.update", query, signal)
-    );
+    const result = await this.mutate("updateGherkinTestDefinition", "xray.gherkin.update", query, signal);
+    return readString(result?.["gherkin"]);
   }
 
-  // Every mutation's shared envelope: a GraphQL `errors` array becomes an XrayMutationError, whose safe
-  // reading is that the write never landed, and the raw body goes back for the caller's own parser.
-  private async mutate(
+  private mutate(name: string, operation: RemoteOperationName, query: string, signal: AbortSignal | undefined): Promise<Record<string, unknown> | undefined>;
+  private mutate(name: string, operation: RemoteOperationName, query: string, signal: AbortSignal | undefined, createdField: string): Promise<XrayCreatedTest>;
+  private mutate(
     name: string,
     operation: RemoteOperationName,
     query: string,
-    signal: AbortSignal | undefined
-  ): Promise<unknown> {
-    const body = await this.graphql(query, operationIdentity(operation), signal);
-    const summaries = graphqlErrorSummaries(body);
-    if (summaries.length > 0) {
-      for (const summary of summaries) {
-        this.deps.logger.error(`GraphQL (${name}) ${summary}`);
+    signal: AbortSignal | undefined,
+    createdField?: string
+  ): Promise<XrayCreatedTest | Record<string, unknown> | undefined> {
+    const identity = operationIdentity(operation);
+    return this.graphql(query, identity, signal, (body, rejectedStatus) => {
+      const envelope = responseRecord(body);
+      const data = responseRecord(envelope?.["data"]);
+      const value = data?.[name];
+      const hasResult = value !== undefined && value !== null;
+      if (rejectedStatus !== undefined && !hasResult) {return undefined;}
+      const result = responseRecord(value);
+      const errors = envelope?.["errors"];
+      const malformedErrors = errors !== undefined && !Array.isArray(errors);
+      const hasErrors = Array.isArray(errors) && errors.length > 0;
+      if (malformedErrors || rejectedStatus !== undefined || (hasResult && hasErrors)) {
+        const issue = createdField === undefined ? result : responseRecord(result?.[createdField]);
+        const id = receiptIssueId(issue?.["issueId"]);
+        const issueNote = id !== undefined ? ` for issue id ${id}` : "";
+        const reason = malformedErrors
+          ? `Xray returned a malformed GraphQL error response${issueNote}.`
+          : rejectedStatus !== undefined
+            ? `Xray returned result data${issueNote} with HTTP ${rejectedStatus}.`
+            : `Xray returned both data and errors${issueNote}.`;
+        throw new RemoteOutcomeUnknownError("The Xray write", identity.id, reason);
       }
-      throw new XrayMutationError(summaries.join("; "));
-    }
-    return body;
+      const summaries = graphqlErrorSummaries(body);
+      if (summaries.length > 0) {
+        for (const summary of summaries) {
+          this.deps.logger.error(`GraphQL (${name}) ${summary}`);
+        }
+        throw new XrayMutationError(summaries.join("; "));
+      }
+      if (createdField === undefined) {return result;}
+      const created = parseCreated(result, createdField);
+      if (created === undefined) {
+        throw new RemoteOutcomeUnknownError("The Xray write", identity.id, "Xray returned no usable create receipt.");
+      }
+      return created;
+    });
   }
 
-  private async graphql(
+  private graphql<T>(
     query: string,
     identity: OperationIdentity,
-    signal?: AbortSignal
-  ): Promise<unknown> {
-    const response = await this.sendAuthorized(
+    signal: AbortSignal | undefined,
+    decode: (body: unknown, rejectedStatus?: number) => T
+  ): Promise<T> {
+    const read = REMOTE_OPERATION_POLICY[identity.name].class === "read";
+    return this.sendAuthorized(
       `${this.base}/graphql`,
       (jwt) => ({
         method: "POST",
@@ -748,16 +764,19 @@ export class XrayClient {
         body: JSON.stringify({ query }),
       }),
       signal,
-      identity
+      identity,
+      (response) => {
+        if (!response.ok) {
+          if (!read) {
+            throw new XrayMutationError(`Mutation failed (HTTP ${response.status}).`);
+          }
+          this.deps.logger.error(`GraphQL read failed (HTTP ${response.status})`);
+          throw new XrayQueryError(`Query failed (HTTP ${response.status}).`);
+        }
+        return decode(parseBody(response.bodyText));
+      },
+      read ? undefined : (response) => {decode(parseBody(response.bodyText), response.status);}
     );
-    if (!response.ok) {
-      if (REMOTE_OPERATION_POLICY[identity.name].class !== "read") {
-        throw new XrayMutationError(`Mutation failed (HTTP ${response.status}).`);
-      }
-      this.deps.logger.error(`GraphQL read failed (HTTP ${response.status})`);
-      throw new XrayQueryError(`Query failed (HTTP ${response.status}).`);
-    }
-    return parseBody(response.bodyText);
   }
 
   // Import execution results as Xray JSON (append via top-level `testExecutionKey`, or create via `info`).
@@ -778,7 +797,8 @@ export class XrayClient {
         body: JSON.stringify(body),
       }),
       signal,
-      operationIdentity("xray.execution.import-json", operationId)
+      operationIdentity("xray.execution.import-json", operationId),
+      (received) => received
     );
     this.logImport(path, response);
     return { status: response.status, ok: response.ok, body: parseBody(response.bodyText) };
@@ -801,7 +821,8 @@ export class XrayClient {
         return { method: "POST", headers: { Authorization: `Bearer ${jwt}` }, body: form };
       },
       signal,
-      operationIdentity("xray.execution.import-cucumber", operationId)
+      operationIdentity("xray.execution.import-cucumber", operationId),
+      (received) => received
     );
     this.logImport(path, response);
     return { status: response.status, ok: response.ok, body: parseBody(response.bodyText) };
@@ -859,7 +880,8 @@ export class XrayClient {
         body: JSON.stringify({ client_id: credentials.clientId, client_secret: credentials.clientSecret }),
       },
       signal,
-      operationIdentity("xray.authenticate")
+      operationIdentity("xray.authenticate"),
+      (received) => received
     );
     if (!response.ok) {
       // The bad-credential body may echo the request, so the credentials just sent are masked out of
@@ -885,21 +907,35 @@ export class XrayClient {
     return jwt;
   }
 
-  private sendWithRetry(
+  private sendWithRetry<T>(
     url: string,
     init: RequestInit,
     signal: AbortSignal | undefined,
-    identity: OperationIdentity
-  ): Promise<TimedResponse> {
+    identity: OperationIdentity,
+    receive: (response: TimedResponse) => T,
+    inspectRejection?: (response: TimedResponse) => void
+  ): Promise<T> {
     return runRemoteOperation(
       async () => {
         const response = await this.timedFetch(url, init, signal, identity);
+        if (!response.ok) {inspectRejection?.(response);}
         // A rate-limit or server fault is retryable; every other status (incl. 401/400) is handled by
         // the caller. Retry-After is folded into the shared policy delay when the service supplies it.
         if (response.status === 429 || response.status >= 500) {
           throw new RetryableError(`HTTP ${response.status}`, response.retryAfterMs);
         }
-        return response;
+        const received = receive(response);
+        // A receipt for the previous site cannot be applied to the new site's local state.
+        if (response.ok && REMOTE_OPERATION_POLICY[identity.name].class !== "read") {
+          try {
+            this.deps.requireCurrent?.();
+          } catch {
+            throw new RemoteOutcomeUnknownError(
+              "The Xray write", identity.id, "The site changed during the request. Check the previous site."
+            );
+          }
+        }
+        return received;
       },
       {
         identity,
@@ -924,6 +960,8 @@ export class XrayClient {
     if (signal?.aborted) {
       throw new XrayAbortError();
     }
+    // The site can change while authentication is pending. Refuse before a write can reach the server.
+    this.deps.requireCurrent?.();
     const controller = new AbortController();
     const onAbort = (): void => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });

@@ -180,45 +180,53 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
       }
     });
 
-    // Unlink drops the row and re-derives candidates: the just-unlinked test is now re-linkable and,
-    // if it was the scenario's last tag, the scenario is untraced again; the fresh local rows reflect
-    // both. An in-flight remote search is superseded so its late result can't repaint a stale list.
-    // A key already being unlinked is ignored, so a double-click can't fire a second edit that (with
-    // the first row already gone) would target the wrong line. A failed edit keeps the row and the
-    // session alive; it is logged, never propagated, so the modal is never orphaned mid-flight.
+    // Removing a tag line shifts the scenario. Each edit waits for the preceding edit to settle.
     const unlinking = new Set<string>();
+    let editTail: Promise<boolean> | undefined;
+    let confirming = false;
     ui.onUnlink((key) => {
-      if (done || unlinking.has(key)) {
-        return;
-      }
+      if (done || confirming || unlinking.has(key) || !linked.some((row) => row.key === key)) {return;}
       unlinking.add(key);
-      deps.unlink(key).then(
-        () => {
-          unlinking.delete(key);
-          if (done) {
-            return;
-          }
+      const unlink = async (): Promise<boolean> => {
+        if (done) {return false;}
+        try {
+          await deps.unlink(key);
+        } catch (error) {
+          deps.logUnlinkError(error);
+          return false;
+        }
+        if (!done) {
           linked = linked.filter((row) => row.key !== key);
           supersede();
           ui.setLinked(linked);
           ui.setRows(localRows(query));
-        },
-        (error) => {
-          unlinking.delete(key);
-          deps.logUnlinkError(error);
         }
-      );
+        return true;
+      };
+      const current = editTail ? editTail.then(async (ok) => (await unlink()) && ok) : unlink();
+      editTail = current;
+      current.then(() => {
+        unlinking.delete(key);
+        if (editTail === current) {editTail = undefined;}
+      }).catch(reject);
     });
 
-    ui.onConfirm((id) => {
-      if (done) {
-        return;
-      }
+    const confirm = (id: string): void => {
+      if (done) {return;}
       done = true;
       supersede();
       ui.close();
       const effect = id === CREATE_ROW_ID ? deps.createNew() : deps.linkExisting(id, deps.syncedKeys.has(id));
       effect.then(() => resolve(), (error) => reject(error));
+    };
+    ui.onConfirm((id) => {
+      if (done || confirming) {return;}
+      if (!editTail) {confirm(id); return;}
+      confirming = true;
+      editTail.then((ok) => {
+        confirming = false;
+        if (ok) {confirm(id);}
+      }).catch(reject);
     });
 
     ui.onCancel(() => {

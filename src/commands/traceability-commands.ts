@@ -400,25 +400,16 @@ export class TraceabilityCommands {
     return normalizeSiteUrl(this.deps.config.xraySiteUrl);
   }
 
-  private async credentials(): Promise<XrayCredentials | undefined> {
-    const store = this.deps.credentialStore();
-    return !store || this.siteUrl() === ""
-      ? undefined
-      : store.getCredentials(this.deps.config.xraySiteUrl);
+  private async credentials(site: string): Promise<XrayCredentials | undefined> {
+    return site ? this.deps.credentialStore()?.getCredentials(site) : undefined;
   }
 
-  private async jiraCredentials(): Promise<XrayJiraCredentials | undefined> {
-    const store = this.deps.credentialStore();
-    return !store || this.siteUrl() === ""
-      ? undefined
-      : store.getJiraCredentials(this.deps.config.xraySiteUrl);
+  private async jiraCredentials(site: string): Promise<XrayJiraCredentials | undefined> {
+    return site ? this.deps.credentialStore()?.getJiraCredentials(site) : undefined;
   }
 
-  private async hasJiraCredentials(): Promise<boolean> {
-    const store = this.deps.credentialStore();
-    return !!store && this.siteUrl() !== ""
-      ? store.hasJiraCredentials(this.deps.config.xraySiteUrl)
-      : false;
+  private async hasJiraCredentials(site: string): Promise<boolean> {
+    return (site && await this.deps.credentialStore()?.hasJiraCredentials(site)) === true;
   }
 
   private async refreshBoard(what: string): Promise<boolean> {
@@ -433,12 +424,12 @@ export class TraceabilityCommands {
     }
   }
 
-  private async recordCreatedExecution(key: string, summary: string): Promise<void> {
-    const credentials = await this.credentials();
+  private async recordCreatedExecution(key: string, summary: string, site: string): Promise<void> {
+    const credentials = await this.credentials(site);
     const evicted = await this.deps.publishLedger()?.record({
       artifactId: `${STANDALONE_ARTIFACT_PREFIX}${key}`,
       executionRef: key,
-      site: this.siteUrl(),
+      site,
       account: credentials?.clientId ?? "",
       publishedAt: Date.now(),
       pendingAttachments: [],
@@ -571,12 +562,19 @@ export class TraceabilityCommands {
   }
 
   private async switchDefaultProjectTrusted(signal: AbortSignal): Promise<void> {
+    const site = this.siteUrl();
     const current = this.deps.config.xrayDefaultProjectKey;
-    const jiraCredentials = await this.jiraCredentials();
+    const siteCurrent = (): boolean => {
+      if (site === this.siteUrl()) {return true;}
+      vscode.window.showWarningMessage("The Jira site changed. Reopen Switch Default Project.");
+      return false;
+    };
+    const jiraCredentials = await this.jiraCredentials(site);
+    if (!siteCurrent()) {return;}
     const chosen = jiraCredentials
-      ? await this.pickDefaultProjectFromJira(this.siteUrl(), jiraCredentials, current, signal)
+      ? await this.pickDefaultProjectFromJira(site, jiraCredentials, current, signal)
       : await this.promptDefaultProjectKey(current);
-    if (chosen === undefined) {return;}
+    if (!siteCurrent() || chosen === undefined) {return;}
     const normalized = chosen.toUpperCase();
     await this.writeDefaultProjectKey(normalized);
     vscode.window.showInformationMessage(
@@ -591,22 +589,27 @@ export class TraceabilityCommands {
     signal: AbortSignal
   ): Promise<string | undefined> {
     if (site === "") {return this.promptDefaultProjectKey(current);}
-    let projects: JiraProject[];
+    let projects: JiraProject[] | undefined;
     try {
       projects = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: "Loading Jira projects…",
         },
-        () => searchJiraProjects({ site, credentials, logger: this.logger, signal })
-      ).then((result) => result.projects);
+        async () => {
+          if (site !== this.siteUrl()) {return undefined;}
+          return searchJiraProjects({ site, credentials, logger: this.logger, signal });
+        }
+      ).then((result) => result?.projects);
     } catch (error) {
       if (signal.aborted) {throw signal.reason ?? error;}
+      if (site !== this.siteUrl()) {return undefined;}
       const message = error instanceof JiraAccessError ? error.message : errMsg(error);
       vscode.window.showWarningMessage(`Could not list Jira projects: ${message}`);
       return this.promptDefaultProjectKey(current);
     }
-    if (projects.length === 0) {return this.promptDefaultProjectKey(current);}
+    if (site !== this.siteUrl()) {return undefined;}
+    if (!projects?.length) {return this.promptDefaultProjectKey(current);}
 
     interface ProjectItem extends vscode.QuickPickItem {
       key: string;
@@ -798,9 +801,9 @@ export class TraceabilityCommands {
       rebuild: (what) => this.refreshBoard(what),
       linkScenarioForRef: (scenario) =>
         this.getLinkCommands().linkScenarioForRef(scenario),
-      credentials: () => this.credentials(),
-      jiraCredentials: () => this.jiraCredentials(),
-      hasJiraCredentials: () => this.hasJiraCredentials(),
+      credentials: (site) => this.credentials(site),
+      jiraCredentials: (site) => this.jiraCredentials(site),
+      hasJiraCredentials: (site) => this.hasJiraCredentials(site),
       publishLedger: this.deps.publishLedger,
       siteUrl: () => this.siteUrl(),
       idleEvent: this.boardChange.event,
@@ -832,7 +835,7 @@ export class TraceabilityCommands {
       },
       siteUrl: () => this.siteUrl(),
       merge: (key) => this.getLinkCommands().mergeCreatedKey(key),
-      recordExecution: (key, summary) => this.recordCreatedExecution(key, summary),
+      recordExecution: (key, summary, site) => this.recordCreatedExecution(key, summary, site),
       scheduleProjectSync: (project, diagnostics) => this.scheduleProjectSync(project, diagnostics),
     });
     return this.authoringCommands;

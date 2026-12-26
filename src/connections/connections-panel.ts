@@ -237,11 +237,12 @@ export class ConnectionsPanel implements vscode.Disposable {
     let syncedAt: number | undefined;
     if (includeMetadata && xraySaved && adapter?.id === "xray" && adapter.connection?.label === xrayHost) {
       try {syncedAt = adapter.metadata?.snapshot().syncedAt;} catch {warnings.push("Could not read Xray sync metadata.");}
-    } else if (includeMetadata && xraySaved) {
+    } else if (includeMetadata && xraySaved && xrayHost) {
       try {
         const cache = new XrayMetadataCache(this.context.globalState, xrayMetadataCacheIdentity(
           parseXrayRegion(this.config.xrayApiRegion),
-          async () => (await this.credentials.getCredentials(this.config.xraySiteUrl))?.clientId,
+          xrayHost,
+          async () => (await this.credentials.getCredentials(xrayHost))?.clientId,
         ));
         syncedAt = (await cache.load())?.syncedAt;
       } catch {warnings.push("Could not read saved Xray sync metadata.");}

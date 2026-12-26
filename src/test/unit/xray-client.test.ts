@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import * as vscode from "vscode";
 import { Logger, LogLevel } from "../../utils/logger";
+import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../../traceability/adapter-contract";
 import { abortableSleep, FetchLike, XrayAbortError, XrayAuthError, XrayClient, XrayMutationError } from "../../xray/xray-client";
 import { XrayCredentials } from "../../xray/xray-credential-store";
 import {
@@ -1266,13 +1267,82 @@ describe("XrayClient response normalization", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it.each([null, {}, { data: { createTest: null } }, { data: { createTest: { warnings: "invalid" } } }])(
-    "does not invent a created issue from an incomplete response %j", async body => {
+  it.each([
+    null, {}, { data: { createTest: null } }, { data: { createTest: [] } },
+    { data: { createTest: { warnings: "invalid" } } },
+    { data: { createTest: { test: {}, warnings: [] } } },
+    { data: { createTest: { test: { issueId: SECRET, jira: { key: "unknown" } } } } },
+  ])(
+    "reports an unknown create outcome from an incomplete response %j", async body => {
       const client = makeClient({ fetchImpl: jwtThenGraphql(() => body) });
       await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
-        .resolves.toEqual({ warnings: [] });
+        .rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
     }
   );
+
+  it.each([
+    ["createTestSet", "testSet", (client: XrayClient) => client.createTestSet("CALC", "Regression", ["101"])],
+    ["createTestPlan", "testPlan", (client: XrayClient) => client.createTestPlan("CALC", "Release", ["101"])],
+    ["createTestExecution", "testExecution", (client: XrayClient) => client.createTestExecution("CALC", "Nightly")],
+  ])("reports an unknown outcome for a missing or empty %s receipt", async (name, field, create) => {
+    for (const body of [{}, { data: { [name]: { [field]: {} } } }]) {
+      const client = makeClient({ fetchImpl: jwtThenGraphql(() => body) });
+      await expect(create(client)).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+    }
+  });
+
+  it.each([
+    ["updateGherkinTestDefinition", (client: XrayClient) => client.updateGherkinTestDefinition("123", "Scenario: S"), { issueId: "123", gherkin: "Scenario: S" }],
+    ["addTestsToTestSet", (client: XrayClient) => client.addTestsToContainer("test-set", "321", ["123"]), { addedTests: ["123"] }],
+  ])("reports mixed %s results as ambiguous", async (name, mutate, result) => {
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => ({
+      data: { [name]: result }, errors: [{ message: "Could not read every requested field" }],
+    })) });
+    await expect(mutate(client)).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+  });
+
+  it("keeps a mixed create ambiguous without echoing an invalid issue id", async () => {
+    const body = { data: { createTest: { test: { issueId: SECRET } } }, errors: [{ message: "Partial write" }] };
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => body) });
+    await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
+      .rejects.toMatchObject({ name: "RemoteOutcomeUnknownError", message: expect.not.stringContaining(SECRET) });
+  });
+
+  it.each([400, 401, 429, 503])("keeps a returned execution id when HTTP %s indicates failure", async (status) => {
+    const fetchImpl = vi.fn<FetchLike>((url) => Promise.resolve(url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT))
+      : response(status, JSON.stringify({ data: { createTestExecution: { testExecution: { issueId: "123" } } } }))
+    ));
+    await expect(makeClient({ fetchImpl }).createTestExecution("CALC", "Nightly"))
+      .rejects.toMatchObject({ name: "RemoteOutcomeUnknownError", message: expect.stringContaining(`issue id 123 with HTTP ${status}`) });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [401, { errors: { summary: "Unauthorized" } }, XrayAuthError],
+    [400, { data: { createTestExecution: null }, errors: { summary: "Invalid request" } }, XrayMutationError],
+  ])("preserves the HTTP %s failure policy when malformed errors carry no mutation result", async (status, body, errorType) => {
+    const fetchImpl = vi.fn<FetchLike>((url) => Promise.resolve(url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT))
+      : response(status, JSON.stringify(body))
+    ));
+
+    await expect(makeClient({ fetchImpl }).createTestExecution("CALC", "Nightly")).rejects.toBeInstanceOf(errorType);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an execution receipt with a usable id when optional data exceeds the adapter limits", async () => {
+    const { collectionItems, stringLength } = INTEGRATION_ADAPTER_RESPONSE_LIMITS;
+    const body = { data: { createTestExecution: {
+      testExecution: { issueId: "123", jira: { key: `${"A".repeat(stringLength)}-1` } },
+      warnings: ["readable warning", ...Array<string>(collectionItems).fill("extra warning")],
+    } } };
+    const created = await makeClient({ fetchImpl: jwtThenGraphql(() => body) }).createTestExecution("CALC", "Nightly");
+    expect(created.issueId).toBe("123");
+    expect(created.key).toBeUndefined();
+    expect(created.warnings).toHaveLength(collectionItems);
+    expect(created.warnings[0]).toBe("readable warning");
+  });
 
   it("returns no updated definition when the mutation response is null", async () => {
     const client = makeClient({ fetchImpl: jwtThenGraphql(() => null) });

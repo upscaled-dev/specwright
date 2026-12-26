@@ -1,12 +1,11 @@
 import * as vscode from "vscode";
-import type { WorkspaceTrust } from "../core/workspace-trust";
+import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { describeContainerAdd } from "../traceability/container-add-flow";
 import type { AuthoredTest, TestContainerKind, TestContainerTarget, TraceabilityAdapter } from "../traceability/contracts";
 import { providerWarnings } from "../traceability/provider-warnings";
 import type { Logger } from "../utils/logger";
 import {
   promptExistingContainer,
-  remoteOutcomeUnknown,
   RemoteWriteCancellation,
   reportContainerAddFailure,
   runContainerWrite,

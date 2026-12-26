@@ -67,10 +67,18 @@ export function createXrayAdapterFactory(
     ),
     create: (ctx) => {
       const region = parseXrayRegion(ctx.config.xrayApiRegion);
+      const site = normalizeSiteUrl(ctx.config.xraySiteUrl);
+      const requireCurrent = (): void => {
+        if (normalizeSiteUrl(ctx.config.xraySiteUrl) !== site) {
+          throw new Error("The Xray site changed. Reopen the action for the current connection.");
+        }
+      };
+      const credentials = () => (site ? credentialStore.getCredentials(site) : Promise.resolve(undefined));
+      const jiraCredentials = () => (site ? credentialStore.getJiraCredentials(site) : Promise.resolve(undefined));
       const verify = (signal?: AbortSignal): Promise<ConnectionVerifyResult> =>
         probe(
           {
-            site: ctx.config.xraySiteUrl,
+            site,
             region,
             credentialStore,
             logger: ctx.logger,
@@ -82,21 +90,22 @@ export function createXrayAdapterFactory(
       const client = new XrayClient({
         region,
         logger: ctx.logger,
-        credentials: () => credentialStore.getCredentials(ctx.config.xraySiteUrl),
+        credentials,
+        requireCurrent,
       });
       // Account = the non-secret client id, read from SecretStorage per §7 (never a hashed secret).
       const account = async (): Promise<string | undefined> =>
-        (await credentialStore.getCredentials(ctx.config.xraySiteUrl))?.clientId;
-      const cacheIdentity = xrayMetadataCacheIdentity(region, account);
+        (await credentials())?.clientId;
+      const cacheIdentity = xrayMetadataCacheIdentity(region, site, account);
       const cache = new XrayMetadataCache(memento, cacheIdentity);
       // The project directory rides the Jira REST credentials, which are optional: without them the
       // connection can still read Xray, so "no Jira access" is an empty directory, not a failure.
       const listProjects = async (signal?: AbortSignal): Promise<JiraProjectSearchResult | undefined> => {
-        const site = normalizeSiteUrl(ctx.config.xraySiteUrl);
-        const credentials = await credentialStore.getJiraCredentials(ctx.config.xraySiteUrl);
-        if (site === "" || !credentials) {
+        const credentials = await jiraCredentials();
+        if (!credentials) {
           return undefined;
         }
+        requireCurrent();
         return searchJiraProjects({ site, credentials, logger: ctx.logger, ...(signal ? { signal } : {}) });
       };
       const baseMetadata = new XrayMetadataCapability({
@@ -142,8 +151,11 @@ export function createXrayAdapterFactory(
       const resultPublishing = createXrayResultPublishing({
         transport: client,
         resolveTestContainer: (kind, key, signal) => client.resolveTestContainer(kind, key, signal),
-        site: () => normalizeSiteUrl(ctx.config.xraySiteUrl),
-        jiraCredentials: () => credentialStore.getJiraCredentials(ctx.config.xraySiteUrl),
+        site: () => {
+          requireCurrent();
+          return site;
+        },
+        jiraCredentials,
         createStepResolver: publishSupport.createStepResolver,
         workspaceRootFor: publishSupport.workspaceRootFor,
         attachTo: () => ctx.config.xrayAttachTo,
@@ -168,6 +180,7 @@ export function createXrayAdapterFactory(
       // section is thereby gated on the live (synced) adapter, never the browse-only instance.
       // Authoring rides the same live client, so the "create a new test" entry is gated the same way.
       const adapter = new XrayAdapter(ctx.config, {
+        site,
         credentialStore,
         verify,
         metadata,
@@ -177,7 +190,7 @@ export function createXrayAdapterFactory(
         projectDirectory: baseMetadata,
         organization,
       });
-      return trustedAdapter(adapter, workspaceTrust);
+      return trustedAdapter(adapter, workspaceTrust, requireCurrent);
     },
   };
 }

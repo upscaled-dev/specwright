@@ -23,7 +23,7 @@ import {
 } from "./traceability-container-add-command";
 import { PushGherkinOutcome, runPushGherkin } from "../traceability/push-gherkin";
 import type { ScenarioRef } from "../traceability/scenario-ref";
-import type { WorkspaceTrust } from "../core/workspace-trust";
+import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { providerWarnings } from "../traceability/provider-warnings";
 import { applyTagInsert } from "../traceability/tag-edit";
 import type { TraceabilitySnapshot } from "../traceability/traceability-model";
@@ -46,8 +46,8 @@ export interface AuthoringCommandDeps {
   // The additive snapshot merge a created key gets, shared with the single create flow.
   merge(key: string): void;
   // Records a standalone execution create in the publish ledger, so the Executions tab shows it and a
-  // later publish can append to it. The site and account stamps live with the ledger wiring, not here.
-  recordExecution(key: string, summary: string): Promise<void>;
+  // later publish can append to it. The ledger reads the account from the confirmed site.
+  recordExecution(key: string, summary: string, site: string): Promise<void>;
   // A confirmed remote change omits diagnostics and always schedules a later read-only refresh.
   // A failed or ambiguous write supplies diagnostics, so only reindex evidence schedules recovery.
   // The callback never owns this command's write guard.
@@ -65,6 +65,7 @@ const RESYNC = "Sync traceability, then try again.";
 
 function* bulkFailures(result: BulkCreateResult): IterableIterator<string> {
   for (const failure of result.failed) {yield failure.reason;}
+  if (result.uncertain) {yield result.uncertain.error.message;}
 }
 
 // Where a create is about to land, named the way every confirm names it: with the site when one is
@@ -124,6 +125,7 @@ export class TraceabilityAuthoringCommands {
       vscode.window.showInformationMessage("Connect to your test tracker before creating tests from scenarios.");
       return;
     }
+    const providerLabel = adapter.label;
     const project = this.deps.targetProject();
     if (project === undefined) {
       vscode.window.showInformationMessage("Pick a project on the Coverage Board to create these tests in.");
@@ -136,15 +138,17 @@ export class TraceabilityAuthoringCommands {
     }
     const targets = await prepareTestCreateAssociations(adapter, project, this.logger);
     if (targets === undefined) {return;}
-    if (!(await this.confirm(project, scenarios.length, adapter.label, targets))) {
+    if (!(await this.confirm(project, scenarios.length, providerLabel, targets))) {
       return;
     }
     const controller = new AbortController();
-    const result = await this.runBatch(scenarios, project, adapter, authoring, controller);
+    const result = await this.runBatch(scenarios, project, adapter, authoring, providerLabel, controller);
     // Counted against the selection, not the resolved list, so the scenarios that dropped out above
     // are named in the summary instead of vanishing from it.
-    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length }, adapter.label);
-    await associateCreatedTests(adapter, targets, result.authored.map(({ test }) => test), project, this.logger, this.deps.workspaceTrust, controller.signal);
+    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length }, providerLabel);
+    if (!result.uncertain) {
+      await associateCreatedTests(adapter, targets, result.authored.map(({ test }) => test), project, this.logger, this.deps.workspaceTrust, controller.signal);
+    }
     this.deps.scheduleProjectSync(
       project,
       result.authored.length > 0 ? undefined : bulkFailures(result)
@@ -216,21 +220,21 @@ export class TraceabilityAuthoringCommands {
     if (target === undefined) {
       return;
     }
-    const { adapter, seam, project } = target;
+    const { providerLabel, seam, project, site } = target;
     const countDetail = kind === "Test Set" ? undefined : `${keys.length} ${plural(keys.length, "test")}`;
     const summary = (await this.containerSummary(kind, project, countDetail))?.trim();
     if (summary === undefined || summary === "") {
       return;
     }
     const holding = `holding ${keys.length} selected ${plural(keys.length, "test")}`;
-    if (!(await this.confirmContainer(kind, project, holding, adapter.label))) {
+    if (!(await this.confirmContainer(kind, project, holding, providerLabel, site))) {
       return;
     }
     const snapshot = this.deps.snapshot();
     try {
       const outcome = await runContainerCreate(keys, project, summary, {
         issueIdFor: (key) => containerMemberIssueId(snapshot, key),
-        create: (spec) => this.runCreate(kind, adapter.label, project, (signal) => seam(spec, signal)),
+        create: (spec) => this.runCreate(kind, providerLabel, project, (signal) => seam(spec, signal)),
       });
       if (outcome.kind === "unresolved") {
         const unresolved = outcome.keys.join(", ");
@@ -243,7 +247,7 @@ export class TraceabilityAuthoringCommands {
       this.reportCreated(
         outcome.created,
         kind,
-        adapter.label,
+        providerLabel,
         (key) => `Created ${kind} ${key}${countDetail ? ` holding ${countDetail}` : ""}.`
       );
       this.deps.scheduleProjectSync(project);
@@ -259,24 +263,24 @@ export class TraceabilityAuthoringCommands {
     if (target === undefined) {
       return;
     }
-    const { adapter, seam, project } = target;
+    const { providerLabel, seam, project, site } = target;
     const today = new Date().toISOString().slice(0, 10);
     const summary = (await this.containerSummary(kind, project, today))?.trim();
     if (summary === undefined || summary === "") {
       return;
     }
-    if (!(await this.confirmContainer(kind, project, "with no tests yet", adapter.label))) {
+    if (!(await this.confirmContainer(kind, project, "with no tests yet", providerLabel, site))) {
       return;
     }
     try {
-      const created = await this.runCreate(kind, adapter.label, project, (signal) =>
+      const created = await this.runCreate(kind, providerLabel, project, (signal) =>
         seam({ project, summary }, signal)
       );
       if (created.key !== undefined) {
-        await this.recordExecution(created.key, summary);
+        await this.recordExecution(created.key, summary, site);
       }
-      this.reportCreated(created, kind, adapter.label, (key) => `Created ${kind} ${key} in ${project}.`);
-      this.deps.scheduleProjectSync(project);
+      this.reportCreated(created, kind, providerLabel, (key) => `Created ${kind} ${key} in ${project}.`);
+      if (site === this.deps.siteUrl()) {this.deps.scheduleProjectSync(project);}
     } catch (error) {
       this.deps.scheduleProjectSync(project, [errMsg(error)]);
       this.reportCreateFailure(kind, project, error);
@@ -288,11 +292,13 @@ export class TraceabilityAuthoringCommands {
   private async containerTarget<T>(
     kind: string,
     seamOf: (authoring: TestAuthoringCapability) => T | undefined
-  ): Promise<{ adapter: TraceabilityAdapter; seam: T; project: string } | undefined> {
+  ): Promise<{ providerLabel: string; seam: T; project: string; site: string } | undefined> {
+    const site = this.deps.siteUrl();
     const adapter = this.deps.adapter();
+    const providerLabel = adapter?.label;
     const authoring = adapter?.testAuthoring;
     const seam = authoring ? seamOf(authoring) : undefined;
-    if (!adapter || seam === undefined || !(await this.deps.credentialsPresent())) {
+    if (providerLabel === undefined || seam === undefined || !(await this.deps.credentialsPresent())) {
       vscode.window.showInformationMessage(`Connect to your test tracker before creating a ${kind}.`);
       return undefined;
     }
@@ -301,14 +307,14 @@ export class TraceabilityAuthoringCommands {
       vscode.window.showInformationMessage(`Pick a project on the Coverage Board to create this ${kind} in.`);
       return undefined;
     }
-    return { adapter, seam, project };
+    return { providerLabel, seam, project, site };
   }
 
   // The execution exists remotely by now, so a ledger write that fails costs only the Executions row: it
   // is logged, never turned into a failed create.
-  private async recordExecution(key: string, summary: string): Promise<void> {
+  private async recordExecution(key: string, summary: string, site: string): Promise<void> {
     try {
-      await this.deps.recordExecution(key, summary);
+      await this.deps.recordExecution(key, summary, site);
     } catch (error) {
       this.logger.warn("Recording the created execution in the publish ledger failed", {
         key,
@@ -330,16 +336,23 @@ export class TraceabilityAuthoringCommands {
     kind: string,
     project: string,
     holding: string,
-    providerLabel: string
+    providerLabel: string,
+    site: string
   ): Promise<boolean> {
-    const target = projectTarget(this.deps.siteUrl(), project);
+    const siteCurrent = (): boolean => {
+      if (site === this.deps.siteUrl()) {return true;}
+      vscode.window.showWarningMessage("The Xray site changed. Reopen the create action for the current connection.");
+      return false;
+    };
+    if (!siteCurrent()) {return false;}
+    const target = projectTarget(site, project);
     const action = `Create ${kind}`;
     const choice = await vscode.window.showWarningMessage(
       `Create a new ${providerLabel} ${kind} in ${target} ${holding}?`,
       { modal: true },
       action
     );
-    return choice === action;
+    return choice === action && siteCurrent();
   }
 
   private async runCreate<T>(
@@ -383,6 +396,11 @@ export class TraceabilityAuthoringCommands {
   }
 
   private reportCreateFailure(kind: string, project: string, error: unknown): void {
+    const ambiguity = remoteOutcomeUnknown(error);
+    if (ambiguity) {
+      vscode.window.showWarningMessage(`The ${kind} create outcome is unknown. ${ambiguity.recoveryMessage}`);
+      return;
+    }
     if (error instanceof RemoteWriteCancellation) {
       if (error.requestStarted) {
         vscode.window.showWarningMessage(
@@ -427,6 +445,7 @@ export class TraceabilityAuthoringCommands {
       vscode.window.showInformationMessage(NOT_CONNECTED_FOR_PUSH);
       return;
     }
+    const providerLabel = adapter.label;
     const link = resolveBoardLink(this.deps.snapshot(), dropId, key);
     if (!link) {
       vscode.window.showWarningMessage(STALE_ROW);
@@ -448,7 +467,7 @@ export class TraceabilityAuthoringCommands {
         vscode.window.showWarningMessage(STALE_ROW);
         return;
       }
-      if (!(await this.confirmPush(key, adapter.label))) {
+      if (!(await this.confirmPush(key, providerLabel))) {
         return;
       }
       const binding = adapter.automationBinding;
@@ -458,8 +477,13 @@ export class TraceabilityAuthoringCommands {
         refresh: (target) => remoteSearch.mergeKeys([target]),
         ...(binding ? { classifyBinding: (meta: TestCaseMetadata) => binding.classify(meta) } : {}),
       });
-      this.reportPush(outcome, adapter.label);
+      this.reportPush(outcome, providerLabel);
     } catch (error) {
+      const ambiguity = remoteOutcomeUnknown(error);
+      if (ambiguity) {
+        vscode.window.showWarningMessage(`The outcome of pushing text to ${key} is unknown. ${ambiguity.recoveryMessage}`);
+        return;
+      }
       this.logger.error("Pushing scenario text failed", { key, error: errMsg(error) });
       vscode.window.showErrorMessage(`Could not push this scenario's text to ${key}: ${errMsg(error)}`);
     }
@@ -612,12 +636,13 @@ export class TraceabilityAuthoringCommands {
     project: string,
     adapter: TraceabilityAdapter,
     authoring: NonNullable<TraceabilityAdapter["testAuthoring"]>,
+    providerLabel: string,
     controller: AbortController
   ): Thenable<BulkCreateResult> {
     return vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: `Creating ${adapter.label} tests in ${project}…`,
+        title: `Creating ${providerLabel} tests in ${project}…`,
         cancellable: true,
       },
       (progress, token) => {
@@ -675,8 +700,10 @@ export class TraceabilityAuthoringCommands {
         warningsOmitted: warnings.omitted,
       });
     }
-    const notAttempted = counts.selected - result.created.length - result.failed.length;
-    const parts = [`Created ${result.authored.length} ${providerLabel} ${plural(result.authored.length, "test")}`];
+    const ambiguity = result.uncertain;
+    const notAttempted = counts.selected - result.created.length - result.failed.length - (ambiguity ? 1 : 0);
+    const start = ambiguity ? "Confirmed creation of" : "Created";
+    const parts = [`${start} ${result.authored.length} ${providerLabel} ${plural(result.authored.length, "test")}`];
     if (result.created.length !== result.authored.length) {
       parts.push(`${result.created.length} scenarios linked`);
     }
@@ -690,8 +717,10 @@ export class TraceabilityAuthoringCommands {
       const warningCount = warned.reduce((count, { test }) => count + test.warnings.length, 0);
       parts.push(`${warningCount} provider ${plural(warningCount, "warning")} on ${warned.length} remote ${plural(warned.length, "create")}`);
     }
-    const summary = `${parts.join(", ")}.`;
-    if (parts.length === 1) {
+    const unknownNote = ambiguity
+      ? ` The create outcome is unknown for “${ambiguity.scenario.ref.name}”. ${ambiguity.error.recoveryMessage}` : "";
+    const summary = `${parts.join(", ")}.${unknownNote}`;
+    if (parts.length === 1 && !ambiguity) {
       vscode.window.showInformationMessage(summary);
       return;
     }

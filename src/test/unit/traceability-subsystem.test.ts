@@ -26,6 +26,10 @@ import type { ExtensionConfig } from "../../core/extension-config";
 import { RunArtifactStore, scopeArtifactDetails } from "../../traceability/run-artifact-store";
 import { artifactCaptureTarget } from "../../traceability/batch-selection";
 import { createXrayResultPublishing } from "../../xray/xray-result-publishing";
+import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
+import { remoteOutcomeUnknown } from "../../core/workspace-trust";
+import { mapCredentialStore } from "./helpers/xray-setup-driver";
+import { trustedWorkspace } from "./helpers/test-workspace-trust";
 
 interface TreeViewCounters {
   createCount: number;
@@ -156,6 +160,8 @@ function makeConfig(initial?: Partial<TraceabilityConfigState>): {
     get xraySiteUrl(): string { return state.xraySiteUrl; },
     get xrayApiRegion(): string { return state.xrayApiRegion; },
     get xrayDefaultProjectKey(): string { return state.xrayDefaultProjectKey; },
+    xrayCacheTtlMinutes: 30,
+    xraySyncProjectKeys: [],
     addChangeListener(l: () => void): { dispose: () => void } {
       listener = l;
       return { dispose: () => { listener = undefined; } };
@@ -212,7 +218,7 @@ function fakeMemento(): vscode.Memento {
 
 function build(
   config: ExtensionConfig,
-  adapters?: Record<string, TraceabilityAdapter>,
+  adapters?: Record<string, TraceabilityAdapter> | TraceabilityAdapterRegistry,
   logger = Logger.create(),
   connection: ConnectionControl = makeConnection(),
   memento: vscode.Memento = fakeMemento(),
@@ -228,7 +234,9 @@ function build(
   registry: TraceabilityAdapterRegistry;
   view: TraceabilityViewProvider;
 } {
-  const registry = registryOf(adapters ?? { xray: fakeAdapter("xray", connection.connection) });
+  const registry = adapters instanceof TraceabilityAdapterRegistry
+    ? adapters
+    : registryOf(adapters ?? { xray: fakeAdapter("xray", connection.connection) });
   const store = new RunResultStore();
   const discovery = TestDiscoveryManager.create(logger, config);
   const view = new TraceabilityViewProvider(vscode.Uri.file("/dist"), logger);
@@ -972,14 +980,14 @@ describe("TraceabilitySubsystem lifecycle", () => {
     await subsystem.shutdown();
   });
 
-  it("does not tear down watchers when only siteUrl changes", async () => {
-    const { config, set, fireChange } = makeConfig();
+  it("does not tear down watchers for another spelling of the same site URL", async () => {
+    const { config, set, fireChange } = makeConfig({ xraySiteUrl: "acme.atlassian.net" });
     const { subsystem, created } = build(config);
 
     await subsystem.applyCurrent();
     const initial = created.length;
 
-    set({ xraySiteUrl: "acme.atlassian.net" });
+    set({ xraySiteUrl: " HTTPS://ACME.ATLASSIAN.NET/ " });
     fireChange();
     await subsystem.applyCurrent();
 
@@ -1003,6 +1011,220 @@ describe("TraceabilitySubsystem lifecycle", () => {
 
     expect(adapter.dispose).toHaveBeenCalledOnce();
     await subsystem.shutdown();
+  });
+});
+
+describe("TraceabilitySubsystem Xray site identity", () => {
+  const north = "north.atlassian.net";
+  const south = "south.atlassian.net";
+  const scope = { projectKeys: ["SHOP"] };
+  const spec = { project: "SHOP", summary: "Pay by card", gherkin: "Scenario: Pay by card\n  Given a cart" };
+
+  async function switchFixture() {
+    const { config, set, fireChange } = makeConfig({ xraySiteUrl: north });
+    const { store } = mapCredentialStore();
+    for (const site of [north, south]) {
+      await store.setCredentials(site, "shared-test-client", `fixture-${site}`);
+    }
+    const tokens = new Map([north, south].map((site) => [
+      site, `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ tenant: site })).toString("base64url")}.c2ln`,
+    ]));
+    const requests: Array<{ site: string; operation: string }> = [];
+    let authGate: Promise<void> | undefined;
+    let createGate: Promise<void> | undefined;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { client_secret?: string; query?: string };
+      if (url.endsWith("/authenticate")) {
+        const site = body.client_secret === `fixture-${north}` ? north : south;
+        requests.push({ site, operation: "authenticate" });
+        await authGate;
+        return Response.json(tokens.get(site));
+      }
+      const bearer = new Headers(init.headers).get("Authorization");
+      const site = [north, south].find((value) => bearer === `Bearer ${tokens.get(value)}`);
+      if (!site) {return Response.json({}, { status: 401 });}
+      const summary = site === north ? "North" : "South";
+      if (body.query?.includes("getTestSets")) {
+        requests.push({ site, operation: "test sets" });
+        return Response.json({ data: { getTestSets: { total: 1, results: [{
+          issueId: "42", jira: { key: "SHOP-42", summary: `${summary} set` }, tests: { total: 0, results: [] },
+        }] } } });
+      }
+      if (body.query?.includes("getTests")) {
+        requests.push({ site, operation: "catalogue" });
+        return Response.json({ data: { getTests: { total: 1, results: [{
+          issueId: "1", jira: { key: "SHOP-1", summary: `${summary} test` },
+        }] } } });
+      }
+      if (body.query?.includes("createTest(")) {
+        requests.push({ site, operation: "create" });
+        await createGate;
+        return Response.json({ data: { createTest: { test: { issueId: "51", jira: { key: "SHOP-51" } }, warnings: [] } } });
+      }
+      return Response.json({}, { status: 400 });
+    });
+    const cache = fakeMemento();
+    const registry = new TraceabilityAdapterRegistry();
+    registry.register(createXrayAdapterFactory(
+      store,
+      async ({ site }) => ({ ok: true, stage: "ok", site, message: "Authenticated" }),
+      cache,
+      { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined },
+      trustedWorkspace()
+    ));
+    const open = async (): Promise<TraceabilitySubsystem> => {
+      const { subsystem } = build(config, registry);
+      await subsystem.applyCurrent();
+      return subsystem;
+    };
+    return {
+      store, set, fireChange, cache, requests, open,
+      gateAuth: (pending: Promise<void>) => {authGate = pending;},
+      gateCreate: (pending: Promise<void>) => {createGate = pending;},
+    };
+  }
+
+  function expectCatalogue(adapter: TraceabilityAdapter, summary: string): void {
+    expect(adapter.metadata!.snapshot().tests.get("SHOP-1")?.summary).toBe(`${summary} test`);
+    expect(adapter.organization!.snapshot().testSetProjects).toMatchObject([{
+      projectKey: "SHOP", testSets: [{ key: "SHOP-42", summary: `${summary} set` }],
+    }]);
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps an equivalent URL warm and blocks retained reads and writes when the configured site changes", async () => {
+    const fixture = await switchFixture();
+    const subsystem = await fixture.open();
+    const active = () => subsystem.getActiveAdapter()!;
+    const old = active();
+    try {
+      await old.metadata!.sync(scope);
+      expectCatalogue(old, "North");
+      const authoring = old.testAuthoring!;
+      const search = old.remoteSearch!;
+
+      fixture.set({ xraySiteUrl: " HTTPS://NORTH.ATLASSIAN.NET/ " });
+      fixture.fireChange();
+      await subsystem.applyCurrent();
+      expect(active()).toBe(old);
+      await expect(authoring.createTest(spec)).resolves.toMatchObject({ key: "SHOP-51" });
+      expect(fixture.requests.filter(({ operation }) => operation === "authenticate")).toEqual([
+        { site: north, operation: "authenticate" },
+      ]);
+
+      fixture.set({ xraySiteUrl: south });
+      const staleResults = await Promise.allSettled([authoring.createTest(spec), search.search("SHOP-1")]);
+      expect(staleResults.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+      expect(subsystem.getActiveAdapter()).toBeUndefined();
+      expect(subsystem.getSnapshot()).toBeUndefined();
+
+      fixture.fireChange();
+      await subsystem.applyCurrent();
+      const current = active();
+      expect(current === old).toBe(false);
+      expect(current.connection?.label).toBe(south);
+      expect(current.browseUrl({ key: "SHOP-1" })).toBe(`https://${south}/browse/SHOP-1`);
+      await expect(search.search("SHOP-1")).rejects.toMatchObject({ code: "adapter-disposed" });
+      await current.metadata!.sync(scope);
+      expectCatalogue(current, "South");
+      await expect(current.testAuthoring!.createTest(spec)).resolves.toMatchObject({ key: "SHOP-51" });
+      expect(fixture.requests.filter(({ operation }) => operation === "authenticate" || operation === "create")).toEqual([
+        { site: north, operation: "authenticate" }, { site: north, operation: "create" },
+        { site: south, operation: "authenticate" }, { site: south, operation: "create" },
+      ]);
+    } finally {
+      await subsystem.shutdown();
+      fixture.store.dispose();
+    }
+  });
+
+  it("reopens metadata and organization caches for the configured site even when client IDs match", async () => {
+    const fixture = await switchFixture();
+    const get = vi.spyOn(fixture.cache, "get");
+    let subsystem = await fixture.open();
+    try {
+      await subsystem.getActiveAdapter()!.metadata!.sync(scope);
+      expectCatalogue(subsystem.getActiveAdapter()!, "North");
+      await subsystem.shutdown();
+
+      fixture.set({ xraySiteUrl: south });
+      get.mockClear();
+      subsystem = await fixture.open();
+      const current = subsystem.getActiveAdapter()!;
+      await vi.waitFor(() => {
+        expect(get.mock.calls.some(([key]) => key.startsWith("traceability:xray:"))).toBe(true);
+        expect(get.mock.calls.some(([key]) => key.startsWith("traceability:xray-organization:"))).toBe(true);
+      });
+      expect(current.metadata!.snapshot().tests.size).toBe(0);
+      expect(current.organization!.snapshot().testSetProjects).toEqual([]);
+      await current.metadata!.sync(scope);
+      expectCatalogue(current, "South");
+      await subsystem.shutdown();
+      expect(fixture.cache.keys().filter((key) => key.startsWith("traceability:"))).toHaveLength(4);
+
+      fixture.set({ xraySiteUrl: north });
+      subsystem = await fixture.open();
+      await vi.waitFor(() => expectCatalogue(subsystem.getActiveAdapter()!, "North"));
+    } finally {
+      await subsystem.shutdown();
+      fixture.store.dispose();
+    }
+  });
+
+  it("does not dispatch a create if the site changes while authentication is pending", async () => {
+    const fixture = await switchFixture();
+    const subsystem = await fixture.open();
+    let release!: () => void;
+    fixture.gateAuth(new Promise<void>((resolve) => {release = resolve;}));
+    try {
+      const result = Promise.allSettled([subsystem.getActiveAdapter()!.testAuthoring!.createTest(spec)]);
+      await vi.waitFor(() => expect(fixture.requests).toContainEqual({ site: north, operation: "authenticate" }));
+      fixture.set({ xraySiteUrl: south });
+      release();
+      const [settled] = await result;
+      expect(settled).toMatchObject({ status: "rejected", reason: { code: "provider-failed" } });
+      expect(remoteOutcomeUnknown(settled?.status === "rejected" ? settled.reason : undefined)).toBeUndefined();
+      expect(fixture.requests).not.toContainEqual(expect.objectContaining({ operation: "create" }));
+    } finally {
+      release();
+      await subsystem.shutdown();
+      fixture.store.dispose();
+    }
+  });
+
+  it("keeps a create sent to the previous site uncertain if its response arrives after the switch", async () => {
+    const fixture = await switchFixture();
+    const subsystem = await fixture.open();
+    let release!: () => void;
+    fixture.gateCreate(new Promise<void>((resolve) => {release = resolve;}));
+    try {
+      const old = subsystem.getActiveAdapter()!;
+      await old.metadata!.sync(scope);
+      const result = Promise.allSettled([old.testAuthoring!.createTest(spec)]);
+      await vi.waitFor(() => expect(fixture.requests).toContainEqual({ site: north, operation: "create" }));
+
+      fixture.set({ xraySiteUrl: south });
+      fixture.fireChange();
+      await subsystem.applyCurrent();
+      release();
+      const [settled] = await result;
+      expect(settled).toMatchObject({ status: "rejected" });
+      expect(remoteOutcomeUnknown(settled?.status === "rejected" ? settled.reason : undefined))
+        .toMatchObject({ operationId: expect.any(String) });
+      expect(fixture.requests.filter(({ operation }) => operation === "create"))
+        .toEqual([{ site: north, operation: "create" }]);
+      await subsystem.getActiveAdapter()!.metadata!.sync(scope);
+      expectCatalogue(subsystem.getActiveAdapter()!, "South");
+      expect(subsystem.getActiveAdapter()!.metadata!.snapshot().tests.has("SHOP-51")).toBe(false);
+    } finally {
+      release();
+      await subsystem.shutdown();
+      fixture.store.dispose();
+    }
   });
 });
 

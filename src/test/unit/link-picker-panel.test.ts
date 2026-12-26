@@ -1,6 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { LinkSurface } from "../../traceability/link-picker-panel";
-import { LinkedRow, LinkPickerRow, LinkPickerUi } from "../../traceability/link-picker-flow";
+import { LinkedRow, LinkPickerRow, LinkPickerUi, runLinkPickerFlow } from "../../traceability/link-picker-flow";
 import { SurfaceHost, SurfaceName } from "../../traceability/webview-host";
 import type { LinkClientMessage } from "../../webview/protocol";
 
@@ -58,7 +58,64 @@ function begin(rig: FakeHost): { surface: LinkSurface; ui: LinkPickerUi } {
   return { surface, ui };
 }
 
+function pendingUnlink(rig: FakeHost) {
+  const { surface, ui } = begin(rig);
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const unlink = new Promise<void>((yes, no) => {resolve = yes; reject = no;});
+  const linkExisting = vi.fn().mockResolvedValue(undefined);
+  const logUnlinkError = vi.fn();
+  const flow = runLinkPickerFlow({
+    ui,
+    linkedTests: [{ key: "CALC-2" }],
+    orphanSuggestions: [ROW],
+    localCandidates: [ROW],
+    syncedKeys: new Set([ROW.id]),
+    unlink: () => unlink,
+    linkExisting,
+    createNew: vi.fn(),
+    openLinked: vi.fn(),
+    logUnlinkError,
+    logSearchError: vi.fn(),
+  });
+  rig.receive({ type: "unlink", key: "CALC-2" });
+  rig.receive({ type: "confirm", id: ROW.id });
+  return { surface, unlink: { resolve, reject }, linkExisting, logUnlinkError, flow };
+}
+
 describe("LinkSurface", () => {
+  it.each(["escape", "dispose", "replace"] as const)("cancels a queued confirmation on %s", async (action) => {
+    const rig = fakeHost();
+    const { surface, unlink, linkExisting, flow } = pendingUnlink(rig);
+    if (action === "escape") {rig.receive({ type: "cancel" });}
+    if (action === "dispose") {rig.dispose();}
+    if (action === "replace") {surface.begin({ ...OPTS, title: "Link Checkout" });}
+
+    unlink.resolve();
+    await flow;
+    expect(linkExisting).not.toHaveBeenCalled();
+    expect(rig.tabVisible.at(-1)?.visible).toBe(action === "replace");
+  });
+
+  it.each(["confirm again", "escape"] as const)("allows %s after the unlink before a confirmation fails", async (action) => {
+    const rig = fakeHost();
+    const { unlink, linkExisting, logUnlinkError, flow } = pendingUnlink(rig);
+    const completed = vi.fn();
+    flow.then(completed).catch(() => undefined);
+    const failure = new Error("save refused");
+    unlink.reject(failure);
+    await vi.waitFor(() => expect(logUnlinkError).toHaveBeenCalledWith(failure));
+    expect(rig.tabVisible.at(-1)?.visible).toBe(true);
+    expect(completed).not.toHaveBeenCalled();
+    expect(linkExisting).not.toHaveBeenCalled();
+
+    if (action === "confirm again") {rig.receive({ type: "confirm", id: ROW.id });}
+    else {rig.receive({ type: "cancel" });}
+    await vi.waitFor(() => expect(completed).toHaveBeenCalledOnce(), { timeout: 250 });
+    expect(linkExisting).toHaveBeenCalledTimes(action === "confirm again" ? 1 : 0);
+    expect(rig.tabVisible.at(-1)?.visible).toBe(false);
+  });
+
   it("keeps a newer session active when an older cancelled session closes late", () => {
     const rig = fakeHost();
     const surface = new LinkSurface(rig.host);
@@ -66,6 +123,7 @@ describe("LinkSurface", () => {
     old.onCancel(() => undefined);
     const current = surface.begin({ ...OPTS, title: "Link Checkout" });
     old.close();
+    expect(rig.tabVisible.at(-1)).toEqual({ visible: true, title: "Link Checkout" });
     current.setRows([ROW, { id: "hint", key: "No matches", kind: "hint" }]);
     const confirmed: string[] = [];
     current.onConfirm(id => confirmed.push(id));
@@ -111,9 +169,9 @@ describe("LinkSurface", () => {
     expect(searches).toEqual(["CAL"]);
     expect(confirms).toEqual(["CALC-1"]);
 
-    // A confirm settles the session; a later cancel message is dropped.
+    // The handlers own settlement. Until the flow closes, the surface can still forward cancel.
     rig.receive({ type: "cancel" });
-    expect(cancels).toBe(0);
+    expect(cancels).toBe(1);
   });
 
   it("posts row, linked, and busy updates to the webview", () => {
@@ -218,7 +276,7 @@ describe("LinkSurface", () => {
     const { ui } = begin(rig);
     const searches: string[] = [];
     ui.onSearch((value) => searches.push(value));
-    ui.onConfirm(() => { /* settle */ });
+    ui.onConfirm(() => ui.close());
     ui.setRows([ROW]);
 
     rig.receive({ type: "confirm", id: "CALC-1" });

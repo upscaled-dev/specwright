@@ -180,9 +180,16 @@ describe("runLinkPickerFlow", () => {
 
   it("keeps a closed picker unchanged when an already admitted unlink finishes", async () => {
     let complete!: () => void;
-    const h = harness({ linkedTests: [{ key: "CALC-1", summary: "Checkout" }], unlink: () => new Promise<void>((resolve) => {complete = resolve;}) });
+    const unlink = vi.fn(() => new Promise<void>((resolve) => {complete = resolve;}));
+    const h = harness({
+      linkedTests: [{ key: "CALC-1", summary: "Checkout" }, { key: "CALC-2" }],
+      orphanSuggestions: ORPHANS,
+      unlink,
+    });
     const flow = runLinkPickerFlow(h.deps);
     h.ui.clickUnlink("CALC-1");
+    h.ui.clickUnlink("CALC-2");
+    h.ui.clickConfirm("CALC-9");
     h.ui.clickCancel();
     await flow;
     const count = h.ui.setLinkedCalls;
@@ -191,8 +198,10 @@ describe("runLinkPickerFlow", () => {
     h.ui.clickOpenLinked("CALC-1");
     h.ui.clickUnlink("CALC-1");
     expect(h.ui.setLinkedCalls).toBe(count);
-    expect(h.ui.linkedKeys()).toEqual(["CALC-1"]);
+    expect(h.ui.linkedKeys()).toEqual(["CALC-1", "CALC-2"]);
     expect(h.opened).toEqual([]);
+    expect(unlink).toHaveBeenCalledExactlyOnceWith("CALC-1");
+    expect(h.linked).toEqual([]);
   });
 
   it("shows the snapshot's orphan tests on open, before any typing", async () => {
@@ -537,6 +546,56 @@ describe("runLinkPickerFlow", () => {
     await flush();
     expect(h.ui.linkedKeys()).toEqual([]);
 
+    h.ui.clickCancel();
+    await flow;
+  });
+
+  it("serializes distinct unlinks and waits for them before confirming another test", async () => {
+    let completeFirst!: () => void;
+    let completeSecond!: () => void;
+    const first = new Promise<void>((resolve) => {completeFirst = resolve;});
+    const second = new Promise<void>((resolve) => {completeSecond = resolve;});
+    const unlink = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const h = harness({
+      linkedTests: [{ key: "CALC-1" }, { key: "CALC-2" }, { key: "CALC-3" }],
+      orphanSuggestions: ORPHANS,
+      unlink,
+    });
+    const flow = runLinkPickerFlow(h.deps);
+    h.ui.clickUnlink("CALC-1");
+    h.ui.clickUnlink("CALC-2");
+    h.ui.clickConfirm("CALC-9");
+    expect(unlink).toHaveBeenCalledExactlyOnceWith("CALC-1");
+    expect(h.linked).toEqual([]);
+
+    completeFirst();
+    await vi.waitFor(() => expect(unlink).toHaveBeenNthCalledWith(2, "CALC-2"));
+    expect(h.ui.linkedKeys()).toEqual(["CALC-2", "CALC-3"]);
+    expect(h.linked).toEqual([]);
+
+    completeSecond();
+    await flow;
+    expect(h.ui.linkedKeys()).toEqual(["CALC-3"]);
+    expect(h.linked).toEqual([{ key: "CALC-9", synced: false }]);
+  });
+
+  it("keeps the picker open for a fresh confirmation when an earlier unlink fails", async () => {
+    let refuseEdit!: (error: Error) => void;
+    const edit = new Promise<void>((_resolve, reject) => {refuseEdit = reject;});
+    const h = harness({
+      linkedTests: [{ key: "CALC-1" }],
+      orphanSuggestions: ORPHANS,
+      unlink: () => edit,
+    });
+    const flow = runLinkPickerFlow(h.deps);
+    h.ui.clickUnlink("CALC-1");
+    h.ui.clickConfirm("CALC-9");
+    const error = new Error("edit failed");
+    refuseEdit(error);
+    await vi.waitFor(() => expect(h.unlinkErrors).toEqual([error]));
+    expect(h.ui.linkedKeys()).toEqual(["CALC-1"]);
+    expect(h.ui.closed).toBe(false);
+    expect(h.linked).toEqual([]);
     h.ui.clickCancel();
     await flow;
   });

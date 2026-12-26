@@ -48,6 +48,7 @@ interface ContainerRig {
 interface ContainerRigOptions {
   selected?: string[];
   project?: string | undefined;
+  siteUrl?: () => string;
   seams?: boolean;
   credentials?: boolean;
   snapshot?: TraceabilitySnapshot;
@@ -137,7 +138,7 @@ export function containerRig(options: ContainerRigOptions = {}): ContainerRig {
     selectedTests: () => options.selected ?? ["CALC-1", "CALC-2"],
     targetProject: () => ("project" in options ? options.project : "CALC"),
     credentialsPresent: () => Promise.resolve(options.credentials !== false),
-    siteUrl: () => "https://acme.atlassian.net",
+    siteUrl: options.siteUrl ?? (() => "https://acme.atlassian.net"),
     merge: () => undefined,
     recordExecution: (key, summary) => {
       recorded.push({ key, summary });

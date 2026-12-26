@@ -16,7 +16,7 @@ import {
   type PendingAttachment,
 } from "./publish-ledger";
 import { normalizeProjectKeys } from "./project-scope";
-import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { remoteOutcomeUnknown, type RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg, scrubJwtLike } from "../utils/text";
 import { isJiraAttachmentFilenameAllowed } from "../webview/jira-attachment-policy";
 import {
@@ -430,7 +430,7 @@ function outcomeUnknownEntryFor(
   };
 }
 
-// Present, publish, and on a failure come back to the same dialog instead of dropping the user on an idle
+// Present, publish, and on a definite failure come back to the same dialog instead of dropping the user on an idle
 // tab: the retry keeps the run they picked and the form they filled in, so a bad key or a transient 500 is
 // one more click rather than a re-pick. Undefined once they cancel, or once the run they picked is gone.
 //
@@ -465,12 +465,13 @@ async function confirmAndPublish(
         outcome: await deps.publishing.publish(artifact, dialog.request, deps.signal),
       };
     } catch (error) {
-      if (error instanceof RemoteOutcomeUnknownError) {
+      const ambiguity = remoteOutcomeUnknown(error);
+      if (ambiguity) {
         try {
-          await deps.recordPublish(outcomeUnknownEntryFor(deps, artifact, dialog.request, error));
+          await deps.recordPublish(outcomeUnknownEntryFor(deps, artifact, dialog.request, ambiguity));
         } catch (persistenceError) {
           if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
-          deps.reportFailure(new OutcomeUnknownRecoveryPersistenceError(error, persistenceError));
+          deps.reportFailure(new OutcomeUnknownRecoveryPersistenceError(ambiguity, persistenceError));
           return undefined;
         }
         if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
@@ -498,7 +499,8 @@ async function confirmAndPublish(
  * remotely. Only AFTER a successful import are run-level attachments and issue-routed evidence uploaded;
  * a failed upload records the pending files on the ledger and offers Retry, never rolling back the import.
  * A run already on the ledger shows an inline republish banner (no modal); submit proceeds directly.
- * A failed import keeps the dialog on the picked run for a retry rather than settling the tab.
+ * A definite import failure keeps the dialog on the picked run for a retry. An unknown outcome is
+ * recorded with its operation ID and settles the tab.
  * No publishable run, or cancel/close, makes ZERO transport calls.
  * An aborted `signal` stops the transport at the next boundary; that is reported as cancelled, and never
  * re-offers the dialog.

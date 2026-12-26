@@ -82,26 +82,20 @@ function effectivePrefix(prefix: string, fallback: string): string {
 // normalized site as the label, and a credential probe. Connect/disconnect stay in the Xray
 // commands. This capability only reports state to the neutral subsystem.
 function xrayConnection(
-  config: ExtensionConfig,
+  site: string,
   credentialStore: XrayCredentialStore,
   verify?: () => Promise<ConnectionVerifyResult>
 ): ConnectionCapability {
   return {
     onDidChange: credentialStore.onDidChange,
-    get label(): string {
-      return normalizeSiteUrl(config.xraySiteUrl);
-    },
-    isConnected: (): Promise<boolean> => {
-      if (normalizeSiteUrl(config.xraySiteUrl) === "") {
-        return Promise.resolve(false);
-      }
-      return credentialStore.hasCredentials(config.xraySiteUrl);
-    },
+    label: site,
+    isConnected: () => (site ? credentialStore.hasCredentials(site) : Promise.resolve(false)),
     ...(verify ? { verify } : {}),
   };
 }
 
 interface XrayAdapterCapabilities {
+  site?: string;
   credentialStore?: XrayCredentialStore;
   verify?: () => Promise<ConnectionVerifyResult>;
   metadata?: MetadataCapability;
@@ -122,6 +116,7 @@ export class XrayAdapter implements TraceabilityAdapter {
   public readonly organization: OrganizationCapability | undefined;
   public readonly testAuthoring: TestAuthoringCapability | undefined;
   public readonly resultPublishing: ResultPublishingCapability | undefined;
+  private readonly site: string | undefined;
   // Offline classification is always available (no network); it degrades to `unknown` on a partial
   // snapshot. Even the browse-only adapter instance carries it harmlessly.
   public readonly automationBinding: AutomationBindingCapability = xrayAutomationBinding;
@@ -131,8 +126,9 @@ export class XrayAdapter implements TraceabilityAdapter {
   // capability instance implements metadata, remote search, and the project directory over one piece of
   // connection state, so the factory passes it in all three slots.
   constructor(private readonly config: ExtensionConfig, capabilities: XrayAdapterCapabilities = {}) {
+    this.site = capabilities.site;
     this.connection = capabilities.credentialStore
-      ? xrayConnection(config, capabilities.credentialStore, capabilities.verify)
+      ? xrayConnection(this.site ?? normalizeSiteUrl(config.xraySiteUrl), capabilities.credentialStore, capabilities.verify)
       : undefined;
     this.metadata = capabilities.metadata;
     this.remoteSearch = capabilities.remoteSearch;
@@ -155,7 +151,7 @@ export class XrayAdapter implements TraceabilityAdapter {
   // `/browse/` with nothing after it is a dead link, so a ref the provider never named gets no URL at all
   // rather than a broken one.
   public browseUrl(ref: ExternalRef): string | undefined {
-    const site = normalizeSiteUrl(this.config.xraySiteUrl);
+    const site = this.site ?? normalizeSiteUrl(this.config.xraySiteUrl);
     return site && hasExecutionRef(ref.key) ? `https://${site}/browse/${ref.key}` : undefined;
   }
 

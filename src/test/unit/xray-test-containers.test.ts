@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { parseAddTestsToContainer, parseTestContainerTarget } from "../../xray/xray-test-containers";
+import { parseTestContainerTarget } from "../../xray/xray-test-containers";
+import { XrayClient } from "../../xray/xray-client";
+import { Logger } from "../../utils/logger";
 
 describe("container response boundaries", () => {
   it.each([
@@ -19,7 +21,14 @@ describe("container response boundaries", () => {
     });
   });
 
-  it.each([null, "unavailable"])("does not invent successful additions from an invalid response: %j", (body) => {
-    expect(parseAddTestsToContainer(body, "test-set")).toEqual({});
+  it.each([null, "unavailable", { data: { addTestsToTestSet: "damaged" } }])("does not invent successful additions from an invalid response: %j", async (body) => {
+    const client = new XrayClient({
+      region: "global",
+      logger: Logger.create(),
+      credentials: () => Promise.resolve({ clientId: "test-client", clientSecret: "test-secret" }),
+      fetchImpl: (url) => Promise.resolve(Response.json(url.endsWith("/authenticate") ? "token" : body)),
+    });
+
+    await expect(client.addTestsToContainer("test-set", "12", ["71"])).resolves.toEqual({});
   });
 });

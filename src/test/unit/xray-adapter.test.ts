@@ -197,7 +197,7 @@ function recordingProbe(outcome: XrayConnectionOutcome): {
 }
 
 describe("createXrayAdapterFactory verify", () => {
-  it("runs an auth-only probe with a live site read and maps ok → ok", async () => {
+  it("binds the auth-only probe to the adapter site and maps ok → ok", async () => {
     const store = new XrayCredentialStore(mapSecretStorage(), trustedWorkspace());
     const values: Record<string, unknown> = { "xray.siteUrl": "old.atlassian.net" };
     const config = mutableConfig(values);
@@ -207,23 +207,29 @@ describe("createXrayAdapterFactory verify", () => {
       site: "new.atlassian.net",
       message: "Connected to new.atlassian.net",
     });
-    const adapter = createXrayAdapterFactory(
+    const factory = createXrayAdapterFactory(
       store,
       probe,
       fakeMemento(),
       NOOP_PUBLISH_SUPPORT,
       trustedWorkspace()
-    ).create({ config, logger: Logger.create() });
+    );
+    const services = { config, logger: Logger.create() };
+    const adapter = factory.create(services);
 
-    // The site is read at verify time, not captured at create time.
     values["xray.siteUrl"] = "new.atlassian.net";
-    const result = await adapter.connection!.verify!();
+    await expect(adapter.connection!.verify!()).rejects.toThrow("The Xray site changed.");
+    expect(calls).toHaveLength(0);
+    const replacement = factory.create(services);
+    const result = await replacement.connection!.verify!();
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.options).toEqual({ authOnly: true });
     expect(calls[0]!.deps.site).toBe("new.atlassian.net");
     expect(calls[0]!.deps.knownTestKeys()).toEqual([]);
     expect(result).toEqual({ status: "ok", message: "Connected to new.atlassian.net" });
+    await adapter.dispose?.();
+    await replacement.dispose?.();
   });
 
   it("maps a network-stage outcome to unreachable", async () => {

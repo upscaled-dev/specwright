@@ -13,6 +13,7 @@ import { Logger } from "../../utils/logger";
 import { ExtensionConfig } from "../../core/extension-config";
 import { TestExecutor } from "../../core/test-executor";
 import { RunArtifact, TraceabilityAdapter } from "../../traceability/contracts";
+import { IntegrationAdapterError } from "../../traceability/adapter-contract";
 import { XrayAdapter } from "../../xray/xray-adapter";
 import { XrayImportError } from "../../xray/execution-importers";
 import { BoardPanel, BoardPanelDeps } from "../../traceability/board-panel";
@@ -30,7 +31,7 @@ import { AttachmentSpool } from "../../traceability/attachment-spool";
 import type { TraceabilitySnapshot, TraceLink } from "../../traceability/traceability-model";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import type { PreflightChoice } from "../../traceability/preflight-flow";
-import { OutcomeUnknownRecoveryPersistenceError, PublishAttachmentsModel } from "../../traceability/publish-flow";
+import { PublishAttachmentsModel } from "../../traceability/publish-flow";
 import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { RemoteOutcomeUnknownError, WorkspaceTrust } from "../../core/workspace-trust";
 import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
@@ -1577,6 +1578,49 @@ describe("traceability publishLastRun: Publish tab", () => {
     }
   });
 
+  it("closes Publish setup without probing Jira when the site changes during attachment credential lookup", async () => {
+    vi.spyOn(AttachmentSpool.prototype, "supported", "get").mockReturnValue(true);
+    const site = "north.atlassian.net";
+    const values = { "xray.siteUrl": site };
+    const { store: credentials } = mapCredentialStore();
+    await credentials.setJiraCredentials(site, "qa@example.com", "fixture-token");
+    vi.spyOn(credentials, "hasJiraCredentials").mockResolvedValue(true);
+    const getJiraCredentials = credentials.getJiraCredentials.bind(credentials);
+    const lookup = vi.spyOn(credentials, "getJiraCredentials").mockImplementation(async (host) => {
+      const result = await getJiraCredentials(host);
+      values["xray.siteUrl"] = "south.atlassian.net";
+      return result;
+    });
+    const fetch = vi.fn(async () => Response.json({ enabled: true, uploadLimit: 1024 }));
+    vi.stubGlobal("fetch", fetch);
+    const warn = vi.spyOn(vscode.window, "showWarningMessage");
+    const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
+    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, config: configWith(values) }));
+    mgr.setCredentialStore(credentials);
+    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const operation = publishCommands(mgr).runPublish();
+    try {
+      const panel = win.__webviewPanels[0]!;
+      await receive(panel, { type: "ready" });
+      await vi.waitFor(() => {
+        expect(fetch.mock.calls.length + warn.mock.calls.length).toBeGreaterThan(0);
+      });
+      if (fetch.mock.calls.length) {
+        await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+        await receive(panel, { surface: "publish", type: "cancel" });
+      }
+      await operation;
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(site);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("The Jira site changed"));
+      expect(posts(panel, "model", "publish")).toEqual([]);
+    } finally {
+      mgr.dispose();
+      credentials.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("explains missing Jira credentials in the Publish form without discovering report files", async () => {
     const findFiles = vi.spyOn(vscode.workspace, "findFiles");
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
@@ -1962,15 +2006,16 @@ describe("traceability publishLastRun: Publish tab", () => {
     replies: Array<Record<string, unknown>>,
     over: {
       publish?: () => Promise<unknown>;
+      config?: ExtensionConfig;
       rebuild?: () => Promise<void>;
       attachments?: PublishAttachmentsModel;
       ledger?: PublishLedger;
       signal?: AbortSignal;
     } = {}
-  ): Promise<{ tabs: Array<string | undefined>; rebuilds: number }> {
+  ): Promise<{ tabs: Array<string | undefined>; rebuilds: number; retryOffers: number }> {
     let rebuilds = 0;
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
+    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, ...(over.config ? { config: over.config } : {}) }));
     mgr.setPublishLedger(over.ledger ?? new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem({
       ...connectedSubsystem([], NO_PROJECT_SCOPE, over.publish),
@@ -1987,16 +2032,21 @@ describe("traceability publishLastRun: Publish tab", () => {
       ).mockResolvedValue(over.attachments);
     }
 
-    const promise = commands.runPublish(undefined, over.signal);
-    await flush();
+    let settled = false;
+    const promise = commands.runPublish(undefined, over.signal).finally(() => {settled = true;});
     const panel = win.__webviewPanels[0]!;
     await receive(panel, { type: "ready" });
-    for (const reply of replies) {
+    await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+    const retryOffers = (): number => posts(panel, "retry", "publish").length;
+    for (const [index, reply] of replies.entries()) {
+      if (index > 0) {
+        await vi.waitFor(() => expect(settled || retryOffers() >= index).toBe(true));
+        if (settled) {break;}
+      }
       await receive(panel, { surface: "publish", type: String(reply["type"]), ...reply });
-      await flush();
     }
     await expect(promise).resolves.toBeUndefined();
-    return { tabs: posts(panel, "activate", "shell").map((message) => message.tab), rebuilds };
+    return { tabs: posts(panel, "activate", "shell").map((message) => message.tab), rebuilds, retryOffers: retryOffers() };
   }
 
   // The settle leaves the Publish tab on its idle hint, so a publish that landed has to hand the user the
@@ -2006,6 +2056,33 @@ describe("traceability publishLastRun: Publish tab", () => {
 
     expect(rebuilds).toBe(1);
     expect(tabs.at(-1)).toBe("executions");
+  });
+
+  it("keeps the confirmed execution on the original site when the site changes before the success toast", async () => {
+    const north = "north.atlassian.net";
+    const values = { "xray.siteUrl": north };
+    const ledger = new PublishLedger(memento(), Logger.create());
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const { tabs } = await publishOnce([CONFIRM], {
+      config: configWith(values), ledger,
+      publish: async () => {
+        values["xray.siteUrl"] = "south.atlassian.net";
+        return { ref: { kind: "execution", key: "XNP-9" }, imported: 1, warnings: [] };
+      },
+    });
+    expect(ledger.find("run-1", north)?.executionRef).toBe("XNP-9");
+    expect(ledger.find("run-1", values["xray.siteUrl"])).toBeUndefined();
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("XNP-9"));
+    expect(tabs).not.toContain("executions");
+  });
+
+  it("reports a failed recovery save without offering to resend the confirmed import", async () => {
+    const storage = memento();
+    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full"));
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const { retryOffers } = await publishOnce([CONFIRM], { ledger: new PublishLedger(storage, Logger.create()) });
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("recovery state was not saved"));
+    expect(retryOffers).toBe(0);
   });
 
   // A partial upload still landed the import, so the row is real and the board must carry it. The tab
@@ -2183,34 +2260,46 @@ describe("traceability publishLastRun: Publish tab", () => {
     expect(tabs.at(-1)).toBe("executions");
   });
 
-  it("reports an ambiguous mutation as outcome unknown, never as publish failed", async () => {
-    const warning = vi.spyOn(vscode.window, "showWarningMessage");
-    const error = vi.spyOn(vscode.window, "showErrorMessage");
-
-    await publishOnce([CONFIRM], {
-      publish: () => Promise.reject(new RemoteOutcomeUnknownError("Publishing results", "publish-unknown")),
-    });
-
-    expect(String(warning.mock.calls.at(-1)?.[0])).toContain("Publish outcome unknown");
-    expect(error.mock.calls.flat().map(String).join("\n")).not.toContain("Publish failed");
-  });
-
-  it("keeps a recovery persistence failure visibly outcome unknown", async () => {
-    const warning = vi.spyOn(vscode.window, "showWarningMessage");
-    const error = vi.spyOn(vscode.window, "showErrorMessage");
-    const combined = new OutcomeUnknownRecoveryPersistenceError(
-      new RemoteOutcomeUnknownError("Publishing results", "publish-unknown"),
-      new Error("disk full")
+  it.each([false, true])("warns about a wrapped unknown publish outcome (local storage fails: %s)", async (storageFails) => {
+    const storage = memento();
+    const update = vi.spyOn(storage, "update");
+    if (storageFails) {update.mockRejectedValue(new Error("disk full"));}
+    const ledger = new PublishLedger(storage, Logger.create());
+    const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown", "Response was interrupted.");
+    const publish = vi.fn().mockRejectedValue(
+      new IntegrationAdapterError("provider-failed", "Integration adapter failed.", { cause: unknown })
     );
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
 
-    await publishOnce([CONFIRM, { type: "cancel" }], { publish: () => Promise.reject(combined) });
+    const { retryOffers, tabs } = await publishOnce([CONFIRM, { type: "cancel" }], { ledger, publish });
 
     const message = String(warning.mock.calls.at(-1)?.[0]);
     expect(message).toContain("Publish outcome unknown");
-    expect(message).toContain("possibly succeeded");
-    expect(message).toContain("publish-unknown");
-    expect(message).toContain("local recovery record could not be saved");
+    expect(message).toContain("Correlation: publish-unknown.");
+    expect(message).toContain("Check the remote service before retrying.");
     expect(error).not.toHaveBeenCalled();
+    expect(retryOffers).toBe(0);
+    expect(tabs).not.toContain("executions");
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ id: "run-1", results: [expect.objectContaining({ testKey: "CALC-1" })] }),
+      CONFIRM.request,
+      expect.any(AbortSignal)
+    );
+    expect(update).toHaveBeenCalledOnce();
+    const recovered = new PublishLedger(storage, Logger.create()).find("run-1", "");
+    if (storageFails) {
+      expect(message).toContain("possibly succeeded");
+      expect(message).toContain("local recovery record could not be saved");
+      expect(message).toContain("disk full");
+      expect(recovered).toBeUndefined();
+    } else {
+      expect(message).toContain("may have reached the remote service");
+      expect(recovered).toMatchObject({
+        kind: "outcome-unknown", operationId: "publish-unknown", mode: "create-new", pendingAttachments: [],
+      });
+      expect(recovered).not.toHaveProperty("executionRef");
+    }
   });
 
   it("neither rebuilds nor switches tabs on cancel, routing back to the Mapping tab", async () => {
@@ -2606,21 +2695,142 @@ describe("traceability pending attachments against a reference the response neve
     expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual(["/ws/report.zip"]);
   });
 
-  it("offers the trust action when a pending-attachment webview retry is blocked", async () => {
-    const site = "";
+  it("cannot search or retry a previous site's execution after disconnecting", async () => {
+    const { mgr, ledger } = await harness();
+    const delegate = publishCommands(mgr).publishDelegate();
+    await expect(delegate.searchTargets("execution", "XNP-9")).rejects.toThrow("Connect to your test tracker");
+    expect(await delegate.attachPending("run-1")).toEqual({ remaining: 0 });
+    expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual(["/ws/report.zip"]);
+  });
+
+  const snapshot = {
+    ref: "00000001-0000-4000-8000-000000000000",
+    name: "report.zip", size: 8, sha256: "a".repeat(64), createdAt: 1,
+  };
+
+  async function pendingReport(site: string): Promise<PublishLedger> {
     const ledger = new PublishLedger(memento(), Logger.create());
-    const snapshot = {
-      ref: "00000001-0000-4000-8000-000000000000",
-      name: "report.zip", size: 8, sha256: "a".repeat(64), createdAt: 1,
-    };
     await ledger.record({
       artifactId: "run-1",
       executionRef: "XNP-9",
+      publicationId: "original",
       site,
       account: "id",
       publishedAt: 1,
       pendingAttachments: [snapshot],
     });
+    return ledger;
+  }
+
+  it.each(["before lookup", "during metadata"])("retains the original site's attachment on a switch %s", async (when) => {
+    const values = { "xray.siteUrl": SITE };
+    const ledger = await pendingReport(SITE);
+    const { store } = mapCredentialStore();
+    await store.setJiraCredentials(SITE, "qa@example.com", "fixture-token");
+    const mgr = CommandManager.create(makeContext({ config: configWith(values) }));
+    mgr.setPublishLedger(ledger);
+    mgr.setCredentialStore(store);
+    const fetch = vi.fn(async () => {
+      values["xray.siteUrl"] = "south.atlassian.net";
+      return Response.json({ enabled: true, uploadLimit: 1024 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const retry = publishCommands(mgr).publishDelegate().attachPending("run-1", "original");
+      if (when === "before lookup") {values["xray.siteUrl"] = "south.atlassian.net";}
+      await expect(retry).resolves.toEqual({ remaining: 1 });
+      expect(fetch).toHaveBeenCalledTimes(when === "before lookup" ? 0 : 1);
+      if (when === "during metadata") {
+        expect(fetch).toHaveBeenCalledWith(`https://${SITE}/rest/api/3/attachment/meta`, expect.anything());
+      }
+      expect(ledger.find("run-1", SITE)?.pendingAttachments).toEqual([snapshot]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["during verification", "after reservation", "during first POST"] as const)(
+    "keeps unsent attachments pending when the Jira site changes %s", async (when) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-attachment-switch-"));
+      const spoolRoot = path.join(root, "storage");
+      const paths = ["first.zip", "second.zip"].map((name) => {
+        const file = path.join(root, name);
+        fs.writeFileSync(file, name);
+        return file;
+      });
+      const spool = new AttachmentSpool(spoolRoot, Logger.create(), Date.now, {
+        noFollowFlag: process.platform === "win32" ? fs.constants.UV_FS_O_FILEMAP : fs.constants.O_NOFOLLOW,
+      });
+      const snapshots = await spool.seal(paths);
+      expect(snapshots).toHaveLength(2);
+      const storage = memento();
+      const ledger = new PublishLedger(storage, Logger.create());
+      await ledger.record({
+        artifactId: "run-1", executionRef: "XNP-9", publicationId: "original", site: SITE,
+        account: "id", publishedAt: 1, pendingAttachments: snapshots,
+      });
+      const otherSite = "south.atlassian.net";
+      const values = { "xray.siteUrl": SITE };
+      const changeSite = (): void => {values["xray.siteUrl"] = otherSite;};
+      const open = spool.openSnapshot.bind(spool);
+      const verified = vi.spyOn(AttachmentSpool.prototype, "openSnapshot").mockImplementation(async (...args) => {
+        const sealed = await open(...args);
+        if (when === "during verification") {changeSite();}
+        return sealed;
+      });
+      const reserve = ledger.reservePendingAttachment.bind(ledger);
+      const reserved = vi.spyOn(ledger, "reservePendingAttachment").mockImplementation(async (...args) => {
+        const reservation = await reserve(...args);
+        if (when === "after reservation" && args[3] === snapshots[0]?.ref) {
+          expect(ledger.find("run-1", SITE)?.inFlightAttachments).toEqual([snapshots[0]]);
+          changeSite();
+        }
+        return reservation;
+      });
+      const uploads: Array<{ url: string; name: string }> = [];
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
+        const file = (await new Response(init.body, { headers: new Headers(init.headers) }).formData()).get("file") as File;
+        uploads.push({ url, name: file.name });
+        if (when === "during first POST") {changeSite();}
+        return Response.json([{ id: "attachment-9", filename: file.name, size: file.size }]);
+      });
+      const { store } = mapCredentialStore();
+      await store.setJiraCredentials(SITE, "qa@example.com", "fixture-north");
+      await store.setJiraCredentials(otherSite, "qa@example.com", "fixture-south");
+      const mgr = CommandManager.create(makeContext({ config: configWith(values), attachmentSpoolRoot: spoolRoot }));
+      mgr.setCredentialStore(store);
+      mgr.setPublishLedger(ledger);
+      const info = vi.spyOn(vscode.window, "showInformationMessage");
+      const warning = vi.spyOn(vscode.window, "showWarningMessage");
+      try {
+        const postedFirst = when === "during first POST";
+        const pending = postedFirst ? snapshots.slice(1) : snapshots;
+        const retry = publishCommands(mgr).publishDelegate().attachPending("run-1", "original");
+        await expect(retry).resolves.toEqual({ remaining: pending.length });
+        expect(verified).toHaveBeenCalledOnce();
+        expect(reserved).toHaveBeenCalledTimes(when === "during verification" ? 0 : 1);
+        expect(uploads).toEqual(postedFirst ? [{
+          url: `https://${SITE}/rest/api/3/issue/XNP-9/attachments`, name: "first.zip",
+        }] : []);
+        const renewed = new PublishLedger(storage, Logger.create());
+        expect(renewed.find("run-1", SITE)?.pendingAttachments).toEqual(pending);
+        expect(renewed.find("run-1", SITE)?.inFlightAttachments ?? []).toEqual([]);
+        expect(renewed.entriesForSite(otherSite)).toEqual([]);
+        expect(info).not.toHaveBeenCalled();
+        expect(warning).toHaveBeenCalledWith(expect.stringContaining("The Jira site changed"));
+      } finally {
+        mgr.dispose();
+        store.dispose();
+        vi.unstubAllGlobals();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each([undefined, "original"])("offers the trust action when a pending-attachment retry is blocked (%s)", async (id) => {
+    const site = "";
+    const ledger = await pendingReport(site);
     const mgr = CommandManager.create(makeContext({
       workspaceTrust: new WorkspaceTrust(() => false),
     }));
@@ -2629,7 +2839,7 @@ describe("traceability pending attachments against a reference the response neve
       .mockResolvedValue("Manage Workspace Trust" as never);
     const manage = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined);
 
-    const result = await publishCommands(mgr).publishDelegate().attachPending("run-1");
+    const result = await publishCommands(mgr).publishDelegate().attachPending("run-1", id);
 
     expect(result).toEqual({ remaining: 1 });
     expect(manage).toHaveBeenCalledWith("workbench.trust.manage");

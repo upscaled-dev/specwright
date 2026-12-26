@@ -13,15 +13,19 @@ import type {
   TraceabilityAdapter,
 } from "./contracts";
 
+interface AdapterAccess extends Pick<WorkspaceTrust, "available" | "run"> {
+  read<T>(operation: () => T): T;
+}
+
 function connectionOf(
   capability: ConnectionCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): ConnectionCapability | undefined {
   if (!capability) {return undefined;}
   const verify = capability.verify?.bind(capability);
   return {
     onDidChange: capability.onDidChange,
-    get label() {return capability.label;},
+    get label() {return trust.read(() => capability.label);},
     isConnected: () => {
       return trust.available
         ? trust.run(() => capability.isConnected())
@@ -36,12 +40,12 @@ function connectionOf(
 
 function metadataOf(
   capability: MetadataCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): MetadataCapability | undefined {
   if (!capability) {return undefined;}
   return {
     onDidChange: capability.onDidChange,
-    snapshot: () => capability.snapshot(),
+    snapshot: () => trust.read(() => capability.snapshot()),
     sync: (scope, signal, progress) =>
       trust.run((trustedSignal) => capability.sync(scope, trustedSignal, progress), signal),
   };
@@ -49,7 +53,7 @@ function metadataOf(
 
 function coverageOf(
   capability: CoverageCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): CoverageCapability | undefined {
   return capability
     ? { coverageFor: (ref, signal) => trust.run((trusted) => capability.coverageFor(ref, trusted), signal) }
@@ -58,7 +62,7 @@ function coverageOf(
 
 function bindingOf(
   capability: AutomationBindingCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): AutomationBindingCapability | undefined {
   return capability
     ? {
@@ -70,7 +74,7 @@ function bindingOf(
 
 function searchOf(
   capability: RemoteSearchCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): RemoteSearchCapability | undefined {
   return capability
     ? {
@@ -82,12 +86,12 @@ function searchOf(
 
 function projectsOf(
   capability: ProjectDirectoryCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): ProjectDirectoryCapability | undefined {
   return capability
     ? {
         cached: () => {
-          const cached = capability.cached();
+          const cached = trust.read(() => capability.cached());
           if (trust.available) {
             trust.run((signal) => capability.list(signal)).catch(() => undefined);
           }
@@ -100,12 +104,12 @@ function projectsOf(
 
 function organizationOf(
   capability: OrganizationCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): OrganizationCapability | undefined {
   return capability
     ? {
         onDidChange: capability.onDidChange,
-        snapshot: () => capability.snapshot(),
+        snapshot: () => trust.read(() => capability.snapshot()),
         sync: (projects, signal) => trust.run((trusted) => capability.sync(projects, trusted), signal),
         refreshTestSet: (key, signal) => trust.run((trusted) => capability.refreshTestSet(key, trusted), signal),
       }
@@ -114,7 +118,7 @@ function organizationOf(
 
 function authoringOf(
   capability: TestAuthoringCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): TestAuthoringCapability | undefined {
   if (!capability) {return undefined;}
   const createTestSet = capability.createTestSet?.bind(capability);
@@ -150,7 +154,7 @@ function authoringOf(
 
 function publishingOf(
   capability: ResultPublishingCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): ResultPublishingCapability | undefined {
   return capability
     ? {
@@ -164,7 +168,7 @@ function publishingOf(
 
 function attachmentsOf(
   capability: AttachmentCapability | undefined,
-  trust: WorkspaceTrust
+  trust: AdapterAccess
 ): AttachmentCapability | undefined {
   return capability
     ? { attach: (target, files, signal) => trust.run((trusted) => capability.attach(target, files, trusted), signal) }
@@ -174,23 +178,35 @@ function attachmentsOf(
 /** Keeps passive adapter data available while every remote boundary shares trust admission. */
 export function trustedAdapter(
   adapter: TraceabilityAdapter,
-  trust: WorkspaceTrust
+  trust: WorkspaceTrust,
+  requireCurrent: () => void = () => undefined
 ): TraceabilityAdapter {
+  const access: AdapterAccess = {
+    get available() {return trust.available;},
+    read: (operation) => {
+      requireCurrent();
+      return operation();
+    },
+    run: (operation, signal) => trust.run(
+      (trustedSignal) => access.read(() => operation(trustedSignal)),
+      signal
+    ),
+  };
   return {
     id: adapter.id,
     label: adapter.label,
     get keyGrammar() {return adapter.keyGrammar;},
-    browseUrl: (ref) => adapter.browseUrl(ref),
-    connection: connectionOf(adapter.connection, trust),
-    metadata: metadataOf(adapter.metadata, trust),
-    coverage: coverageOf(adapter.coverage, trust),
-    automationBinding: bindingOf(adapter.automationBinding, trust),
-    remoteSearch: searchOf(adapter.remoteSearch, trust),
-    projectDirectory: projectsOf(adapter.projectDirectory, trust),
-    organization: organizationOf(adapter.organization, trust),
-    testAuthoring: authoringOf(adapter.testAuthoring, trust),
-    resultPublishing: publishingOf(adapter.resultPublishing, trust),
-    attachments: attachmentsOf(adapter.attachments, trust),
+    browseUrl: (ref) => access.read(() => adapter.browseUrl(ref)),
+    connection: connectionOf(adapter.connection, access),
+    metadata: metadataOf(adapter.metadata, access),
+    coverage: coverageOf(adapter.coverage, access),
+    automationBinding: bindingOf(adapter.automationBinding, access),
+    remoteSearch: searchOf(adapter.remoteSearch, access),
+    projectDirectory: projectsOf(adapter.projectDirectory, access),
+    organization: organizationOf(adapter.organization, access),
+    testAuthoring: authoringOf(adapter.testAuthoring, access),
+    resultPublishing: publishingOf(adapter.resultPublishing, access),
+    attachments: attachmentsOf(adapter.attachments, access),
     dispose: () => adapter.dispose?.(),
   };
 }

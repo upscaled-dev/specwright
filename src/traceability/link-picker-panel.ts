@@ -9,8 +9,7 @@ export interface LinkPickerPanelOptions {
 
 // One live link-picker session on the board's contextual Link tab. It implements the vscode-free
 // `LinkPickerUi` port so `runLinkPickerFlow` drives it; the webview JS stays thin (render + keyboard +
-// forward intent). `settled` guards the terminal confirm/cancel; `closed` stops posts once the flow
-// closes it.
+// forward intent). The flow closes the session once a terminal action settles.
 class LinkSession implements LinkPickerUi {
   // The last of each message this session put on screen, in the order it first posted them, so a
   // rebuilt webview can be painted back to where the flow left it.
@@ -22,7 +21,6 @@ class LinkSession implements LinkPickerUi {
   private unlinkHandler: ((key: string) => void) | undefined;
   private readonly offeredIds = new Set<string>();
   private readonly linkedKeys = new Set<string>();
-  private settled = false;
   private closed = false;
 
   constructor(
@@ -95,20 +93,17 @@ class LinkSession implements LinkPickerUi {
       return;
     }
     this.closed = true;
-    this.host.setTabVisible(false);
     this.onClose();
   }
 
   public handle(message: LinkClientMessage): void {
+    if (!this.live()) {return;}
     if (message.type === "confirm") {
-      if (this.offeredIds.has(message.id)) {this.fireConfirm(message.id);}
+      if (this.offeredIds.has(message.id)) {this.confirmHandler?.(message.id);}
       return;
     }
     if (message.type === "cancel") {
       this.fireCancel();
-      return;
-    }
-    if (this.settled) {
       return;
     }
     if (message.type === "search") {
@@ -121,19 +116,7 @@ class LinkSession implements LinkPickerUi {
   }
 
   public fireCancel(): void {
-    if (this.settled) {
-      return;
-    }
-    this.settled = true;
-    this.cancelHandler?.();
-  }
-
-  private fireConfirm(id: string): void {
-    if (this.settled) {
-      return;
-    }
-    this.settled = true;
-    this.confirmHandler?.(id);
+    if (!this.closed) {this.cancelHandler?.();}
   }
 
   // Nothing this session emits, pane message or contextual tab, may outlive the session or the document.
@@ -169,6 +152,7 @@ export class LinkSurface {
     const session = new LinkSession(this.host, options, () => {
       if (this.session === session) {
         this.session = undefined;
+        this.host.setTabVisible(false);
       }
     });
     this.session = session;

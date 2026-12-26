@@ -524,6 +524,8 @@ function makeConfig(): { config: ExtensionConfig; setProvider: (id: string) => v
     get enableTraceabilityPanel(): boolean { return true; },
     get traceabilityProvider(): string { return state.provider; },
     get testFilePattern(): string { return state.testFilePattern; },
+    xraySiteUrl: "",
+    xrayApiRegion: "global",
     addChangeListener(l: () => void): { dispose: () => void } {
       listener = l;
       return { dispose: () => { listener = undefined; } };
@@ -701,12 +703,12 @@ describe("TraceabilitySubsystem runtime provider replacement", () => {
     await subsystem.applyCurrent();
     setProvider("xray");
     const swap = subsystem.applyCurrent();
-    await flush();
-
-    expect(outgoing.adapter.dispose).toHaveBeenCalledOnce();
-    expect(createIncoming).not.toHaveBeenCalled();
-
-    finishDisposal?.();
+    try {
+      await vi.waitFor(() => expect(outgoing.adapter.dispose).toHaveBeenCalledOnce());
+      expect(createIncoming).not.toHaveBeenCalled();
+    } finally {
+      finishDisposal?.();
+    }
     await swap;
 
     expect(createIncoming).toHaveBeenCalledOnce();

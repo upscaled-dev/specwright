@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import * as vscode from "vscode";
 import { applyTagInsert, applyTagRemove } from "../../traceability/tag-edit";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import { applyWsEdit, EditEntry } from "./helpers/workspace-edit";
+import { stubEditableDocument, type EditEntry } from "./helpers/workspace-edit";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { WorkspaceTrust, WorkspaceTrustRequiredError } from "../../core/workspace-trust";
 
@@ -11,158 +10,208 @@ const GRAMMAR = new InMemoryTraceabilityAdapter().keyGrammar;
 const UNTAGGED = "Feature: F\n\nScenario: A\n  Given x\n";
 const TAGGED = "Feature: F\n\n@TC-9\nScenario: A\n  Given x\n";
 
-// The keyword line is one lower once the scenario carries a tag line.
 const scenarioAt = (line: number): ScenarioRef => ({ filePath: "/ws/a.feature", line, name: "A", kind: "scenario" });
-
-interface DocOptions {
-  isDirty?: boolean;
-  save?: () => Promise<boolean>;
-}
-
-function stubDocument(text: string, options: DocOptions = {}): { saves: number } {
-  const sep = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(sep);
-  const counter = { saves: 0 };
-  vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue({
-    uri: vscode.Uri.file("/ws/a.feature"),
-    eol: sep === "\r\n" ? vscode.EndOfLine.CRLF : vscode.EndOfLine.LF,
-    isDirty: options.isDirty ?? true,
-    getText: () => text,
-    lineAt: (n: number) => ({ text: lines[n] ?? "", rangeIncludingLineBreak: new vscode.Range(n, 0, n + 1, 0) }),
-    save: () => {
-      counter.saves++;
-      return options.save?.() ?? Promise.resolve(true);
-    },
-  } as unknown as vscode.TextDocument);
-  return counter;
-}
-
-function captureEdits(applied = true): EditEntry[][] {
-  const edits: EditEntry[][] = [];
-  vi.spyOn(vscode.workspace, "applyEdit").mockImplementation((edit) => {
-    edits.push((edit as unknown as { __entries: EditEntry[] }).__entries);
-    return Promise.resolve(applied);
-  });
-  return edits;
-}
 
 describe("tag-edit", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("inserts a tag line above an untagged scenario and saves", async () => {
-    const doc = stubDocument(UNTAGGED);
-    const edits = captureEdits();
+    const { doc, apply } = stubEditableDocument(UNTAGGED);
 
-    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("inserted");
-    expect(edits).toHaveLength(1);
-    expect(applyWsEdit(UNTAGGED, edits[0]!)).toBe("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
-    expect(doc.saves).toBe(1);
+    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("inserted");
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.getText()).toBe("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n");
+    expect(doc.save).toHaveBeenCalledOnce();
   });
 
   it("terminates the inserted tag line with CRLF in a CRLF document", async () => {
-    const feature = "Feature: F\r\n\r\nScenario: A\r\n  Given x\r\n";
-    stubDocument(feature);
-    const edits = captureEdits();
+    const { doc } = stubEditableDocument(UNTAGGED.replaceAll("\n", "\r\n"));
 
-    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("inserted");
-    expect(edits[0]![0]).toMatchObject({ op: "insert", text: "@TC-5\r\n" });
-    const result = applyWsEdit(feature, edits[0]!);
-    expect(result).toBe("Feature: F\r\n\r\n@TC-5\r\nScenario: A\r\n  Given x\r\n");
-    expect(result).not.toContain("\r\r");
+    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("inserted");
+    expect(doc.getText()).toBe("Feature: F\r\n\r\n@TC-5\r\nScenario: A\r\n  Given x\r\n");
   });
 
   it("deletes a lone tag line via a WorkspaceEdit when unlinking removes the scenario's only tag", async () => {
-    const doc = stubDocument(TAGGED);
-    const edits = captureEdits();
+    const { doc, apply } = stubEditableDocument(TAGGED);
 
-    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("removed");
-    expect(edits[0]![0]!.op).toBe("delete");
-    expect(applyWsEdit(TAGGED, edits[0]!)).toBe("Feature: F\n\nScenario: A\n  Given x\n");
-    expect(doc.saves).toBe(1);
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("removed");
+    const edit = apply.mock.calls[0]?.[0] as unknown as { __entries: EditEntry[] };
+    expect(edit.__entries[0]?.op).toBe("delete");
+    expect(doc.getText()).toBe(UNTAGGED);
+    expect(doc.save).toHaveBeenCalledOnce();
   });
 
   it("replaces the line to drop just the test tag when other tags remain, keeping the EOL", async () => {
     const feature = "Feature: F\r\n\r\n@smoke @TC-9\r\nScenario: A\r\n  Given x\r\n";
-    stubDocument(feature);
-    const edits = captureEdits();
+    const { doc, apply } = stubEditableDocument(feature);
 
-    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("removed");
-    expect(edits[0]![0]!.op).toBe("replace");
-    const result = applyWsEdit(feature, edits[0]!);
-    expect(result).toBe("Feature: F\r\n\r\n@smoke\r\nScenario: A\r\n  Given x\r\n");
-    expect(result).not.toContain("\r\r");
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("removed");
+    const edit = apply.mock.calls[0]?.[0] as unknown as { __entries: EditEntry[] };
+    expect(edit.__entries[0]?.op).toBe("replace");
+    expect(doc.getText()).toBe("Feature: F\r\n\r\n@smoke\r\nScenario: A\r\n  Given x\r\n");
+  });
+
+  it("updates tags at a named Examples declaration without moving the outline tag", async () => {
+    const source = [
+      "Feature: F",
+      "  @smoke",
+      "  Scenario Outline: A",
+      "    Given <x>",
+      "    Examples: Mobile",
+      "      | x |",
+      "      | y |",
+    ].join("\n");
+    const ref: ScenarioRef = {
+      ...scenarioAt(5), name: "A · Mobile", kind: "examplesBlock", outlineName: "A", examplesBlockName: "Mobile",
+    };
+    const { doc } = stubEditableDocument(source);
+    await expect(applyTagInsert(ref, "5", GRAMMAR, trustedWorkspace())).resolves.toBe("inserted");
+    expect(doc.getText()).toBe(source.replace("    Examples:", "    @TC-5\n    Examples:"));
+    await expect(applyTagRemove({ ...ref, line: 6 }, "5", GRAMMAR, trustedWorkspace())).resolves.toBe("removed");
+    expect(doc.getText()).toBe(source);
+  });
+
+  it("refuses a matching Examples name under a different outline", async () => {
+    const source = "Feature: F\n  Scenario Outline: B\n    Given <x>\n    Examples: Mobile\n      | x |\n      | y |\n";
+    const { doc, apply } = stubEditableDocument(source);
+    const ref: ScenarioRef = {
+      ...scenarioAt(4), name: "A · Mobile", kind: "examplesBlock", outlineName: "A", examplesBlockName: "Mobile",
+    };
+
+    await expect(applyTagInsert(ref, "5", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.getText()).toBe(source);
+  });
+
+  it("does not treat a scenario heading inside a doc string as a declaration", async () => {
+    const source = ['Feature: F', 'Scenario: B', '  Given a draft', '    """', 'Scenario: A', '    """', ''].join("\n");
+    const { doc, apply } = stubEditableDocument(source);
+
+    await expect(applyTagInsert(scenarioAt(5), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.getText()).toBe(source);
   });
 
   it("reports unchanged without an edit or a save when the scenario already carries the key", async () => {
-    const doc = stubDocument(TAGGED);
-    const edits = captureEdits();
+    const { doc, apply } = stubEditableDocument(TAGGED);
 
-    await expect(applyTagInsert(scenarioAt(4), "9", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("unchanged");
-    expect(edits).toHaveLength(0);
-    expect(doc.saves).toBe(0);
+    await expect(applyTagInsert(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("unchanged");
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.save).not.toHaveBeenCalled();
   });
 
   it("reports unchanged when unlinking a key the scenario does not carry", async () => {
-    const doc = stubDocument(TAGGED);
-    const edits = captureEdits();
+    const { doc, apply } = stubEditableDocument(TAGGED);
 
-    await expect(applyTagRemove(scenarioAt(4), "5", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("unchanged");
-    expect(edits).toHaveLength(0);
-    expect(doc.saves).toBe(0);
+    await expect(applyTagRemove(scenarioAt(4), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("unchanged");
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
+  it.each(["moved", "dirty", "closed"] as const)("refuses both tag writes on a %s editor", async (state) => {
+    const feature = state === "moved" ? TAGGED.replace("Scenario: A", "Scenario: Another") : TAGGED;
+    const { doc, apply, setText } = stubEditableDocument(feature);
+    if (state === "dirty") {setText(feature + "# draft\n");}
+    if (state === "closed") {doc.isClosed = true;}
+    const before = doc.getText();
+
+    await expect(applyTagInsert(scenarioAt(4), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(doc.getText()).toBe(before);
+    expect(apply).not.toHaveBeenCalled();
+    expect(doc.save).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("refuses to save or report a concurrent edit (already saved: %s)", async (alreadySaved) => {
+    const { doc, apply, applyEdit, setText } = stubEditableDocument(TAGGED);
+    apply.mockImplementationOnce(async (edit) => {
+      applyEdit(edit);
+      setText(doc.getText() + "# concurrent change\n");
+      doc.isDirty = !alreadySaved;
+      return true;
+    });
+
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(doc.save).not.toHaveBeenCalled();
+    expect(doc.getText()).toBe(UNTAGGED + "# concurrent change\n");
   });
 
   it("reports rejected and never saves when the workspace edit is refused", async () => {
-    const doc = stubDocument(UNTAGGED);
-    captureEdits(false);
+    const { doc, apply } = stubEditableDocument(UNTAGGED);
+    apply.mockResolvedValueOnce(false);
 
-    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("rejected");
-    expect(doc.saves).toBe(0);
+    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(doc.save).not.toHaveBeenCalled();
   });
 
   it("does not start saving when trust is revoked while the workspace edit is pending", async () => {
     let trusted = true;
-    let resolveEdit: ((applied: boolean) => void) | undefined;
-    const doc = stubDocument(UNTAGGED);
-    vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(() =>
-      new Promise<boolean>((resolve) => {resolveEdit = resolve;})
-    );
-    const pending = applyTagInsert(
-      scenarioAt(3),
-      "5",
-      GRAMMAR,
-      new WorkspaceTrust(() => trusted)
-    );
-    await vi.waitFor(() => expect(resolveEdit).toBeDefined());
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {release = resolve;});
+    const { doc, apply, applyEdit } = stubEditableDocument(UNTAGGED);
+    apply.mockImplementationOnce(async (edit) => {
+      await gate;
+      return applyEdit(edit);
+    });
+    const pending = applyTagInsert(scenarioAt(3), "5", GRAMMAR, new WorkspaceTrust(() => trusted));
+    await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce());
 
     trusted = false;
-    resolveEdit?.(true);
+    release();
 
     await expect(pending).rejects.toBeInstanceOf(WorkspaceTrustRequiredError);
-    expect(doc.saves).toBe(0);
+    expect(doc.save).not.toHaveBeenCalled();
   });
 
-  it("reports rejected when a dirty document refuses the save", async () => {
-    stubDocument(TAGGED, { save: () => Promise.resolve(false) });
-    const edits = captureEdits();
+  it("reports rejected when the edited document refuses the save", async () => {
+    const { doc, apply } = stubEditableDocument(TAGGED);
+    doc.save.mockResolvedValueOnce(false);
 
-    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("rejected");
-    expect(edits).toHaveLength(1);
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace())).resolves.toBe("rejected");
+    expect(apply).toHaveBeenCalledOnce();
+    expect(doc.isDirty).toBe(true);
   });
 
   it("counts an already-saved document as written rather than rejected", async () => {
-    const doc = stubDocument(UNTAGGED, { isDirty: false, save: () => Promise.resolve(false) });
-    captureEdits();
+    const { doc, apply, applyEdit } = stubEditableDocument(UNTAGGED);
+    apply.mockImplementationOnce(async (edit) => {
+      applyEdit(edit);
+      doc.isDirty = false;
+      return true;
+    });
 
-    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace()))
-      .resolves.toBe("inserted");
-    expect(doc.saves).toBe(0);
+    await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace())).resolves.toBe("inserted");
+    expect(doc.save).not.toHaveBeenCalled();
   });
+
+  it("accepts a save participant adding a final newline and reports the new declaration line", async () => {
+    const { doc, setText } = stubEditableDocument(TAGGED.trimEnd());
+    doc.save.mockImplementationOnce(async () => {
+      setText(doc.getText() + "\n");
+      doc.isDirty = false;
+      return true;
+    });
+    const relocated = vi.fn();
+
+    await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace(), relocated)).resolves.toBe("removed");
+    expect(relocated).toHaveBeenCalledExactlyOnceWith(scenarioAt(3));
+    expect(doc.getText()).toBe(UNTAGGED);
+  });
+
+  it.each(["dirty", "moved declaration", "replaced tag", "formatting"] as const)(
+    "verifies the saved declaration and tag after %s changed the version", async (change) => {
+      const { doc, setText } = stubEditableDocument(UNTAGGED);
+      doc.save.mockImplementationOnce(async () => {
+        let saved = doc.getText().replace("  Given x", "    Given x");
+        if (change === "moved declaration") {saved = saved.replace("Scenario: A", "Scenario: B");}
+        if (change === "replaced tag") {saved = saved.replace("@TC-5", "@TC-9");}
+        setText(saved);
+        doc.isDirty = change === "dirty";
+        return true;
+      });
+
+      await expect(applyTagInsert(scenarioAt(3), "5", GRAMMAR, trustedWorkspace()))
+        .resolves.toBe(change === "formatting" ? "inserted" : "rejected");
+    }
+  );
 });

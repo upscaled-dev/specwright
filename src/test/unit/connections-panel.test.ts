@@ -273,7 +273,7 @@ describe("Connections editor", () => {
     const { panel, store, globalState } = mount(true, false);
     await store.setCredentials("acme.atlassian.net", "xray-id", "xray-secret");
     const cache = new XrayMetadataCache(globalState, xrayMetadataCacheIdentity(
-      parseXrayRegion("global"), async () => "xray-id"
+      parseXrayRegion("global"), "acme.atlassian.net", async () => "xray-id"
     ));
     await cache.save({ schemaVersion: CACHE_SCHEMA_VERSION, syncedAt: Date.UTC(2026, 11, 23), fetchedScopes: [], catalogueProjects: [],
       completeProjects: [], verifiedAbsentKeys: [], errors: [], tests: [], pages: [] });
