@@ -1,4 +1,4 @@
-import { defectIssueKey, jiraCloudSite } from "../defects/jira-defects";
+import { defectIssueKey, jiraCloudSite, jiraIssueId } from "../defects/jira-defects";
 import { criterionDefinition } from "../stories/criterion-id";
 import { jiraLines, MAX_CRITERIA } from "../stories/jira-story";
 import { utcTimestamp } from "./input";
@@ -133,7 +133,7 @@ function validRevision(timestamp: string) {
 }
 
 export function issueId(value: unknown): value is string {
-  return typeof value === "string" && /^[1-9]\d{0,31}$/.test(value);
+  return jiraIssueId(value) !== undefined;
 }
 
 export function issueKey(key: unknown, project: string): string | undefined {

@@ -8,7 +8,7 @@ import { attachmentUploadLimit, fetchJiraAttachmentMeta, uploadJiraAttachments }
 import { JiraAccessError } from "../xray/jira-project-search";
 import { defectText, type CapturedFailure, type DefectHistory, type DefectReport } from "./defect-history";
 import { readDefectFile, type DefectFile } from "./defect-evidence";
-import { createJiraBug, defectIssueKey, normalizeJiraBugDraft, verifyDefectIssue, type DefectJiraConnection } from "./jira-defects";
+import { createJiraBug, defectIssueKey, jiraIssueId, normalizeJiraBugDraft, verifyDefectIssue, type DefectJiraConnection } from "./jira-defects";
 import { registerTrackedDefect } from "./jira-defect-tracking";
 import type { DefectTrackingScope } from "./defect-tracking-scope";
 import { projectFromKey } from "../xray/xray-adapter";
@@ -44,6 +44,9 @@ export class DefectReports {
     const { site } = connection;
     let report = failure.report;
     if (report && report.site !== site) {throw new Error(`Connect to ${report.site} to update this defect.`);}
+    if (report?.id !== undefined && !jiraIssueId(report.id)) {
+      throw new Error("The saved Jira issue ID is invalid. Open the saved issue in Jira to update it.");
+    }
     if (action === "create") {
       if (report) {throw new Error("Check the existing Jira association for this failure.");}
       const draft = normalizeJiraBugDraft({
@@ -71,6 +74,9 @@ export class DefectReports {
       report = { site, ...receipt, kind: "created", tracking };
       await this.setReport(target, report);
     } else if (action === "link" || action === "contribute") {
+      if ((action === "contribute" || target.issueId !== undefined) && !jiraIssueId(target.issueId)) {
+        throw new Error("Jira could not confirm the selected issue.");
+      }
       if (report?.key && report.key !== target.issue) {throw new Error("This failure already has a Jira issue.");}
       const key = defectIssueKey(target.issue ?? failure.draft?.issue ?? "");
       if (!key) {throw new Error("Enter an existing Jira issue key.");}
@@ -78,6 +84,9 @@ export class DefectReports {
       if (target.issueId && receipt.id !== target.issueId) {throw new Error("Jira did not confirm the selected issue.");}
       if (action === "contribute" && !scope?.projects.includes(projectFromKey(receipt.key))) {
         throw new Error("This issue is outside the configured tracking projects.");
+      }
+      if (action === "contribute" && receipt.key !== target.issue) {
+        throw new Error("Jira did not confirm the selected issue.");
       }
       report = { ...report, site, ...receipt, kind: report?.kind === "created" ? "created" : "linked",
         tracking: action === "contribute" && scope ? { suite: scope.suite, pending: true } : report?.tracking };
@@ -107,7 +116,8 @@ export class DefectReports {
   ): Promise<DefectReport | string> {
     const identity = target.failure.teamCase?.suite === scope.suite ? target.failure.teamCase.identity : undefined;
     try {
-      const issue = await registerTrackedDefect(connection, scope, report.id ?? report.key ?? "", identity);
+      const issue = await registerTrackedDefect(connection, scope, report.id ?? report.key ?? "", identity,
+        target.issueId ? target.issue : undefined);
       const confirmed = { ...report, id: issue.id, key: issue.key, tracking: { suite: scope.suite, pending: false } };
       await this.setReport(target, confirmed);
       return confirmed;

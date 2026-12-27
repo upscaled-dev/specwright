@@ -8,7 +8,7 @@ import type { CapturedFailure, DefectHistory } from "./defect-history";
 import type { DefectCases } from "./defect-cases";
 import { DefectTracking } from "./defect-tracking";
 import { caseLabel, matchesDefectCase, trackingScope, type DefectTrackingScope } from "./defect-tracking-scope";
-import { DefectJiraAccessError, type DefectJiraConnection } from "./jira-defects";
+import { DefectJiraAccessError, jiraIssueId, type DefectJiraConnection } from "./jira-defects";
 import { originalFailure, verifyDefectCase } from "./defect-verification";
 import {
   applyDefectTransition, DefectOutsideScopeError, mergeTrackedDefects, reviewDefectTransitions,
@@ -33,6 +33,10 @@ type VerificationMessage = Extract<DefectsHostMessage, { type: "verification" }>
 
 function matchingCase(failure: CapturedFailure, scope: DefectTrackingScope): DefectCase | undefined {
   return failure.teamCase?.suite === scope.suite ? failure.teamCase.identity : undefined;
+}
+
+function sameTarget(left: Target | undefined, right: Target): boolean {
+  return left?.runId === right.runId && left.failureId === right.failureId;
 }
 
 export class DefectsTeamPanel {
@@ -112,9 +116,10 @@ export class DefectsTeamPanel {
         if (result) {
           this.reconcileMatches(result);
           const selected = this.selected;
-          if (this.tab === "failed" && selected?.identity && !this.lookupRead) {
+          if (selected?.identity) {
             this.associated(selected, this.cachedMatches(scope, selected.identity),
-              result.incomplete ? "Jira returned an incomplete list of associated defects." : "");
+              this.lookupRead ? "Checking Jira for associated defects…"
+                : result.incomplete ? "Jira returned an incomplete list of associated defects." : "");
           }
         }
         if (this.tab === "tracked" && this.detailId) {
@@ -132,7 +137,7 @@ export class DefectsTeamPanel {
     const scope = this.scope;
     if (!scope) {return;}
     const selected = { ...target, identity: matchingCase(failure, scope) };
-    if (this.selected?.failureId !== target.failureId) {
+    if (!sameTarget(this.selected, target)) {
       this.checked = undefined;
       this.associatedIssues = [];
     }
@@ -146,9 +151,15 @@ export class DefectsTeamPanel {
     }
   }
 
-  public contribution(target: Target, key: string): string {
-    const issue = this.selected?.failureId === target.failureId && this.associatedIssues.find((entry) => entry.key === key);
-    if (!issue) {throw new Error("Select an associated issue before linking this failure.");}
+  public contribution(target: Target & { readonly issue: string; readonly issueId: string; readonly epoch: number }): string {
+    this.admit(target.epoch);
+    const scope = this.scope;
+    const matches = this.associatedIssues.filter(({ key }) => key === target.issue);
+    const [issue] = matches;
+    if (!scope || !this.connection || !sameTarget(this.selected, target) || matches.length !== 1 ||
+      !jiraIssueId(target.issueId) || issue?.id !== target.issueId || !scope.projects.includes(issue.project)) {
+      throw new Error("Select an associated issue before linking this failure.");
+    }
     return issue.id;
   }
 
@@ -160,7 +171,7 @@ export class DefectsTeamPanel {
     if (!identity) {return true;}
     this.cancelLookup();
     const revision = this.tracking.revision;
-    const known = new Set(this.checked?.target.failureId === target.failureId ? this.checked.known : []);
+    const known = new Set(sameTarget(this.checked?.target, target) ? this.checked?.known : []);
     try {
       const signal = AbortSignal.any([connection.signal, AbortSignal.timeout(CREATE_CHECK_MS)]);
       const result = await searchTrackedDefects({ ...connection, signal }, scope, identity);
@@ -203,7 +214,7 @@ export class DefectsTeamPanel {
   ): Promise<void> {
     const scope = this.scope;
     const connection = this.connection;
-    if (!scope || !connection || message.epoch !== this.tracking.revision) {return;}
+    if (!scope || !connection || message.epoch !== this.tracking.revision || !jiraIssueId(message.id)) {return;}
     const issue = this.tracking.state(scope).issues.find(({ id }) => id === message.id);
     if (!issue) {return;}
     if (message.type === "trackedIssue") {this.showIssue(issue.id); return;}
@@ -348,8 +359,8 @@ export class DefectsTeamPanel {
   }
 
   private associated(target: Target, issues: readonly TrackedDefect[], notice: string): void {
-    if (this.selected?.failureId !== target.failureId) {return;}
-    const known = this.checked?.target.failureId === target.failureId ? this.checked.known : new Set<string>();
+    if (!sameTarget(this.selected, target)) {return;}
+    const known = (sameTarget(this.checked?.target, target) ? this.checked?.known : undefined) ?? new Set<string>();
     for (const { id } of issues) {known.add(id);}
     this.checked = { target, known };
     this.associatedIssues = issues;
@@ -401,7 +412,7 @@ export class DefectsTeamPanel {
     const known = new Map(previous.map((issue) => [issue.id, issue]));
     const latest = result.issues.map((issue) => {
       const earlier = known.get(issue.id);
-      return earlier && Date.parse(earlier.updated) > Date.parse(issue.updated) ? earlier : issue;
+      return earlier?.key === issue.key && Date.parse(earlier.updated) > Date.parse(issue.updated) ? earlier : issue;
     });
     const snapshot = mergeTrackedDefects({ ...result, issues: latest }, previous);
     this.matched.delete(key);
@@ -415,9 +426,10 @@ export class DefectsTeamPanel {
 
   private reconcileMatches(result: TrackedDefectSearch): void {
     const returned = new Set(result.issues.map(({ id }) => id));
+    const returnedKeys = new Set(result.issues.map(({ key }) => key));
     for (const [key, entry] of this.matched) {
       const fresh = result.issues.filter((issue) => matchesDefectCase(issue, entry.identity));
-      const previous = entry.issues.filter(({ id }) => !returned.has(id));
+      const previous = entry.issues.filter((issue) => !returned.has(issue.id) && !returnedKeys.has(issue.key));
       const { issues } = mergeTrackedDefects({ ...result, issues: fresh }, previous);
       this.matched.set(key, { identity: entry.identity, issues });
     }
@@ -461,11 +473,18 @@ export class DefectsTeamPanel {
   private async transition(connection: DefectJiraConnection, scope: DefectTrackingScope, id: string): Promise<string> {
     const revision = this.tracking.revision;
     const review = await reviewDefectTransitions(connection, scope, id);
-    const key = `${connection.site}/${id}`;
+    const prefix = `${connection.site}/`;
+    const key = `${prefix}${id}`;
     const pending = this.state.get<Record<string, TransitionReceipt>>(RECEIPTS, {});
-    const previous = pending[key];
+    const legacyKey = Object.keys(pending).find((receiptKey) => {
+      if (!receiptKey.startsWith(prefix)) {return false;}
+      const savedId = receiptKey.slice(prefix.length);
+      return /^0[0-9]{1,23}$/.test(savedId) && savedId.replace(/^0+/, "") === id;
+    });
+    const receiptKey = legacyKey ?? key;
+    const previous = pending[receiptKey];
     if (previous) {
-      const applied = previous.version !== review.version && previous.destination === review.statusId &&
+      const applied = !legacyKey && previous.version !== review.version && previous.destination === review.statusId &&
         (!previous.resolution || previous.resolution === review.issue.resolution);
       if (!applied) {
         const checked = await vscode.window.showWarningMessage(
@@ -475,7 +494,7 @@ export class DefectsTeamPanel {
         );
         connection.signal.throwIfAborted();
         if (checked === "Open in Jira") {await this.openInJira(connection.site, review.issue.key);}
-        if (checked === "I checked Jira") {await this.saveReceipt(pending, key, undefined);}
+        if (checked === "I checked Jira") {await this.saveReceipt(pending, receiptKey, undefined);}
         return checked === "I checked Jira" ? "Previous action reviewed. Choose Update status to review current transitions." : "";
       }
       await this.saveReceipt(pending, key, undefined);

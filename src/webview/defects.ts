@@ -235,7 +235,7 @@ function beginSubmission(): number {
 function actionButtons(): void {
   const locked = controlsLocked();
   const reporting = detail?.report?.key !== undefined;
-  submit.textContent = reporting ? "Attach selected" : team.issue ? `Link failure to ${team.issue}` : mode === "link" ? "Link existing" : "Create bug";
+  submit.textContent = reporting ? "Attach selected" : team.issue ? `Link failure to ${team.issue.key}` : mode === "link" ? "Link existing" : "Create bug";
   const checked = new Set(checkedFiles());
   const availableFiles = detail?.evidence.some((entry) => checked.has(entry.id) && !entry.submitted && !entry.uncertain);
   submit.disabled = !detail || !trusted || !site || locked || !team.writable || (reporting && !availableFiles);
@@ -523,9 +523,12 @@ element("save-template").addEventListener("click", () => {
 submit.addEventListener("click", () => {
   if (controlsLocked() || !runId || !failureId || !site) {return;}
   const evidenceIds = checkedFiles();
+  const selectedIssue = team.issue;
   const submission = { runId, failureId, site, evidenceIds, epoch: team.epoch, submissionId: beginSubmission() };
   if (detail?.report?.key) {post({ type: "attach", ...submission });}
-  else if (team.issue) {post({ type: "contribute", ...submission, issue: team.issue });}
+  else if (selectedIssue && submission.epoch !== undefined) {
+    post({ type: "contribute", ...submission, issue: selectedIssue.key, issueId: selectedIssue.id, epoch: submission.epoch });
+  }
   else if (mode === "link") {post({ type: "link", ...submission, issue: issue.value });}
   else {post({ type: "create", ...submission, project: project.value });}
 });

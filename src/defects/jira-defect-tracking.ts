@@ -19,6 +19,7 @@ const ACCESS = {
 export interface TrackedDefectSearch {
   readonly issues: readonly TrackedDefect[];
   readonly incomplete: boolean;
+  readonly ambiguousKeys?: readonly string[];
 }
 
 export function mergeTrackedDefects(
@@ -26,11 +27,17 @@ export function mergeTrackedDefects(
 ): TrackedDefectSearch {
   if (!fresh.incomplete) {return fresh;}
   const issues = new Map(fresh.issues.map((issue) => [issue.id, issue]));
+  const confirmedKeys = new Set([...(fresh.ambiguousKeys ?? []), ...fresh.issues.map(({ key }) => key)]);
+  const cachedKeysWithId = new Set(previous.flatMap(({ id, key }) => (jiraIssueId(id) ? [key] : [])));
   for (const issue of previous) {
     if (issues.size >= TRACKED_DEFECT_LIMIT) {break;}
-    if (!issues.has(issue.id)) {issues.set(issue.id, issue);}
+    const id = jiraIssueId(issue.id);
+    const identity = id ?? `key:${issue.key}`;
+    if (!issues.has(identity) && !confirmedKeys.has(issue.key) && (id || !cachedKeysWithId.has(issue.key))) {
+      issues.set(identity, issue);
+    }
   }
-  return { issues: [...issues.values()], incomplete: true };
+  return { ...fresh, issues: [...issues.values()] };
 }
 
 export class DefectOutsideScopeError extends Error {}
@@ -61,6 +68,10 @@ function list(value: unknown, limit: number): unknown[] {
   return Array.isArray(value) ? value.slice(0, limit) : [];
 }
 
+function workflowId(value: unknown): string | undefined {
+  return typeof value === "string" && /^\d{1,24}$/.test(value) ? value : undefined;
+}
+
 function parsedIssue(value: unknown, scope: DefectTrackingScope): JiraTrackedDefect | undefined {
   const issue = record(value);
   const id = jiraIssueId(issue["id"]);
@@ -71,7 +82,7 @@ function parsedIssue(value: unknown, scope: DefectTrackingScope): JiraTrackedDef
   const status = record(fields["status"]);
   return {
     labels,
-    statusId: jiraIssueId(status["id"]),
+    statusId: workflowId(status["id"]),
     summary: {
       id, key, project: projectFromKey(key), cases: associatedCases(scope, labels), title: string(fields["summary"]) || key,
       status: named(status) || "Unknown", done: record(status["statusCategory"])["key"] === "done",
@@ -92,6 +103,13 @@ export async function searchTrackedDefects(
   const filter = identity ? ` AND labels = ${jqlString(caseLabel(scope, identity))}` : "";
   const jql = `project in (${projects}) AND labels = ${jqlString(suiteLabel(scope))}${filter} ORDER BY updated DESC`;
   const issues = new Map<string, TrackedDefect>();
+  const idsByKey = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  const searchResult = (partial: boolean): TrackedDefectSearch => ({
+    issues: [...issues.values()].filter(({ key }) => !ambiguous.has(key)),
+    incomplete: partial || ambiguous.size > 0,
+    ...(ambiguous.size ? { ambiguousKeys: [...ambiguous] } : {}),
+  });
   const tokens = new Set<string>();
   let nextPageToken: string | undefined;
   let incomplete = false;
@@ -108,29 +126,35 @@ export async function searchTrackedDefects(
     for (const raw of result.issues.slice(0, PAGE_SIZE)) {
       const issue = parsedIssue(raw, scope);
       if (!issue) {incomplete = true; continue;}
-      if (inScope(issue.summary, scope) && issue.labels.includes(suiteLabel(scope)) &&
-        (!identity || issue.labels.includes(caseLabel(scope, identity)))) {
-        issues.set(issue.summary.id, issue.summary);
+      const { summary, labels } = issue;
+      if (!inScope(summary, scope)) {continue;}
+      const knownId = idsByKey.get(summary.key);
+      if (knownId && knownId !== summary.id) {ambiguous.add(summary.key);}
+      else {idsByKey.set(summary.key, summary.id);}
+      if (labels.includes(suiteLabel(scope)) && (!identity || labels.includes(caseLabel(scope, identity)))) {
+        issues.set(summary.id, summary);
       }
     }
-    if (result.last || !result.next) {return { issues: [...issues.values()], incomplete: incomplete || (!result.last && !result.next) };}
+    if (result.last || !result.next) {return searchResult(incomplete || (!result.last && !result.next));}
     if (tokens.has(result.next)) {break;}
     tokens.add(result.next);
     nextPageToken = result.next;
   }
-  return { issues: [...issues.values()], incomplete: true };
+  return searchResult(true);
 }
 
 async function readIssue(
   connection: DefectJiraConnection, scope: DefectTrackingScope, idOrKey: string, details = false,
 ): Promise<{ issue: JiraTrackedDefect; files: readonly TrackedDefectActivity[] }> {
+  const id = jiraIssueId(idOrKey);
+  if (!id && defectIssueKey(idOrKey) !== idOrKey) {throw new Error("Invalid Jira issue identity.");}
   const fields = details ? [...FIELDS, "attachment"] : FIELDS;
   return requestDefectJira(connection, `issue/${encodeURIComponent(idOrKey)}?fields=${fields.join(",")}`, {
     access: ACCESS, wrapAccess: true,
     parse: (data) => {
       const issue = parsedIssue(data, scope);
       if (!issue) {throw new RetryableRemoteError("Jira did not confirm the issue identity.");}
-      if (!inScope(issue.summary, scope) || (jiraIssueId(idOrKey) && issue.summary.id !== idOrKey)) {
+      if (!inScope(issue.summary, scope) || (id && issue.summary.id !== id)) {
         throw new DefectOutsideScopeError("This issue is outside the configured tracking projects.");
       }
       const files = list(record(record(data)["fields"])["attachment"], 20).flatMap((entry) => {
@@ -144,9 +168,10 @@ async function readIssue(
 }
 
 export async function registerTrackedDefect(
-  connection: DefectJiraConnection, scope: DefectTrackingScope, idOrKey: string, identity?: DefectCase,
+  connection: DefectJiraConnection, scope: DefectTrackingScope, idOrKey: string, identity?: DefectCase, expectedKey?: string,
 ): Promise<TrackedDefect> {
   const { issue } = await readIssue(connection, scope, idOrKey);
+  if (expectedKey && issue.summary.key !== expectedKey) {throw new Error("Jira did not confirm the selected issue.");}
   const labels = [suiteLabel(scope), ...(identity ? [caseLabel(scope, { id: identity.id })] : [])];
   if (identity?.example) {labels.push(caseLabel(scope, identity));}
   const missing = labels.filter((label) => !issue.labels.includes(label));
@@ -167,7 +192,7 @@ export async function registerTrackedDefect(
     if (!(error instanceof RemoteOutcomeUnknownError)) {throw error;}
   }
   const confirmed = await readIssue(connection, scope, issue.summary.id);
-  if (!labels.every((label) => confirmed.issue.labels.includes(label))) {
+  if ((expectedKey && confirmed.issue.summary.key !== expectedKey) || !labels.every((label) => confirmed.issue.labels.includes(label))) {
     throw new Error("Jira has not confirmed the tracking labels. Refresh or retry tracking.");
   }
   return confirmed.issue.summary;
@@ -261,15 +286,15 @@ export async function reviewDefectTransitions(
       if (!Array.isArray(entries)) {throw new Error("Jira returned an invalid transition list. Open the issue in Jira.");}
       return entries.slice(0, 50).flatMap((entry) => {
         const transition = record(entry);
-        const id = jiraIssueId(transition["id"]);
-        const to = jiraIssueId(record(transition["to"])["id"]);
+        const id = workflowId(transition["id"]);
+        const to = workflowId(record(transition["to"])["id"]);
         const name = named(transition);
         if (!id || !to || !name || transition["isAvailable"] === false) {return [];}
         const fields = record(transition["fields"]);
         const required = Object.entries(fields).filter(([, field]) => record(field)["required"] === true);
         const resolutions = record(fields["resolution"])["required"] === true ? list(record(fields["resolution"])["allowedValues"], 50).flatMap((entry) => {
           const choice = record(entry);
-          const id = jiraIssueId(choice["id"]);
+          const id = workflowId(choice["id"]);
           const name = named(choice);
           return id && name ? [{ id, name }] : [];
         }) : [];

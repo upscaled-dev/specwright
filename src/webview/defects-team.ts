@@ -1,5 +1,6 @@
 import { trackedExecutionCases, type DefectCase, type DefectVerification, type DefectsClientMessage, type DefectsHostMessage,
   type TrackedDefect, type TrackingState } from "./defects-protocol";
+import { jiraIssueId } from "./jira-issue-id";
 
 type TrackedDetail = Extract<DefectsHostMessage, { type: "trackedDetail" }>;
 type Verification = Extract<DefectsHostMessage, { type: "verification" }>;
@@ -9,6 +10,7 @@ type Target = Pick<Associated, "runId" | "failureId">;
 type Row = (name: string, metadata: string, selected: boolean, action: () => void) => HTMLButtonElement;
 
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const STALE_ISSUE_NOTICE = "Refresh tracked defects to confirm this saved Jira issue before using its actions.";
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -29,14 +31,21 @@ function options(select: HTMLSelectElement, entries: readonly string[]): void {
   if ([...select.options].some(({ value }) => value === previous)) {select.value = previous;}
 }
 
+function sameTrackedIssue(issue: TrackedDefect | undefined, selection: TrackedDefect | undefined): boolean {
+  if (!issue || !selection) {return issue === selection;}
+  const issueId = jiraIssueId(issue.id);
+  const selectionId = jiraIssueId(selection.id);
+  return issueId || selectionId ? issueId === selectionId : issue.key === selection.key;
+}
+
 export class DefectsTeamView {
   private state: TrackingState | undefined;
   private tab: "failed" | "tracked" = "failed";
-  private selected: string | undefined;
+  private selected: TrackedDefect | undefined;
   private detail: TrackedDetail | undefined;
   private verification: DefectVerification | undefined;
   private associated: Associated | undefined;
-  private choice: string | undefined;
+  private choice: TrackedDefect | undefined;
   private locked = false;
   private trusted = false;
   private readonly search = element<HTMLInputElement>("tracked-search");
@@ -72,7 +81,7 @@ export class DefectsTeamView {
   public get epoch(): number | undefined {return this.state?.epoch;}
   public get suite(): string | undefined {return this.state?.suite;}
   public get writable(): boolean {return !this.state || this.state.health === "ready";}
-  public get issue(): string | undefined {return this.choice;}
+  public get issue(): TrackedDefect | undefined {return this.choice;}
 
   public connect(state: TrackingState | undefined, invalid: boolean): void {
     if (state?.epoch !== this.state?.epoch || state?.health === "denied") {
@@ -118,24 +127,26 @@ export class DefectsTeamView {
   public controls(locked: boolean, trusted = this.trusted): void {
     this.locked = locked;
     this.trusted = trusted;
+    const hasIssue = Boolean(jiraIssueId(this.selected?.id));
     element<HTMLButtonElement>("tracked-refresh").disabled = this.state?.health === "loading" || this.state?.health === "disconnected";
-    element<HTMLButtonElement>("tracked-transition").disabled = !this.writable || this.locked;
+    element<HTMLButtonElement>("tracked-open").disabled = !hasIssue;
+    element<HTMLButtonElement>("tracked-transition").disabled = !hasIssue || !this.writable || this.locked;
     element<HTMLButtonElement>("tracked-verify").disabled =
-      !this.detail || !this.writable || this.locked || !this.trusted || this.verification?.state === "running";
+      !hasIssue || !this.detail || !this.writable || this.locked || !this.trusted || this.verification?.state === "running";
     element<HTMLButtonElement>("clear-associated").disabled = locked;
     for (const button of document.querySelectorAll<HTMLButtonElement>("#associated-list button")) {
-      button.disabled = !this.writable || this.locked;
+      button.disabled = button.hasAttribute("data-stale") || !this.writable || this.locked;
     }
   }
 
   public showDetail(message: TrackedDetail): void {
-    if (message.epoch !== this.epoch || message.id !== this.selected || !this.state?.issues.some(({ id }) => id === message.id)) {return;}
+    if (message.epoch !== this.epoch || message.id !== this.selected?.id || !this.state?.issues.some(({ id }) => id === message.id)) {return;}
     this.detail = message;
     this.drawDetail(message.issue, message);
   }
 
   public showVerification(message: Verification): void {
-    if (message.epoch !== this.epoch || message.id !== this.selected || !this.writable) {return;}
+    if (message.epoch !== this.epoch || message.id !== this.selected?.id || !this.writable) {return;}
     this.verification = message.verification;
     this.drawVerification();
   }
@@ -174,24 +185,30 @@ export class DefectsTeamView {
       (!this.owner.value || issue.assignee === this.owner.value) &&
       [issue.key, issue.title, ...issue.cases.map((identity) => this.caseLabel(identity)), ...issue.cases.map(({ id }) => id)]
         .some((value) => value.toLowerCase().includes(query)));
-    const selected = issues.find(({ id }) => id === this.selected) ?? issues[0];
-    const changed = this.selected !== selected?.id;
-    this.selected = selected?.id;
+    const previous = this.selected;
+    const sameKey = previous && this.state?.issues.filter(({ key }) => key === previous.key);
+    const candidate = sameKey?.length === 1 ? sameKey[0] : undefined;
+    const repaired = !jiraIssueId(previous?.id) && jiraIssueId(candidate?.id) ? candidate : undefined;
+    const selected = issues.find((issue) => sameTrackedIssue(issue, repaired ?? previous))
+      ?? issues.find(({ key }) => key !== previous?.key);
+    const changed = !sameTrackedIssue(previous, selected);
+    this.selected = selected;
     if (changed) {this.detail = undefined; this.verification = undefined;}
     let selectedRow: HTMLButtonElement | undefined;
     list.replaceChildren(...issues.map((issue) => {
+      const active = sameTrackedIssue(issue, selected);
       const row = this.row(
         `${issue.key} · ${issue.title}`,
         [issue.status, issue.assignee || "Unassigned", issue.updated && timeOf(issue.updated)].filter(Boolean).join(" · "),
-        issue.id === this.selected, () => {
-          if (this.selected !== issue.id) {this.verification = undefined;}
-          this.selected = issue.id;
+        active, () => {
+          if (!sameTrackedIssue(issue, this.selected)) {this.verification = undefined;}
+          this.selected = issue;
           this.detail = undefined;
           this.drawList(true);
           this.issueAction("trackedIssue");
         },
       );
-      if (issue.id === this.selected) {selectedRow = row;}
+      if (active) {selectedRow = row;}
       return row;
     }));
     list.scrollTop = scrollTop;
@@ -199,7 +216,7 @@ export class DefectsTeamView {
     this.drawDetail(this.detail?.issue ?? selected, this.detail);
     if (revealSelected) {
       element("tracked-details").scrollIntoView?.({ block: "start" });
-      element<HTMLButtonElement>("tracked-open").focus({ preventScroll: true });
+      (jiraIssueId(this.selected?.id) ? element("tracked-open") : selectedRow)?.focus({ preventScroll: true });
     } else if (restoreFocus) {selectedRow?.focus({ preventScroll: true });}
     if (changed && selected) {this.issueAction("trackedIssue");}
   }
@@ -216,15 +233,17 @@ export class DefectsTeamView {
     text("tracked-open", issue.key);
     text("tracked-title", issue.title);
     text("tracked-issue-status", issue.status);
+    const stale = !jiraIssueId(issue.id);
     const metadata: readonly (readonly [string, string])[] = [
       ["Assignee", issue.assignee || "Unassigned"], ["Priority", issue.priority || "None"],
       ["Resolution", issue.resolution || "Unresolved"], ["Reported by", issue.reporter || "Unknown"],
     ];
     element("tracked-metadata").replaceChildren(...metadata.flatMap(([label, value]) => [item("dt", label), item("dd", value)]));
     element("tracked-cases").replaceChildren(...trackedExecutionCases(issue).map((identity) => item("li", this.caseLabel(identity))));
-    text("tracked-local", detail?.local ? `Failed in ${detail.local.name}` : "No matching local failure.");
+    text("tracked-local", detail?.local ? `Failed in ${detail.local.name}` : stale ? "" : "No matching local failure.");
     element("tracked-review").hidden = !detail?.local;
-    text("tracked-activity-notice", detail?.notice ?? (detail?.activity?.length === 0 ? "No Jira activity was returned." : ""));
+    text("tracked-activity-notice", stale ? STALE_ISSUE_NOTICE
+      : detail?.notice ?? (detail?.activity?.length === 0 ? "No Jira activity was returned." : ""));
     element("tracked-activity").replaceChildren(...(detail?.activity ?? []).map((event) =>
       item("li", [event.author, event.text, event.at && timeOf(event.at)].filter(Boolean).join(" · "))));
   }
@@ -271,19 +290,31 @@ export class DefectsTeamView {
   }
 
   private issueAction(type: IssueAction): void {
-    if (this.selected && this.epoch) {this.post({ type, id: this.selected, epoch: this.epoch });}
+    const id = jiraIssueId(this.selected?.id);
+    if (id && this.epoch) {this.post({ type, id, epoch: this.epoch });}
   }
 
   private drawAssociated(): void {
     element("associated-defects").hidden = !this.state || !this.associated;
     const issues = this.associated?.issues ?? [];
-    if (!issues.some(({ key }) => key === this.choice)) {this.choice = undefined;}
-    text("associated-notice", this.associated?.notice ?? "");
+    const isChoice = ({ key, id }: TrackedDefect): boolean => jiraIssueId(id) !== undefined &&
+      id === this.choice?.id && key === this.choice?.key;
+    if (!issues.some(isChoice)) {this.choice = undefined;}
+    const stale = issues.some(({ id }) => !jiraIssueId(id));
+    text("associated-notice", [this.associated?.notice, stale ? STALE_ISSUE_NOTICE : ""].filter(Boolean).join(" "));
     element("clear-associated").hidden = !this.choice;
-    element("associated-list").replaceChildren(...issues.map((issue) => this.row(
-      `${issue.key} · ${issue.title}`, [issue.status, issue.reporter && `Reported by ${issue.reporter}`].filter(Boolean).join(" · "),
-      issue.key === this.choice, () => {this.choice = issue.key; this.drawAssociated(); this.changed();},
-    )));
+    element("associated-list").replaceChildren(...issues.map((issue) => {
+      const button = this.row(
+        `${issue.key} · ${issue.title}`, [issue.status, issue.reporter && `Reported by ${issue.reporter}`].filter(Boolean).join(" · "),
+        isChoice(issue), () => {
+          this.choice = issue;
+          this.drawAssociated();
+          this.changed();
+        },
+      );
+      button.toggleAttribute("data-stale", !jiraIssueId(issue.id));
+      return button;
+    }));
     this.controls(this.locked);
   }
 }

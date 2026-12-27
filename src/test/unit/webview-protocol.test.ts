@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { mapAction } from "../../webview/framework-map-protocol";
+import { isProjectSearchAction } from "../../webview/project-search-protocol";
 import {
   hasValidHostBody,
   isHostEnvelopeHeader,
@@ -9,6 +11,7 @@ import {
   type BoardHostMessage,
   type SurfaceName,
 } from "../../webview/protocol";
+import { isStoryAction } from "../../webview/story-protocol";
 
 function client(surface: SurfaceName | "shell", body: object, overrides: Record<string, unknown> = {}): object {
   return { version: WEBVIEW_PROTOCOL_VERSION, session: "session", revision: surface === "shell" ? 0 : 4, surface, body, ...overrides };
@@ -139,6 +142,40 @@ describe("webview protocol", () => {
     expect(parseClientEnvelope(client("link", { type: "confirm", id: "CALC-1", extra: true }))).toBeUndefined();
     expect(parseClientEnvelope(client("publish", { type: "confirm", runId: "run", request: { mode: "append", executionKey: "CALC-1" }, attachments: Array(65).fill("a") }))).toBeDefined();
     expect(parseClientEnvelope(client("publish", { type: "confirm", runId: "run", request: { mode: "append", executionKey: "CALC-1" }, attachments: Array(129).fill("a") }))).toBeUndefined();
+  });
+
+  it("keeps action-specific text limits, empty strings and optional fields", () => {
+    expect(parseClientEnvelope(client("board", { type: "search", value: "x".repeat(512) }, { session: "s".repeat(128) }))).toBeDefined();
+    expect(parseClientEnvelope(client("board", { type: "search", value: "x".repeat(513) }))).toBeUndefined();
+    expect(parseClientEnvelope(client("board", { type: "search", value: "" }, { session: "" }))).toBeDefined();
+    expect(parseClientEnvelope(client("board", { type: "search", value: "" }, { session: "s".repeat(129) }))).toBeUndefined();
+    expect(parseClientEnvelope(client("board", { type: "open", key: "" }))).toBeUndefined();
+    const pending = { type: "attachPending", runId: "run-1" };
+    expect(parseClientEnvelope(client("publish", { ...pending, publicationId: "x".repeat(2048) }))).toBeDefined();
+    expect(parseClientEnvelope(client("publish", { ...pending, publicationId: undefined }))).toBeDefined();
+    expect(parseClientEnvelope(client("publish", { ...pending, publicationId: "x".repeat(2049) }))).toBeUndefined();
+    expect(parseClientEnvelope(client("publish", { ...pending, publicationId: null }))).toBeUndefined();
+    expect(parseClientEnvelope(client("publish", { ...pending, secret: "unexpected" }))).toBeUndefined();
+    expect(parseClientEnvelope(client("publish", Object.assign(Object.create({ runId: "run-1" }) as object, {
+      type: "attachPending",
+    })))).toBeUndefined();
+
+    const project = { type: "search", instance: "project", revision: 1, query: "" };
+    expect(isProjectSearchAction(project, "project", 1)).toBe(true);
+    expect(isProjectSearchAction({ ...project, query: "x".repeat(2048) }, "project", 1)).toBe(true);
+    expect(isProjectSearchAction({ ...project, query: "x".repeat(2049) }, "project", 1)).toBe(false);
+    for (const [field, limit] of [["key", 100], ["query", 200], ["localId", 51]] as const) {
+      const link = { type: "linkField", revision: 1, field, value: "" };
+      expect(isStoryAction(link, 1)).toBe(true);
+      expect(isStoryAction({ ...link, value: "x".repeat(limit) }, 1)).toBe(true);
+      expect(isStoryAction({ ...link, value: "x".repeat(limit + 1) }, 1)).toBe(false);
+    }
+    const map = { type: "search", query: "", page: 0, filter: "nodes" };
+    expect(mapAction(map)).toBe(true);
+    expect(mapAction({ ...map, query: "x".repeat(256) })).toBe(true);
+    expect(mapAction({ ...map, query: "x".repeat(257) })).toBe(false);
+    expect(mapAction({ type: "select", id: "x".repeat(4096) })).toBe(true);
+    expect(mapAction({ type: "select", id: "x".repeat(4097) })).toBe(false);
   });
 
   it("accepts only a story action mode and its scenario row handle", () => {

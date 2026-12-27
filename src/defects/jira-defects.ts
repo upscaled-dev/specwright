@@ -1,11 +1,14 @@
 import type { Logger } from "../utils/logger";
 import { maskValues, serverMessageOf } from "../utils/text";
 import { defectMarkdown } from "../webview/defect-markdown";
+import { jiraIssueId } from "../webview/jira-issue-id";
 import { jiraAccessError, jiraSecrets, type FetchLike, type JiraAccessMessages } from "../xray/jira-project-search";
 import { RetryableRemoteError, type RemoteOperationName } from "../xray/remote-operation";
 import { requestJira } from "../xray/jira-request";
 import type { XrayJiraCredentials } from "../xray/xray-credential-store";
 import { canonicalizeXrayKey, JIRA_KEY_SHAPE, JIRA_PROJECT_KEY_SHAPE, projectFromKey } from "../xray/xray-adapter";
+
+export { jiraIssueId } from "../webview/jira-issue-id";
 
 const MAX_PROJECT_KEY_LENGTH = 64;
 const MAX_ISSUE_NUMBER_LENGTH = 19;
@@ -83,10 +86,6 @@ export async function requestDefectJira<T>(
     }
     return options.parse(data);
   });
-}
-
-export function jiraIssueId(value: unknown): string | undefined {
-  return typeof value === "string" && /^\d{1,24}$/.test(value) ? value : undefined;
 }
 
 function parseReceipt(data: unknown): { key: string; id?: string | undefined } {

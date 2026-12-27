@@ -202,6 +202,8 @@ it("keeps complete review text independent of shortened labels and neighboring c
 
 it("keeps incomplete Jira formatting and unstable subtask identities out of review evidence", async () => {
   const paragraph = (value: string) => ({ type: "paragraph", content: [{ type: "text", text: value }] });
+  const issueId = "12345678901234567890123456789012";
+  const childId = "1234567890123456789012345";
   const story = await read({
     description: { type: "doc", content: [
       paragraph("AC-PREVIOUS: Confirm prior settlement"),
@@ -211,13 +213,14 @@ it("keeps incomplete Jira formatting and unstable subtask identities out of revi
       paragraph("AC-EMPTY: Ignore ambiguous ID"),
     ] },
     subtasks: [
-      { key: "SHOP-9", fields: { issuetype: { name: "Criterion" }, summary: "Missing identity" } },
-      { key: "SHOP-10", id: "300", fields: { issuetype: { name: "Criterion" }, summary: "A".repeat(550) } },
+      { key: "SHOP-9", id: "09", fields: { issuetype: { name: "Criterion" }, summary: "Invalid identity" } },
+      { key: "SHOP-10", id: childId, fields: { issuetype: { name: "Criterion" }, summary: "A".repeat(550) } },
     ],
-  });
+  }, "description", issueId);
   expect([...story.criteria.keys()]).toEqual(["AC-PREVIOUS", "AC-UNSUPPORTED", "AC-FULL", "SHOP-9", "SHOP-10"]);
   expect([...story.revision!.criteria.keys()]).toEqual(["AC-FULL", "SHOP-10"]);
-  expect(story.revision?.criteria.get("SHOP-10")).toEqual({ childId: "300", text: "A".repeat(550) });
+  expect(story.revision?.issueId).toBe(issueId);
+  expect(story.revision?.criteria.get("SHOP-10")).toEqual({ childId, text: "A".repeat(550) });
 });
 
 it("associates ADF headings and introductions with the criteria in their sections", async () => {

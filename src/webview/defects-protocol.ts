@@ -1,3 +1,6 @@
+import { jiraIssueId } from "./jira-issue-id";
+import { boundedText } from "./protocol-validation";
+
 export const DEFECT_TEXT_LIMIT = 24_000;
 export const DEFECT_DESCRIPTION_EXAMPLE = "## Impact\nExample: Customers cannot complete checkout with a saved card.";
 export const DEFECT_DESCRIPTION_LIMIT = DEFECT_TEXT_LIMIT + DEFECT_DESCRIPTION_EXAMPLE.length + 2;
@@ -161,7 +164,8 @@ export type DefectsClientMessage =
   | ({ readonly type: "export" } & Target & EvidenceSelection)
   | ({ readonly type: "attach"; readonly site: string } & Target & EvidenceSelection)
   | ({ readonly type: "link"; readonly site: string; readonly issue: string } & Target & EvidenceSelection)
-  | ({ readonly type: "contribute"; readonly site: string; readonly issue: string } & Target & EvidenceSelection)
+  | ({ readonly type: "contribute"; readonly site: string; readonly issue: string; readonly issueId: string;
+      readonly epoch: number } & Target & EvidenceSelection)
   | ({ readonly type: "share"; readonly site: string } & Target & EvidenceSelection)
   | ({ readonly type: "create"; readonly site: string; readonly project: string } & Target & EvidenceSelection)
   | ({ readonly type: "edit"; readonly field: DefectField; readonly value: string; readonly revision: number } & Target)
@@ -195,11 +199,12 @@ export function parseDefectsClientMessage(value: unknown): DefectsClientMessage 
   if (type === "trackingTab") {return tab === "failed" || tab === "tracked" ? { type, tab } : undefined;}
   if (type === "trackedIssue" || type === "openTrackedIssue" || type === "transitionIssue" ||
     type === "verifyFix" || type === "cancelVerification") {
-    return typeof id === "string" && /^\d{1,24}$/.test(id) && positiveInt(epoch) ? { type, id, epoch } : undefined;
+    const issueId = jiraIssueId(id);
+    return issueId && positiveInt(epoch) ? { type, id: issueId, epoch } : undefined;
   }
   if (type === "saveTemplate") {
     const { text } = value as { text?: unknown };
-    return typeof text === "string" && text.length <= DEFECT_TEXT_LIMIT ? { type, text } : undefined;
+    return boundedText(text, DEFECT_TEXT_LIMIT) ? { type, text } : undefined;
   }
   if (type === "removeRuns") {
     const { runIds } = value as { runIds?: unknown };
@@ -213,20 +218,25 @@ export function parseDefectsClientMessage(value: unknown): DefectsClientMessage 
     case "select": case "add": case "copy": case "source": case "openIssue": case "keepLocal":
       return { type, runId, failureId };
     case "create": case "link": case "attach": case "export": case "share": case "contribute": {
-      const { site, project, issue, evidenceIds } = value as Record<string, unknown>;
+      const { site, project, issue, issueId, evidenceIds } = value as Record<string, unknown>;
       const submissionId = defectSubmissionId(value);
       if (!submissionId || !Array.isArray(evidenceIds) || evidenceIds.length > DEFECT_ATTACHMENT_LIMIT || !evidenceIds.every(isId)) {
         return undefined;
       }
       const selection = { submissionId, evidenceIds: [...new Set(evidenceIds)], epoch: positiveInt(epoch) ? epoch : undefined };
       if (type === "export") {return { type, runId, failureId, ...selection };}
-      if (typeof site !== "string" || site.length > 100) {return undefined;}
+      if (!boundedText(site, 100)) {return undefined;}
       if (type === "attach" || type === "share") {return { type, runId, failureId, site, ...selection };}
-      if (type === "link" || type === "contribute") {
-        return typeof issue === "string" && issue.length <= fieldLimits.issue
+      if (type === "contribute") {
+        const id = jiraIssueId(issueId);
+        return id && positiveInt(epoch) && boundedText(issue, fieldLimits.issue)
+          ? { type, runId, failureId, site, issue, issueId: id, ...selection, epoch } : undefined;
+      }
+      if (type === "link") {
+        return boundedText(issue, fieldLimits.issue)
           ? { type, runId, failureId, site, issue, ...selection } : undefined;
       }
-      return typeof project === "string" && project.length <= fieldLimits.project
+      return boundedText(project, fieldLimits.project)
         ? { type, runId, failureId, site, project, ...selection } : undefined;
     }
     case "toggle": {
@@ -237,10 +247,10 @@ export function parseDefectsClientMessage(value: unknown): DefectsClientMessage 
       return isId(evidenceId) ? { type, runId, failureId, evidenceId } : undefined;
     case "edit": {
       const { revision } = value as Record<string, unknown>;
-      if (typeof field !== "string" || !Object.hasOwn(fieldLimits, field) || typeof input !== "string") {return undefined;}
+      if (typeof field !== "string" || !Object.hasOwn(fieldLimits, field)) {return undefined;}
       if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision <= 0) {return undefined;}
       const editable = field as DefectField;
-      return input.length <= fieldLimits[editable] && (editable !== "mode" || input === "create" || input === "link")
+      return boundedText(input, fieldLimits[editable]) && (editable !== "mode" || input === "create" || input === "link")
         ? { type, runId, failureId, field: editable, value: input, revision } : undefined;
     }
     default: return undefined;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import type { CapturedFailure, DefectRun } from "../defects/defect-history";
+import { defectIssueKey } from "../defects/jira-defects";
 import type { RunArtifact } from "../traceability/contracts";
 import { runCaptureTitle, type RunCaptureObserver, type ShardCapture } from "../traceability/run-artifact-store";
 import { isAbsolutePathKey, normalizePathKey, scenarioReportContext, type ScenarioResult } from "../utils/playwright-json-parser";
@@ -8,7 +9,6 @@ import { INSIGHTS_RESULT_LIMIT, type InsightReportRun, type InsightResult, type 
 import type { TestInsightsHistory } from "./history";
 
 export const INSIGHTS_SUMMARY_BYTES_LIMIT = 32 * 1024 * 1024;
-const ISSUE_KEY = /^[A-Z][A-Z0-9_]{0,63}-\d+$/;
 
 type Capture = {
   readonly handle: number;
@@ -142,8 +142,9 @@ export function captureTestInsights(
 
 function bugFor(failure: CapturedFailure): string | undefined {
   const report = failure.report;
-  return failure.sourceRoot && failure.sourceLine && report?.key && ISSUE_KEY.test(report.key)
-    && (report.kind === "created" || report.kind === "linked") ? report.key : undefined;
+  const key = report?.key;
+  return failure.sourceRoot && failure.sourceLine && typeof key === "string" && defectIssueKey(key) === key
+    && (report?.kind === "created" || report?.kind === "linked") ? key : undefined;
 }
 
 export function attachKnownBugs(

@@ -478,7 +478,7 @@ export class DefectsPanel implements vscode.Disposable {
         const status = await this.reports.submit(
           { ...connection, logger: this.logger, signal: trackingSignal, fetchImpl: noRedirect },
           { runId: message.runId, failure, evidenceIds: message.evidenceIds,
-            ...(message.type === "contribute" ? { issue: message.issue, issueId: this.team.contribution(message, message.issue) } : {}) },
+            ...(message.type === "contribute" ? { issue: message.issue, issueId: this.team.contribution(message) } : {}) },
           message.type, defaultProject, scope,
         );
         if (!trackingSignal.aborted && message.type !== "attach") {this.team.refresh();}

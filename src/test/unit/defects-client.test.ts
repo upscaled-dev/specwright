@@ -10,6 +10,7 @@ import * as vscode from "vscode";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import { readDefectCases, type DefectCases } from "../../defects/defect-cases";
 import { DefectHistory } from "../../defects/defect-history";
+import { DefectTracking } from "../../defects/defect-tracking";
 import { DefectsPanel } from "../../defects/defects-panel";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { sourceFileVersion } from "../../traceability/file-version";
@@ -18,7 +19,7 @@ import { Logger } from "../../utils/logger";
 import { normalizePathKey, PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
-import type { DefectVerification, DefectsHostMessage } from "../../webview/defects-protocol";
+import type { DefectVerification, DefectsHostMessage, TrackedDefect } from "../../webview/defects-protocol";
 import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
@@ -45,7 +46,7 @@ function mount(
       return { dispose: () => undefined };
     },
     postMessage: async (value: unknown) => {
-      dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: value }));
+      dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: JSON.parse(JSON.stringify(value)) as unknown }));
       return true;
     },
   };
@@ -1216,6 +1217,132 @@ describe("Defects editor", () => {
 });
 
 describe("Shared Defects editor", () => {
+  it.each(["padded", "missing", "zero", "object"] as const)("keeps saved issues with %s IDs readable until Jira confirms them", async (kind) => {
+    const site = "acme.atlassian.net";
+    const credentials = { email: "alex@example.com", token: "test-alex" };
+    const state = memoryState();
+    const logger = Logger.create();
+    const history = new DefectHistory(state, FeatureParser.create(logger));
+    await recordCheckout(history, 1);
+    const run = history.list()[0]!;
+    await history.editFailure(run.id, run.failures[0]!.id, (failure) => ({
+      ...failure, teamCase: { suite: "checkout", identity: { id: "pay-card" } },
+    }));
+    const config = makeConfig();
+    const scope = { suite: "checkout", projects: ["SHOP"] };
+    const defaults = [
+      vi.spyOn(config, "defectsSuiteId", "get").mockReturnValue(scope.suite),
+      vi.spyOn(config, "defectsProjects", "get").mockReturnValue(scope.projects),
+      vi.spyOn(config, "xraySiteUrl", "get").mockReturnValue(site),
+    ];
+    const labels = ["sw-checkout", "sw1.checkout.pay-card"];
+    const tracked = { id: "1234567890123456789012345678901", key: "SHOP-301",
+      fields: { summary: "Confirmed checkout failure", labels } };
+    const current = { id: "302", key: "SHOP-302", fields: { summary: "Current checkout failure", labels } };
+    const other = { id: "304", key: "SHOP-304", fields: { summary: "Other saved checkout failure", labels } };
+    const issues = [current, other, tracked];
+    const tracker = new DefectTracking(state, () => undefined, () => Promise.resolve(undefined));
+    const connection = { site, credentials, logger, signal: tracker.signal,
+      fetchImpl: async () => Response.json({ issues, isLast: true }) };
+    tracker.connect(connection, scope);
+    await tracker.refresh(connection, scope);
+    await tracker.settled();
+    const cache = "specwright.defects.tracking.v1";
+    type CachedIssue = Omit<TrackedDefect, "id"> & { id?: unknown };
+    const saved = state.get<{ key: string; snapshot: { issues: CachedIssue[] } }>(cache)!;
+    const staleRow = (issue: CachedIssue): CachedIssue => {
+      const row: CachedIssue = { ...issue, id: { missing: undefined, padded: "000722", zero: "0", object: { value: "4112" } }[kind] };
+      if (kind === "missing") {delete row.id;}
+      return row;
+    };
+    const stale = staleRow({ ...saved.snapshot.issues[2]!, title: "Saved checkout failure" });
+    saved.snapshot.issues[1] = staleRow(saved.snapshot.issues[1]!);
+    saved.snapshot.issues[2] = stale;
+    await state.update(cache, saved);
+    let confirmLegacy = false;
+    const transport = vi.fn(async (url: string) => {
+      const route = new URL(url).pathname;
+      if (route.endsWith("/search/jql")) {
+        return Response.json({ issues: [
+          current, confirmLegacy ? tracked : { ...tracked, id: stale.id }, { ...tracked, key: "SHOP-303", id: "1".repeat(33) },
+        ], isLast: true });
+      }
+      if (route.endsWith("/changelog")) {return Response.json({ values: [] });}
+      const issue = issues.find(({ id }) => route.endsWith(`/${id}`));
+      return issue ? Response.json(issue) : new Response(null, { status: 400 });
+    });
+    vi.stubGlobal("fetch", transport);
+    const external = vi.spyOn(vscode.env, "openExternal").mockResolvedValue(true);
+    const view = mount(history, state, os.tmpdir(), logger, config);
+    try {
+      view.secrets.set(`specwright.xray:${site}:jiraEmail`, credentials.email);
+      view.secrets.set(`specwright.xray:${site}:jiraToken`, credentials.token);
+      view.dom.window.eval(await browserClientCode("defects"));
+      const document = view.dom.window.document;
+      const button = (id: string) => document.querySelector<HTMLButtonElement>(`#${id}`)!;
+      const content = (id: string) => document.getElementById(id)?.textContent;
+      const row = (key: string, list = "tracked-list") => [...document.querySelectorAll<HTMLButtonElement>(`#${list} button`)]
+        .find(({ textContent }) => textContent?.includes(key))!;
+      await vi.waitFor(() => {
+        expect(content("associated-list")).toContain("Saved checkout failure");
+        expect(content("associated-notice")).toContain("Refresh tracked defects");
+        expect(row("SHOP-302", "associated-list").disabled).toBe(false);
+      });
+      expect(row("SHOP-301", "associated-list").disabled).toBe(true);
+      expect(row("SHOP-304", "associated-list").disabled).toBe(true);
+      row("SHOP-302", "associated-list").click();
+      expect(button("submit").textContent).toBe("Link failure to SHOP-302");
+      button("clear-associated").click();
+      button("tracked-tab").click();
+      await vi.waitFor(() => expect(content("tracked-notice")).toContain("incomplete list"));
+      expect(content("tracked-title")).toBe(current.fields.summary);
+      row("SHOP-301").click();
+      expect(content("tracked-title")).toBe("Saved checkout failure");
+      expect(content("tracked-activity-notice")).toContain("Refresh tracked defects");
+      expect(content("tracked-list")).not.toContain("SHOP-303");
+      expect(button("tracked-open").disabled).toBe(true);
+      expect(button("tracked-transition").disabled).toBe(true);
+      expect(button("tracked-verify").disabled).toBe(true);
+      button("tracked-open").click();
+      expect(external).not.toHaveBeenCalled();
+
+      current.fields.summary = "Refreshed checkout failure";
+      button("tracked-refresh").click();
+      const savedIssues = () => state.get<typeof saved>(cache)?.snapshot.issues;
+      await vi.waitFor(() => expect(savedIssues()?.[0]?.title).toBe(current.fields.summary));
+      expect(savedIssues()?.map(({ key }) => key)).toEqual(["SHOP-302", "SHOP-304", "SHOP-301"]);
+      expect(row("SHOP-304").getAttribute("aria-pressed")).toBe("false");
+      expect(row("SHOP-301").getAttribute("aria-pressed")).toBe("true");
+      expect(content("tracked-title")).toBe("Saved checkout failure");
+      expect(button("tracked-open").disabled).toBe(true);
+      expect(transport.mock.calls.filter(([url]) => new URL(url).pathname.includes("/issue/"))
+        .every(([url]) => new URL(url).pathname.startsWith(`/rest/api/3/issue/${current.id}`))).toBe(true);
+      row("SHOP-302").click();
+      button("tracked-open").click();
+      await vi.waitFor(() => expect(external.mock.calls[0]?.[0]?.toString()).toBe(`https://${site}/browse/SHOP-302`));
+
+      row("SHOP-301").click();
+      confirmLegacy = true;
+      button("tracked-refresh").click();
+      await vi.waitFor(() => expect(content("tracked-list")).toContain(tracked.fields.summary));
+      expect(content("tracked-title")).toBe(tracked.fields.summary);
+      expect(button("tracked-open").disabled).toBe(false);
+      expect(row("SHOP-301").getAttribute("aria-pressed")).toBe("true");
+      await vi.waitFor(() => expect(transport.mock.calls.some(([url]) => new URL(url).pathname.endsWith(`/issue/${tracked.id}/changelog`))).toBe(true));
+      expect([...document.querySelectorAll("#tracked-list button")].filter(({ textContent }) => textContent?.includes("SHOP-301"))).toHaveLength(1);
+      await vi.waitFor(() => expect(savedIssues()?.map(({ key, id }) => ({ key, id }))).toEqual([
+        { key: current.key, id: current.id }, { key: tracked.key, id: tracked.id }, { key: other.key, id: stale.id },
+      ]));
+      button("tracked-open").click();
+      await vi.waitFor(() => expect(external.mock.calls[1]?.[0]?.toString()).toBe(`https://${site}/browse/SHOP-301`));
+    } finally {
+      await view.dispose();
+      history.dispose();
+      vi.unstubAllGlobals();
+      for (const mock of [...defaults, external]) {mock.mockRestore();}
+    }
+  });
+
   it("matches a recorded Visa example, preserves a draft on a teammate report, and shares checked evidence", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-team-defects-"));
     const filePath = path.join(root, "checkout.feature");
@@ -1267,9 +1394,11 @@ describe("Shared Defects editor", () => {
       },
     });
     const teammate = makeIssue("30800", "SHOP-308", "Visa checkout gateway timeout", "visa");
+    const visaId = "12345678901234567890123456789012";
+    const amexId = "1234567890123456789012345";
     const issues = [
-      makeIssue("30500", "SHOP-305", "Visa checkout declines valid cards", "visa"),
-      makeIssue("30600", "SHOP-306", "Amex checkout sends a second receipt", "amex"),
+      makeIssue(visaId, "SHOP-305", "Visa checkout declines valid cards", "visa"),
+      makeIssue(amexId, "SHOP-306", "Amex checkout sends a second receipt", "amex"),
     ];
     issues[1]!.fields.assignee.displayName = "";
     issues[1]!.fields.priority.name = "";
@@ -1280,12 +1409,14 @@ describe("Shared Defects editor", () => {
     registered.fields.labels = [];
     let labelsAllowed = false;
     let partial = false;
+    let pendingCase: Promise<Response> | undefined;
     const uploads: string[] = [];
     const transport = vi.fn(async (url: string, init: RequestInit) => {
       const route = new URL(url).pathname;
       if (route.endsWith("/search/jql")) {
         const { jql } = JSON.parse(String(init.body)) as { jql: string };
         const labels = Array.from(jql.matchAll(/labels = "([^"]+)"/g), (match) => match[1] ?? "");
+        if (pendingCase && labels.includes("sw1.checkout.pay-card.visa")) {return pendingCase;}
         return Response.json({ isLast: !partial, issues: issues.filter(({ fields }) => labels.every((label) => fields.labels.includes(label))) });
       }
       if (route.endsWith("/changelog")) {return Response.json({ values: [{
@@ -1304,7 +1435,7 @@ describe("Shared Defects editor", () => {
         registered.fields.labels.push(...update.labels.map(({ add }) => add));
         return new Response(null, { status: 204 });
       }
-      if (route.endsWith("/30800/attachments")) {
+      if (route.endsWith(`/${teammate.id}/attachments`)) {
         uploads.push(await new Response(init.body).text());
         return Response.json([{ id: "607", filename: "gateway.log" }]);
       }
@@ -1378,24 +1509,24 @@ describe("Shared Defects editor", () => {
           const message: DefectsHostMessage = { type: "verification", id, epoch, verification };
           mounted.dom.window.dispatchEvent(new mounted.dom.window.MessageEvent("message", { data: message }));
         };
-        comparison("30600", mixed);
-        comparison("30500", mixed, trackingEpoch + 1);
+        comparison(amexId, mixed);
+        comparison(visaId, mixed, trackingEpoch + 1);
         expect(content("verification-status")).toBe("");
         expect(button("tracked-verify").disabled).toBe(false);
         button("tracked-verify").click();
-        comparison("30500", { state: "running", notice: "Verifying fix…" });
+        comparison(visaId, { state: "running", notice: "Verifying fix…" });
         expect(button("tracked-verify").disabled).toBe(true);
         expect(button("tracked-verify-cancel").hidden).toBe(false);
         button("tracked-verify-cancel").click();
-        comparison("30500", { state: "cancelled", notice: "Verification was cancelled." });
+        comparison(visaId, { state: "cancelled", notice: "Verification was cancelled." });
         expect(button("tracked-verify").disabled).toBe(false);
         expect(content("verification-status")).toBe("Verification was cancelled.");
-        comparison("30500", mixed);
+        comparison(visaId, mixed);
         expect(content("verification-current")).toContain("Project: Multiple projects (changed) · Environment: Mixed or unreported (changed)");
-        comparison("30500", { ...mixed, original: undefined, result: { outcome: "passed", flaky: true } });
+        comparison(visaId, { ...mixed, original: undefined, result: { outcome: "passed", flaky: true } });
         expect(content("verification-original")).toBe("Original local failure and evidence are unavailable.");
         expect(content("verification-status")).toBe("Verification passed after retry · Pay with Visa");
-        comparison("30500", {
+        comparison(visaId, {
           ...mixed,
           original: { ...mixed.original, environment: undefined, project: undefined, failedStep: "Then a receipt appears",
             evidence: [{ name: "gateway.log", unavailable: false }, { name: "trace.txt", unavailable: true }] },
@@ -1408,6 +1539,7 @@ describe("Shared Defects editor", () => {
         expect(content("verification-original")).toContain("trace.txt (unavailable)");
         expect(content("verification-current")).toContain("Failed step: Then checkout ends");
         expect(content("verification-current")).toContain("Still waiting");
+        expect(transport.mock.calls.some(([url]) => new URL(url).pathname.endsWith(`/issue/${visaId}/changelog`))).toBe(true);
         button("tracked-open").click();
         await vi.waitFor(() => expect(external.mock.calls[0]?.[0]?.toString()).toBe("https://acme.atlassian.net/browse/SHOP-305"));
         button("tracked-transition").click();
@@ -1452,12 +1584,63 @@ describe("Shared Defects editor", () => {
         expect(document.getElementById("issue-field")?.hidden).toBe(false);
         [...document.querySelectorAll<HTMLButtonElement>("#associated-list button")]
           .find((entry) => entry.textContent?.includes("SHOP-308"))?.click();
+        let finishCase!: (value: Response) => void;
+        pendingCase = new Promise<Response>((resolve) => {finishCase = resolve;});
+        let finishCredentials!: () => void;
+        const waitForCredentials = new Promise<void>((resolve) => {finishCredentials = resolve;});
+        const readCredentials = mounted.creds.getJiraCredentials.bind(mounted.creds);
+        const credentials = vi.spyOn(mounted.creds, "getJiraCredentials");
+        const run = history.list()[0]!;
+        const failureId = run.failures[0]!.id;
+        try {
+          const beforeLookup = lookups();
+          mounted.send({ type: "select", runId: run.id, failureId });
+          await vi.waitFor(() => expect(lookups()).toBeGreaterThan(beforeLookup));
+          [...document.querySelectorAll<HTMLButtonElement>("#associated-list button")]
+            .find((entry) => entry.textContent?.includes("SHOP-308"))?.click();
+          expect(button("submit").textContent).toBe("Link failure to SHOP-308");
+          credentials.mockImplementationOnce(async (host) => {
+            await waitForCredentials;
+            return readCredentials(host);
+          });
+          const beforeCredentials = credentials.mock.calls.length;
+          button("submit").click();
+          await vi.waitFor(() => expect(credentials.mock.calls.length).toBeGreaterThan(beforeCredentials));
+
+          teammate.id = "9876543210987654321098765432101";
+          teammate.fields.summary = "Visa checkout gateway timeout after recheck";
+          finishCase(Response.json({ isLast: false, issues: [teammate, issues[1]!] }));
+          pendingCase = undefined;
+          await vi.waitFor(() => expect(content("associated-list")).toContain(teammate.fields.summary));
+          expect([...document.querySelectorAll("#associated-list button")].filter(({ textContent }) => textContent?.includes("SHOP-308"))).toHaveLength(1);
+          expect(button("submit").textContent).toBe("Link existing");
+          finishCredentials();
+          await vi.waitFor(() => expect(content("status")).toContain("Select an associated issue"));
+          expect(history.list()[0]?.failures[0]?.report).toBeUndefined();
+          expect(uploads).toHaveLength(0);
+          expect(transport.mock.calls.some(([url]) => new URL(url).searchParams.get("fields") === "issuetype")).toBe(false);
+        } finally {
+          finishCase(Response.json({ isLast: true, issues: [] }));
+          pendingCase = undefined;
+          finishCredentials();
+          credentials.mockRestore();
+        }
+
+        await vi.waitFor(() => expect(button("submit").disabled).toBe(false));
+        [...document.querySelectorAll<HTMLButtonElement>("#associated-list button")]
+          .find((entry) => entry.textContent?.includes(teammate.fields.summary))?.click();
         button("submit").click();
         await vi.waitFor(() => expect(content("status")).toContain("Uploaded 1 selected file(s)."));
         expect(uploads).toHaveLength(1);
         expect(uploads[0]).toContain("Reviewed gateway diagnostic");
         expect(uploads[0]).not.toContain("Private request diagnostic");
-        expect(history.list()[0]?.failures[0]?.report).toMatchObject({ key: "SHOP-308", tracking: { suite: "checkout", pending: false } });
+        expect(history.list()[0]?.failures[0]?.report).toMatchObject({
+          key: "SHOP-308", id: teammate.id, tracking: { suite: "checkout", pending: false },
+        });
+        expect(transport.mock.calls.some(([url]) => {
+          const route = new URL(url);
+          return route.pathname.endsWith(`/issue/${teammate.id}`) && route.searchParams.get("fields") === "issuetype";
+        })).toBe(true);
 
         button("next").click();
         await vi.waitFor(() => expect(summary.value).toBe("Pay with Amex"));

@@ -79,8 +79,16 @@ describe("Xray setup webview protocol", () => {
   it("accepts only exact bounded setup save and ready envelopes", () => {
     expect(parseSetupClientEnvelope(client({ type: "ready" }))).toBeDefined();
     expect(parseSetupClientEnvelope(client({ type: "ready", previousDocument: PREVIOUS_DOCUMENT }))).toBeDefined();
+    expect(parseSetupClientEnvelope(client({ type: "ready", previousDocument: undefined }))).toBeDefined();
+    expect(parseSetupClientEnvelope(client({ type: "ready", previousDocument: null }))).toBeUndefined();
+    expect(parseSetupClientEnvelope(client(Object.create({ type: "ready" }) as Record<string, unknown>))).toBeUndefined();
+    expect(parseSetupClientEnvelope(client({ type: "ready", unexpected: true }))).toBeUndefined();
     expect(parseSetupClientEnvelope(client({ type: "ready", previousDocument: "x".repeat(129) }))).toBeUndefined();
     expect(parseSetupClientEnvelope(client(save()))).toBeDefined();
+    expect(parseSetupClientEnvelope(client(save({ site: "x".repeat(512), clientSecret: "x".repeat(8_192) }), {
+      session: "s".repeat(128),
+    }))).toBeDefined();
+    expect(parseSetupClientEnvelope(client(save(), { session: "s".repeat(129) }))).toBeUndefined();
     expect(parseSetupClientEnvelope(client({ ...save(), extra: true }))).toBeUndefined();
     expect(parseSetupClientEnvelope(client(save({ region: "moon" })))).toBeUndefined();
     expect(parseSetupClientEnvelope(client(save({ clientSecret: "x".repeat(8_193) })))).toBeUndefined();
@@ -137,6 +145,10 @@ describe("Xray setup webview protocol", () => {
       DOCUMENT,
       0
     )).toBe(true);
+    expect(isSetupHostEnvelope(host({
+      ...body,
+      jiraProjects: [{ key: "CALC", name: "x".repeat(512) }],
+    }), "session-1", DOCUMENT, 0)).toBe(true);
     expect(isSetupHostEnvelope(host({
       ...body,
       jiraProjects: [{ key: "CALC", name: "x".repeat(513) }],

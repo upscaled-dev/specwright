@@ -1,4 +1,5 @@
-import { exact, record } from "./protocol-validation";
+import { boundedText as text, exact, exactOrOptional, nonEmptyText, record, WEBVIEW_SESSION_LIMIT, WEBVIEW_TEXT_LIMIT } from "./protocol-validation";
+export { WEBVIEW_TEXT_LIMIT } from "./protocol-validation";
 
 export const WEBVIEW_PROTOCOL_VERSION = 1 as const;
 
@@ -248,7 +249,6 @@ export interface ClientMessageBySurface {
 }
 export type HostMessage = HostMessageBySurface[keyof HostMessageBySurface];
 
-export const WEBVIEW_TEXT_LIMIT = 512;
 export const WEBVIEW_PATH_LIMIT = 2_048;
 export const WEBVIEW_ATTACHMENT_LIMIT = 64;
 export const WEBVIEW_LINK_ROW_LIMIT = 256;
@@ -258,16 +258,11 @@ const ENVIRONMENT_LIMIT = 32;
 // Every environment at full length, with the ", " between them.
 export const WEBVIEW_ENVIRONMENTS_TEXT_LIMIT = ENVIRONMENT_LIMIT * (WEBVIEW_TEXT_LIMIT + 2) - 2;
 const ATTACHMENT_TRANSPORT_LIMIT = 128;
-const SESSION_LIMIT = 128;
 const HOST_PROJECTION_LIMIT = 50_000;
-
-function text(value: unknown, limit = WEBVIEW_TEXT_LIMIT): value is string {
-  return typeof value === "string" && value.length <= limit;
-}
 
 // A scenario's identity is its path, line and name together, so it is as long as a path, not a label.
 function handle(value: unknown): value is string {
-  return text(value, WEBVIEW_PATH_LIMIT) && value !== "";
+  return nonEmptyText(value, WEBVIEW_PATH_LIMIT);
 }
 
 function oneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
@@ -293,7 +288,7 @@ function validPublishRequest(value: unknown): value is PublishRequest {
 
 export function parseClientEnvelope(value: unknown): WebviewEnvelope<ClientMessage> | undefined {
   if (!record(value) || !exact(value, ["version", "session", "revision", "surface", "body"]) ||
-      value["version"] !== WEBVIEW_PROTOCOL_VERSION || !text(value["session"], SESSION_LIMIT) ||
+      value["version"] !== WEBVIEW_PROTOCOL_VERSION || !text(value["session"], WEBVIEW_SESSION_LIMIT) ||
       !Number.isSafeInteger(value["revision"]) || (value["revision"] as number) < 0 ||
       !oneOf(value["surface"], ["shell", "board", "link", "publish"] as const) || !record(value["body"])) {
     return undefined;
@@ -325,11 +320,11 @@ function validBoard(body: Record<string, unknown>): boolean {
     return exact(body, key === undefined ? required : [...required, "key"]) &&
       handle(body["scenario"]) &&
       oneOf(body["mode"], ["story", "criterion"] as const) &&
-      (key === undefined || (text(key) && key !== ""));
+      (key === undefined || nonEmptyText(key));
   }
   // Both the Executions rows and the test cards post this; an issue key is the whole request, so an empty
   // one is not a request at all.
-  if (body["type"] === "open") {return exact(body, ["type", "key"]) && text(body["key"]) && body["key"] !== "";}
+  if (body["type"] === "open") {return exact(body, ["type", "key"]) && nonEmptyText(body["key"]);}
   if (body["type"] === "scope") {return exact(body, ["type", "project"]) && text(body["project"]);}
   if (body["type"] === "select") {
     return exact(body, ["type", "target", "id", "on"]) && oneOf(body["target"], ["scenario", "test"] as const) &&
@@ -369,11 +364,6 @@ function stringArray(value: unknown, limit = 256): value is readonly string[] {
 
 function optionalText(value: Record<string, unknown>, key: string): boolean {
   return value[key] === undefined || text(value[key], WEBVIEW_PATH_LIMIT);
-}
-
-function exactOrOptional(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean {
-  return required.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
 }
 
 function objectArray(value: unknown, valid: (item: Record<string, unknown>) => boolean, limit = 256): boolean {

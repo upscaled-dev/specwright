@@ -128,6 +128,8 @@ Cleanup removes local drafts and review records. Test output files, published re
 | --- | --- |
 | **Tracked defects** is missing | Check both [workspace settings](settings.md#defects). Connect to the same Jira site as your teammates. |
 | A known bug is missing | Check the project list, Jira permissions and suite label. For an exact match, check the scenario tag and example ID captured by that run. Clear filters and refresh. |
+| Actions are disabled for a saved tracked issue | Choose **Refresh** to confirm the issue with Jira. The saved issue stays visible until Jira returns an updated list. |
+| The saved Jira issue ID is invalid | Open the saved issue in Jira to update it. The local association and evidence stay available in Defects. |
 | **Tracking pending** | The issue already exists. Check that Jira allows editing Labels. **Retry tracking** retries labels only. Use **Attach selected** afterwards for pending files, or **Keep local association** to stop retrying tracking. |
 | **Check Jira** or an uncertain result | Inspect the issue before retrying. For an uncertain create, find the issue and use **Link existing** with its key. For an uncertain upload, check the filename in Jira. For a status change, review Jira activity before choosing **I checked Jira**. |
 | A file is unavailable | A rerun may have removed or replaced it. Review the current file before adding it again. Defects accepts 16 files per failure, up to 5 MiB each and 25 MiB per export or upload batch. Jira may impose a smaller limit. |

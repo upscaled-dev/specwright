@@ -417,8 +417,9 @@ describe("tracked issue actions", () => {
 
   it("confirms a resolution, displays read-back, and offers Jira for unsupported transitions", async () => {
     const issue = wireIssue();
+    issue.fields.status.id = "01";
     const bodies: unknown[] = [];
-    const required = { resolution: { required: true, allowedValues: [{ id: "17", name: "Fixed" }] } };
+    const required = { resolution: { required: true, allowedValues: [{ id: "0", name: "Fixed" }] } };
     let fields: object = required;
     let addTransitions = true;
     const view = editor(async (url, init) => {
@@ -426,9 +427,9 @@ describe("tracked issue actions", () => {
       if (route.endsWith("/search/jql")) {return Response.json({ issues: [issue], isLast: true });}
       if (route.endsWith("/changelog")) {return Response.json({ values: [] });}
       if (!route.endsWith("/transitions")) {return Response.json(issue);}
-      if (init.method !== "POST") {return Response.json({ transitions: addTransitions ? [{ id: "11", name: "Resolve", to: { id: "2" }, fields }] : [] });}
+      if (init.method !== "POST") {return Response.json({ transitions: addTransitions ? [{ id: "011", name: "Resolve", to: { id: "02" }, fields }] : [] });}
       bodies.push(JSON.parse(String(init.body)) as unknown);
-      issue.fields.status = { id: "2", name: "Resolved", statusCategory: { key: "done" } };
+      issue.fields.status = { id: "02", name: "Resolved", statusCategory: { key: "done" } };
       issue.fields.resolution = { name: "Fixed" };
       issue.fields.updated = "2026-10-25T00:00:00Z";
       return new Response(null, { status: 204 });
@@ -445,7 +446,7 @@ describe("tracked issue actions", () => {
       await view.receive("openTrackedIssue");
       expect(external.mock.calls[0]?.[0]?.toString()).toBe("https://checkout.atlassian.net/browse/SHOP-305");
       await view.receive("transitionIssue");
-      expect(bodies).toEqual([{ transition: { id: "11" }, fields: { resolution: { id: "17" } } }]);
+      expect(bodies).toEqual([{ transition: { id: "011" }, fields: { resolution: { id: "0" } } }]);
       expect(view.status()).toMatchObject({ text: "SHOP-305 · Resolved", busy: false });
       expect(view.tracking()?.issues[0]).toMatchObject({ status: "Resolved", resolution: "Fixed", done: true });
 
@@ -517,6 +518,58 @@ describe("tracked issue actions", () => {
       await view.receive("transitionIssue");
       expect(view.tracking()?.issues[0]?.status).toBe("Done");
       expect(writes).toEqual([{ transition: { id: "13" } }, { transition: { id: "13" } }]);
+    } finally {
+      await view.panel.reset(false);
+      for (const spy of [choose, confirm, external]) {spy.mockRestore();}
+    }
+  });
+
+  it("reconciles a padded saved transition for the same Jira issue before sending another write", async () => {
+    const issue = wireIssue();
+    issue.id = "722";
+    const writes: string[] = [];
+    const view = editor(async (url, init) => {
+      const route = new URL(url).pathname;
+      if (route.endsWith("/search/jql")) {return Response.json({ issues: [issue], isLast: true });}
+      if (!route.endsWith("/transitions")) {return Response.json(issue);}
+      if (init.method !== "POST") {return Response.json({ transitions: [{ id: "13", name: "Resolve", to: { id: "2" }, fields: {} }] });}
+      writes.push(route);
+      issue.fields.status = { id: "2", name: "Done", statusCategory: { key: "done" } };
+      issue.fields.updated = "2026-10-25T00:00:00Z";
+      return new Response(null, { status: 204 });
+    });
+    const choose = vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (items) => (await items)[0] as never);
+    const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    const external = vi.spyOn(vscode.env, "openExternal").mockResolvedValue(true);
+    const receipts = "specwright.defects.transitions.v1";
+    const prefix = `${view.connection.site}/`;
+    const legacyKey = `${prefix}000722`;
+    const receipt = { version: `${issue.fields.status.id}:${issue.fields.updated}`, destination: "1" };
+    const unrelated = { [`${prefix}000`]: receipt, [`${prefix}000723`]: receipt, "another.atlassian.net/000722": receipt };
+    try {
+      await view.ready();
+      await view.state.update(receipts, { ...unrelated, [legacyKey]: receipt });
+      const update = () => view.receive("transitionIssue", issue.id);
+      confirm.mockResolvedValueOnce("Open in Jira" as never);
+      await update();
+      expect(external.mock.calls[0]?.[0]?.toString()).toBe(`https://${view.connection.site}/browse/${issue.key}`);
+      expect(view.state.get(receipts)).toEqual({ ...unrelated, [legacyKey]: receipt });
+      expect(choose).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+
+      issue.fields.updated = "2026-10-26T00:00:00Z";
+      confirm.mockResolvedValueOnce("I checked Jira" as never);
+      await update();
+      expect(view.status()?.text).toContain("Previous action reviewed");
+      expect(view.state.get(receipts)).toEqual(unrelated);
+      expect(writes).toEqual([]);
+      expect(choose).not.toHaveBeenCalled();
+
+      confirm.mockResolvedValueOnce("Update status" as never);
+      await update();
+      expect(writes).toEqual(["/rest/api/3/issue/722/transitions"]);
+      expect(view.tracking()?.issues[0]?.status).toBe("Done");
+      expect(view.state.get(receipts)).toEqual(unrelated);
     } finally {
       await view.panel.reset(false);
       for (const spy of [choose, confirm, external]) {spy.mockRestore();}
@@ -655,7 +708,8 @@ describe("tracked issue actions", () => {
     view.panel.select(target, without);
     expect(associated()?.notice).toContain("no unique case and example ID");
     expect(await view.panel.beforeCreate(target, without)).toBe(true);
-    expect(() => view.panel.contribution(target, "SHOP-305")).toThrow("Select an associated issue");
+    expect(() => view.panel.contribution({ ...target, issue: "SHOP-305", issueId: "30500", epoch: view.tracking()!.epoch }))
+      .toThrow("Select an associated issue");
 
     view.panel.select(target, withCase);
     await vi.waitFor(() => expect(associated()?.notice).toContain("no associated defects"));
@@ -703,7 +757,49 @@ describe("tracked issue actions", () => {
     await view.panel.receive({ type: "trackingRefresh" }, view.connection.signal);
     await vi.waitFor(() => expect(associated().length).toBeGreaterThan(count));
     expect(suiteReads).toBe(2);
-    expect(view.panel.contribution(target, "SHOP-305")).toBe("30500");
+    expect(view.panel.contribution({ ...target, issue: "SHOP-305", issueId: "30500", epoch: view.tracking()!.epoch })).toBe("30500");
+  });
+
+  it("rejects contradictory fresh issue IDs and removes superseded case associations", async () => {
+    const original = wireIssue();
+    const replacement = { ...original, id: "1234567890123456789012345678901",
+      fields: { ...original.fields, labels: ["sw-checkout"] } };
+    const other = { ...original, id: "309", key: "SHOP-309" };
+    let issues = [original, other];
+    let isLast = true;
+    const view = editor(async () => Response.json({ issues, isLast }));
+    const target = { runId: "run-1", failureId: "failure-1" };
+    const failure = { teamCase: { suite: "checkout", identity: { id: "pay-card", example: "visa" } } } as CapturedFailure;
+    const associated = () => view.messages.filter((message) => message.type === "associated").at(-1);
+    const request = () => ({ ...target, issue: original.key, issueId: original.id, epoch: view.tracking()!.epoch });
+    const refresh = async () => {
+      const before = associated();
+      await view.panel.receive({ type: "trackingRefresh" }, view.connection.signal);
+      await vi.waitFor(() => expect(associated()).not.toBe(before));
+    };
+    try {
+      await view.ready();
+      view.panel.select(target, failure);
+      await vi.waitFor(() => expect(associated()).toMatchObject({ notice: "", issues: [{ id: original.id }, { id: other.id }] }));
+      expect(view.panel.contribution(request())).toBe(original.id);
+
+      isLast = false;
+      issues = [replacement, other];
+      await refresh();
+      expect(associated()?.issues.map(({ id }) => id)).toEqual([other.id]);
+      expect(view.tracking()?.issues.map(({ id }) => id)).toEqual([replacement.id, other.id]);
+      expect(() => view.panel.contribution(request())).toThrow("Select an associated issue");
+
+      isLast = true;
+      issues = [replacement, original, other];
+      await refresh();
+      expect(view.tracking()).toMatchObject({ incomplete: true, issues: [{ id: other.id }] });
+      expect(associated()?.issues.map(({ id }) => id)).toEqual([other.id]);
+      expect(() => view.panel.contribution(request())).toThrow("Select an associated issue");
+      expect(view.panel.contribution({ ...request(), issue: other.key, issueId: other.id })).toBe(other.id);
+    } finally {
+      await view.panel.reset(false);
+    }
   });
 
   it("uses cached matches for the selected case and clears them immediately when Jira denies access", async () => {
@@ -743,6 +839,10 @@ describe("tracked defect message admission", () => {
     { type: "trackingTab", tab: "other" },
     { type: "trackedIssue", id: 30500, epoch: 1 },
     { type: "trackedIssue", id: "SHOP-305", epoch: 1 },
+    { type: "openTrackedIssue", id: "0", epoch: 1 },
+    { type: "openTrackedIssue", id: "01", epoch: 1 },
+    { type: "openTrackedIssue", id: "1".repeat(33), epoch: 1 },
+    { type: "openTrackedIssue", id: "１", epoch: 1 },
     { type: "transitionIssue", id: "30500", epoch: 0 },
     { type: "transitionIssue", id: "30500", epoch: 1.2 },
     { type: "contribute", runId: "run", failureId: "failure", site: "checkout.atlassian.net", submissionId: 8, issue: null, evidenceIds: [] },

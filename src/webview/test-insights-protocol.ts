@@ -1,7 +1,10 @@
+import { boundedText, nonEmptyText } from "./protocol-validation";
+
 export const INSIGHTS_PERIOD_DAYS = 30;
 export const INSIGHTS_RESULT_LIMIT = 50_000;
 export const DAY_MS = 86_400_000;
 export const PLAYWRIGHT_IMPORT_COMMAND = "npx playwright test --reporter=json > report.json";
+const RUN_ID_LIMIT = 36;
 
 export const RESULT_LABELS = {
   P: "Passed",
@@ -104,8 +107,8 @@ export function parseInsightsRequest(input: unknown): InsightsRequest | undefine
       if (typeof period !== "object" || period === null || !("from" in period) || !("through" in period)
         || typeof period.from !== "string" || typeof period.through !== "string") {return undefined;}
       const runId = "runId" in period ? period.runId : undefined;
-      if (runId !== undefined && (typeof runId !== "string" || !runId || runId.length > 36)) {return undefined;}
-      const selected = "selected" in input && typeof input.selected === "string" && input.selected.length <= 36
+      if (runId !== undefined && !nonEmptyText(runId, RUN_ID_LIMIT)) {return undefined;}
+      const selected = "selected" in input && boundedText(input.selected, RUN_ID_LIMIT)
         ? input.selected : undefined;
       return { type: input.type, period: { from: period.from, through: period.through, ...(runId ? { runId } : {}) },
         ...(selected ? { selected } : {}) };

@@ -1,4 +1,4 @@
-import { exact, record } from "./protocol-validation";
+import { exact, exactOrOptional, nonEmptyText, record, WEBVIEW_SESSION_LIMIT, WEBVIEW_TEXT_LIMIT } from "./protocol-validation";
 
 /**
  * The one spelling of the tab set. The wire union, the host projections, the tab markup, and the
@@ -25,7 +25,6 @@ export const TRACEABILITY_PREVIEW_MEMBER_LIMIT = 128;
 export const TRACEABILITY_SELECTION_LIMIT = 128;
 
 const ROW_VIEWS: readonly string[] = [...TRACEABILITY_VIEW_TABS.map((tab) => tab.id), "all"];
-const SESSION_LIMIT = 128;
 const ID_LIMIT = 512;
 const ACTION_LIMIT = 64;
 
@@ -83,14 +82,14 @@ export interface TraceabilityEnvelope<T> {
 }
 
 function text(value: unknown, limit = ID_LIMIT): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= limit;
+  return nonEmptyText(value, limit);
 }
 
 function envelope(value: unknown): value is TraceabilityEnvelope<Record<string, unknown>> {
   return record(value)
     && exact(value, ["version", "session", "revision", "surface", "body"])
     && value["version"] === TRACEABILITY_VIEW_PROTOCOL_VERSION
-    && text(value["session"], SESSION_LIMIT)
+    && text(value["session"], WEBVIEW_SESSION_LIMIT)
     && Number.isSafeInteger(value["revision"])
     && (value["revision"] as number) >= 0
     && value["surface"] === "traceability"
@@ -142,7 +141,7 @@ function number(value: unknown): value is number {
 function action(value: unknown): boolean {
   return record(value) && exact(value, ["id", "label", "icon"])
     && text(value["id"], ACTION_LIMIT)
-    && text(value["label"], 512)
+    && text(value["label"], WEBVIEW_TEXT_LIMIT)
     && icon(value["icon"]);
 }
 
@@ -151,12 +150,8 @@ function icon(value: unknown): value is string {
 }
 
 function row(value: unknown): boolean {
-  if (!record(value)) {
-    return false;
-  }
-  const keys = Object.keys(value);
-  const allowed = ["id", "parentId", "label", "description", "tooltip", "icon", "tone", "expandable", "actions", "defaultAction", "view"];
-  if (!keys.every((key) => allowed.includes(key)) || !["id", "label", "icon", "expandable", "actions"].every((key) => Object.hasOwn(value, key))) {
+  if (!record(value) || !exactOrOptional(value, ["id", "label", "icon", "expandable", "actions"],
+    ["parentId", "description", "tooltip", "tone", "defaultAction", "view"])) {
     return false;
   }
   const actions = value["actions"];

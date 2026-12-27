@@ -113,7 +113,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     }
     const defect = defects.list().find(({ id }) => id === ids[2])!;
     await defects.editFailure(defect.id, defect.failures[0]!.id, (failure) =>
-      ({ ...failure, report: { kind: "linked", site: "shop.atlassian.net", key: "SHOP-305" } }));
+      ({ ...failure, report: { kind: "linked", site: "shop.atlassian.net", key: "TEAM-SHOP-305" } }));
     view.open();
     view.open();
     expect(reveal).toHaveBeenCalledOnce();
@@ -134,7 +134,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     expect(find("#csv").classList).toContain("workspace-action--primary");
     expect(find("#summary").textContent).toContain("27 cases");
     expect(find("#ranking").textContent).toContain("2 of 3");
-    expect(find("#ranking").textContent).toContain("SHOP-305");
+    expect(find("#ranking").textContent).toContain("TEAM-SHOP-305");
     const reportStyles = document.querySelector("style")?.textContent ?? "";
     expect(reportStyles).toMatch(/@media screen\{[\s\S]*?th\{position:sticky;top:0/);
     expect(reportStyles).toMatch(/@media screen\{[\s\S]*?th:first-child,td:first-child\{position:sticky;left:0/);
@@ -185,13 +185,13 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     find("#ranking button").click();
     expect(find("#details").textContent).toContain("2 failures in 3 executions");
     expect(document.querySelectorAll("#cases tr")).toHaveLength(1);
-    set("#query", "shop-305", "input");
-    expect(find("#cases").textContent).toContain("SHOP-305");
+    set("#query", "team-shop-305", "input");
+    expect(find("#cases").textContent).toContain("TEAM-SHOP-305");
     set("#query", "", "input");
     find('#cases button[data-index="1"]').click();
     expect(find("#cases tr:first-child").textContent).toMatch(/Passed on retry.*1m 1s.*Needed retry/);
-    expect(find("#cases").textContent).not.toContain("SHOP-305");
-    set("#query", "shop-305", "input");
+    expect(find("#cases").textContent).not.toContain("TEAM-SHOP-305");
+    set("#query", "team-shop-305", "input");
     expect(find("#empty").hidden).toBe(false);
     set("#query", "firefox", "input");
     set("#result", "S");
@@ -234,7 +234,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     const csv = saved.get(path.join(directory, "export-csv"))!;
     expect(csv.trim().split("\n")).toHaveLength(82);
     expect(csv).toContain('"Passed on retry","61","2"');
-    expect(csv).toContain('"SHOP-305"');
+    expect(csv).toContain('"TEAM-SHOP-305"');
     expect(csv).not.toContain("not captured by insights");
     expect(external).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(info).toHaveBeenCalledWith("Use Print / PDF in the saved report to print or save a PDF."));
@@ -248,7 +248,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
       const script = offline.window.document.querySelector("script")!;
       offline.window.eval(script.textContent!);
       expect(offline.window.document.querySelector("#cases")!.textContent).toContain(specName);
-      expect(offline.window.document.querySelector("#cases")!.textContent).not.toContain("SHOP-305");
+      expect(offline.window.document.querySelector("#cases")!.textContent).not.toContain("TEAM-SHOP-305");
       expect(offline.window.document.querySelector("#storage-notice")!.textContent).toMatch(/could not be read/);
       expect(offline.window.document.querySelector("#heading")!.textContent).toContain(ids[1]!.slice(0, 8));
       offline.window.document.querySelector<HTMLButtonElement>("#pdf")!.click();
@@ -516,6 +516,12 @@ it("rejects malformed requests and calendar dates without accepting partial inpu
   expect(periodError({ ...good, through: "2026-12-31" })).toMatch(/30 days/);
   expect(parseInsightsRequest({ type: "cleanup", id: 123 })).toEqual({ type: "cleanup" });
   expect(parseInsightsRequest({ type: "copyImportCommand", text: "untrusted" })).toEqual({ type: "copyImportCommand" });
+  const request = { type: "report", period: { ...good, runId: "1".repeat(36) }, selected: "2".repeat(36) };
+  expect(parseInsightsRequest(request)).toEqual(request);
+  expect(parseInsightsRequest({ ...request, selected: "2".repeat(37) })).toEqual({ type: "report", period: request.period });
+  expect(parseInsightsRequest({ ...request, selected: "" })).toEqual({ type: "report", period: request.period });
+  expect(parseInsightsRequest({ ...request, period: { ...good, runId: "" } })).toBeUndefined();
+  expect(parseInsightsRequest({ ...request, period: { ...good, runId: "1".repeat(37) } })).toBeUndefined();
   for (const request of [null, 3, {}, { type: "unknown" }, { type: "report" }, { type: "csv", period: null },
     { type: "report", period: { from: 2, through: "" } }, { type: "html", period: { from: "", through: 2 } }]) {
     expect(parseInsightsRequest(request)).toBeUndefined();
@@ -894,7 +900,12 @@ it("associates a validated bug only with a unique matching failure and never exp
     expect(rows([{ ...failure, sourceRoot: undefined }])[0]?.bug).toBeUndefined();
     expect(rows([failure, { ...failure, id: "other" }])[0]?.bug).toBeUndefined();
     expect(rows([{ ...failure, report: { kind: "creating", site: "checkout.atlassian.net", key: "CHECKOUT-104" } }])[0]?.bug).toBeUndefined();
-    expect(rows([{ ...failure, report: { kind: "linked", site: "checkout.atlassian.net", key: "invalid" } }])[0]?.bug).toBeUndefined();
+    const linked = (key: string) => rows([{ ...failure, report: { kind: "linked", site: "checkout.atlassian.net", key } }])[0]?.bug;
+    const bounded = `${"A".repeat(64)}-${"1".repeat(19)}`;
+    expect(linked(bounded)).toBe(bounded);
+    for (const key of ["invalid", "team-shop-104", " TEAM-SHOP-104", `${"A".repeat(65)}-1`, `TEAM-SHOP-${"1".repeat(20)}`]) {
+      expect(linked(key)).toBeUndefined();
+    }
   } finally {
     await history.dispose();
     await fs.rm(root, { recursive: true, force: true });

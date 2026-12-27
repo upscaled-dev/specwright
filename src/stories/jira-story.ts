@@ -1,5 +1,5 @@
 import { readJira, type JiraConnection } from "../xray/jira-request";
-import { defectIssueKey, jiraCloudSite } from "../defects/jira-defects";
+import { defectIssueKey, jiraCloudSite, jiraIssueId } from "../defects/jira-defects";
 import { STEP_KEYWORDS } from "../providers/step-keywords";
 import { record } from "../webview/protocol-validation";
 import { criterionDefinition } from "./criterion-id";
@@ -107,10 +107,6 @@ export function* jiraLines(value: unknown, depth = 0, indent = "", supported = t
   for (const child of content) {
     yield* jiraLines(child, depth + 1, type === "blockquote" ? `${indent}> ` : indent, supported && known);
   }
-}
-
-function issueId(value: unknown): string | undefined {
-  return typeof value === "string" && /^[1-9][0-9]{0,31}$/.test(value) ? value : undefined;
 }
 
 export function fetchStory(connection: JiraConnection, key: string, field: string, subtaskType: string): Promise<JiraStory> {
@@ -225,7 +221,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
           const child = defectIssueKey(task["key"]);
           if (child && child !== key && record(type) && type["name"] === subtaskType && typeof summary === "string") {
             children.add(child);
-            const childId = issueId(task["id"]);
+            const childId = jiraIssueId(task["id"]);
             add(child, { label: summary }, childId && childScope && summary.trim() && summary.length <= MAX_REVIEW_TEXT
               ? { childId, text: summary, ...(childScope.length ? { scope: childScope } : {}) } : undefined);
           }
@@ -240,7 +236,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
         ? `${summary} Skipped ${skipped.length} criterion ${skipped.length === 1 ? "ID" : "IDs"} without text on the same line: ${
           skipped.slice(0, 5).join(", ")}${skipped.length > 5 ? " and more" : ""}.` : summary;
       const context = [title, contextLines.join("\n").trimEnd()].filter(Boolean).join("\n\n");
-      const id = issueId(data["id"]);
+      const id = jiraIssueId(data["id"]);
       const revision = id && contextComplete && context.length <= MAX_REVIEW_TEXT
         ? { site: connection.site, issueId: id, context, criteria: revisions } : undefined;
       return { title: title.slice(0, 500), criteria, children, readable, notice, ...(revision ? { revision } : {}) };

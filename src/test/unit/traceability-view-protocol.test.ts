@@ -52,6 +52,9 @@ describe("traceability view protocol", () => {
   });
   it("admits only exact bounded ready, focus, and action envelopes", () => {
     expect(parseTraceabilityClientEnvelope(message({ type: "ready" }))).toBeDefined();
+    expect(parseTraceabilityClientEnvelope(message({ type: "ready" }, { session: "s".repeat(128) }))).toBeDefined();
+    expect(parseTraceabilityClientEnvelope(message({ type: "ready" }, { session: "s".repeat(129) }))).toBeUndefined();
+    expect(parseTraceabilityClientEnvelope(message({ type: "ready" }, { session: "" }))).toBeUndefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "focused", generation: 2 }))).toBeDefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "confirm-preview", generation: 2, previewId: "opaque" }))).toBeDefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "confirm-preview", generation: 2, previewId: "opaque", memberKeys: ["SHOP-1"] }))).toBeUndefined();
@@ -59,6 +62,7 @@ describe("traceability view protocol", () => {
     const maximumSelection = message({ type: "action", generation: 2, id: "row", action: "open", selection: Array(TRACEABILITY_SELECTION_LIMIT).fill("x".repeat(512)) });
     expect(new TextEncoder().encode(JSON.stringify(maximumSelection)).length).toBeLessThan(TRACEABILITY_CHUNK_BYTES);
     expect(parseTraceabilityClientEnvelope(maximumSelection)).toBeDefined();
+    expect(parseTraceabilityClientEnvelope(message({ type: "action", generation: 2, id: "x".repeat(513), action: "open", selection: [] }))).toBeUndefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "action", generation: 2, id: "row", action: "open", selection: Array(TRACEABILITY_SELECTION_LIMIT + 1).fill("row") }))).toBeUndefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "action", generation: -1, id: "row", action: "open", selection: [] }))).toBeUndefined();
     expect(parseTraceabilityClientEnvelope(message({ type: "ready", extra: true }))).toBeUndefined();

@@ -45,6 +45,16 @@ describe("Defects message admission", () => {
     expect(parseDefectsClientMessage(message)).toEqual(message);
     expect(parseDefectsClientMessage({ ...message, value: `${message.value}x` })).toBeUndefined();
   });
+
+  it("allows bounded drafts and leaves empty form fields for the reporting workflow to validate", () => {
+    const text = "x".repeat(DEFECT_TEXT_LIMIT);
+    expect(parseDefectsClientMessage({ type: "saveTemplate", text })).toEqual({ type: "saveTemplate", text });
+    const link = { type: "link", ...target, site: "", issue: "", submissionId: 1, evidenceIds: [] };
+    expect(parseDefectsClientMessage(link)).toMatchObject(link);
+    const bounded = { ...link, site: "x".repeat(100), issue: "X".repeat(90) };
+    expect(parseDefectsClientMessage(bounded)).toMatchObject(bounded);
+    expect(parseDefectsClientMessage({ ...bounded, issue: "X".repeat(91) })).toBeUndefined();
+  });
 });
 
 describe("Defect Markdown boundaries", () => {

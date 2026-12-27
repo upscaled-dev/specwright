@@ -1,4 +1,4 @@
-import { exact, record } from "./protocol-validation";
+import { boundedText as text, exact, exactOrOptional, nonEmptyText, record, WEBVIEW_SESSION_LIMIT } from "./protocol-validation";
 import { WEBVIEW_PROTOCOL_VERSION } from "./protocol";
 export { WEBVIEW_PROTOCOL_VERSION } from "./protocol";
 
@@ -71,20 +71,9 @@ export interface SetupEnvelope<T> {
   readonly body: T;
 }
 
-const SESSION_LIMIT = 128;
-const TEXT_LIMIT = 512;
 const SECRET_LIMIT = 8_192;
 const JIRA_PROJECT_LIMIT = 200;
 const PROBED_PROJECT_LIMIT = 3;
-
-function exactOrOptional(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean {
-  return required.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
-}
-
-function text(value: unknown, limit = TEXT_LIMIT): value is string {
-  return typeof value === "string" && value.length <= limit;
-}
 
 function region(value: unknown): value is SetupRegion {
   return typeof value === "string" && ["global", "us", "eu", "au"].includes(value);
@@ -96,7 +85,7 @@ export function isSetupDocument(value: unknown): value is string {
 
 function envelope(value: unknown): value is Record<string, unknown> & { body: Record<string, unknown> } {
   return record(value) && exact(value, ["version", "session", "document", "revision", "surface", "body"]) &&
-    value["version"] === WEBVIEW_PROTOCOL_VERSION && text(value["session"], SESSION_LIMIT) && value["session"].length > 0 &&
+    value["version"] === WEBVIEW_PROTOCOL_VERSION && nonEmptyText(value["session"], WEBVIEW_SESSION_LIMIT) &&
     isSetupDocument(value["document"]) &&
     Number.isSafeInteger(value["revision"]) && (value["revision"] as number) >= 0 &&
     value["surface"] === "setup" && record(value["body"]);

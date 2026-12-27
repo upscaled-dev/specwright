@@ -7,11 +7,11 @@ import project from "./example/project.json";
 import { readProject } from "./project-input";
 
 const { issues, ...scope } = project;
-const issue = { ...issues[0]!, summary: 'Review "payouts", please' };
+const issue = { ...issues[0]!, id: "12345678901234567890123456789012", summary: 'Review "payouts", please' };
 const { key, id, ...fields } = issue;
 const api = { id, key, fields: { ...fields, components: [{ name: "Settlement" }] } };
 const csv = 'key,id,summary,description,updated,labels,components\r\n'
-  + 'SHOP-142,10001,"Review ""payouts"", please","' + fields.description + '",' + fields.updated + ',payments,Settlement\r\n';
+  + `SHOP-142,${id},"Review ""payouts"", please","${fields.description}",${fields.updated},payments,Settlement\r\n`;
 
 it("reopens matching CSV, Jira pages and JSON and locates the original numbered rule", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "project-"));
@@ -84,7 +84,8 @@ it("distinguishes an empty project from unavailable fields, an invalid export an
     { pages: [] }, { issues: {} }, { issues: undefined }]) {
     expect(() => readProject(invalid && { ...project, ...invalid })).toThrow();
   }
-  for (const invalid of [null, { id: 1 }, { id: "0" }, { key: "WRONG-1" }, { key: "unavailable" }, { key: null },
+  for (const invalid of [null, { id: 1 }, { id: "0" }, { id: "01" }, { id: "1".repeat(33) }, { id: "１" },
+    { key: "WRONG-1" }, { key: "unavailable" }, { key: null },
     { summary: " " }, { summary: 0 }, { summary: "x".repeat(2001) }, { description: {} },
     { description: undefined }, { description: { type: "doc", content: {} } },
     { description: "x".repeat(65537) },

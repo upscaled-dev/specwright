@@ -1,4 +1,4 @@
-import { exact, record } from "./protocol-validation";
+import { boundedText, exact, record } from "./protocol-validation";
 
 export const MAP_TYPES = ["Scenario", "Example", "Step", "Step definition", "Handler", "Method", "API request"] as const;
 export const CALL_GAP_FIELDS = ["unclassifiedCalls", "skippedBodies", "uninspectedBodies"] as const;
@@ -33,9 +33,9 @@ export function mapAction(input: unknown): input is MapAction {
   switch (input["type"]) {
     case "ready": case "refresh": case "check": case "saved": case "live": case "usage": case "flow": case "source":
       return exact(input, ["type"]);
-    case "select": return exact(input, ["type", "id"]) && typeof input["id"] === "string" && input["id"].length <= 4096;
+    case "select": return exact(input, ["type", "id"]) && boundedText(input["id"], 4096);
     case "search": return exact(input, ["type", "query", "page", "filter"]) && index(input["page"])
-      && typeof input["query"] === "string" && input["query"].length <= 256
+      && boundedText(input["query"], 256)
       && (input["filter"] === "scenarios" || input["filter"] === "nodes" || input["filter"] === "usage"
         || input["filter"] === "steps" || input["filter"] === "related" || input["filter"] === "evidence");
     case "root": return exact(input, ["type", "index"]) && index(input["index"]);

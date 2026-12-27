@@ -1,4 +1,4 @@
-import { exact, record } from "./protocol-validation";
+import { boundedText, exact, record } from "./protocol-validation";
 
 export interface ProjectSearchView {
   type: "state";
@@ -45,11 +45,10 @@ export function isProjectSearchAction(value: unknown, instance: string, revision
   if (value["type"] === "ready") {return exact(value, ["type", "instance"]);}
   if (value["revision"] !== revision) {return false;}
   const shape = (...keys: string[]): boolean => exact(value, ["type", "instance", "revision", ...keys]);
-  const text = (key: string, limit: number): boolean => typeof value[key] === "string" && value[key].length <= limit;
   switch (value["type"]) {
-    case "download": return shape("project", "from", "until", "timeZone") && text("project", 64) &&
-      text("from", 10) && text("until", 10) && text("timeZone", 100);
-    case "search": return shape("query") && text("query", projectQueryLimit);
+    case "download": return shape("project", "from", "until", "timeZone") && boundedText(value["project"], 64) &&
+      boundedText(value["from"], 10) && boundedText(value["until"], 10) && boundedText(value["timeZone"], 100);
+    case "search": return shape("query") && boundedText(value["query"], projectQueryLimit);
     case "page": return shape("page") && Number.isSafeInteger(value["page"]) && Number(value["page"]) >= 1 && Number(value["page"]) <= projectPageLimit;
     case "refresh": case "cancel": return shape();
     default: return false;

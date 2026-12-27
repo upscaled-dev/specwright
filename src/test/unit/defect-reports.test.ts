@@ -632,7 +632,7 @@ describe("tracking registration receipts", () => {
 it("shares a legacy association by its verified key and rejects a project outside the team scope", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defects-legacy-"));
   try {
-    const { history, runId, getFailure, logger } = await historyWithFailure(root);
+    const { history, runId, getFailure, logger, state } = await historyWithFailure(root);
     const id = getFailure().id;
     const reports = new DefectReports(history);
     const scope = { suite: "checkout", projects: ["SHOP"] };
@@ -653,6 +653,21 @@ it("shares a legacy association by its verified key and rejects a project outsid
     await expect(reports.submit(connection, { runId, failure: getFailure() }, "share", "", scope))
       .rejects.toThrow("outside the configured tracking projects");
     expect(calls).toEqual([]);
+    for (const legacyId of ["0", "01", "../wrong"]) {
+      const report = { site, key: "SHOP-48", id: legacyId, kind: "linked" as const };
+      await history.editFailure(runId, id, (failure) => ({ ...failure, report }));
+      const restored = new DefectHistory(state, FeatureParser.create(logger));
+      try {
+        for (const action of ["share", "attach"] as const) {
+          await expect(new DefectReports(restored).submit(connection, { runId, failure: getFailure(restored) }, action, "", scope))
+            .rejects.toThrow("Open the saved issue in Jira");
+        }
+        expect(getFailure(restored).report).toEqual(report);
+        expect(calls).toEqual([]);
+      } finally {
+        restored.dispose();
+      }
+    }
     await history.editFailure(runId, id, (failure) => ({ ...failure, report: { site, key: "SHOP-48", kind: "linked" } }));
     await expect(reports.submit(connection, { runId, failure: getFailure() }, "share", "", scope))
       .resolves.toBe("Tracking confirmed for SHOP-48.");

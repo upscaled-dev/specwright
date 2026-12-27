@@ -1,4 +1,6 @@
-import { exact, record } from "./protocol-validation";
+import { boundedText, exact, record } from "./protocol-validation";
+
+const STORY_TEXT_LIMIT = 200;
 
 export interface StorySummary {
   key: string;
@@ -126,7 +128,7 @@ export function isStoryAction(value: unknown, revision: number): value is StoryA
   if (value["type"] === "ready") {return exact(value, ["type"]);}
   if (value["revision"] !== revision) {return false;}
   const shape = (...keys: string[]): boolean => exact(value, ["type", "revision", ...keys]);
-  const text = (key: string): boolean => typeof value[key] === "string" && value[key].length <= 200;
+  const text = (key: string): boolean => boundedText(value[key], STORY_TEXT_LIMIT);
   switch (value["type"]) {
     case "refresh": case "stories": case "coverage": case "back": case "run":
     case "clear": case "jira": case "xray": case "linkStory": case "linkCriterion": return shape();
@@ -137,9 +139,8 @@ export function isStoryAction(value: unknown, revision: number): value is StoryA
         Number.isSafeInteger(value["reviewRevision"]) && Number(value["reviewRevision"]) > 0;
     case "linkField": {
       const field = value["field"];
-      return shape("field", "value") && typeof value["value"] === "string" &&
-        (field === "key" || field === "query" || field === "localId") &&
-        value["value"].length <= (field === "key" ? 100 : field === "query" ? 200 : 51);
+      return shape("field", "value") && (field === "key" || field === "query" || field === "localId") &&
+        boundedText(value["value"], field === "key" ? 100 : field === "query" ? STORY_TEXT_LIMIT : 51);
     }
     case "linkPage": return shape("page") && Number.isSafeInteger(value["page"]) && Number(value["page"]) > 0;
     case "linkScope": return shape("id") && Number.isSafeInteger(value["id"]);
