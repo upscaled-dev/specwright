@@ -51,6 +51,19 @@ describe("computeTagDiagnostics rule 1: one test tag per unit", () => {
     expect(diags.every((d) => d.message.includes("Examples block"))).toBe(true);
     expect(diags.every((d) => d.line === 6)).toBe(true);
   });
+
+  it.each(["Scenario", "Example"])("keeps test tags on a %s and its Examples in their own units", (keyword) => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-1", `${keyword}: Pay`, "  Given a <method> payment",
+      "  @TEST_CALC-2 @TEST_CALC-3", "  Examples: Cash", "    | method |", "    | coins |",
+      "@TEST_CALC-4", "Example: Pay by card", "  Given a card payment",
+    ].join("\n");
+
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([
+      expect.objectContaining({ line: 4, startCol: 2, message: expect.stringContaining("Examples block") }),
+      expect.objectContaining({ line: 4, startCol: 15, message: expect.stringContaining("Examples block") }),
+    ]);
+  });
 });
 
 describe("computeTagDiagnostics rule 2/5: a test key across independent units", () => {

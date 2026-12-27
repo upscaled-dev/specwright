@@ -6,6 +6,7 @@ import { scenarioScope } from "../parsers/gherkin-slice";
 import type { OutlineExampleRow, ParsedFeature, PlaywrightBddExtensionContext } from "../types";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 import { ExecutionDiagnosticError, requireExecutionAvailable } from "../core/run-contracts";
+import { sourceTextFingerprint } from "../traceability/file-version";
 
 interface FeatureTarget {
   filePath: string;
@@ -32,6 +33,7 @@ interface ScenarioScope {
   end: number;
   target: PaletteScenarioTarget;
   rows: OutlineExampleRow[];
+  outlineLineNumber?: number;
 }
 
 function activeFeatureEditor(): vscode.TextEditor | undefined {
@@ -131,12 +133,13 @@ function scenarioScopes(target: ParsedFeatureTarget): ScenarioScope[] {
       ...scenarioScope(lines, lineNumber),
       target: { filePath: target.filePath, scenarioName: outlineName, outlineName },
       rows,
+      outlineLineNumber: lineNumber,
     });
   }
   return scopes;
 }
 
-function scenarioAtCursor(target: ParsedFeatureTarget): PaletteScenarioTarget | undefined {
+function scenarioAtCursor(target: ParsedFeatureTarget, exactOutline = false): PaletteScenarioTarget | undefined {
   const cursorLine = target.cursorLine;
   if (cursorLine === undefined) {return undefined;}
   const scopes = scenarioScopes(target);
@@ -151,7 +154,26 @@ function scenarioAtCursor(target: ParsedFeatureTarget): PaletteScenarioTarget | 
       };
     }
   }
-  return scopes.find((scope) => scope.start <= cursorLine && cursorLine <= scope.end)?.target;
+  const scope = scopes.find((scope) => scope.start <= cursorLine && cursorLine <= scope.end);
+  return exactOutline && scope?.outlineLineNumber !== undefined
+    ? { ...scope.target, lineNumber: scope.outlineLineNumber }
+    : scope?.target;
+}
+
+export function resolveContextScenario(
+  editor: vscode.TextEditor,
+  featureParser: PlaywrightBddExtensionContext["featureParser"],
+): (PaletteScenarioTarget & { sourceFingerprint: string }) | undefined {
+  const text = editor.document.getText();
+  const parsed = featureParser.parseFeatureContent(text);
+  if (!parsed) {return undefined;}
+  const target = scenarioAtCursor({
+    filePath: editor.document.uri.fsPath,
+    cursorLine: editor.selection.active.line,
+    text,
+    parsed,
+  }, true);
+  return target ? { ...target, sourceFingerprint: sourceTextFingerprint(text) } : undefined;
 }
 
 export async function resolvePaletteFeature(

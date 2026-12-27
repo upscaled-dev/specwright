@@ -38,7 +38,7 @@ import { JiraAccessError, JiraProject, searchJiraProjects } from "../xray/jira-p
 import { TraceabilityAuthoringCommands } from "./traceability-authoring-commands";
 import { TraceabilityLinkCommands } from "./traceability-link-commands";
 import { TraceabilityPublishCommands } from "./traceability-publish-commands";
-import { commandArgFsPath } from "./run-commands";
+import { singleContextFsPath } from "./run-commands";
 import type { ExecutionGateway } from "../core/run-contracts";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
@@ -138,8 +138,8 @@ export class TraceabilityCommands {
       ...(project ? { project } : {}),
     }, "traceability-tree", signal));
   }
-  public runAndPublishFeature(arg?: unknown): Promise<void> {
-    const filePath = commandArgFsPath(arg);
+  public runAndPublishFeature(arg?: unknown, selected?: unknown): Promise<void> {
+    const filePath = singleContextFsPath(arg, selected);
     return filePath
       ? this.privileged((signal) => this.getPublishCommands().runAndPublishSelection(
           { kind: "feature", filePath },
@@ -148,8 +148,8 @@ export class TraceabilityCommands {
         ))
       : Promise.resolve();
   }
-  public runAndPublishFolder(arg?: unknown): Promise<void> {
-    const folderPath = commandArgFsPath(arg);
+  public runAndPublishFolder(arg?: unknown, selected?: unknown): Promise<void> {
+    const folderPath = singleContextFsPath(arg, selected);
     return folderPath
       ? this.privileged((signal) => this.getPublishCommands().runAndPublishSelection(
           { kind: "folder", folderPath },

@@ -1,5 +1,9 @@
 import { replaceBounded } from "../utils/text";
 
+export function unescapeTableCell(cell: string): string {
+  return cell.replace(/\\([\\|n])/g, (_escape, character: string) => (character === "n" ? "\n" : character));
+}
+
 /** Apply one Examples row using the same placeholder substitution Gherkin uses for pickles. */
 export function substituteOutlineValues(
   text: string,
@@ -13,7 +17,7 @@ export function substituteOutlineValues(
   let substituted = text;
   for (const [index, value] of values.entries()) {
     const header = headers[index];
-    if (header) {substituted = substituted.replaceAll(`<${header}>`, value);}
+    if (header) {substituted = substituted.replaceAll(`<${header}>`, () => value);}
   }
   return substituted;
 }

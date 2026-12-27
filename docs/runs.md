@@ -14,7 +14,8 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 | --- | --- |
 | **Testing** view | Run, debug, stop, or inspect features, scenarios, outlines, and Examples rows. |
 | **Feature editor** | Use CodeLens above a feature, scenario, outline, or Examples row. |
-| **Editor and Explorer context menus** | Choose **Run Feature File** or other file-level actions. Use CodeLens or the Testing view to select an individual scenario or Examples row. |
+| **Editor context menu** | Place the cursor inside a scenario or on an Examples row and choose **Specwright > Run Scenario** or **Debug Scenario**. |
+| **Explorer context menu** | Select one `.feature` file and choose **Specwright > Run Feature File**. For **Run and Publish**, select one feature or folder. |
 | **Command Palette** | Use commands under the **Specwright** category. Run and debug commands use the open `.feature` file, or let you pick one. |
 
 ![Run and Debug CodeLens in a feature file](../images/running_feature_code_lens.gif)
@@ -28,6 +29,8 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 3. Select the **Run** icon, or use the action in the feature editor.
 
 Specwright prepares current specs, starts Playwright, and maps each scenario result to the item you selected as soon as it finishes. An unchanged exact scenario or Examples-row run may reuse verified default `npx bddgen` output, while still running Playwright and checking the exact generated target. Hooks, tags, debug, broad scopes, custom generation, uncertainty, and changed inputs regenerate. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
+
+Save the feature before running or debugging a scenario from CodeLens or the editor context menu. After changing the feature, use the current CodeLens over the scenario or Examples row you want to run.
 
 An exact **Run** from Testing or a saved CodeLens selection is tied to the feature text that created it. If that source changes before Playwright starts, refresh Testing or the editor and run the current item again. If you edit the feature during execution, Specwright discards stale results. A cancelled run stays cancelled.
 

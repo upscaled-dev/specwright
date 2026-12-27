@@ -50,6 +50,33 @@ describe("framework-map matching worker", () => {
     ]);
   });
 
+  it("links a nameless Rule's Background only to its own scenarios in the map", async () => {
+    const root = temporary;
+    const feature = FeatureParser.create().parseFeatureContent([
+      "Feature: Checkout", "Background:", "  Given a basket",
+      "Rule:", "  Background:", "    Given a cash register",
+      "  Scenario: Pay cash", "    When I hand over cash",
+      "Rule: Online", "  Background:", "    Given a payment page",
+      "  Scenario: Pay online", "    When I submit a card",
+    ].join("\n"), { captureStepLocations: true })!;
+    const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "checkout.feature") }));
+    const graph = await graphInWorker({ root, scenarios, definitions: [] }, new AbortController().signal, worker);
+
+    const stepsFor = (title: string): Array<[string, string, number]> => {
+      const scenario = graph.nodes.find((node) => node.type === "Scenario" && node.title === title);
+      const targets = new Set(graph.edges.filter((edge) => edge.from === scenario?.id).map((edge) => edge.to));
+      return graph.nodes.filter((node) => targets.has(node.id)).map((node) => [node.title, node.file, node.line]);
+    };
+    expect(stepsFor("Pay cash")).toEqual([
+      ["Given a basket", "checkout.feature", 3], ["Given a cash register", "checkout.feature", 6],
+      ["When I hand over cash", "checkout.feature", 8],
+    ]);
+    expect(stepsFor("Pay online")).toEqual([
+      ["Given a basket", "checkout.feature", 3], ["Given a payment page", "checkout.feature", 11],
+      ["When I submit a card", "checkout.feature", 13],
+    ]);
+  });
+
   it.each([
     ["playwright.config.ts", "import { defineBddConfig as bdd } from 'playwright-bdd';", "export default { testDir };"],
     ["playwright.config.cjs", "const { defineBddConfig: bdd } = require('playwright-bdd');", "module.exports = { testDir };"],

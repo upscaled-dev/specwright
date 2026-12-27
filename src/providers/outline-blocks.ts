@@ -1,12 +1,11 @@
-import { docStringMask, EXAMPLES_KEYWORDS } from "../parsers/gherkin-slice";
-import { substituteOutlineValues } from "../parsers/outline-values";
+import { docStringMask, EXAMPLES_KEYWORDS, scenarioOutlineLines } from "../parsers/gherkin-slice";
+import { substituteOutlineValues, unescapeTableCell } from "../parsers/outline-values";
 import { parseRow } from "./feature-table-formatter-helpers";
 import { FEATURE_LINE_RE, SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
 
 export const PLACEHOLDER_RE = /<([^<>\s]+)>/g;
 // PLACEHOLDER_RE is global (stateful lastIndex); .test needs a flagless twin.
 const HAS_PLACEHOLDER_RE = new RegExp(PLACEHOLDER_RE.source);
-const OUTLINE_HEADER_RE = /^\s*(?:Scenario Outline:|Scenario Template:)/;
 const STEP_KEYWORD_RE = /^\s*(Given|When|Then|And|But|\*)\s+/;
 
 export interface OutlineExamplesBlock {
@@ -70,13 +69,14 @@ function handleOutlineLine(
   i: number,
   state: OutlineWalkState,
   skipRanges: Set<number>,
-  fenced: boolean
+  fenced: boolean,
+  outlineHeader: boolean
 ): void {
   if (fenced) {
     if (state.current) {collectAttachmentPlaceholders(raw, state.current);}
     return;
   }
-  if (OUTLINE_HEADER_RE.test(raw)) {
+  if (outlineHeader) {
     flushOutline(state);
     state.current = { stepLines: [], examples: [], attachmentPlaceholders: new Set() };
     return;
@@ -97,7 +97,8 @@ function handleOutlineLine(
     return;
   }
   if (state.currentExamples && raw.trim().startsWith("|")) {
-    state.currentExamples.rows.push(parseTableCells(raw));
+    const cells = parseRow(raw).map(unescapeTableCell);
+    if (cells.length > 0) {state.currentExamples.rows.push(cells);}
     return;
   }
   if (skipRanges.has(i)) {
@@ -116,20 +117,13 @@ function collectAttachmentPlaceholders(raw: string, outline: OutlineBlock): void
 }
 
 function handleHeaderRow(raw: string, i: number, state: OutlineWalkState): void {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("|") && trimmed.endsWith("|") && state.currentExamples) {
-    state.currentExamples.headers = parseHeaderRow(raw);
-    state.currentExamples.headerNames = parseTableCells(raw);
-    state.currentExamples.headerLine = i;
-    state.expectingHeaderRow = false;
-  }
-}
-
-function parseTableCells(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {return [];}
-  // parseRow keeps the \| escape for the formatter; substitution wants the literal pipe.
-  return parseRow(trimmed).map((cell) => cell.replaceAll(String.raw`\|`, "|"));
+  if (!state.currentExamples || !raw.trimStart().startsWith("|")) {return;}
+  const cells = parseRow(raw);
+  if (cells.length === 0) {return;}
+  state.currentExamples.headers = parseHeaderRow(raw, cells);
+  state.currentExamples.headerNames = cells.map(unescapeTableCell);
+  state.currentExamples.headerLine = i;
+  state.expectingHeaderRow = false;
 }
 
 export function collectOutlines(lines: string[], skipRanges: Set<number>): OutlineBlock[] {
@@ -140,30 +134,23 @@ export function collectOutlines(lines: string[], skipRanges: Set<number>): Outli
     expectingHeaderRow: false,
   };
   const fenced = docStringMask(lines);
+  const outlineLines = scenarioOutlineLines(lines, fenced);
   for (let i = 0; i < lines.length; i++) {
-    handleOutlineLine(lines[i] ?? "", i, state, skipRanges, fenced[i] === true);
+    handleOutlineLine(lines[i] ?? "", i, state, skipRanges, fenced[i] === true, outlineLines.has(i));
   }
   flushOutline(state);
   return state.outlines;
 }
 
-function parseHeaderRow(raw: string): Array<{ name: string; cellStart: number; cellEnd: number }> {
+function parseHeaderRow(raw: string, cells: string[]): Array<{ name: string; cellStart: number; cellEnd: number }> {
   const headers: Array<{ name: string; cellStart: number; cellEnd: number }> = [];
-  const pipePositions: number[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "|") {pipePositions.push(i);}
-  }
-  if (pipePositions.length < 2) {return headers;}
-  for (let p = 0; p < pipePositions.length - 1; p++) {
-    const start = (pipePositions[p] as number) + 1;
-    const end = pipePositions[p + 1] as number;
-    const cellRaw = raw.slice(start, end);
-    const trimmed = cellRaw.trim();
-    if (trimmed.length === 0) {continue;}
-    const leading = cellRaw.indexOf(trimmed);
-    const cellStart = start + leading;
-    const cellEnd = cellStart + trimmed.length;
-    headers.push({ name: trimmed, cellStart, cellEnd });
+  let nextStart = raw.indexOf("|") + 1;
+  for (const cell of cells) {
+    if (cell.length === 0) {continue;}
+    const cellStart = raw.indexOf(cell, nextStart);
+    const cellEnd = cellStart + cell.length;
+    headers.push({ name: unescapeTableCell(cell), cellStart, cellEnd });
+    nextStart = cellEnd;
   }
   return headers;
 }

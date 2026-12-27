@@ -55,6 +55,30 @@ describe("FeatureTableFormatter", () => {
     expect(edits[1]!.range.end.line).toBe(7);
   });
 
+  it("formats only rows with an unescaped closing pipe", () => {
+    const provider = new FeatureTableFormatter();
+    const text = [
+      "Feature: Fruit",
+      "  Scenario: Stock",
+      "    Given these fruits",
+      String.raw`      | mango\|`,
+      String.raw`      | kiwi | # literal \|`,
+      String.raw`      | lime\\\|`,
+      String.raw`      | peach\\|`,
+      String.raw`      | plum \| stone |`,
+    ].join("\n");
+
+    const edits = provider.provideDocumentFormattingEdits(fakeDocument(text));
+
+    expect(edits).toEqual([expect.objectContaining({
+      newText: [String.raw`      | peach\\       |`, String.raw`      | plum \| stone |`].join("\n"),
+      range: expect.objectContaining({
+        start: expect.objectContaining({ line: 6, character: 0 }),
+        end: expect.objectContaining({ line: 7, character: 23 }),
+      }),
+    })]);
+  });
+
   it("does not touch table-looking lines inside a doc string", () => {
     const provider = new FeatureTableFormatter();
     const text = [

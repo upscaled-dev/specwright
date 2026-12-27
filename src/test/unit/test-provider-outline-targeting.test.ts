@@ -178,6 +178,91 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     return reporterPath;
   }
 
+  it.each(["Scenario", "Example"])("groups populated Examples beneath a %s in the Test Explorer", async (keyword) => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Checkout", `  ${keyword}: Pay with <method>`, "    Given a <method> payment",
+      "    Examples: Payment methods", "      | method |", "      | cash   |", "      | card   |",
+    ].join("\n"));
+    const { provider, controller } = buildProvider(vi.fn());
+
+    await provider.discoverTests();
+
+    const outline = controller.find(`${fixture.featurePath}${OUTLINE_ID_SEPARATOR}2:Pay with <method>`);
+    expect(outline).toMatchObject({ label: "Scenario Outline: Pay with <method>", range: { start: { line: 1 } } });
+    expect(outline?.children.size).toBe(2);
+    expect(outline?.children.get(`${fixture.featurePath}:6`)).toMatchObject({
+      label: "Pay with cash", uri: { fsPath: fixture.featurePath }, range: { start: { line: 5 } },
+    });
+    expect(outline?.children.get(`${fixture.featurePath}:7`)).toMatchObject({
+      label: "Pay with card", uri: { fsPath: fixture.featurePath }, range: { start: { line: 6 } },
+    });
+    expect(controller.find(`${fixture.featurePath}:2`)).toBeUndefined();
+  });
+
+  it("keeps escaped Examples cells aligned in both Test Explorer discovery paths", async () => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Checkout", "  Scenario Outline: Pay", "    Given a <method> payment in <currency>",
+      "    Examples:", "      | method | currency | receipt |",
+      String.raw`      | gift\|card | AUD | invoice\\receipt\ncopy |`,
+    ].join("\n"));
+    const { provider, controller } = buildProvider(vi.fn());
+    const expected = {
+      label: "1: Pay - method: gift|card, currency: AUD, receipt: invoice\\receipt\ncopy",
+      uri: { fsPath: fixture.featurePath }, range: { start: { line: 5 } },
+    };
+
+    await provider.discoverTests();
+    expect(controller.find(`${fixture.featurePath}:6`)).toMatchObject(expected);
+
+    const uri = vscode.Uri.file(fixture.featurePath) as unknown as import("vscode").Uri;
+    await provider.addFeatureFileToTestController(uri);
+    expect(controller.find(`${fixture.featurePath}:6`)).toMatchObject(expected);
+  });
+
+  it("shows literal voucher codes in Examples labels in both Test Explorer discovery paths", async () => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Checkout", "  Example: Redeem <code>", "    Given voucher <code>",
+      "    Examples: Printed", "      | code |",
+      String.raw`      | sale\|$$ | # paper`, String.raw`      | sale\|$& |`,
+    ].join("\n"));
+    const { provider, controller } = buildProvider(vi.fn());
+    const expectVouchers = (): void => {
+      const outline = controller.find(`${fixture.featurePath}${OUTLINE_ID_SEPARATOR}2:Redeem <code>`);
+      expect(outline?.children.size).toBe(2);
+      expect(outline?.children.get(`${fixture.featurePath}:6`)).toMatchObject({
+        label: "Redeem sale|$$", uri: { fsPath: fixture.featurePath }, range: { start: { line: 5 } },
+      });
+      expect(outline?.children.get(`${fixture.featurePath}:7`)).toMatchObject({
+        label: "Redeem sale|$&", uri: { fsPath: fixture.featurePath }, range: { start: { line: 6 } },
+      });
+    };
+
+    await provider.discoverTests();
+    expectVouchers();
+    const uri = vscode.Uri.file(fixture.featurePath) as unknown as import("vscode").Uri;
+    await provider.addFeatureFileToTestController(uri);
+    expectVouchers();
+  });
+
+  it("keeps Test Explorer row ordinals and source lines when Examples rows have trailing text", async () => {
+    fs.writeFileSync(fixture.featurePath, [
+      "Feature: Checkout", "  Scenario Outline: Pay", "    Given a <method> payment",
+      "    Examples:", "      | method |", "      | cash | # accepted at the counter",
+      String.raw`      | gift\|card | # a following \| is escaped`, "      | coins |",
+    ].join("\n"));
+    const { provider, controller } = buildProvider(vi.fn());
+
+    await provider.discoverTests();
+
+    const outline = controller.find(`${fixture.featurePath}${OUTLINE_ID_SEPARATOR}2:Pay`);
+    expect(outline?.children.size).toBe(3);
+    for (const [line, label] of [[6, "1: Pay - method: cash"], [7, "2: Pay - method: gift|card"], [8, "3: Pay - method: coins"]] as const) {
+      expect(outline?.children.get(`${fixture.featurePath}:${line}`)).toMatchObject({
+        label, uri: { fsPath: fixture.featurePath }, range: { start: { line: line - 1 } },
+      });
+    }
+  });
+
   function outlineProject(): string {
     fs.rmSync(fixture.root, { recursive: true, force: true });
     const root = fs.mkdtempSync(path.join(path.resolve(__dirname, "../../.."), ".specwright-outline-"));

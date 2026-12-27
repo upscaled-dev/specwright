@@ -33,7 +33,7 @@ import type { TraceabilitySnapshot, TraceLink } from "../../traceability/traceab
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import type { PreflightChoice } from "../../traceability/preflight-flow";
 import { PublishAttachmentsModel } from "../../traceability/publish-flow";
-import { makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import { captureHandlers, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { RemoteOutcomeUnknownError, WorkspaceTrust } from "../../core/workspace-trust";
 import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
 import { createXrayResultPublishing } from "../../xray/xray-result-publishing";
@@ -135,6 +135,26 @@ describe("traceability run-and-publish entry points", () => {
     await commands.runAndPublishFolder({});
 
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["runAndPublishFeature", "/ws/a.feature", "/ws/b.feature", "feature", "filePath"],
+    ["runAndPublishFolder", "/ws/a", "/ws/b", "folder", "folderPath"],
+  ])("%s refuses an Explorer selection with another resource", async (command, first, second, kind, pathKey) => {
+    const run = vi.fn().mockResolvedValue(undefined);
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const handlers = captureHandlers(makeContext(), (manager) => {
+      vi.spyOn(publishCommands(manager), "runAndPublishSelection").mockImplementation(run);
+    });
+    const invoke = handlers.get(`playwrightBddRunner.traceability.${command}`)!;
+    const uri = vscode.Uri.file(first);
+
+    await invoke(uri, [uri, vscode.Uri.file(second)]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Select one file or folder in Explorer"));
+    expect(run).not.toHaveBeenCalled();
+
+    await invoke(uri, [vscode.Uri.file(first)]);
+    expect(run).toHaveBeenCalledExactlyOnceWith({ kind, [pathKey]: first }, "explorer", expect.anything());
   });
 
   it("treats a cancelled tag prompt as a quiet no-op", async () => {

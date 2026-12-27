@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { KeyGrammar } from "./contracts";
 import { extractKeys, stateless } from "./tag-extraction";
 import { tagTokens } from "../parsers/tag-regex";
-import { docStringFenceState, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS } from "../parsers/gherkin-slice";
+import { docStringMask, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS, scenarioOutlineLines } from "../parsers/gherkin-slice";
 
 export type TagDiagnosticSeverity = "warning" | "information";
 
@@ -121,17 +121,14 @@ function scanUnits(
   const suggestions: SuggestionRef[] = [];
   let nextId = 0;
   let inOutline = false;
-  let docString: string | undefined;
+  const fenced = docStringMask(lines);
+  const outlineLines = scenarioOutlineLines(lines, fenced);
 
   for (let i = 0; i < lines.length; i++) {
+    if (fenced[i]) {continue;}
     const raw = lines[i] ?? "";
     const trimmed = raw.trim();
 
-    const fence = docStringFenceState(docString, trimmed);
-    docString = fence.fence;
-    if (fence.inString) {
-      continue;
-    }
     if (trimmed === "" || trimmed.startsWith("#")) {
       continue;
     }
@@ -155,12 +152,11 @@ function scanUnits(
     }
     const scenarioKeyword = SCENARIO_KEYWORDS.find((k) => trimmed.startsWith(k));
     if (scenarioKeyword) {
-      const isOutline = scenarioKeyword === "Scenario Outline:" || scenarioKeyword === "Scenario Template:";
-      units.push({ id: nextId++, kind: isOutline ? "outline" : "scenario", ownTestTags: pending });
+      inOutline = outlineLines.has(i);
+      units.push({ id: nextId++, kind: inOutline ? "outline" : "scenario", ownTestTags: pending });
       suggestions.push(...pendingSuggestions);
       pending = [];
       pendingSuggestions = [];
-      inOutline = isOutline;
       continue;
     }
     if (inOutline && EXAMPLES_KEYWORDS.some((keyword) => trimmed.startsWith(keyword))) {

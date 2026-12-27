@@ -306,6 +306,41 @@ describe("computeDiagnostics scenario outline placeholder validation", () => {
     expect(computeDiagnosticsWithInfo(feature, defs).diagnostics).toEqual([]);
   });
 
+  it.each(["Scenario", "Example"])("validates substituted values under a %s with Examples", (keyword) => {
+    const feature = [
+      "Feature: Checkout", `${keyword}: Pay`, "  Given I have <count> widgets",
+      "  Examples:", "    | count |", "    | 2 | # an existing count",
+      "Scenario: Plain", "  Given I have <count> widgets",
+    ].join("\n");
+    const defs = defsFromSource("Given('I have {int} widgets', async () => {});");
+
+    const { diagnostics } = computeDiagnosticsWithInfo(feature, defs);
+
+    expect(diagnostics).toEqual([expect.objectContaining({
+      code: StepDiagnosticsProvider.DIAGNOSTIC_CODE,
+      message: "Step has no matching definition: I have <count> widgets",
+      range: expect.objectContaining({ start: expect.objectContaining({ line: 7 }) }),
+    })]);
+  });
+
+  it("matches step definitions against literal voucher codes from Examples", () => {
+    const feature = [
+      "Feature: Checkout", "Example: Redeem <code>", "  Given voucher <code>",
+      "  Examples: Printed", "    | code |",
+      String.raw`    | sale\|$$ | # paper`, String.raw`    | sale\|$& |`,
+    ].join("\n");
+    const defs = defsFromSource(String.raw`Given(/^voucher sale\|\$[$&]$/, async () => {});`);
+
+    expect(computeDiagnosticsWithInfo(feature, defs).diagnostics).toEqual([]);
+
+    const unsupported = feature.replace("sale\\|$&", "sale\\|$!");
+    expect(computeDiagnosticsWithInfo(unsupported, defs).diagnostics).toEqual([expect.objectContaining({
+      code: StepDiagnosticsProvider.DIAGNOSTIC_CODE,
+      message: "Step has no matching definition: voucher <code>",
+      range: expect.objectContaining({ start: expect.objectContaining({ line: 2 }) }),
+    })]);
+  });
+
   it("reports an outline step when one substituted value has no definition", () => {
     const feature = outlineFeature("I have <count> widgets", "count", ["2", "many"]);
     const defs = defsFromSource("Given('I have {int} widgets', async () => {});\n");

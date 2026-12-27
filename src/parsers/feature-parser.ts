@@ -5,15 +5,15 @@ import { Logger } from "../utils/logger";
 import { parseRow } from "../providers/feature-table-formatter-helpers";
 import { STEP_KEYWORDS } from "../providers/step-keywords";
 import {
-  docStringFenceState,
   docStringMask,
   EXAMPLES_KEYWORDS,
   SCENARIO_KEYWORDS,
   scenarioGherkinSlice,
+  scenarioOutlineLines,
   scenarioScope,
 } from "./gherkin-slice";
 import { tagLineContent, tagTokens } from "./tag-regex";
-import { substituteOutlineValues } from "./outline-values";
+import { substituteOutlineValues, unescapeTableCell } from "./outline-values";
 import { isOutlineExampleRow } from "./scenario-display";
 
 export { isOutlineExampleRow, scenarioDisplayName } from "./scenario-display";
@@ -150,7 +150,6 @@ export class FeatureParser {
       tags: string[];
       filePath: string;
       scenarioTags?: string[];
-      isScenarioOutline: boolean;
       featureLineNumber: number;
       ruleName?: string;
       backgroundSteps?: string[];
@@ -164,7 +163,6 @@ export class FeatureParser {
 
     const isTableRow = (s: string): boolean =>
       s.startsWith("|") && s.endsWith("|");
-    // Empty cells must survive so values stay aligned with their headers.
     const captureStepLocations = options?.captureStepLocations === true;
     const chargeExpansion = (characters: number, slots: number): void => {
       const budget = options?.expansionBudget;
@@ -172,9 +170,6 @@ export class FeatureParser {
       budget.remaining -= characters * 2 + slots * 8;
       if (budget.remaining < 0) {throw new Error("Feature expansion exceeds its limit.");}
     };
-    const parseTableRow = (s: string): string[] => (captureStepLocations
-      ? parseRow(s).map((cell) => cell.replace(/\\([\\|n])/g, (_escape, character: string) => (character === "n" ? "\n" : character)))
-      : s.substring(1, s.length - 1).split("|").map((c) => c.trim()));
 
     const regularDrafts: ScenarioDraft[] = [];
     const scenarioOutlines: OutlineCollect[] = [];
@@ -182,7 +177,6 @@ export class FeatureParser {
     let pendingTags: string[] = [];
     let featureTags: string[] = [];
     let ruleTags: string[] = [];
-    let docStringDelimiter: string | undefined;
     let currentScenario: ScenarioDraft | null = null;
     let currentOutline: OutlineCollect | null = null;
     let currentExamplesBlock: ExamplesBlock | null = null;
@@ -192,6 +186,7 @@ export class FeatureParser {
     const featureBackgroundLines: number[] = [];
     const ruleBackgroundLines: number[] = [];
     let currentRuleName: string | undefined;
+    let insideRule = false;
     let backgroundTarget: "feature" | "rule" | null = null; // active Background collection
 
     const flushCurrentScenario = (): void => {
@@ -219,20 +214,14 @@ export class FeatureParser {
       return [...featureBackgroundSteps, ...ruleBackgroundSteps];
     };
 
-    let lineNumber = 1;
-    for (const rawLine of lines) {
+    const fenced = docStringMask(lines);
+    const outlineLines = scenarioOutlineLines(lines, fenced);
+    for (const [index, rawLine] of lines.entries()) {
+      if (fenced[index]) {continue;}
+      const lineNumber = index + 1;
       const trimmed = rawLine.trim();
 
-      // Docstring content must never be parsed as steps, scenarios, or tags.
-      const fence = docStringFenceState(docStringDelimiter, trimmed);
-      docStringDelimiter = fence.fence;
-      if (fence.inString) {
-        lineNumber++;
-        continue;
-      }
-
       if (trimmed === "" || trimmed.startsWith("#")) {
-        lineNumber++;
         continue;
       }
 
@@ -241,18 +230,17 @@ export class FeatureParser {
         for (const m of tokens) {
           pendingTags.push(m[0]);
         }
-        lineNumber++;
         continue;
       }
 
       if (trimmed.startsWith("Feature:")) {
         featureTags = consumeTags();
-        lineNumber++;
         continue;
       }
 
       if (trimmed.startsWith("Rule:")) {
         flushCurrentScenario();
+        insideRule = true;
         currentRuleName = trimmed.substring(5).trim() || undefined;
         ruleBackgroundSteps = [];
         ruleBackgroundLines.length = 0;
@@ -265,13 +253,12 @@ export class FeatureParser {
           );
         }
         pendingTags = [];
-        lineNumber++;
         continue;
       }
 
       if (trimmed.startsWith("Background:")) {
         flushCurrentScenario();
-        backgroundTarget = currentRuleName ? "rule" : "feature";
+        backgroundTarget = insideRule ? "rule" : "feature";
         if (backgroundTarget === "feature") {
           featureBackgroundSteps = [];
           featureBackgroundLines.length = 0;
@@ -280,7 +267,6 @@ export class FeatureParser {
           ruleBackgroundLines.length = 0;
         }
         pendingTags = []; // Background can't be tagged
-        lineNumber++;
         continue;
       }
 
@@ -289,8 +275,7 @@ export class FeatureParser {
         flushCurrentScenario();
         backgroundTarget = null;
 
-        const isOutline =
-          scenarioKeyword === "Scenario Outline:" || scenarioKeyword === "Scenario Template:";
+        const isOutline = outlineLines.has(index);
         const name = trimmed.substring(scenarioKeyword.length).trim();
         if (!name) {
           this.logger.warn(`Empty ${isOutline ? "scenario outline" : "scenario"} name at line ${lineNumber}`);
@@ -312,7 +297,6 @@ export class FeatureParser {
           tags: [...featureTags, ...ruleTags, ...scenarioTags],
           ...(scenarioTags.length ? { scenarioTags } : {}),
           filePath: "",
-          isScenarioOutline: isOutline,
           featureLineNumber,
         };
         if (currentRuleName) {scenario.ruleName = currentRuleName;}
@@ -326,7 +310,6 @@ export class FeatureParser {
           currentOutline = { scenario, examplesBlocks: [], outlineLineNumber: lineNumber };
         }
         currentScenario = scenario;
-        lineNumber++;
         continue;
       }
 
@@ -348,19 +331,18 @@ export class FeatureParser {
           };
         }
         backgroundTarget = null;
-        lineNumber++;
         continue;
       }
 
-      if (currentExamplesBlock && isTableRow(trimmed)) {
-        const cells = parseTableRow(trimmed);
+      if (currentExamplesBlock && trimmed.startsWith("|")) {
+        const cells = parseRow(trimmed).map(unescapeTableCell);
+        if (cells.length === 0) {continue;}
         if (currentExamplesBlock.headers.length === 0) {
           currentExamplesBlock.headers = cells;
         } else {
           currentExamplesBlock.data.push(cells);
           currentExamplesBlock.lineNumbers.push(lineNumber);
         }
-        lineNumber++;
         continue;
       }
 
@@ -375,7 +357,6 @@ export class FeatureParser {
           currentScenario.steps.push(trimmed);
           currentScenario.stepLines?.push(lineNumber);
         }
-        lineNumber++;
         continue;
       }
 
@@ -384,8 +365,6 @@ export class FeatureParser {
       if (backgroundTarget && !isTableRow(trimmed)) {
         backgroundTarget = null;
       }
-
-      lineNumber++;
     }
 
     flushCurrentScenario();
@@ -569,6 +548,7 @@ export class FeatureParser {
     // A `Scenario:` or tag inside a doc string is text, not Gherkin syntax.
     const fenced = docStringMask(lines);
     const allTags = this.extractTags(lines, fenced);
+    const outlineLines = scenarioOutlineLines(lines, fenced);
 
     // Parse scenarios to get scenario outline examples
     const parsedFeature = this.parseFeatureContent(content);
@@ -584,8 +564,7 @@ export class FeatureParser {
         ? undefined
         : SCENARIO_KEYWORDS.find((k) => trimmed.startsWith(k));
       if (scenarioKeyword) {
-        const isScenarioOutline =
-          scenarioKeyword === "Scenario Outline:" || scenarioKeyword === "Scenario Template:";
+        const isScenarioOutline = outlineLines.has(lineNumber - 1);
         const scenarioName = trimmed.substring(scenarioKeyword.length).trim();
 
         // Calculate the range for this scenario (multiline)

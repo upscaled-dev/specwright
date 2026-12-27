@@ -60,7 +60,10 @@ export function formatTableBlock(rows: string[]): string[] | undefined {
 
 function isTableLine(raw: string): boolean {
   const trimmed = raw.trim();
-  return trimmed.length >= 2 && trimmed.startsWith("|") && trimmed.endsWith("|");
+  if (trimmed.length < 2 || !trimmed.startsWith("|") || !trimmed.endsWith("|")) {return false;}
+  let backslashes = 0;
+  for (let index = trimmed.length - 2; trimmed[index] === "\\"; index--) {backslashes++;}
+  return backslashes % 2 === 0;
 }
 
 function leadingIndent(raw: string): string {
@@ -68,16 +71,16 @@ function leadingIndent(raw: string): string {
   return m ? m[0] : "";
 }
 
-/** Split one `| a | b |` row into cells, honoring the Gherkin `\|` escape. Cells keep the escape. */
+/** Split a row at unescaped pipes. Cells keep their escapes for formatting. */
 export function parseRow(row: string): string[] {
-  const trimmed = row.trim();
-  const inner = trimmed.slice(1, -1);
+  const trimmed = row.trimStart();
   const cells: string[] = [];
   let buf = "";
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch === "\\" && (inner[i + 1] === "|" || inner[i + 1] === "\\")) {
-      buf += inner.slice(i, i + 2);
+  // The opening pipe starts the first cell. Text after the last separator doesn't form a cell.
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\")) {
+      buf += trimmed.slice(i, i + 2);
       i++;
       continue;
     }
@@ -88,6 +91,5 @@ export function parseRow(row: string): string[] {
     }
     buf += ch;
   }
-  cells.push(buf.trim());
   return cells;
 }

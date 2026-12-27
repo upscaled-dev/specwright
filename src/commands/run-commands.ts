@@ -12,22 +12,51 @@ import type {
   SourceSnapshot,
 } from "../types";
 import { outlineNameForScenario } from "../parsers/feature-parser";
-import { fileVersion } from "../traceability/file-version";
-import { promptPaletteTags, resolvePaletteFeature, resolvePaletteScenario } from "./palette-target-resolver";
+import { fileVersion, sourceTextFingerprint } from "../traceability/file-version";
+import {
+  promptPaletteTags, resolveContextScenario, resolvePaletteFeature, resolvePaletteScenario,
+} from "./palette-target-resolver";
 import { logCapturedRunOutput, runGatewayWithProgress } from "./captured-run-progress";
 import { pathRunIntent, scenarioRunIntent, suiteRunIntent } from "./run-intent";
 import type { ClientRunIntent, RunInitiator } from "../ui/execution-client-context";
 import { resolveWorkerCount } from "./prompt-worker-count";
+
+const SCENARIO_CHANGED = "The selected scenario changed. Refresh the editor and run the current scenario again.";
 
 /**
  * Commands wired into editor/explorer context menus are invoked by VS Code with a `vscode.Uri` as the
  * first argument; programmatic/CodeLens callers pass a string path. Normalize both to an fsPath so
  * downstream path operations don't receive a Uri object.
  */
-export function commandArgFsPath(arg: unknown): string | undefined {
+function commandArgFsPath(arg: unknown): string | undefined {
   if (typeof arg === "string") {return arg;}
   const fsPath = (arg as { fsPath?: unknown } | undefined)?.fsPath;
   return typeof fsPath === "string" ? fsPath : undefined;
+}
+
+export function singleContextFsPath(arg: unknown, selected: unknown): string | undefined {
+  const filePath = commandArgFsPath(arg);
+  if (Array.isArray(selected) && selected.some((resource) => !filePath || commandArgFsPath(resource) !== filePath)) {
+    throw new Error("Select one file or folder in Explorer and try again.");
+  }
+  return filePath;
+}
+
+function matchesFile(document: vscode.TextDocument | undefined, filePath: string): document is vscode.TextDocument {
+  return document?.uri.scheme === "file" && document.uri.fsPath === filePath;
+}
+
+function requireSavedScenarioDocument(filePath: string): void {
+  const isDirtyFile = (document: vscode.TextDocument | undefined) => matchesFile(document, filePath) && document.isDirty;
+  if (isDirtyFile(vscode.window.activeTextEditor?.document) || vscode.workspace.textDocuments.some(isDirtyFile)) {
+    throw new Error("Save the feature, refresh the editor, and try again.");
+  }
+}
+
+interface ParsedFeatureState {
+  version: string;
+  parsed: ParsedFeature;
+  fingerprint: string;
 }
 
 interface ExternalRunProvider {
@@ -45,15 +74,24 @@ interface ExternalRunProvider {
 }
 
 export class RunCommands {
-  private readonly parsedFeatureCache = new Map<string, { version: string; parsed: ParsedFeature }>();
+  private readonly parsedFeatureCache = new Map<string, ParsedFeatureState>();
 
   public constructor(
     private readonly context: PlaywrightBddExtensionContext,
     private readonly provider: () => unknown
   ) {}
 
-  public async runScenario(...args: CommandArguments): Promise<void> {
+  public runScenario(...args: CommandArguments): Promise<void> {
+    return this.runScenarioCommand("run", args);
+  }
+
+  public debugScenario(...args: CommandArguments): Promise<void> {
+    return this.runScenarioCommand("debug", args);
+  }
+
+  private async runScenarioCommand(mode: RunIntent["mode"], args: CommandArguments): Promise<void> {
     let [filePath, lineNumber, scenarioName] = args as [string | undefined, number | undefined, string | undefined];
+    const sourceFingerprint = typeof args[3] === "string" ? args[3] : undefined;
     const initiatedBy: RunInitiator = filePath ? "code-lens" : "palette";
     let outlineName: string | undefined;
     if (!filePath) {
@@ -61,11 +99,14 @@ export class RunCommands {
       if (!target) {return;}
       ({ filePath, lineNumber, scenarioName, outlineName } = target);
     }
+    if (mode === "debug") {
+      this.context.logger.info(`Debugging scenario: ${scenarioName ?? "unnamed"}`, { filePath, lineNumber });
+    }
     await this.runCaptured(
-      "Scenario",
+      mode === "debug" ? "Debug scenario" : "Scenario",
       filePath,
       lineNumber,
-      this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, "run", initiatedBy)
+      this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, mode, initiatedBy, { sourceFingerprint })
     );
   }
 
@@ -94,24 +135,6 @@ export class RunCommands {
       root
     );
     this.finishGatewayRun("All tests", result);
-  }
-
-  public async debugScenario(...args: CommandArguments): Promise<void> {
-    let [filePath, lineNumber, scenarioName] = args as [string | undefined, number | undefined, string | undefined];
-    const initiatedBy: RunInitiator = filePath ? "code-lens" : "palette";
-    let outlineName: string | undefined;
-    if (!filePath) {
-      const target = await resolvePaletteScenario(this.context);
-      if (!target) {return;}
-      ({ filePath, lineNumber, scenarioName, outlineName } = target);
-    }
-    this.context.logger.info(`Debugging scenario: ${scenarioName ?? "unnamed"}`, { filePath, lineNumber });
-    await this.runCaptured(
-      "Debug scenario",
-      filePath,
-      lineNumber,
-      this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, "debug", initiatedBy)
-    );
   }
 
   public async runFeatureWithTags(...args: CommandArguments): Promise<void> {
@@ -150,7 +173,7 @@ export class RunCommands {
       "Scenario with tags",
       filePath,
       lineNumber,
-      this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, "run", initiatedBy, tags)
+      this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, "run", initiatedBy, { tagExpression: tags })
     );
   }
 
@@ -177,49 +200,44 @@ export class RunCommands {
     this.finishGatewayRun("All tests in parallel", result);
   }
 
-  public async runScenarioWithContext(...args: CommandArguments): Promise<void> {
-    const filePath = commandArgFsPath(args[0]);
-    if (!filePath) {throw new Error("File path is required");}
-    const lineNumber = typeof args[1] === "number" ? args[1] : undefined;
-    const scenarioName = typeof args[2] === "string" ? args[2] : undefined;
-
-    await this.runCaptured(
-      "Scenario with context",
-      filePath,
-      lineNumber,
-      this.scenarioIntent(
-        filePath,
-        lineNumber,
-        scenarioName,
-        undefined,
-        "run",
-        this.contextInitiator(filePath)
-      )
-    );
+  public runScenarioWithContext(...args: CommandArguments): Promise<void> {
+    return this.runContextScenario("run", args);
   }
 
-  public async debugScenarioWithContext(...args: CommandArguments): Promise<void> {
-    const filePath = commandArgFsPath(args[0]);
+  public debugScenarioWithContext(...args: CommandArguments): Promise<void> {
+    return this.runContextScenario("debug", args);
+  }
+
+  private async runContextScenario(mode: RunIntent["mode"], args: CommandArguments): Promise<void> {
+    const [resource, line, name] = args;
+    const filePath = singleContextFsPath(resource, line);
     if (!filePath) {throw new Error("File path is required");}
-    const lineNumber = typeof args[1] === "number" ? args[1] : undefined;
-    const scenarioName = typeof args[2] === "string" ? args[2] : undefined;
+    let lineNumber = typeof line === "number" ? line : undefined;
+    let scenarioName = typeof name === "string" ? name : undefined;
+    let sourceFingerprint: string | undefined;
+    if (lineNumber === undefined) {
+      const editor = vscode.window.activeTextEditor;
+      const scheme = typeof resource === "string" ? "file" : (resource as Partial<vscode.Uri>)?.scheme;
+      if (scheme !== "file" || !editor || !matchesFile(editor.document, filePath)) {
+        throw new Error("Open the feature and place the cursor inside a scenario.");
+      }
+      requireSavedScenarioDocument(filePath);
+      const target = resolveContextScenario(editor, this.context.featureParser);
+      if (target?.lineNumber === undefined) {
+        throw new Error("Place the cursor inside a scenario in the feature.");
+      }
+      ({ lineNumber, scenarioName, sourceFingerprint } = target);
+    }
     await this.runCaptured(
-      "Debug scenario",
+      mode === "debug" ? "Debug scenario" : "Scenario with context",
       filePath,
       lineNumber,
-      this.scenarioIntent(
-        filePath,
-        lineNumber,
-        scenarioName,
-        undefined,
-        "debug",
-        this.contextInitiator(filePath)
-      )
+      this.scenarioIntent(filePath, lineNumber, scenarioName, undefined, mode, "editor", { sourceFingerprint })
     );
   }
 
   public async runFeatureWithContext(...args: CommandArguments): Promise<void> {
-    const filePath = commandArgFsPath(args[0]);
+    const filePath = singleContextFsPath(args[0], args[1]);
     if (!filePath) {throw new Error("File path is required");}
     await this.runCaptured(
       "Feature with context",
@@ -284,7 +302,7 @@ export class RunCommands {
   }
 
   private contextInitiator(filePath: string): RunInitiator {
-    return vscode.window.activeTextEditor?.document.uri.fsPath === filePath ? "editor" : "explorer";
+    return matchesFile(vscode.window.activeTextEditor?.document, filePath) ? "editor" : "explorer";
   }
 
   // One parse per invocation feeds both the outline lookup and the scenario ref the intent carries.
@@ -295,7 +313,7 @@ export class RunCommands {
     outlineName: string | undefined,
     mode: RunIntent["mode"],
     initiatedBy: RunInitiator,
-    tagExpression?: string
+    { tagExpression, sourceFingerprint }: { tagExpression?: string; sourceFingerprint?: string | undefined } = {},
   ): ClientRunIntent {
     if (lineNumber === undefined && outlineName === undefined) {
       return pathRunIntent(filePath, "feature", mode, initiatedBy, tagExpression);
@@ -305,11 +323,14 @@ export class RunCommands {
     const sourceSnapshots = parsedState === undefined
       ? undefined
       : [{ filePath, version: parsedState.version }];
-    const editorExact = mode === "run" && (initiatedBy === "editor" || initiatedBy === "code-lens");
-    if (editorExact) {
+    const fromEditor = initiatedBy === "editor" || initiatedBy === "code-lens";
+    if (fromEditor) {
       this.requireCurrentEditorScenario(filePath, lineNumber, scenarioName, outlineName, parsed);
       if (parsedState === undefined) {
         throw new Error("Could not read the saved feature. Save it, refresh the editor, and run the scenario again.");
+      }
+      if (sourceFingerprint !== undefined && sourceFingerprint !== parsedState.fingerprint) {
+        throw new Error(SCENARIO_CHANGED);
       }
     }
     return scenarioRunIntent(
@@ -321,11 +342,11 @@ export class RunCommands {
       mode,
       initiatedBy,
       tagExpression,
-      editorExact ? sourceSnapshots : undefined
+      fromEditor && mode === "run" ? sourceSnapshots : undefined
     );
   }
 
-  private parsedFeature(filePath: string): { version: string; parsed: ParsedFeature } | undefined {
+  private parsedFeature(filePath: string): ParsedFeatureState | undefined {
     let before: fs.BigIntStats;
     try {
       before = fs.statSync(filePath, { bigint: true });
@@ -342,7 +363,7 @@ export class RunCommands {
       if (!parsed) {return undefined;}
       const after = fs.statSync(filePath, { bigint: true, throwIfNoEntry: false });
       if (!after?.isFile() || fileVersion(after) !== version) {return undefined;}
-      const state = { version, parsed };
+      const state = { version, parsed, fingerprint: sourceTextFingerprint(content) };
       this.parsedFeatureCache.set(filePath, state);
       return state;
     } catch {
@@ -357,13 +378,7 @@ export class RunCommands {
     outlineName: string | undefined,
     parsed: ParsedFeature | undefined
   ): void {
-    const document = vscode.workspace.textDocuments.find((candidate) => candidate.uri.fsPath === filePath)
-      ?? (vscode.window.activeTextEditor?.document.uri.fsPath === filePath
-        ? vscode.window.activeTextEditor.document
-        : undefined);
-    if (document?.isDirty) {
-      throw new Error("Save the feature, refresh the editor, and run the scenario again.");
-    }
+    requireSavedScenarioDocument(filePath);
     if (lineNumber === undefined) {return;}
     const onLine = parsed?.scenarios.find((scenario) => scenario.lineNumber === lineNumber);
     const expected = outlineName ?? scenarioName;
@@ -374,7 +389,7 @@ export class RunCommands {
       scenario.outlineLineNumber === lineNumber &&
       (expected === undefined || scenario.outlineName === expected));
     if (!matchesLine && !matchingOutline) {
-      throw new Error("The selected scenario changed. Refresh the editor and run the current scenario again.");
+      throw new Error(SCENARIO_CHANGED);
     }
   }
 }

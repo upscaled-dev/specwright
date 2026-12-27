@@ -27,6 +27,7 @@ import {
 } from "../../core/execution-gateway";
 import { runOutputFromCompletion } from "../../ui/execution-adapter";
 import { ExecutionAdmission } from "../../core/execution-admission";
+import { ProviderRegistry } from "../../core/provider-registry";
 
 const EXECUTION_IDENTITY = { engine: "legacy-direct", schemaProfile: "legacy.v1" } as const;
 
@@ -493,8 +494,11 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
   it("context-menu run commands execute only once each", async () => {
     const exec = makeExecutorSpy();
     const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
-    await handlers(mgr).runScenarioWithContext("/abs/x.feature", 3, "S");
-    await handlers(mgr).runFeatureWithContext("/abs/x.feature");
+    const filePath = writeTempFeature("Feature: F\n\nScenario: S");
+    try {
+      await handlers(mgr).runScenarioWithContext(filePath, 3, "S");
+      await handlers(mgr).runFeatureWithContext(filePath);
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
     expect(exec.runScenarioWithOutput).toHaveBeenCalledTimes(1);
     expect(exec.runPathFilterWithOutput).toHaveBeenCalledTimes(1);
     expect(exec.runScenario).not.toHaveBeenCalled();
@@ -979,8 +983,24 @@ describe("Run All in Parallel command", () => {
 });
 
 describe("context-menu run boundaries", () => {
+  const window = vscode.window as unknown as { activeTextEditor: unknown };
+  const documents = vscode.workspace.textDocuments;
+  const outline = [
+    "Feature: Payments",
+    "Scenario Outline: Pay with <card>",
+    "  Given I pay with <card>",
+    "  Examples:",
+    "    | card |",
+    "    | visa |",
+    "    | amex |",
+    "",
+    "Scenario: Refund",
+    "  Given I request a refund",
+  ].join("\n");
+
   afterEach(() => {
-    (vscode.window as unknown as { activeTextEditor: unknown }).activeTextEditor = undefined;
+    window.activeTextEditor = undefined;
+    Reflect.set(vscode.workspace, "textDocuments", documents);
     vi.restoreAllMocks();
   });
 
@@ -1060,7 +1080,198 @@ describe("context-menu run boundaries", () => {
     } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
   });
 
-  it("treats non-scenario context arguments as a feature run from the explorer", async () => {
+  it.each(["debugScenario", "debugScenarioWithContext", "runScenarioWithContext"])(
+    "%s checks the dirty file when a Git comparison with that path is open",
+    async (command) => {
+      const filePath = writeTempFeature(outline);
+      const execute = vi.fn();
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+      const document = fakeDoc(outline, filePath);
+      const comparison = { ...document, uri: { ...document.uri, scheme: "git" }, isDirty: false };
+      Reflect.set(vscode.workspace, "textDocuments", [comparison, { ...document, isDirty: true }]);
+      window.activeTextEditor = { document: fakeDoc("Feature: Other") };
+
+      try {
+        const target = command === "debugScenario" ? filePath : document.uri;
+        await handlers.get(`playwrightBddRunner.${command}`)!(target, 9, "Refund");
+        expect(execute).not.toHaveBeenCalled();
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("Save the feature"));
+      } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+    },
+  );
+
+  it("validates explicit context arguments against the saved feature when focus moves", async () => {
+    const filePath = writeTempFeature(outline);
+    const execute = vi.fn().mockResolvedValue({
+      identity: EXECUTION_IDENTITY, state: "complete", results: [], passed: 0, failed: 0, durationMs: 1,
+    });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+    const debug = handlers.get("playwrightBddRunner.debugScenarioWithContext")!;
+    window.activeTextEditor = { document: fakeDoc("Feature: Other") };
+
+    try {
+      await debug(vscode.Uri.file(filePath), 9, "Previous scenario");
+      expect(execute).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("selected scenario changed"));
+
+      await debug(vscode.Uri.file(filePath), 9, "Refund");
+      expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        mode: "debug",
+        targets: [{ kind: "scenario", scenario: { filePath, line: 9, name: "Refund", kind: "scenario" } }],
+      }), expect.anything());
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+  });
+
+  it("refuses to resolve a file menu's URI-only command from a Git comparison of that path", async () => {
+    const filePath = writeTempFeature(outline);
+    const execute = vi.fn();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+    const document = fakeDoc(outline, filePath);
+    const comparisonUri = { ...document.uri, scheme: "git" };
+    const selection = { active: { line: 6 } };
+    window.activeTextEditor = {
+      document: { ...document, uri: comparisonUri },
+      selection,
+    };
+
+    try {
+      const debug = handlers.get("playwrightBddRunner.debugScenarioWithContext")!;
+      await debug(document.uri);
+      window.activeTextEditor = { document, selection };
+      await debug(comparisonUri);
+      expect(execute).not.toHaveBeenCalled();
+      expect(error.mock.calls).toEqual([
+        [expect.stringContaining("Open the feature")],
+        [expect.stringContaining("Open the feature")],
+      ]);
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+  });
+
+  it.each(["runScenario", "debugScenario"])(
+    "%s from a registered CodeLens refuses a same-titled outline replacing the scenario on disk",
+    async (command) => {
+      const plain = "Feature: Payments\nScenario: Pay with <card>\n  Given I pay with visa";
+      const filePath = writeTempFeature(`\uFEFF${plain.replaceAll("\n", "\r\n")}`);
+      const execute = vi.fn().mockResolvedValue({
+        identity: EXECUTION_IDENTITY, state: "complete", results: [], passed: 0, failed: 0, durationMs: 1,
+      });
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      const register = vi.spyOn(vscode.languages, "registerCodeLensProvider");
+      const context = makeContext({ executionGateway: testGateway(execute) });
+      const registry = new ProviderRegistry(context.config, context.featureParser, context.logger);
+      const handlers = captureHandlers(context);
+      const id = `playwrightBddRunner.${command}`;
+      const cancellation = new vscode.CancellationTokenSource();
+
+      try {
+        registry.applyCurrent();
+        const provider = register.mock.calls[0]![1];
+        const lenses = await provider.provideCodeLenses(fakeDoc(plain, filePath), cancellation.token);
+        const lens = lenses?.find((item) => item.command?.command === id)?.command;
+        expect(lens?.arguments).toBeDefined();
+        if (!lens?.arguments) {return;}
+        await handlers.get(id)!(...lens.arguments);
+        expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          targets: [{ kind: "scenario", scenario: { filePath, line: 2, name: "Pay with <card>", kind: "scenario" } }],
+        }), expect.anything());
+
+        fs.writeFileSync(filePath, outline);
+        await handlers.get(id)!(...lens.arguments);
+        expect(execute).toHaveBeenCalledOnce();
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("selected scenario changed"));
+      } finally {
+        cancellation.dispose();
+        registry.dispose();
+        fs.rmSync(path.dirname(filePath), { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["runScenarioWithContext", "debugScenarioWithContext"])(
+    "%s targets the current row with the URI-only context menu arguments",
+    async (command) => {
+      const filePath = writeTempFeature(outline);
+      const executor = {
+        runScenarioWithOutput: vi.fn().mockResolvedValue({ success: true, output: "ok", duration: 1 }),
+        debugScenarioWithOutput: vi.fn().mockResolvedValue({ success: true, output: "ok", duration: 1 }),
+        runPathFilterWithOutput: vi.fn().mockResolvedValue({ success: true, output: "ok", duration: 1 }),
+      };
+      const handlers = captureHandlers(makeContext({ testExecutor: executor as unknown as TestExecutor }));
+      const execute = command.startsWith("debug") ? executor.debugScenarioWithOutput : executor.runScenarioWithOutput;
+
+      try {
+        window.activeTextEditor = { document: fakeDoc(outline, filePath), selection: { active: { line: 6 } } };
+        await handlers.get(`playwrightBddRunner.${command}`)!(vscode.Uri.file(filePath));
+        expect(execute).toHaveBeenCalledOnce();
+        expect(execute).toHaveBeenCalledWith(
+          expect.objectContaining({ filePath, lineNumber: 7, outlineName: "Pay with <card>" }),
+          expect.objectContaining({ resultLines: [7] }),
+        );
+        expect(executor.runPathFilterWithOutput).not.toHaveBeenCalled();
+      } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+    },
+  );
+
+  it.each(["runScenarioWithContext", "debugScenarioWithContext"])(
+    "%s refuses a URI-only invocation with no matching editor or scenario under the cursor",
+    async (command) => {
+      const filePath = writeTempFeature(outline);
+      const execute = vi.fn();
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+      const uri = vscode.Uri.file(filePath);
+
+      try {
+        window.activeTextEditor = { document: fakeDoc(outline), selection: { active: { line: 6 } } };
+        await handlers.get(`playwrightBddRunner.${command}`)!(uri, [uri]);
+        expect(error).toHaveBeenLastCalledWith(expect.stringContaining("Open the feature and place the cursor inside a scenario"));
+
+        window.activeTextEditor = { document: fakeDoc(outline, filePath), selection: { active: { line: 0 } } };
+        await handlers.get(`playwrightBddRunner.${command}`)!(uri);
+        expect(error).toHaveBeenLastCalledWith(expect.stringContaining("Place the cursor inside a scenario"));
+        expect(execute).not.toHaveBeenCalled();
+      } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+    },
+  );
+
+  it.each([
+    ["CodeLens", 5],
+    ["context menu", 5],
+  ] as const)("debug from the %s refuses an example moved onto its neighbor's saved line", async (entry, oldCursorLine) => {
+    const filePath = writeTempFeature(outline);
+    const shifted = outline.replace("    | visa |", "\n    | visa |");
+    const execute = vi.fn();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const parser = FeatureParser.create();
+    const handlers = captureHandlers(makeContext({ featureParser: parser, executionGateway: testGateway(execute) }));
+    const lens = parser.provideScenarioCodeLenses(outline, filePath).find(({ command }) =>
+      command?.command === "playwrightBddRunner.debugScenario" && command.arguments?.[1] === oldCursorLine + 2)!.command!;
+    const invoke = entry === "CodeLens"
+      ? () => handlers.get(lens.command)!(...lens.arguments!)
+      : () => handlers.get("playwrightBddRunner.debugScenarioWithContext")!(
+          vscode.Uri.file(filePath), ...lens.arguments!.slice(1)
+        );
+
+    try {
+      window.activeTextEditor = {
+        document: { ...fakeDoc(shifted, filePath), isDirty: true },
+        selection: { active: { line: oldCursorLine + 2 } },
+      };
+      await invoke();
+      expect(error).toHaveBeenLastCalledWith(expect.stringContaining("Save the feature"));
+
+      fs.writeFileSync(filePath, shifted);
+      window.activeTextEditor = { document: fakeDoc(shifted, filePath), selection: { active: { line: oldCursorLine + 2 } } };
+      await invoke();
+      expect(error).toHaveBeenLastCalledWith(expect.stringContaining("selected scenario changed"));
+      expect(execute).not.toHaveBeenCalled();
+    } finally {fs.rmSync(path.dirname(filePath), { recursive: true, force: true });}
+  });
+
+  it("runs the one selected Explorer feature and refuses a larger selection", async () => {
     const execute = vi.fn().mockResolvedValue({
       identity: EXECUTION_IDENTITY,
       state: "complete",
@@ -1069,22 +1280,21 @@ describe("context-menu run boundaries", () => {
       failed: 0,
       durationMs: 1,
     });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
     const handlers = captureHandlers(makeContext({ executionGateway: testGateway(execute) }));
+    const uri = vscode.Uri.file("/ws/login.feature");
+    const run = handlers.get("playwrightBddRunner.runFeatureFileWithContext")!;
 
-    await handlers.get("playwrightBddRunner.runScenarioWithContext")!(
-      vscode.Uri.file("/ws/login.feature"), "not-a-line", 42
-    );
-    await handlers.get("playwrightBddRunner.debugScenarioWithContext")!(
-      vscode.Uri.file("/ws/login.feature"), "not-a-line", 42
-    );
+    await run(uri, [uri, vscode.Uri.file("/ws/refund.feature")]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Select one file or folder in Explorer"));
+    expect(execute).not.toHaveBeenCalled();
 
-    expect(execute).toHaveBeenCalledTimes(2);
-    for (const [intent] of execute.mock.calls) {
-      expect(intent).toMatchObject({
-        targets: [{ kind: "path", path: "/ws/login.feature" }],
-        metadata: { initiatedBy: "explorer" },
-      });
-    }
+    await run(uri, [vscode.Uri.file(uri.fsPath)]);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]![0]).toMatchObject({
+      targets: [{ kind: "path", path: uri.fsPath }],
+      metadata: { initiatedBy: "explorer" },
+    });
   });
 
   it("does not open a Test Results session while another execution owns the gateway", async () => {

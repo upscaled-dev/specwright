@@ -1,8 +1,14 @@
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 
 // Includes replacement, resize and in-place changes. Bigints must be serialized before persistence.
 export function fileVersion(stat: Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join("/");
+}
+
+// VS Code omits the BOM and can normalize line endings when it loads the document.
+export function sourceTextFingerprint(text: string): string {
+  return createHash("sha256").update(text.replace(/^\uFEFF/u, "").replaceAll("\r\n", "\n")).digest("hex");
 }
 
 /** Post-run file identity alone cannot prove that the feature was unchanged during execution. */

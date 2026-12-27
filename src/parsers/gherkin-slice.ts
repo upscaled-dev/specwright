@@ -184,3 +184,23 @@ export function docStringMask(lines: readonly string[]): boolean[] {
     return state.inString;
   });
 }
+
+/** Zero-based scenario lines that declare an outline or own an Examples block. */
+export function scenarioOutlineLines(lines: readonly string[], fenced: readonly boolean[]): ReadonlySet<number> {
+  const outlineLines = new Set<number>();
+  let scenarioLine: number | undefined;
+  for (const [index, line] of lines.entries()) {
+    if (fenced[index]) {continue;}
+    const trimmed = line.trimStart();
+    const keyword = SCENARIO_KEYWORDS.find((candidate) => trimmed.startsWith(candidate));
+    if (keyword) {
+      scenarioLine = index;
+      if (keyword === "Scenario Outline:" || keyword === "Scenario Template:") {outlineLines.add(index);}
+    } else if (trimmed.startsWith("Rule:") || trimmed.startsWith("Background:")) {
+      scenarioLine = undefined;
+    } else if (scenarioLine !== undefined && EXAMPLES_KEYWORDS.some((candidate) => trimmed.startsWith(candidate))) {
+      outlineLines.add(scenarioLine);
+    }
+  }
+  return outlineLines;
+}

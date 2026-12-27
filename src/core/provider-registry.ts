@@ -25,6 +25,7 @@ import { isCucumberAutocompletePresent } from "../utils/cucumber-autocomplete-de
 import { workspaceExcludeGlob } from "../utils/discovery-excludes";
 import type { ProjectCapabilities } from "./onboarding";
 import { hasTraceabilityTagEvidence } from "./traceability-evidence";
+import { sourceTextFingerprint } from "../traceability/file-version";
 
 const FEATURE_SELECTORS: vscode.DocumentSelector = [
   { pattern: "**/*.feature", scheme: "file" },
@@ -133,8 +134,18 @@ export class ProviderRegistry implements vscode.Disposable {
       this.codeLensDisposable = vscode.languages.registerCodeLensProvider(
         { pattern: "**/*.feature", scheme: "file" },
         {
-          provideCodeLenses: (document: vscode.TextDocument): vscode.CodeLens[] =>
-            this.featureParser.provideScenarioCodeLenses(document.getText(), document.uri.fsPath),
+          provideCodeLenses: (document: vscode.TextDocument): vscode.CodeLens[] => {
+            const text = document.getText();
+            const lenses = this.featureParser.provideScenarioCodeLenses(text, document.uri.fsPath);
+            const fingerprint = sourceTextFingerprint(text);
+            for (const { command } of lenses) {
+              if (command?.command === "playwrightBddRunner.runScenario" ||
+                  command?.command === "playwrightBddRunner.debugScenario") {
+                command.arguments?.push(fingerprint);
+              }
+            }
+            return lenses;
+          },
         }
       );
     } else if (!this.config.enableCodeLens && this.codeLensDisposable) {

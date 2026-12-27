@@ -468,6 +468,21 @@ describe("FeatureParser.provideScenarioCodeLenses: counts per fixture", () => {
 });
 
 describe("FeatureParser.provideScenarioCodeLenses: Gherkin keyword synonyms", () => {
+  it("offers outline and row lenses on their source lines for an Example with Examples", () => {
+    const file = "/ws/checkout.feature";
+    const content = lines(
+      "Feature: Checkout", "Example: Pay", "  Given a <method> payment",
+      "  Examples:", "    | method |", "    | cash |",
+    );
+    const lenses = FeatureParser.create().provideScenarioCodeLenses(content, file);
+
+    expect(lenses.filter((lens) => lens.command?.command === "playwrightBddRunner.runScenario")
+      .map((lens) => [lens.command?.title, lens.range.start.line, lens.command?.arguments])).toEqual([
+      ["▶️ Run Scenario Outline", 1, [file, 2, "Pay"]],
+      ["▶️ Run Example", 5, [file, 6, "1: Pay - method: cash"]],
+    ]);
+  });
+
   it("emits Run/Debug lenses for 'Scenario Template:' (treated as an outline) and 'Example:'", () => {
     const parser = FeatureParser.create();
     const content = lines(
