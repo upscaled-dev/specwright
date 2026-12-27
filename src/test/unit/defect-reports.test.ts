@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_DEFECT_TEMPLATE, DefectHistory, defectText } from "../../defects/defect-history";
+import { DEFAULT_DEFECT_TEMPLATE, DefectHistory, defectText, type DefectRun } from "../../defects/defect-history";
 import type { BatchSelection } from "../../traceability/contracts";
 import { DefectReports } from "../../defects/defect-reports";
 import { FeatureParser } from "../../parsers/feature-parser";
@@ -513,6 +513,29 @@ describe("Defects history", () => {
     expect(history.list()[0]?.id).toBe("run-32");
     expect(history.retentionNotice).toBeUndefined();
     history.dispose();
+  });
+
+  it("publishes the changed run set when saving drafts evicts an older run", async () => {
+    const runs: DefectRun[] = Array.from({ length: 16 }, (_, index) => ({
+      id: `run-${index}`, name: `Run ${index}`, createdAt: 16 - index, count: 42, omitted: 0, pinned: false, status: "failed",
+      failures: Array.from({ length: 42 }, (_, failure) => ({
+        id: `failure-${failure}`, name: "Pay with Visa", source: "checkout.feature", attempt: 1,
+        outcome: "failed", error: "x".repeat(6_000), evidence: [], steps: [],
+      })),
+    }));
+    const state = { get: () => ({ runs }), update: () => Promise.resolve() } as Pick<Memento, "get" | "update">;
+    const history = new DefectHistory(state, FeatureParser.create(Logger.create()));
+    const evidence = vi.fn(() => history.list().map(({ id }) => id));
+    history.onDidChangeRunEvidence(evidence);
+    try {
+      await history.editFields(runs[0]!.failures.slice(0, 5).map(({ id }) => ({
+        runId: "run-0", failureId: id, field: "description", value: "x".repeat(DEFECT_TEXT_LIMIT),
+      })));
+      expect(history.list().map(({ id }) => id)).toEqual(runs.slice(0, -1).map(({ id }) => id));
+      expect(evidence).toHaveReturnedWith(runs.slice(0, -1).map(({ id }) => id));
+    } finally {
+      history.dispose();
+    }
   });
 
   it("protects pinned failures and keeps per-run cleanup separate from publish artifacts and evidence", async () => {

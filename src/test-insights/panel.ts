@@ -53,7 +53,7 @@ export class TestInsights implements vscode.Disposable {
     this.script = vscode.Uri.joinPath(context.extensionUri, "dist", "test-insights.js");
     this.disposables = [
       this.history.onDidChange(() => {if (!this.importing) {this.sendCatalog().catch(() => undefined);}}),
-      this.defects.onDidChange(() => {this.sendCatalog().catch(() => undefined);}),
+      this.defects.onDidChangeRunEvidence(() => {this.sendCatalog().catch(() => undefined);}),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(`playwrightBddRunner.${TEST_INSIGHTS_RETENTION_SETTING}`)) {this.history.prune().catch(() => undefined);}
       }),

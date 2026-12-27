@@ -57,6 +57,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
   const workspaceState = state();
   const defects = new DefectHistory(workspaceState, FeatureParser.create(logger));
   const browserCode = await browserClientCode("test-insights");
+  const catalog = vi.spyOn(TestInsightsHistory.prototype, "catalog");
   const saved = new Map<string, string>();
   const saveDialog = vi.spyOn(vscode.window, "showSaveDialog");
   const confirm = vi.spyOn(vscode.window, "showWarningMessage");
@@ -167,6 +168,11 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     expect(detailScroll.scrollTop).toBe(0);
     expect(detailScroll.scrollLeft).toBe(0);
     expect(find(".pager .range").textContent).toContain("26–27 of 27 cases");
+    const catalogReads = catalog.mock.calls.length;
+    await defects.editFields([{ runId: defect.id, failureId: defect.failures[0]!.id, field: "summary", value: "Visa draft" }]);
+    await Promise.all(catalog.mock.results.slice(catalogReads).map(({ value }) => value));
+    expect(find(".pager .range").textContent).toContain("26–27 of 27 cases");
+    expect(defects.list()[0]?.failures[0]?.draft?.summary).toBe("Visa draft");
     find(".pager button[data-move=prev]").click();
     find(".pager button[data-move=last]").click();
     find(".pager button[data-move=first]").click();
@@ -254,6 +260,10 @@ it("renders real recorded checkout runs in the bundled report and exports only t
       expect(clickDownload).toHaveBeenCalledOnce();
     } finally {offline.window.close();}
 
+    await defects.editFailure(defect.id, defect.failures[0]!.id, (failure) =>
+      ({ ...failure, report: { kind: "linked", site: "shop.atlassian.net", key: "SHOP-306" } }));
+    await vi.waitFor(() => expect(find("#ranking").textContent).toContain("SHOP-306"));
+
     await fs.unlink(corrupted);
     const outstanding = await fs.readFile(path.join(files, `${ids[0]!}.json`), "utf8");
     const archived = { ...JSON.parse(outstanding), startedAt: Date.now() - 40 * DAY_MS };
@@ -340,6 +350,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     dom?.window.close();
     await view?.dispose();
     defects.dispose();
+    catalog.mockRestore();
     vscode.workspace.fs.writeFile = oldWrite;
     folders.workspaceFolders = originalFolders;
     saveDialog.mockRestore();

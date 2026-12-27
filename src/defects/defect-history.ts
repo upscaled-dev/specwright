@@ -236,9 +236,25 @@ function retain(runs: DefectRun[], keep: ReadonlySet<string>, unreadable: readon
   return { runs, removedDraft };
 }
 
+function runEvidenceChanged(previous: readonly DefectRun[], next: readonly DefectRun[]): boolean {
+  if (previous === next) {return false;}
+  return previous.length !== next.length || next.some((run, index) => {
+    const before = previous[index];
+    if (run.id !== before?.id) {return true;}
+    if (run.failures === before.failures) {return false;}
+    return run.failures.length !== before.failures.length || run.failures.some(({ id, report }, failureIndex) => {
+      const prior = before.failures[failureIndex];
+      return id !== prior?.id || report?.key !== prior.report?.key || (report?.key !== undefined &&
+        (report.kind === "creating") !== (prior.report?.kind === "creating"));
+    });
+  });
+}
+
 export class DefectHistory {
   private readonly emitter = new EventEmitter<"recorded" | "changed">();
   public readonly onDidChange = this.emitter.event;
+  private readonly runEvidence = new EventEmitter<void>();
+  public readonly onDidChangeRunEvidence = this.runEvidence.event;
   private current: History;
   private capture: CapturedRun | undefined;
   private pending: Promise<unknown> = Promise.resolve();
@@ -267,7 +283,7 @@ export class DefectHistory {
   public get template(): string {return typeof this.current.template === "string" ? this.current.template : DEFAULT_DEFECT_TEMPLATE;}
   public get retentionNotice(): History["retentionNotice"] {return this.current.retentionNotice;}
   public ready(): Promise<unknown> {return this.pending;}
-  public dispose(): void {this.capture?.sourceScan?.abort(); this.emitter.dispose();}
+  public dispose(): void {this.capture?.sourceScan?.abort(); this.emitter.dispose(); this.runEvidence.dispose();}
   public protectUnsavedDrafts(runIds: Iterable<string>): void {this.draftRunIds = new Set(runIds);}
 
   public begin(handle: number): void {
@@ -392,12 +408,14 @@ export class DefectHistory {
 
   private update(change: (history: History) => History, notification: "recorded" | "changed" = "changed"): Promise<void> {
     const save = this.pending.catch(() => undefined).then(async () => {
-      const next = change(this.current);
+      const previous = this.current;
+      const next = change(previous);
       // Preserve unreadable records within the same retention budget on subsequent edits.
       const { unreadable, ...stored } = next;
       await this.state.update(STORAGE_KEY, unreadable.length ? { ...stored, runs: [...stored.runs, ...unreadable] } : stored);
       this.current = next;
       this.emitter.fire(notification);
+      if (runEvidenceChanged(previous.runs, next.runs)) {this.runEvidence.fire();}
     });
     this.pending = save;
     return save;

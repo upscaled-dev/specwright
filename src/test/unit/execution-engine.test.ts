@@ -11,7 +11,10 @@ import {
   CoreClientUnavailableError,
   UnavailableCoreExecutionGateway,
 } from "../../core/core-client";
-import { ExecutionAlreadyRunningError } from "../../core/execution-gateway";
+import { ExecutionAlreadyRunningError, LegacyDirectExecutionGateway } from "../../core/execution-gateway";
+import type { RunOutputResult, TestExecutor } from "../../core/test-executor";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import type {
   ExecutionDiagnostic,
   ExecutionDiscovery,
@@ -138,17 +141,18 @@ describe("SelectedExecutionGateway", () => {
     await expect(running).resolves.toEqual(complete);
     await expect(router.run(second)).rejects.toThrow("was already consumed");
     await router.dispose();
-    // Disposal cancels every handle still prepared, so a leaked one would show up here.
     expect(legacy.cancel).not.toHaveBeenCalled();
   });
 
-  it("cancels an active run before disposing both engines and rejects later selection", async () => {
+  it("cancels the active run and discards queued handles when disposing both engines", async () => {
     const legacy = gateway(complete.identity);
     const core = gateway(complete.identity);
+    vi.mocked(legacy.prepare).mockResolvedValueOnce({ operationId: "queued", identity: complete.identity, intent });
     let resolve!: (completion: RunCompletion) => void;
     vi.mocked(legacy.run).mockReturnValue(new Promise((done) => {resolve = done;}));
     vi.mocked(legacy.cancel).mockImplementation(async () => {resolve(complete);});
     const router = new SelectedExecutionGateway(new ExecutionSelectionOwner(), { "legacy-direct": legacy, "core-client": core });
+    const queued = await router.prepare(intent);
     const running = router.run(await router.prepare(intent));
     await router.dispose();
     await running;
@@ -156,6 +160,7 @@ describe("SelectedExecutionGateway", () => {
     expect(legacy.dispose).toHaveBeenCalledOnce();
     expect(core.dispose).toHaveBeenCalledOnce();
     expect(() => router.discover()).toThrow("has been disposed");
+    await expect(router.run(queued)).rejects.toThrow("already consumed");
   });
   it("freezes one engine before prepare and keeps it for the run", async () => {
     let selected: "legacy-direct" | "core-client" = "legacy-direct";
@@ -204,20 +209,43 @@ describe("SelectedExecutionGateway", () => {
     expect(legacy.run).not.toHaveBeenCalled();
   });
 
-  it("invalidates a prepared handle cancelled before it runs", async () => {
-    const legacy = gateway({ engine: "legacy-direct", schemaProfile: LEGACY_SCHEMA_PROFILE });
-    const core = gateway({ engine: "core-client", schemaProfile: CORE_SCHEMA_PROFILE });
-    const router = new SelectedExecutionGateway(
-      new ExecutionSelectionOwner(),
-      { "legacy-direct": legacy, "core-client": core }
+  it("discards a cancelled prepared handle while the active run reports its passing scenario", async () => {
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {markStarted = resolve;});
+    let finish!: (output: RunOutputResult) => void;
+    const runSuiteWithOutput: TestExecutor["runSuiteWithOutput"] = (signal) => new Promise((resolve) => {
+      finish = resolve;
+      signal?.addEventListener("abort", () => {
+        resolve({ success: false, output: "", error: "Cancelled", duration: 1 });
+      }, { once: true });
+      markStarted();
+    });
+    const legacy = new LegacyDirectExecutionGateway(
+      { runSuiteWithOutput } as TestExecutor, FeatureParser.create(), trustedWorkspace()
     );
-    const prepared = await router.prepare(intent);
+    const router = new SelectedExecutionGateway(new ExecutionSelectionOwner(), {
+      "legacy-direct": legacy, "core-client": gateway(complete.identity),
+    });
+    const queued = await router.prepare(intent);
+    const running = router.run(await router.prepare(intent));
+    await started;
 
-    await router.cancel(prepared);
-
-    expect(legacy.cancel).toHaveBeenCalledWith(expect.objectContaining({ operationId: "operation" }));
-    await expect(router.run(prepared)).rejects.toThrow("already consumed");
-    expect(legacy.run).not.toHaveBeenCalled();
+    await router.cancel(queued);
+    finish({
+      success: true,
+      output: "1 passed",
+      duration: 1,
+      scenarioDetails: [{
+        featurePath: "/ws/checkout.feature", lineNumber: 7, scenarioName: "Pay with a saved card", status: "passed",
+      }],
+    });
+    await expect(running).resolves.toMatchObject({
+      state: "complete",
+      passed: 1,
+      failed: 0,
+      results: [{ scenario: { filePath: "/ws/checkout.feature", line: 7, name: "Pay with a saved card" }, outcome: "passed" }],
+    });
+    await expect(router.run(queued)).rejects.toThrow("already consumed");
   });
 
   it("fails closed with a stable diagnostic when Core artifacts are unavailable", async () => {

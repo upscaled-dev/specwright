@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs/promises";
+import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -20,6 +20,7 @@ import { FeatureParser } from "../../parsers/feature-parser";
 import { nodeEvidenceFs } from "../../traceability/evidence-resolution";
 import { readFileVersion } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
+import { normalizePathKey } from "../../utils/playwright-json-parser";
 import { parseDefectsClientMessage, type DefectsHostMessage, type TrackedDefect } from "../../webview/defects-protocol";
 import { jiraBasicAuthHeader, type FetchLike } from "../../xray/jira-project-search";
 import { makeConfig } from "./helpers/test-executor-driver";
@@ -752,6 +753,81 @@ describe("tracked defect message admission", () => {
 });
 
 describe("tracking resource and recovery boundaries", () => {
+  it("reuses an unchanged case inventory and rechecks exact targets and duplicate owners after edits", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-case-reuse-"));
+    const checkout = vscode.Uri.file(path.join(root, "checkout.feature"));
+    const refunds = vscode.Uri.file(path.join(root, "refund.feature"));
+    const find = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue([checkout, refunds]);
+    const folder = vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockReturnValue({ uri: vscode.Uri.file(root), index: 0, name: "checkout" });
+    const parser = FeatureParser.create(logger);
+    const parseContent = parser.parseFeatureContent.bind(parser);
+    const parse = vi.spyOn(parser, "parseFeatureContent");
+    const access = vi.spyOn(fs, "access");
+    const identity = { id: "pay-card" };
+    const checkoutText = "Feature: Checkout\n@SW_CASE_pay-card\nScenario: Pay with Visa\n  Given a saved card";
+    try {
+      await fs.writeFile(checkout.fsPath, checkoutText);
+      await fs.writeFile(refunds.fsPath, "Feature: Refunds\n@SW_CASE_refund\nScenario: Refund a charge\n  Given a payment");
+      const first = await readDefectCases(parser);
+      expect(first.exact(identity)).toMatchObject({
+        scenario: { filePath: normalizePathKey(checkout.fsPath), line: 3, name: "Pay with Visa" },
+        sourceVersion: await readFileVersion(checkout.fsPath),
+      });
+
+      find.mockResolvedValue([refunds, checkout]);
+      const repeated = await readDefectCases(parser);
+      expect(repeated.exact(identity)).toEqual(first.exact(identity));
+      expect(parse).toHaveBeenCalledTimes(2);
+      expect(find).toHaveBeenCalledTimes(2);
+      const exact = repeated.exact(identity)!;
+      expect(Reflect.set(exact, "sourceVersion", "stale")).toBe(false);
+      expect(Reflect.set(exact.scenario, "line", 99)).toBe(false);
+      expect(() => repeated.add(checkout.fsPath, parse.mock.results[0]?.value)).toThrow("case inventory is complete");
+
+      access.mockRejectedValueOnce(new Error("Permission denied"));
+      const unreadable = await readDefectCases(parser);
+      expect(unreadable.incomplete).toContain("refund.feature");
+      expect(unreadable.exact(identity)).toBeUndefined();
+      expect((await readDefectCases(parser)).exact(identity)).toEqual(exact);
+
+      const replacement = path.join(root, "replacement.txt");
+      await fs.writeFile(replacement, checkoutText.replace("Visa", "Amex"));
+      await fs.rename(replacement, checkout.fsPath);
+      const replaced = await readDefectCases(parser);
+      expect(replaced.exact(identity)).toMatchObject({
+        scenario: { name: "Pay with Amex" }, sourceVersion: await readFileVersion(checkout.fsPath),
+      });
+      expect(replaced.exact(identity)?.sourceVersion).not.toBe(first.exact(identity)?.sourceVersion);
+
+      const duplicate = vscode.Uri.file(path.join(root, "duplicate.feature"));
+      await fs.writeFile(duplicate.fsPath, checkoutText);
+      find.mockResolvedValue([refunds, checkout, duplicate]);
+      parse.mockImplementationOnce(parseContent).mockImplementationOnce(parseContent).mockReturnValueOnce(null);
+      const incomplete = await readDefectCases(parser);
+      const ambiguous = await readDefectCases(parser);
+      expect.soft(incomplete).toMatchObject({ incomplete: expect.stringContaining("duplicate.feature") });
+      expect.soft(incomplete.exact(identity)).toBeUndefined();
+      expect(ambiguous.incomplete).toBeUndefined();
+      expect(ambiguous.exact(identity)).toBeUndefined();
+      expect(ambiguous.named([identity])).toEqual([]);
+
+      await fs.rm(duplicate.fsPath);
+      find.mockResolvedValue([refunds, checkout]);
+      expect((await readDefectCases(parser)).exact(identity)?.scenario.name).toBe("Pay with Amex");
+      if (process.platform !== "win32") {
+        const moved = path.join(root, "checkout.txt");
+        await fs.rename(checkout.fsPath, moved);
+        await fs.symlink(moved, checkout.fsPath);
+        const unsafe = await readDefectCases(parser);
+        expect(unsafe.incomplete).toContain("symbolic link");
+        expect(unsafe.exact(identity)).toBeUndefined();
+      }
+    } finally {
+      for (const spy of [find, folder, parse, access]) {spy.mockRestore();}
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("uses bounded repository discovery and preserves manual reporting when inventory is incomplete", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-case-index-"));
     const noTags = vscode.Uri.file(path.join(root, "plain.feature"));
@@ -779,9 +855,12 @@ describe("tracking resource and recovery boundaries", () => {
       await expect(readDefectCases(parser, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
       expect(find).toHaveBeenCalledTimes(4);
 
+      await fs.appendFile(noTags.fsPath, "\n  Given a stored card");
       read.mockRejectedValueOnce(new Error("Source changed while reading"));
       find.mockResolvedValueOnce([noTags]);
       await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("plain.feature") });
+      find.mockResolvedValueOnce([noTags]);
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: undefined });
       folder.mockReturnValueOnce(undefined);
       find.mockResolvedValueOnce([noTags]);
       await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("plain.feature") });

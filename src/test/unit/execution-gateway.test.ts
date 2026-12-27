@@ -1759,6 +1759,21 @@ describe("LegacyDirectExecutionGateway", () => {
 });
 
 describe("LegacyArtifactGateway lifecycle diagnostics", () => {
+  it("captures the outcome for the issued handle after running a copy with the same operation ID", async () => {
+    const { gateway, store } = rig();
+    const selection = { kind: "scenario", scenario: A } as const;
+    const prepared = await gateway.prepare(selectedIntent([selection], selection));
+
+    const copied = await gateway.run({ ...prepared });
+    const issued = await gateway.run(prepared);
+
+    const passed = { state: "complete", passed: 1, results: [{ scenario: A, outcome: "passed" }] };
+    expect(copied).toMatchObject(passed);
+    expect(issued).toMatchObject({ ...passed, artifactId: "artifact-complete" });
+    expect(copied.artifactId).toBeUndefined();
+    expect(store.beginBatch).toHaveBeenCalledExactlyOnceWith(selection, []);
+  });
+
   const prepared = { operationId: "operation-1", identity: { engine: "legacy-direct" }, intent: { mode: "run", targets: [] } } as never;
   const completion = (state: "complete" | "partial" | "cancelled") => ({ identity: { engine: "legacy-direct" }, state, results: [], output: "", passed: 0, failed: 0, durationMs: 1 }) as never;
 
@@ -1835,7 +1850,7 @@ describe("LegacyArtifactGateway lifecycle diagnostics", () => {
       initiatedBy: "test-explorer",
       captureState: "missing",
     }));
-    expect((executed.gateway as unknown as { captures: Map<string, unknown> }).captures.size).toBe(0);
+    expect(executed.engine.executeWithArtifactBatch).not.toHaveBeenCalled();
   });
 
   it("logs the initiator once when capture ownership preparation rejects", async () => {
@@ -1851,7 +1866,7 @@ describe("LegacyArtifactGateway lifecycle diagnostics", () => {
       initiatedBy: "test-explorer",
       captureState: "missing",
     }));
-    expect((rejected.gateway as unknown as { captures: Map<string, unknown> }).captures.size).toBe(0);
+    expect(rejected.engine.executeWithArtifactBatch).not.toHaveBeenCalled();
   });
 });
 

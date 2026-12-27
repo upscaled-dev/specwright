@@ -150,7 +150,6 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
       const queued = this.prepared.get(prepared.operationId);
       if (queued?.exposed === prepared) {
         this.prepared.delete(prepared.operationId);
-        await queued.gateway.cancel(queued.prepared);
         return;
       }
       const active = this.active.get(prepared.operationId);
@@ -170,9 +169,7 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
     if (this.disposed) {return;}
     this.disposed = true;
     await this.cancel();
-    const queued = [...this.prepared.values()];
     this.prepared.clear();
-    await Promise.all(queued.map(({ gateway, prepared }) => gateway.cancel(prepared)));
     await Promise.all(
       [...new Set(Object.values(this.engines))].map((gateway) => Promise.resolve(gateway.dispose()))
     );

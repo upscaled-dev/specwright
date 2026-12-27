@@ -54,7 +54,7 @@ function captureCoverage(intent: RunIntent, capture: ExecutionClientContext): Ru
 }
 
 export class LegacyArtifactGateway implements ExecutionGateway {
-  private readonly captures = new Map<string, ReturnType<typeof executionClientContextForCapture>>();
+  private captures = new WeakMap<PreparedExecution, ReturnType<typeof executionClientContextForCapture>>();
   private readonly listeners = new Set<(event: ExecutionEvent) => void>();
 
   constructor(
@@ -89,9 +89,10 @@ export class LegacyArtifactGateway implements ExecutionGateway {
   public async prepare(intent: RunIntent, startedAt = Date.now()): Promise<PreparedExecution> {
     const initiatedBy = executionClientContext(intent)?.initiatedBy ?? "unknown";
     try {
+      const captures = this.captures;
       const capture = executionClientContextForCapture(intent, this.artifactOwnership);
       const prepared = await this.engine.prepare(intent);
-      this.captures.set(prepared.operationId, capture);
+      captures.set(prepared, capture);
       return prepared;
     } catch (error) {
       this.logLifecycle(
@@ -121,7 +122,7 @@ export class LegacyArtifactGateway implements ExecutionGateway {
   public cancel(prepared?: PreparedExecution): Promise<void> {return this.engine.cancel(prepared);}
 
   public async dispose(): Promise<void> {
-    this.captures.clear();
+    this.captures = new WeakMap();
     this.listeners.clear();
     await this.engine.dispose();
   }
@@ -132,8 +133,8 @@ export class LegacyArtifactGateway implements ExecutionGateway {
     mode: "run" | "debug",
     startedAt: number
   ): Promise<RunCompletion> {
-    const capture = this.captures.get(prepared.operationId);
-    this.captures.delete(prepared.operationId);
+    const capture = this.captures.get(prepared);
+    this.captures.delete(prepared);
     const forwarded = {
       ...options,
       onEvent: (event: ExecutionEvent) => {

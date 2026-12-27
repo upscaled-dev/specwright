@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { relativeChildPath } from "../utils/working-dir";
@@ -18,15 +18,23 @@ export function inFolder(root: string, file: string): boolean {
   return relativeChildPath(root, file) !== undefined;
 }
 
-async function fileInFolder(file: string, root: string | undefined): Promise<string | undefined> {
+async function fileInFolder(
+  file: string, root: string | undefined, resolveRoot: (root: string) => Promise<string> = fs.realpath,
+): Promise<string | undefined> {
   if (!path.isAbsolute(file)) {return undefined;}
   if (!root) {return file;}
   if (!inFolder(root, file)) {return undefined;}
-  const resolvedRoot = await fs.realpath(root);
+  const resolvedRoot = await resolveRoot(root);
   const resolvedFile = await fs.realpath(file);
   const expected = path.join(resolvedRoot, path.relative(root, file));
   return inFolder(resolvedRoot, resolvedFile) && path.relative(expected, resolvedFile) === ""
     ? resolvedFile : undefined;
+}
+
+async function inspectDefectFile(file: string): Promise<Pick<DefectFile, "version" | "size"> | undefined> {
+  const stat = await fs.lstat(file, { bigint: true });
+  return stat.isFile() && stat.size <= EVIDENCE_MAX_FILE_BYTES
+    ? { version: fileVersion(stat), size: Number(stat.size) } : undefined;
 }
 
 export async function captureDefectFile(
@@ -37,13 +45,41 @@ export async function captureDefectFile(
   try {
     const resolved = await fileInFolder(file, root);
     if (!resolved) {return undefined;}
-    const stat = await fs.lstat(resolved, { bigint: true });
-    const version = fileVersion(stat);
-    if (!stat.isFile() || stat.size > EVIDENCE_MAX_FILE_BYTES || (expected !== undefined && expected !== version)) {return undefined;}
-    return { id: randomUUID(), file, root, version, size: Number(stat.size) };
+    const info = await inspectDefectFile(resolved);
+    if (!info || (expected !== undefined && expected !== info.version)) {return undefined;}
+    return { id: randomUUID(), file, root, ...info };
   } catch {
     return undefined;
   }
+}
+
+type ScannedFile = Pick<DefectFile, "file" | "version" | "size"> & { readonly root: string; readonly resolved: string };
+
+export function defectFileScan() {
+  const roots = new Map<string, Promise<string>>();
+  const resolveRoot = (root: string): Promise<string> => {
+    const resolved = roots.get(root) ?? fs.realpath(root);
+    roots.set(root, resolved);
+    return resolved;
+  };
+  return {
+    async inspect(file: string, root: string): Promise<ScannedFile | undefined> {
+      try {
+        const resolved = await fileInFolder(file, root, resolveRoot);
+        if (!resolved) {return undefined;}
+        const info = await inspectDefectFile(resolved);
+        if (!info) {return undefined;}
+        await fs.access(resolved, constants.R_OK);
+        return { file, root, resolved, ...info };
+      } catch {
+        return undefined;
+      }
+    },
+    async read(ref: ScannedFile, maxBytes: number, signal?: AbortSignal): Promise<Buffer | undefined> {
+      const resolved = await fileInFolder(ref.file, ref.root, resolveRoot);
+      return resolved === ref.resolved ? nodeEvidenceFs.read(resolved, maxBytes, ref.version, signal) : undefined;
+    },
+  };
 }
 
 export async function usableDefectFile(evidence: DefectFile): Promise<string | undefined> {

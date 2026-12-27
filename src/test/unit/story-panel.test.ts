@@ -146,7 +146,7 @@ async function open(options: {
       traceabilityPanelActive: !!options.xray, getSnapshot,
       getActiveAdapter: () => ({ metadata: { snapshot: getMetadata } }), onDidChangeSnapshot: reset.event,
     },
-    defects: { onDidChange: change.event, list: () => defects },
+    defects: { onDidChangeRunEvidence: change.event, list: () => defects },
     credentials: { getJiraCredentials, onDidChange: reset.event },
   } as unknown as ConstructorParameters<typeof StoryPanel>[0]);
   await panel.open("stories");

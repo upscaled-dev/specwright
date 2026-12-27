@@ -106,7 +106,7 @@ export class StoryPanel implements vscode.Disposable {
       }),
       provider.onDidChangeDiscovery(() => {if (!this.loading) {this.load("presentation").catch(() => undefined);}}),
       traceability.onDidChangeSnapshot(() => this.rebuild(true)),
-      defects.onDidChange(() => this.rebuild(false)),
+      defects.onDidChangeRunEvidence(() => this.rebuild(false)),
       credentials.onDidChange(reset), onDidSaveJiraConnection(reset), vscode.workspace.onDidGrantWorkspaceTrust(reset),
       vscode.workspace.onDidChangeConfiguration(e => {
         if (STORY_SETTINGS.some(setting => e.affectsConfiguration(setting))) {reset();}
