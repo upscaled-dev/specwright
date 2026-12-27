@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MapBrowser } from "../../framework-map/browser";
+import { redactFrameworkMapText } from "../../framework-map/presentation";
 import { FrameworkRetrieval } from "../../framework-map/retrieval";
 import { TitleSearch } from "../../framework-map/search";
 import type { MapGraph, MapNode } from "../../webview/framework-map-protocol";
@@ -81,7 +82,7 @@ describe("offline title search", () => {
   });
 
   it("keeps navigation available when a pathological number of terms exceeds the index budget", () => {
-    const nodes = Array.from({ length: 510 }, (_, i) => node(String(i), "x ".repeat(1000)));
+    const nodes = Array.from({ length: 1001 }, (_, i) => node(String(i), "x ".repeat(1000)));
     nodes.push(node("target", "A unique match"));
     const browser = new MapBrowser(graph(nodes));
     const results = browser.search({ type: "search", query: "a unique match", filter: "nodes", page: 0 });
@@ -217,4 +218,79 @@ it("can find a file location without matching case, and intersects all title ter
   expect(find("???")).toEqual([["punctuation", "exact"]]);
   expect(find("nonexistent checkout")).toEqual([]);
   expect(new TitleSearch([]).rank("checkout", [])).toEqual([]);
+});
+
+it("searches titles when no source line matches a location", () => {
+  const nodes = [node("literal", "Check cart.ts:20"), node("port", "Call api.shop.test:8443 twice"), node("line", "Pay", "Scenario", 7, "features/cart.feature")];
+  const browser = new MapBrowser(graph(nodes));
+  const search = (query: string, filter: "scenarios" | "evidence" = "scenarios") =>
+    browser.search({ type: "search", query, filter, page: 0 }).rows.map(({ id }) => id);
+  expect(search("cart.ts:20")).toEqual(["literal"]);
+  expect(search("api.shop.test:8443")).toEqual(["port"]);
+  expect(search("api.shop.test:8443", "evidence")).toEqual(["port"]);
+  expect(search("cart.feature:7")).toEqual(["line"]);
+  expect(search("cart.feature:8")).toEqual([]);
+});
+
+it("keeps source order in the picker when equal scores differ only by rounding", () => {
+  // At mean length 45, the adjusted length penalty per occurrence is equal for the first two.
+  const nodes = [43, 72, ...Array<number>(8).fill(42), 44].map((length, i) => {
+    const count = i === 0 ? 2 : i === 1 ? 3 : 1;
+    return node(String(i), "invoice ".repeat(count) + "x ".repeat(length - count));
+  });
+  const first = (rows: MapNode[]) => new MapBrowser(graph(rows))
+    .search({ type: "search", query: "invoice", filter: "scenarios", page: 0 }).rows.slice(0, 2).map(({ id }) => id);
+  expect(first(nodes)).toEqual(["0", "1"]);
+  expect(first([...nodes].reverse())).toEqual(["1", "0"]);
+});
+
+it("ranks a digit-bearing name by the words inside it in the picker", () => {
+  const nodes = [node("long", "Reopen the checkout after a long wait"), node("version", "CheckoutV2 opens")];
+  const rows = new MapBrowser(graph(nodes)).search({ type: "search", query: "checkout", filter: "scenarios", page: 0 }).rows;
+  expect(rows.map(({ id }) => id)).toEqual(["version", "long"]);
+});
+
+it.each([
+  "Authorization: manager approves refunds over 100", "Authorization: admin can approve refunds", "Authorization: PayPal approves refunds over $1,000.50.",
+  "Authorization: users (admins) may approve", "Authorization = two-step approval isn't optional", "Authorization: the key is swordfish",
+  "Authorization: correct horse battery staple", "Authorization header is required for refunds",
+  "Basic checkout must succeed", "Basic Checkout opens", "BASIC PayPal refund", "Basic sign-in works", "Basic authentication", "the Basic plan",
+  "Choose the Basic plan for 3 projects", "Basic swordfish",
+  ...["Only", "Ok", "Old", "Olga", "Ogle"].flatMap((word) => [`Authorization: ${word} admins may refund`, `Basic ${word}`]),
+  "Basic API access", "Basic SSO login", "Basic JBSW opens", 'Choose "Basic API access"', "Authorization: only API admins may refund",
+])("keeps the ordinary wording %s in labels", (text) => {
+  expect(redactFrameworkMapText(text)).toBe(text);
+});
+
+const encoded = (text: string) => Buffer.from(text).toString("base64");
+
+it.each([
+  "Authorization: Bearer hunter", "Authorization: Basic hunter", "Authorization: Token hunter two three four", "Authorization: hunter",
+  "Authorization: Custom hunter", "Authorization: Negotiate hunter two three", "Authorization: ApiKey hunter two three", "Authorization:\n hunter",
+  "Authorization: Custom abc\r\n hunter", "Authorization: manager approves refunds\n aHVudGVyOmh1bnRlcg==", "Authorization: my key is a8Hunter9",
+  "Authorization: use key hunter=1", "Authorization: 'hunter two three four'", '"authorization": "hunter two three four"', 'authorization "hunter"',
+  "Proxy-Authorization: Digest username=hunter", "basic hunter2", "Basic HUNTER", "Bearer hunter", "basic\n hunter",
+  "Authorization: one two three password: hunter", "password=hunter", "Authorization: one two three\n four hunter",
+  "Authorization:\n one two three hunter", 'Authorization: the key is "hunter"', "Authorization: use the key HUNTER",
+])("removes the credential from %s", (text) => {
+  expect(redactFrameworkMapText(text)).toContain("[redacted]");
+  expect(redactFrameworkMapText(text)).not.toMatch(/hunter|aHVud/i);
+});
+
+it.each([
+  "Authorization: 4929 1234 5678 9012", "Authorization: JBSW EHPK ABCD WXYZ", "Authorization: the card is 492 912 345", "Basic 4821",
+  "Authorization: the pin is 4821", "Basic JBSW", "Basic ABCDEF access", "Basic JBSW I",
+  "Authorization: JBSW EHPK ABCD wxyz", "Authorization: JBSW EHPK wxyz", "Basic JBSW EHPK opens", "Basic JBSW EHPK ABCD opens",
+])("removes digit-only and capital-only groups from %s", (text) => {
+  expect(redactFrameworkMapText(text)).toMatch(/^(?:Authorization: )?\[redacted\](?: access| opens)?$/);
+});
+
+it.each([
+  ["Jim:gable", encoded("Jim:gable")], ["without padding", encoded("alice:wonder").replaceAll("=", "")],
+  ["with the URL-safe alphabet", Buffer.from("zoë:ÿÿ>>??").toString("base64url")], ["ending a sentence", `${encoded("Jim:gable")}.`],
+  ["in Latin-1", Buffer.from("Jim:fäble", "latin1").toString("base64")], ["with a line break and no padding", encoded("Jim:gab\n").replaceAll("=", "")],
+  ["with an empty user", encoded(`:${"a7Kd".repeat(13)}`)],
+  ["with an empty user and a word-shaped value", encoded(":gallery").replaceAll("=", "")],
+])("removes an encoded user and password %s after Basic", (_, value) => {
+  expect(redactFrameworkMapText(`I send the header value "Basic ${value}"`)).not.toContain(value.replace(/\.$/, ""));
 });

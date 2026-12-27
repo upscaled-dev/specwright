@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run single scenarios and Examples rows from generated specs up to 8 MiB. Above that, Specwright asks you to run the whole feature or split it, instead of telling you to regenerate the spec.
 - Match feature and folder runs by path alone when the `playwrightBddRunner.featuresGenDir` directory does not exist, instead of refusing to run.
 - **Specwright: Search Jira Project** refuses a project key or search that contains the saved Jira token, or is a piece of it 16 characters or longer. You can now search for your account email.
+- Keep ordinary wording such as "Basic checkout" and "Authorization: manager approves refunds" in Framework Map labels and exports. Credential masking now leaves text there if it reads as plain words, so check exports for passwords made of ordinary words. When `Basic` is followed by several groups of capital letters, all of them are masked.
 
 ### Fixed
 
@@ -52,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explain why a Jira project download failed, such as a rejected request, a size limit or an issue with invalid data, and name the issue when its key is known. A download that passes the search index limit stops early and suggests a shorter date range.
 - Search task lists, decisions, mentions, emoji and status labels in Jira descriptions. The panel says how many issues have description content it could not read in full.
 - Find words such as `SHA-256` that look like issue keys, and words inside very long camel-case names. A match in a criterion ranks above an equally rare match in a summary, whatever the length of the text.
+- Find names that contain digits by the words inside them in Framework Map and **Search Jira Project**. For example, "checkout" finds `CheckoutV2`.
+- Search Framework Map titles for text such as `cart.ts:20` when no source line matches. The title index also holds twice as many words before search falls back to literal text.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

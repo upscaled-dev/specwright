@@ -1,4 +1,4 @@
-import { titleIndexLimits } from "../framework-map/search";
+import { textIndexLimits } from "../framework-map/search";
 import { phraseTerms } from "./search-lexicon";
 
 const workLimit = 20_000_000;
@@ -43,7 +43,7 @@ function collectMatches(candidates: readonly Candidate[], spend: (amount: number
     let match = exact.get(key);
     if (!match) {
       retainedTerms += terms.length;
-      if (retainedTerms > titleIndexLimits.tokens) {throw budgetExceeded;}
+      if (retainedTerms > textIndexLimits.tokens) {throw budgetExceeded;}
       const shingles = new Set<string>();
       spend(terms.length);
       for (let i = 1; i < terms.length; i++) {shingles.add(JSON.stringify([terms[i - 1], terms[i]]));}

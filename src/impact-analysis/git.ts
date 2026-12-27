@@ -5,22 +5,36 @@ import { isFullCommitId } from "./snapshot";
 
 const utf8 = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
 
+const unreadable = () =>
+  new Error("Cannot read local Git objects. Check Git support, commit availability, UTF-8 and size limits.");
+
 // Only the CLI opts in to reading local objects. Never use paths, filters or checkout files to read blobs.
 export function gitChanges(base: string, head: string, cutoff?: number): SourceChange[] {
   if (!isFullCommitId(base) || !isFullCommitId(head)) {throw new Error("Use two full commit IDs.");}
   const deadline = Date.now() + 15_000;
-  const git = (...args: string[]) => {
+  // An inherited GIT_DIR or object directory would redirect these reads to another repository.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  function run(args: string[], maxBuffer: number, input?: string) {
     const timeout = deadline - Date.now();
     if (timeout <= 0) {throw new Error("Local Git comparison timed out.");}
     try {
-      return utf8.decode(execFileSync("git", ["--no-pager", "--no-lazy-fetch", "--no-replace-objects", ...args], {
-        timeout, killSignal: "SIGKILL", maxBuffer: maxSourceBytes, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0" },
-      }));
-    } catch {
-      throw new Error("Cannot read local Git objects. Check Git support, commit availability, UTF-8 and size limits.");
+      return { failed: false, output: execFileSync("git", ["--no-pager", "--no-lazy-fetch", "--no-replace-objects", ...args], {
+        timeout, killSignal: "SIGKILL", maxBuffer, windowsHide: true, stdio: "pipe", ...(input && { input }),
+        env: { ...env, GIT_ALLOW_PROTOCOL: "", GIT_TERMINAL_PROMPT: "0" },
+      }) };
+    } catch (error) {
+      return { failed: true, output: (error as { stdout?: Buffer | null }).stdout ?? Buffer.alloc(0) };
     }
-  };
+  }
+  function decode(bytes: Buffer) {
+    try {return utf8.decode(bytes);}
+    catch {throw unreadable();}
+  }
+  function git(...args: string[]) {
+    const { failed, output } = run(args, maxSourceBytes);
+    if (failed) {throw unreadable();}
+    return decode(output);
+  }
   for (const revision of [base, head]) {
     // A 40-character ID can also be an abbreviation in a repository with 64-character IDs.
     if (git("rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`).trim() !== revision) {
@@ -40,24 +54,37 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
   if (fields.pop() !== "" || fields.length % 2 || fields.length > 2 * maxFiles) {
     throw new Error("Invalid or oversized Git diff. Compare at most 50 files.");
   }
-  let remaining = maxTotalBytes;
-  function source(id: string) {
-    if (/^0+$/.test(id)) {return null;}
-    const text = git("cat-file", "blob", id);
-    remaining -= Buffer.byteLength(text);
-    if (remaining < 0 || text.includes("\0")) {throw new Error("Git diff contains binary or oversized source.");}
-    return text;
-  }
-  const changes: SourceChange[] = [];
+  const entries: { file: string; from: string; to: string }[] = [];
   for (let i = 0; i < fields.length; i += 2) {
     const meta = fields[i]?.match(/^:(?:100644|100755|000000) (?:100644|100755|000000) ([a-f0-9]+) ([a-f0-9]+) [AMD]$/);
     const file = fields[i + 1];
     const from = meta?.[1];
     const to = meta?.[2];
-    if (!file || !isFullCommitId(from) || !isFullCommitId(to)) {
-      throw new Error("Only regular files in local Git revisions are supported.");
-    }
-    changes.push({ file, before: source(from), after: source(to) });
+    if (!file || !isFullCommitId(from) || !isFullCommitId(to)) {break;}
+    entries.push({ file, from, to });
   }
+  const absent = (id: string) => /^0+$/.test(id);
+  const ids = entries.flatMap(({ from, to }) => [from, to]).filter((id) => !absent(id));
+  // Room for the last blob that can still pass and every header. A longer batch stops early, past the first oversized blob.
+  const batch = ids.length ? run(["cat-file", "--batch"], maxTotalBytes + 2 * maxSourceBytes, `${ids.join("\n")}\n`) : undefined;
+  let offset = 0;
+  let remaining = maxTotalBytes;
+  function source(id: string) {
+    if (absent(id)) {return null;}
+    const output = batch?.output ?? Buffer.alloc(0);
+    const start = output.indexOf("\n", offset) + 1;
+    const [name, type, length] = output.toString("latin1", offset, start).trimEnd().split(" ");
+    const end = start + Number(length);
+    // Git writes a newline after each blob, so a complete one never reaches the end of the output.
+    if (name !== id || type !== "blob" || end - start > maxSourceBytes || !(end < output.length)) {throw unreadable();}
+    offset = end + 1;
+    const text = decode(output.subarray(start, end));
+    remaining -= end - start;
+    if (remaining < 0 || text.includes("\0")) {throw new Error("Git diff contains binary or oversized source.");}
+    return text;
+  }
+  const changes: SourceChange[] = entries.map(({ file, from, to }) => ({ file, before: source(from), after: source(to) }));
+  if (batch?.failed) {throw unreadable();}
+  if (2 * entries.length < fields.length) {throw new Error("Only regular files in local Git revisions are supported.");}
   return changes;
 }

@@ -160,11 +160,11 @@ it("bounds wording work and reports its limit independently from deterministic e
   expect(() => reviewHistory(data, undefined, Array.from({ length: 101 }, (_, i) => `word${i}`).join(" ")))
     .toThrow(/wording query exceeds the term limit/);
   const shared = "refund ".repeat(512);
-  const large = history(...Array.from({ length: 1000 }, (_, n) => report(n + 1, { trigger: shared, cases: [visa] })));
+  const large = history(...Array.from({ length: 2000 }, (_, n) => report(n + 1, { trigger: shared, cases: [visa] })));
   const result = reviewHistory(large, visa, "refund");
   expect(result.wordingLimited).toBe(true);
   expect(result.wordingClues).toHaveLength(0);
-  expect(result.counts.confirmed).toBe(1000);
+  expect(result.counts.confirmed).toBe(2000);
 });
 
 it("compresses long duplicate chains and bounds repeated wording clues", () => {

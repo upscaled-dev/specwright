@@ -373,3 +373,63 @@ it("preserves case and filler words inside quoted example values", () => {
   expect(report.results.filter((row) => row.evidence[0]?.stepOrder).map((row) => row.scenario.title))
     .toEqual(["Option I"]);
 });
+
+it.each(["pay with paypal before request refund", "Pay with paypal -> request refund"])("matches the steps of %s in either spelling", (text) => {
+  const graph = workflow(`Feature: Refunds
+  Scenario: Refund a wallet payment
+    Given I pay with PayPal
+    When I request refund`);
+  const evidence = analyzeImpact(graph, { requirements: [{ id: "AC", text }] }).results[0]?.evidence[0];
+  expect(evidence?.stepOrder?.map(({ line }) => line) ?? evidence?.workflow?.matches.map(({ line }) => line)).toEqual([3, 4]);
+});
+
+it.each([
+  ["call submitOrder", "call submit order"], ["call submitOrder", "call submitOrder"], ["call submitOrder", "call submitorder"],
+  ["open CheckoutV2", "open checkout v2"], ["open CheckoutV2", "open checkoutv2"], ["pay with pay pal", "pay with PayPal"],
+])("orders the step I %s for a requirement to %s", (step, action) => {
+  const graph = workflow(`Feature: Order
+  Scenario: Place an order
+    Given I ${step}
+    When I see receipt`);
+  const evidence = (text: string) => analyzeImpact(graph, { requirements: [{ id: "AC", text }] }).results[0]?.evidence[0];
+  expect(evidence(`${action} before see receipt`)?.stepOrder?.map(({ line }) => line)).toEqual([3, 4]);
+  expect(evidence(`${action} -> see receipt`)?.workflow?.matches.map(({ line }) => line)).toEqual([3, 4]);
+});
+
+it("keeps separate numbers and quoted spacing distinct in step order", () => {
+  const graph = workflow(`Feature: Order
+  Scenario: Place an order
+    Given I add item 1 5
+    When I enter "a b"`);
+  const ordered = (text: string) => analyzeImpact(graph, { requirements: [{ id: "AC", text }] }).results[0]?.evidence[0]?.stepOrder;
+  expect(ordered('add item 1 5 before enter "a b"')).toHaveLength(2);
+  expect(ordered('add item 15 before enter "a b"')).toBeUndefined();
+  expect(ordered('add item 1 5 before enter "ab"')).toBeUndefined();
+});
+
+it.each([
+  ["type invalid email", "type in valid email"], ["fill incorrect details", "fill in correct details"],
+  ["check incomplete order", "check in complete order"], ["open tab 15", "open tab 1 5"],
+])("does not order the step I %s for a requirement to %s", (step, action) => {
+  const graph = workflow(`Feature: Order
+  Scenario: Place an order
+    Given I ${step}
+    When I submit form`);
+  const evidence = (text: string) => analyzeImpact(graph, { requirements: [{ id: "AC", text }] }).results[0]?.evidence[0];
+  expect(evidence(`${action} before submit form`)?.stepOrder).toBeUndefined();
+  expect(evidence(`submit form after ${action}`)?.stepOrder).toBeUndefined();
+  expect(evidence(`${action} -> submit form`)?.workflow?.matches.map(({ line }) => line)).toEqual([4]);
+});
+
+it("orders a name in the glossary by its words, its spelling and its synonym", () => {
+  const graph = workflow(`Feature: Order
+  Scenario: Place an order
+    Given I call submitOrder
+    When I see receipt`);
+  for (const name of ["submit order", "submitorder", "purchase"]) {
+    const report = analyzeImpact(graph, {
+      requirements: [{ id: "AC", text: `call ${name} before see receipt` }], synonyms: [["purchase", "submitOrder"]],
+    });
+    expect(report.results[0]?.evidence[0]?.stepOrder).toHaveLength(2);
+  }
+});

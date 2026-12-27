@@ -1,9 +1,10 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { buildSync } from "esbuild";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { frameworkSourceInspector } from "../framework-map/calls";
 import { buildFrameworkGraph } from "../framework-map/graph";
 import { maxGraphBytes, serializeGraph } from "../framework-map/storage";
@@ -754,7 +755,7 @@ it("rejects oversized blank and scored pilot output without writing a partial re
 
     const blankOverflow = run("--pilot");
     expect(blankOverflow).toMatchObject({ status: 1, stdout: "" });
-    expect(blankOverflow.stderr).toContain("exceeds the snapshot size limit");
+    expect(blankOverflow.stderr).toMatch(/^Report exceeds the \d+ byte report size limit/);
 
     writeFileSync(map, plain);
     const blank = run("--pilot");
@@ -767,7 +768,7 @@ it("rejects oversized blank and scored pilot output without writing a partial re
     }));
     const scoredOverflow = run("--pilot", formFile);
     expect(scoredOverflow).toMatchObject({ status: 1, stdout: "" });
-    expect(scoredOverflow.stderr).toContain("exceeds the snapshot size limit");
+    expect(scoredOverflow.stderr).toMatch(/^Report exceeds the \d+ byte report size limit/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -821,7 +822,7 @@ it("keeps valid labelled reports at the size limit with or without optional comp
       expect(output.startsWith('{"snapshot"')).toBe(true);
     }
     populate(3300);
-    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
+    expect(() => run("--replay", labels)).toThrow(/^Report exceeds the \d+ byte report size limit/);
 
     writeFileSync(input, JSON.stringify({ requirements, constraints: { all: ["refund"] } }));
     const constrained = populate(3198, 2631);
@@ -844,7 +845,7 @@ it("keeps valid labelled reports at the size limit with or without optional comp
       comparison: { bm25f: { status: "unavailable" }, boolean: { status: "available", found: 10 } },
     });
     populate(3200);
-    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
+    expect(() => run("--replay", labels)).toThrow(/^Report exceeds the \d+ byte report size limit/);
 
     for (const [count, versioned] of [[1043, true], [1056, false]] as const) {
       writeFileSync(input, JSON.stringify({
@@ -876,7 +877,7 @@ it("keeps valid labelled reports at the size limit with or without optional comp
         results: plain.slice(0, 10).map(({ id }) => ({ id, outcome: "relevant" })) } },
     });
     populate(3300);
-    expect(() => run("--replay", labels)).toThrow(/exceeds the snapshot size limit/);
+    expect(() => run("--replay", labels)).toThrow(/^Report exceeds the \d+ byte report size limit/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -1393,4 +1394,64 @@ it("keeps the original Visa failure and its verification together without linkin
     expect(() => history(...args)).toThrow(/Usage/);
   }
   expect(() => runImpact(["--history"])).toThrow(/Usage/);
+});
+
+it("names the unreadable or oversized input file", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-inputs-"));
+  try {
+    const map = path.join(__dirname, "example/graph.json");
+    const input = path.join(__dirname, "example/request.json");
+    const labels = path.join(__dirname, "example/labels.json");
+    const bad = path.join(cwd, "broken.json");
+    writeFileSync(bad, "{private text");
+    for (const args of [[bad, input], [map, bad], [map, input, "--benchmark", bad], [map, input, "--benchmark", labels, bad]]) {
+      expect(() => runImpact(args)).toThrow(new Error(`Expected a readable, size-limited UTF-8 JSON file: ${bad}`));
+    }
+    const large = path.join(cwd, "large.json");
+    writeFileSync(large, " ".repeat(8 * 1024 * 1024 + 1));
+    expect(() => runImpact([map, large])).toThrow(new Error(`Input exceeds the 8388608 byte file size limit: ${large}`));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("ends quietly when the reader closes the report early", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-pipe-"));
+  try {
+    const cli = buildCli(cwd);
+    const map = path.join(cwd, "graph.json");
+    const nodes = Array.from({ length: 20_000 }, (_, i) => ({ id: `s${i}`, type: "Scenario", title: "Pay by card", file: "pay.feature", line: i + 1 }));
+    writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
+    const child = spawn(process.execPath, [cli, "--bind-graph", map, "checkout", "a".repeat(40)], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let errors = "";
+    child.stderr.setEncoding("utf8").on("data", (text: string) => {errors += text;});
+    child.stdout.once("data", () => {child.stdout.destroy();});
+    const [code] = await once(child, "close");
+    expect({ code, errors }).toEqual({ code: 0, errors: "" });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("warns when a credential was left out of matching, without repeating it", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-credential-"));
+  try {
+    const map = path.join(__dirname, "example/graph.json");
+    const input = path.join(cwd, "request.json");
+    const labels = path.join(cwd, "labels.json");
+    writeFileSync(input, JSON.stringify({ requirements: [
+      { id: "A", text: "Refund with Authorization: Bearer hunter" }, { id: "B", before: "Basic checkout", after: "Refund with password=hunter" },
+    ] }));
+    const omitted = ["A", "B (after)"].map(id => `Part of ${id} looks like a credential and was left out of term matching.`);
+    const report = runImpact([map, input]);
+    expect(JSON.parse(report).warnings).toEqual(omitted);
+    expect(report).not.toContain("hunter");
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    writeFileSync(labels, runImpact([map, input, "--replay"]));
+    expect(stderr.mock.calls.map(([text]) => text)).toEqual(omitted.map(warning => `${warning}\n`));
+    expect(JSON.parse(runImpact([map, input, "--replay", labels])).warnings).toEqual(omitted);
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,6 @@
-import { bm25Idf, bm25Normalization, bm25TermScore, titleIndexLimits } from "../framework-map/search";
+import { bm25Idf, bm25Normalization, bm25TermScore, ranks, textIndexLimits, wordLimit } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
-import { contribution, ranks, type impactGraph, type rankWindow } from "./rank";
+import { contribution, type impactGraph, type rankWindow } from "./rank";
 import { fieldGroups, fieldTerms } from "./search-lexicon";
 import { isContentTerm } from "./terms";
 
@@ -30,12 +30,12 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
   const fields = Object.fromEntries(Object.entries(weights).map(([field, weight]) => [
     field, { weight, total: 0, documents: new Map(), postings: new Map() } satisfies FieldIndex,
   ])) as Record<Field, FieldIndex>;
-  const titles = new Map<MapNode, { terms: string[]; length: number }>();
+  const titles = new Map<MapNode, { groups: ReturnType<typeof fieldGroups>; terms: string[]; length: number }>();
   function tokensFor(node: MapNode) {
     const known = titles.get(node);
     if (known) {return known;}
     const groups = Array.from(fieldGroups(node.title));
-    const indexed = { terms: groups.flat(), length: groups.length };
+    const indexed = { groups, terms: groups.flat(), length: groups.length };
     titles.set(node, indexed);
     return indexed;
   }
@@ -54,12 +54,11 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
   }
 
   const vocabulary = new Set<string>();
-  let positions = 0;
+  const exceeds = wordLimit(textIndexLimits.tokens);
   for (const scenario of scenarios) {
     const indexed = walk(scenario, node => {
-      const { terms, length } = tokensFor(node);
-      positions += terms.length;
-      if (positions > titleIndexLimits.tokens) {return false;}
+      const { groups, terms, length } = tokensFor(node);
+      if (exceeds(groups)) {return false;}
       if (!terms.length) {return true;}
       const field = fields[fieldOf(node)];
       field.total += length;
@@ -70,7 +69,6 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
         let posting = field.postings.get(term);
         if (!posting) {
           vocabulary.add(term);
-          if (vocabulary.size > titleIndexLimits.vocabulary) {return false;}
           posting = new Map();
           field.postings.set(term, posting);
         }

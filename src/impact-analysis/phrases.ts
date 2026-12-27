@@ -1,4 +1,4 @@
-import { titleIndexLimits } from "../framework-map/search";
+import { textIndexLimits } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { phraseTerms } from "./search-lexicon";
 
@@ -13,12 +13,12 @@ export function phraseIndex(nodes: readonly MapNode[]) {
   for (const node of nodes) {
     const title = { node, terms: Array.from(phraseTerms(node.title)) };
     count += title.terms.length;
-    if (count > titleIndexLimits.tokens) {return undefined;}
+    if (count > textIndexLimits.tokens) {return undefined;}
     for (const [offset, term] of title.terms.entries()) {
       if (term === undefined) {continue;}
       let positions = postings.get(term);
       if (!positions) {
-        if (postings.size >= titleIndexLimits.vocabulary) {return undefined;}
+        if (postings.size >= textIndexLimits.vocabulary) {return undefined;}
         positions = [];
         postings.set(term, positions);
       }

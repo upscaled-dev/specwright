@@ -1,7 +1,9 @@
 import type { MapNode } from "../webview/framework-map-protocol";
 
 const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
-export const titleIndexLimits = { tokens: 500_000, vocabulary: 100_000 } as const;
+// Twenty words per title at the 50,000 node limit cost 0.7 s and 119 MiB of heap when measured, and about twice that if
+// every word sits in a camel-case name. Cost climbs faster beyond that.
+export const textIndexLimits = { titleWords: 1_000_000, tokens: 500_000, vocabulary: 100_000 } as const;
 
 type WordGroup = [string, ...string[]];
 type WordSelection = "all" | ((whole: string) => boolean);
@@ -9,7 +11,8 @@ type WordSelection = "all" | ((whole: string) => boolean);
 export function* wordGroups(value: string): Iterable<WordGroup> {
   for (const token of value.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
     const whole = token.toLowerCase();
-    const parts = /\p{N}/u.test(token) ? [token] : token.split(/(?=\p{Lu})(?<=\p{Ll}\p{M}*)/u);
+    // CheckoutV2 and S3Uploader hold separate words. E2E is one.
+    const parts = token.split(/(?=\p{Lu})(?<=\p{Ll}\p{M}*)|(?=\p{Lu}\p{M}*\p{Ll})(?<=\p{N})/u);
     yield parts.length > 1 ? [whole, ...parts.map(part => part.toLowerCase())] : [whole];
   }
 }
@@ -26,20 +29,37 @@ export function words(value: string, select?: WordSelection): string[] {
   return Array.from(selectWords(wordGroups(value), select));
 }
 
+/** Count the words in titles against an index limit. A camel-case name counts as its parts. Its whole spelling is one more
+ * index entry, so entries never exceed one and a half times the words. Returns the first limit exceeded. */
+export function wordLimit(maxWords: number) {
+  const distinct = new Set<string>();
+  let total = 0;
+  return (groups: Iterable<WordGroup>): string | undefined => {
+    for (const word of selectWords(groups)) {
+      total++;
+      distinct.add(word);
+    }
+    if (total > maxWords) {return `${maxWords.toLocaleString("en-US")} words`;}
+    return distinct.size > textIndexLimits.vocabulary ? `${textIndexLimits.vocabulary.toLocaleString("en-US")} distinct words` : undefined;
+  };
+}
+
 // Index titles only. File names, node types and line numbers must not distort term statistics.
 function indexTitles(nodes: readonly MapNode[]) {
   const postings = new Map<string, Map<MapNode, number>>();
   const lengths = new Map<MapNode, number>();
   const compoundAliases = new Set<string>();
+  const exceeds = wordLimit(textIndexLimits.titleWords);
   let count = 0;
-  let positions = 0;
-  for (const node of nodes) {
+  for (const [position, node] of nodes.entries()) {
     const groups = Array.from(wordGroups(node.title));
     const terms = groups.flat();
     count += groups.length;
-    positions += terms.length;
     // A compact graph can still contain millions of distinct terms. Keep exact lookup available.
-    if (positions > titleIndexLimits.tokens) {return undefined;}
+    const limit = exceeds(groups);
+    if (limit) {
+      return `${limit} within the first ${(position + 1).toLocaleString("en-US")} of ${nodes.length.toLocaleString("en-US")} titles`;
+    }
     lengths.set(node, groups.length);
     for (const group of groups) {
       if (group.length > 1) {compoundAliases.add(group[0]);}
@@ -47,7 +67,6 @@ function indexTitles(nodes: readonly MapNode[]) {
     for (const term of terms) {
       let matches = postings.get(term);
       if (!matches) {
-        if (postings.size >= titleIndexLimits.vocabulary) {return undefined;}
         matches = new Map();
         postings.set(term, matches);
       }
@@ -71,6 +90,27 @@ export function bm25TermScore(frequency: number, idf: number, normalization = 1)
   return idf * (frequency * (k1 + 1)) / (frequency + k1 * normalization);
 }
 
+// All scores are nonnegative. Tiny numerical differences must not cost a whole rank.
+export function tied(a: number, b: number): boolean {
+  return Math.abs(a - b) <= 1e-12 * Math.max(a, b);
+}
+
+export function ranks(scores: Map<MapNode, number>) {
+  const ordered = [...scores].sort((a, b) => b[1] - a[1]);
+  const result = new Map<MapNode, number>();
+  let rank = 0;
+  let highest: number | undefined;
+  for (const [index, [node, score]] of ordered.entries()) {
+    // Anchor each group at its highest score so a chain of near ties cannot drift.
+    if (highest === undefined || !tied(highest, score)) {
+      rank = index + 1;
+      highest = score;
+    }
+    result.set(node, rank);
+  }
+  return result;
+}
+
 export interface SearchHit {
   node: MapNode;
   match: "exact" | "location" | "terms" | "partial";
@@ -78,11 +118,14 @@ export interface SearchHit {
 }
 
 export class TitleSearch {
-  private readonly index;
+  private readonly index: Exclude<ReturnType<typeof indexTitles>, string> | undefined;
+  /** The exceeded limit and how many titles fit under it. */
+  public readonly limit: string | undefined;
   private readonly titles = new Map<MapNode, string>();
 
   constructor(nodes: readonly MapNode[]) {
-    this.index = indexTitles(nodes);
+    const index = indexTitles(nodes);
+    if (typeof index === "string") {this.limit = index;} else {this.index = index;}
     for (const node of nodes) {this.titles.set(node, normalize(node.title));}
   }
 
@@ -93,6 +136,8 @@ export class TitleSearch {
   public isCompoundAlias(term: string): boolean {return this.index?.compoundAliases.has(term) ?? false;}
 
   public hasTerm(term: string): boolean {return this.index?.postings.has(term) ?? false;}
+
+  public frequency(term: string): number {return this.index?.postings.get(term)?.size ?? 0;}
 
   public matchedTerms(node: MapNode, terms: readonly string[]): string[] {
     return terms.filter(term => this.index?.postings.get(term)?.has(node));
@@ -112,7 +157,7 @@ export class TitleSearch {
     const matches = file ? atLine.filter((node) => path(node) === file) : atLine;
     const folded = file.toLowerCase();
     const rows = matches.length ? matches : atLine.filter((node) => path(node).toLowerCase() === folded);
-    return rows.map((node) => ({ node, match: "location", score: 1 }));
+    return rows.length ? rows.map((node) => ({ node, match: "location", score: 1 })) : undefined;
   }
 
   public termScores(tokens: readonly string[], evidence: boolean) {
@@ -180,6 +225,8 @@ export class TitleSearch {
     }
     // Stable ties preserve source order, including separate examples with identical titles.
     const priority = { exact: 0, location: 0, terms: 1, partial: 2 };
-    return hits.sort((a, b) => priority[a.match] - priority[b.match] || b.score - a.score);
+    const positions = ranks(new Map(hits.map(({ node, score }) => [node, score])));
+    return hits.sort((a, b) => priority[a.match] - priority[b.match]
+      || (positions.get(a.node) ?? 0) - (positions.get(b.node) ?? 0));
   }
 }

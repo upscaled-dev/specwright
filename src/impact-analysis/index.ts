@@ -1,13 +1,14 @@
 import { isScenario } from "../framework-map/browser";
+import { ranks } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { fieldComparison } from "./bm25f";
 import { booleanFilter, booleanLimitWarning } from "./boolean";
 import { inspectSourceChanges } from "./changes";
-import { impactRequest, type ImpactRequest } from "./input";
+import { impactRequest, requirementSides, type ImpactRequest } from "./input";
 import { phraseIndex } from "./phrases";
-import { impactGraph, rankOrder, rankWindow, ranks, sourceOrder } from "./rank";
+import { impactGraph, rankOrder, rankWindow, sourceOrder } from "./rank";
 import { resolveImpactGraph, type ImpactGraph, type ImpactRevision } from "./snapshot";
-import { termSearch } from "./terms";
+import { credentialWarning, termSearch } from "./terms";
 import { groupByWording, wordingBudgetWarning } from "./wording-groups";
 
 export type { ImpactRequest } from "./input";
@@ -32,7 +33,7 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   const routes = callers(changed.map((node) => ({ node, score: 1, terms: [] })));
   const versioned = requirements.some((requirement) => "before" in requirement);
   const search = requirements.length ? termSearch(index.titles, synonyms) : undefined;
-  if (requirements.length && !search) {warnings.push("Title index limit reached. Text analysis is unavailable. Narrow the map and retry.");}
+  if (requirements.length && !search) {warnings.push(`Title index limit reached: ${index.titles.limit}. Text analysis is unavailable. Narrow the map and retry.`);}
   const newPhraseSearch = search && (versioned || constraints) ? phraseIndex(graph.nodes) : undefined;
   const phrases = versioned ? newPhraseSearch?.() : undefined;
   if (search && versioned && !phrases) {warnings.push("Phrase index limit reached. Exact phrase matching is unavailable. Narrow the map and retry.");}
@@ -52,13 +53,14 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
     for (const node of links) {
       if (!isScenario(node)) {throw new Error("Requirement links must point to a scenario or example.");}
     }
-    function searchSide(text: string, side?: "before" | "after") {
+    function searchSide({ side, label, text }: ReturnType<typeof requirementSides>[number]) {
       if (versioned) {comparisonSides.push({ id, side, text });}
       const cached = side ? versionedClauses.get(text) : undefined;
       const clause = cached ?? rankClause(text, side !== undefined);
       if (side && !cached) {versionedClauses.set(text, clause);}
       const { ranked, textMatches, typoLimited, phraseSkipped } = clause;
-      const label = side ? `${id} (${side})` : id;
+      const omitted = credentialWarning(label, text);
+      if (omitted) {warnings.push(omitted);}
       if (typoLimited) {warnings.push(`Skipped typo matching for ${label} because the request exceeded its comparison budget.`);}
       if (phraseSkipped === "budget") {
         warnings.push(`Skipped phrase matching for ${label} because the request exceeded its comparison budget.`);
@@ -68,11 +70,7 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
       }
       return { side, ranked, textMatches };
     }
-    const sides = "text" in requirement ? [searchSide(requirement.text)] : (["before", "after"] as const).flatMap((side) => {
-      const text = requirement[side];
-      return text === null ? [] : [searchSide(text, side)];
-    });
-    return { id, links, sides };
+    return { id, links, sides: requirementSides(requirement).map(searchSide) };
   });
 
   const rankings = criteria.flatMap(({ sides }) => sides.flatMap(({ ranked }) => (ranked ? [ranked] : [])));
@@ -85,8 +83,8 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   });
   const positions = criteria.length ? ranks(new Map(rankedCandidates.map(({ node, score }) => [node, score]))) : undefined;
   if (positions) {
-    rankedCandidates.sort((a, b) => Number(b.mapped) - Number(a.mapped)
-      || (positions.get(a.node) ?? 0) - (positions.get(b.node) ?? 0));
+    const order = new Map(rankOrder(positions).map(([node], place) => [node, place]));
+    rankedCandidates.sort((a, b) => Number(b.mapped) - Number(a.mapped) || (order.get(a.node) ?? 0) - (order.get(b.node) ?? 0));
   }
   const filter = constraints && newPhraseSearch && booleanFilter(constraints, newPhraseSearch(), callers,
     new Set(rankedCandidates.filter(({ score }) => score).map(({ node }) => node)));

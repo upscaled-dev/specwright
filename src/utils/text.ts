@@ -67,8 +67,10 @@ function isJwtLike(run: string): boolean {
   return false;
 }
 
+export const JWT_PLACEHOLDER = "[jwt-like-token]";
+
 export function scrubJwtLike(text: string): string {
-  return text.replace(TOKEN_RUN, (run) => (isJwtLike(run) ? "[jwt-like-token]" : run));
+  return text.replace(TOKEN_RUN, (run) => (isJwtLike(run) ? JWT_PLACEHOLDER : run));
 }
 
 // `max` bounds the returned string, ellipsis included, so a caller sizing a menu title or a toast

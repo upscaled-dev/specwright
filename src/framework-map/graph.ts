@@ -37,7 +37,7 @@ function workspaceFile(root: string, absolute: string): string | undefined {
   return portablePath(relative) ? relative : undefined;
 }
 
-function sourceOrder(a: { file: string; line: number }, b: { file: string; line: number }): number {
+export function sourceOrder(a: { file: string; line: number }, b: { file: string; line: number }): number {
   return a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line;
 }
 

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { fieldSearch } from "./bm25f";
+import { bm25fLimitWarning, fieldSearch } from "./bm25f";
 import { bindImpactGraph } from "./index";
 import { phraseSearch } from "./phrases";
 import { impactGraph } from "./rank";
@@ -167,6 +167,23 @@ it("makes the whole trial unavailable when shared fields exceed the index positi
   });
   expect(report.comparison?.bm25f).toEqual({ status: "unavailable" });
 });
+
+const letters = (i: number) => `w${i.toString(2).replaceAll("0", "a").replaceAll("1", "b")}`;
+const named = (first: string, second: string) => first + second[0]!.toUpperCase() + second.slice(1);
+
+it.each([
+  // 400,000 words in 200,000 names, plus their whole spellings.
+  ["words", Array.from({ length: 20_000 }, () => Array.from({ length: 10 }, (_, i) => named(letters(i), "order")).join(" "))],
+  // 1,200 distinct words in 110,000 distinct names.
+  ["distinct words", Array.from({ length: 1100 }, (_, row) =>
+    Array.from({ length: 100 }, (_, i) => named(letters(row), `x${letters(i)}`)).join(" "))],
+])("does not count whole spellings of names toward the limit on %s", (_, titles) => {
+  const data = graph([...titles.map((title, i) => node(`case${i}`, "Scenario", title, i + 1)), node("target", "Scenario", "Refund", titles.length + 1)]);
+  const query = { requirements: [{ id: "change", before: null, after: "refund" }] };
+  const report = replayImpact(data, query, { ...replayImpact(data, query), relevant: ["target"] });
+  expect(report.warnings).not.toContain(bm25fLimitWarning);
+  expect(report.comparison?.bm25f).toMatchObject({ status: "available", found: 1 });
+}, 30000);
 
 it("makes the whole trial unavailable if compact witnesses still exceed the evidence budget", () => {
   const file = "folder/".repeat(285) + "checkout.feature";

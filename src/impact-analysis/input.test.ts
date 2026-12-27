@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { run } from "./cli";
@@ -9,7 +11,10 @@ import sample from "./example/graph.json";
 import { analyzeImpact } from "./index";
 
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
-afterEach(() => {vi.resetAllMocks();});
+afterEach(() => {
+  vi.resetAllMocks();
+  vi.unstubAllEnvs();
+});
 
 const head = "1".repeat(40);
 const base = "2".repeat(40);
@@ -19,6 +24,8 @@ const input = path.join(__dirname, "example/request.json");
 function objects(...values: string[]) {
   for (const value of values) {vi.mocked(execFileSync).mockReturnValueOnce(Buffer.from(value));}
 }
+
+const blob = (id: string, text: string) => `${id} blob ${Buffer.byteLength(text)}\n${text}\n`;
 
 it("handles only explicit CLI arguments and keeps Git opt-in", () => {
   expect(() => run([])).toThrow(/Usage/);
@@ -31,12 +38,13 @@ it("handles only explicit CLI arguments and keeps Git opt-in", () => {
 
 it("reads additions and deletions only by validated object ID, with fetching disabled", () => {
   const zero = "0".repeat(40);
-  objects(base, head, `:000000 100644 ${zero} ${head} A\0a b.js\0:100644 000000 ${base} ${zero} D\0b.ts\0`, "after", "before");
+  objects(base, head, `:000000 100644 ${zero} ${head} A\0a b.js\0:100644 000000 ${base} ${zero} D\0b.ts\0`,
+    blob(head, "after") + blob(base, "before"));
   expect(gitChanges(base, head)).toEqual([
     { file: "a b.js", before: null, after: "after" }, { file: "b.ts", before: "before", after: null },
   ]);
-  expect(execFileSync).toHaveBeenLastCalledWith("git", expect.arrayContaining(["--no-lazy-fetch", "cat-file", "blob", base]),
-    expect.objectContaining({ env: expect.objectContaining({ GIT_ALLOW_PROTOCOL: "" }) }));
+  expect(execFileSync).toHaveBeenLastCalledWith("git", expect.arrayContaining(["--no-lazy-fetch", "cat-file", "--batch"]),
+    expect.objectContaining({ input: `${head}\n${base}\n`, env: expect.objectContaining({ GIT_ALLOW_PROTOCOL: "" }) }));
 });
 
 it("reads stored committer times only for dated Git and rejects either future commit before diffing", () => {
@@ -67,7 +75,7 @@ it("rejects invalid revisions, unavailable objects, malformed diffs, links and b
   expect(() => gitChanges(base, head)).toThrow(/Invalid or oversized/);
   objects(base, head, `:120000 120000 ${head} ${base} M\0link.ts\0`);
   expect(() => gitChanges(base, head)).toThrow(/regular files/);
-  objects(base, head, `:100644 100644 ${head} ${base} M\0a.ts\0`, "private\0");
+  objects(base, head, `:100644 100644 ${head} ${base} M\0a.ts\0`, blob(head, "private\0"));
   expect(() => gitChanges(base, head)).toThrow(/binary/);
 });
 
@@ -85,6 +93,12 @@ it("stops on a malformed change or glossary instead of treating it as an empty c
   for (const bad of [{ changes: {} }, { changes: [null] }, { changes: [{ file: "a.ts" }] },
     { changes: Array(51).fill("file") }, { synonyms: { login: "signin" } }]) {
     expect(() => impactRequest(bad)).toThrow(/set of changes|single-word/);
+  }
+});
+
+it("names a glossary entry that holds only common words", () => {
+  for (const [entry, other] of [["IT", "technology"], ["but", "however"], ["InThe", "inside"]]) {
+    expect(() => impactRequest({ changes: [], synonyms: [[other, entry]] })).toThrow(`"${entry}"`);
   }
 });
 
@@ -132,4 +146,60 @@ it("compares new, unchanged and ambiguous registrations without assigning an arb
   expect(compare(before, after).warnings).toEqual([expect.stringContaining("unique graph node")]);
   const handler = "// Fresh file\nWhen('I pay with {string}', () => { const [, x] = pair; send(x); });";
   expect(compare(handler, handler.replace("send(x);", "send(x);;"))).toMatchObject({ total: 0, warnings: [] });
+});
+
+it("reads fifty files in one blob request from the working directory's repository, despite an inherited GIT_DIR", async () => {
+  const { execFileSync: exec } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+  const root = mkdtempSync(path.join(tmpdir(), "impact-git-"));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  try {
+    const repository = (name: string, files: [string, string][]) => {
+      const cwd = path.join(root, name);
+      const git = (args: string[], input = "") => exec("git",
+        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", ...args],
+        { cwd, env: clean, input, encoding: "utf8" }).trim();
+      exec("git", ["init", "--bare", "--quiet", cwd], { env: clean });
+      const commit = (rows: string) => git(["commit-tree", git(["mktree"], rows), "-m", "fixture"]);
+      const rows = files.map(([file, text]) => `100644 blob ${git(["hash-object", "-w", "--stdin"], text)}\t${file}\n`);
+      return { cwd, base: commit(""), head: commit(rows.join("")) };
+    };
+    // Same text twice, no text and text that imitates a batch header.
+    const files = Array.from({ length: 50 }, (_, i): [string, string] =>
+      [`${String(i).padStart(2, "0")}.ts`, ["same", "", `${head} blob 4\nfake\n`][i % 3]!]);
+    const { cwd, base: start, head: end } = repository("checkout", files);
+    vi.stubEnv("GIT_DIR", repository("other", [["other.ts", "other"]]).cwd);
+    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) =>
+      exec(file, args, { ...options, cwd })) as typeof execFileSync);
+    expect(gitChanges(start, end)).toEqual(files.map(([file, after]) => ({ file, before: null, after })));
+    const reads = vi.mocked(execFileSync).mock.calls.filter(([, args]) => args?.includes("cat-file"));
+    expect(reads).toHaveLength(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("reports the first unreadable, binary or oversized file even when the batch is cut short", () => {
+  const limit = 512 * 1024;
+  const text = "x".repeat(limit);
+  const changed = (count: number) => Array.from({ length: count }, (_, i) =>
+    `:000000 100644 ${"0".repeat(40)} ${head} A\0${i}.ts\0`).join("");
+  const fail = (stdout?: string) => vi.mocked(execFileSync).mockImplementationOnce(() => {
+    throw Object.assign(new Error("private error"), stdout !== undefined && { stdout: Buffer.from(stdout) });
+  });
+  objects(base, head, changed(4), blob(head, text).repeat(4));
+  expect(gitChanges(base, head)).toHaveLength(4);
+  objects(base, head, changed(9));
+  fail(blob(head, text).repeat(6).slice(0, 6 * limit));
+  expect(() => gitChanges(base, head)).toThrow(/binary or oversized source/);
+  for (const output of [blob(head, `${text}x`), `${head} missing\n`, `${head} blob 9\ncut`]) {
+    objects(base, head, changed(1), output);
+    expect(() => gitChanges(base, head)).toThrow(/Cannot read local/);
+  }
+  for (const output of [undefined, blob(head, "complete")]) {
+    objects(base, head, changed(1));
+    fail(output);
+    expect(() => gitChanges(base, head)).toThrow(/Cannot read local/);
+  }
+  objects(base, head, `${changed(1)}:000000 160000 ${"0".repeat(40)} ${head} A\0module\0`, blob(head, "private\0"));
+  expect(() => gitChanges(base, head)).toThrow(/binary/);
 });

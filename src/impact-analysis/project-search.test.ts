@@ -113,6 +113,13 @@ it.each([
   expect(search.search(variant)).toEqual(result);
 });
 
+it("finds the words inside project names that contain a digit", () => {
+  const search = new ProjectSearch([source(1, { context: "Start the S3Uploader." }), source(2, { context: "Open CheckoutV2." })]);
+  expect(search.search("uploader").results.map(({ issue }) => issue.id)).toEqual(["1"]);
+  expect(search.search("checkout").results.map(({ issue }) => issue.id)).toEqual(["2"]);
+  expect(search.search("S3Uploader").results.map(({ issue }) => issue.id)).toEqual(["1"]);
+});
+
 it("anchors an excerpt at the original character when normalization expands a supplementary symbol", () => {
   const before = "x ".repeat(100);
   const issue = source(1, { context: `${before}\u{1F110} returned.` });

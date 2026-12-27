@@ -1,9 +1,10 @@
 import { portablePath } from "../framework-map/storage";
-import { words } from "../framework-map/search";
+import { wordGroups, words } from "../framework-map/search";
 import { exact, record } from "../webview/protocol-validation";
 import type { SourceChange } from "./changes";
 import { phraseTerms } from "./search-lexicon";
 import { isImpactSource, type ImpactSource } from "./snapshot";
+import { isContentTerm } from "./terms";
 
 export type Requirement = {
   id: string;
@@ -91,6 +92,15 @@ function validClause(value: unknown): boolean {
   return length > 0 && length <= 100;
 }
 
+export function requirementSides(requirement: Requirement): { side: "before" | "after" | undefined; label: string; text: string }[] {
+  const { id } = requirement;
+  if ("text" in requirement) {return [{ side: undefined, label: id, text: requirement.text }];}
+  return (["before", "after"] as const).flatMap((side) => {
+    const text = requirement[side];
+    return text === null ? [] : [{ side, label: `${id} (${side})`, text }];
+  });
+}
+
 function validRequirements(value: unknown): value is Requirement[] {
   if (!Array.isArray(value) || value.length > 8) {return false;}
   const seen = new Set<string>();
@@ -118,8 +128,9 @@ function validGlossary(value: unknown): value is string[][] {
     if (!Array.isArray(group) || group.length < 2 || group.length > 8) {return false;}
     for (const term of group) {
       if (typeof term !== "string" || term.length > 64 || !/^[\p{L}\p{M}\p{N}]+$/u.test(term)) {return false;}
-      const [word, extra] = words(term);
-      if (!word || extra !== undefined || word.length > 64 || seen.has(word)) {return false;}
+      const [group, extra] = wordGroups(term);
+      const word = group?.[0];
+      if (!word || extra || word.length > 64 || seen.has(word)) {return false;}
       seen.add(word);
     }
   }
@@ -154,6 +165,8 @@ export function impactRequest(value: unknown) {
   if (source !== undefined && !isImpactSource(source)) {throw new Error("Invalid impact source proof.");}
   if (!validRequirements(requirements)) {throw new Error("Invalid or oversized requirements.");}
   if (!validGlossary(synonyms)) {throw new Error("Use disjoint groups of single-word synonyms.");}
+  const common = synonyms.flat().find((term) => !words(term).some(isContentTerm));
+  if (common !== undefined) {throw new Error(`The synonym "${common}" contains only common words. Remove it.`);}
   if (constraints !== undefined && (!requirements.length || !validConstraints(constraints))) {
     throw new Error("Constraints require text requirements and up to 16 valid phrases in nonempty all, any, or none groups.");
   }

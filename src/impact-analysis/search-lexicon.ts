@@ -21,7 +21,7 @@ const phraseLexical = new RegExp(
   String.raw`([<>!=]+|[≥≤≠]|${phraseQuantity})|(${phraseWord})|[^\s.,;:()"“”'’\[\]]`, "giu",
 );
 const fieldIdentifiers = new RegExp(String.raw`${identifiers.source}(?:\.\d+)*`, "giu");
-const member = String.raw`\p{L}[\p{L}\p{M}\p{N}]*`;
+const member = String.raw`\p{N}*\p{L}[\p{L}\p{M}\p{N}]*`;
 const memberWords = new RegExp(`^${member}(?:\\.${member})*$`, "u");
 const foldedLiteral = (token: string) => token.toLowerCase().replace(/([$€£¥])[ \t]+|[ \t]+(?=[%$€£¥]$)/g, "$1");
 
@@ -92,7 +92,7 @@ export function* fieldGroups(text: string): ReturnType<typeof wordGroups> {
     if (token.length > maxTokenLength || token.startsWith("@")) {continue;}
     const normalized = foldedLiteral(token);
     if (normalized.length > maxTokenLength) {continue;}
-    if (wording && memberWords.test(wording)) {yield* wordGroups(wording);}
+    if (memberWords.test(token)) {yield* wordGroups(token);}
     else if (wording || literal) {yield [normalized];}
   }
 }

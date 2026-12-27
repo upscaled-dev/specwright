@@ -1,5 +1,7 @@
 import { isScenario } from "../framework-map/browser";
+import { sourceOrder as fileOrder } from "../framework-map/graph";
 import { FrameworkRetrieval } from "../framework-map/retrieval";
+import { ranks, tied, words } from "../framework-map/search";
 import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode } from "../webview/framework-map-protocol";
 import type { stepOrder, workflowOrder } from "./order";
 import type { PhraseMatch } from "./phrases";
@@ -19,31 +21,8 @@ interface Route<Match extends Seed> {
 
 export const contribution = (position?: number) => (position === undefined ? 0 : 1 / (60 + position));
 
-// All scores are nonnegative. Tiny numerical differences must not cost a whole rank.
-function tied(a: number, b: number): boolean {
-  return Math.abs(a - b) <= 1e-12 * Math.max(a, b);
-}
-
-export function ranks(scores: Map<MapNode, number>) {
-  const ordered = [...scores].sort((a, b) => b[1] - a[1]);
-  const result = new Map<MapNode, number>();
-  let rank = 0;
-  let highest: number | undefined;
-  for (const [index, [node, score]] of ordered.entries()) {
-    // Anchor each group at its highest score so a chain of near ties cannot drift.
-    if (highest === undefined || !tied(highest, score)) {
-      rank = index + 1;
-      highest = score;
-    }
-    result.set(node, rank);
-  }
-  return result;
-}
-
-const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-
 export function sourceOrder(a: MapNode, b: MapNode): number {
-  return compareText(a.file, b.file) || a.line - b.line || compareText(a.id, b.id);
+  return fileOrder(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
 export function rankOrder(positions: ReadonlyMap<MapNode, number>) {
@@ -59,6 +38,12 @@ export function rankWindow(ordered: ReturnType<typeof rankOrder>, limit: number)
   while (ordered[start - 1]?.[1] === position) {start--;}
   while (ordered[end]?.[1] === position) {end++;}
   return { selected, tie: { size: end - start, taken: limit - start }, tied: ordered.slice(start, end).map(([node]) => node) };
+}
+
+// Every seed in a channel shares its search terms. Narrow them to the title only for the rows a report shows.
+function termsInTitleOrder({ node, terms }: Seed) {
+  const searched = new Set(terms);
+  return [...new Set(words(node.title, "all").filter((word) => searched.has(word)))];
 }
 
 // A validated full map has strict levels. Each reverse edge is visited once per pass.
@@ -104,6 +89,8 @@ export function impactGraph(graph: MapGraph) {
         routes.set(parent, { seed: route.seed, path: [parent, ...route.path] });
       }
     }
+    // Callers read scenario routes only. The rest can outnumber them many times over.
+    for (const node of routes.keys()) {if (!isScenario(node)) {routes.delete(node);}}
     return routes;
   }
 
@@ -166,7 +153,7 @@ export function impactGraph(graph: MapGraph) {
       scores.set(scenario, withoutPhrase(scenario) + phrase(scenario));
     }
     for (const node of phraseRoutes?.keys() ?? []) {
-      if (isScenario(node) && !scores.has(node)) {scores.set(node, contribution(1));}
+      if (!scores.has(node)) {scores.set(node, contribution(1));}
     }
     function compare() {
       const titles = ranks(new Map(hits.bm25.filter(({ node }) => isScenario(node))
@@ -193,7 +180,7 @@ export function impactGraph(graph: MapGraph) {
       explain(scenario: MapNode) {
         const signals = channels.flatMap(({ method, routes, positions }) => {
           const route = routes.get(scenario);
-          return route ? [{ method, rank: positions.get(scenario), terms: route.seed.terms, path: route.path,
+          return route ? [{ method, rank: positions.get(scenario), terms: termsInTitleOrder(route.seed), path: route.path,
             ...(route.seed.correction && { correction: route.seed.correction }) }] : [];
         });
         const exact = phraseRoutes?.get(scenario);

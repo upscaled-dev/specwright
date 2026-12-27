@@ -89,7 +89,7 @@ it("consumes a long compound identifier as one occupied position", () => {
 it("keeps links and proven paths ahead of phrase suggestions and counts links once per requirement", () => {
   const graph: MapGraph = { schemaVersion: 1, scope: "full", edges: [], nodes: [
     scenario("shuffled", "orange red blue"), scenario("exact", "red blue orange"),
-    scenario("linked", "Payout"), scenario("changed", "Schedule"),
+    scenario("linked", "Payout"), { ...scenario("changed", "Schedule"), line: 2 },
   ] };
   const data = bindImpactGraph(graph, "checkout", "a".repeat(40));
   const report = analyzeImpact(data, { source: data.source, changedNodeIds: ["changed"], requirements: [
