@@ -1,9 +1,14 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { clearCachedGraph, graphJson, graphPath, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../../framework-map/storage";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearCachedGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../../framework-map/storage";
 import { mapAction, type MapGraph } from "../../webview/framework-map-protocol";
+
+vi.mock("node:fs/promises", async (original) => {
+  const actual = await original<typeof fs>();
+  return { ...actual, link: vi.fn(actual.link), open: vi.fn(actual.open), unlink: vi.fn(actual.unlink) };
+});
 
 const graph = (title: string): MapGraph => ({
   schemaVersion: 1, scope: "full",
@@ -43,7 +48,42 @@ describe("Framework Map repository storage", () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-map-"));
     file = path.join(root, graphPath);
   });
-  afterEach(async () => {await fs.rm(root, { recursive: true, force: true });});
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    for (const name of ["link", "open", "unlink"] as const) {vi.mocked(fs[name]).mockReset().mockImplementation(actual[name] as never);}
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const fiveMinutes = 5 * 60_000;
+  const age = async (target: string, milliseconds = fiveMinutes) => {
+    const past = new Date(Date.now() - milliseconds);
+    await fs.lutimes(target, past, past);
+  };
+  const entries = async () => (await fs.readdir(path.dirname(file))).sort();
+  /** Pauses the next lock holder once its graph is written, or halfway through when asked. */
+  const pauseWriter = (halfway = false) => {
+    let reach!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>((resolve) => {reach = resolve;});
+    const resumed = new Promise<void>((resolve) => {resume = resolve;});
+    const acquire = vi.mocked(fs.open).getMockImplementation()!;
+    vi.mocked(fs.open).mockImplementation(async (...request) => {
+      const handle = await acquire(...request);
+      if (!String(request[0]).endsWith(".graph.lock")) {return handle;}
+      vi.mocked(fs.open).mockImplementation(acquire);
+      const write = handle.writeFile.bind(handle);
+      vi.spyOn(handle, "writeFile").mockImplementation(async (data) => {
+        const text = String(data);
+        await write(halfway ? text.slice(0, 100) : text);
+        reach();
+        await resumed;
+        if (halfway) {await write(text.slice(100));}
+      });
+      return handle;
+    });
+    return { reached, resume };
+  };
 
   it("checks without creating a directory, publishes a complete file and only replaces the approved version", async () => {
     const checked = await inspectSnapshot(root, current);
@@ -102,6 +142,166 @@ describe("Framework Map repository storage", () => {
     await fs.writeFile(lock, old);
     await expect(clearCachedGraph(root, signal)).rejects.toThrow();
     expect(await fs.readFile(lock, "utf8")).toBe(old);
+  });
+
+  it("keeps a recent lock whatever the host clock says, and breaks one left by a crash", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(lock, "partial graph");
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 24 * 60 * 60_000 });
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow(lock);
+    vi.useRealTimers();
+    await age(lock, 3 * 60_000);
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow(GraphLockError);
+    expect(await fs.readFile(lock, "utf8")).toBe("partial graph");
+    await age(lock);
+    await saveSnapshot(root, old, { status: "absent" }, false);
+    expect(await entries()).toEqual(["graph.json"]);
+    await fs.writeFile(lock, "partial graph");
+    await age(lock);
+    await clearCachedGraph(root, signal);
+    expect(await entries()).toEqual([]);
+  });
+
+  it("keeps a live writer's lock and save when the file system clock is five minutes behind", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    const writer = pauseWriter();
+    const first = saveSnapshot(root, old, { status: "absent" }, false);
+    await writer.reached;
+    await age(lock);
+    const create = vi.mocked(fs.open).getMockImplementation()!;
+    vi.mocked(fs.open).mockImplementation(async (...request) => {
+      const handle = await create(...request);
+      if (request[1] === "wx") {await age(String(request[0]));}
+      return handle;
+    });
+    await expect(saveSnapshot(root, current, { status: "absent" }, false)).rejects.toThrow(GraphLockError);
+    writer.resume();
+    await expect(first).resolves.toMatchObject({ status: "current" });
+    expect(await fs.readFile(file, "utf8")).toBe(old);
+    expect(await entries()).toEqual(["graph.json"]);
+  });
+
+  it.each(["first save", "replacement"])("publishes and removes nothing once another window owns the lock (%s)", async (kind) => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    const previous = serializeGraph(graph("Pay with cash"));
+    if (kind === "replacement") {await saveSnapshot(root, previous, { status: "absent" }, false);}
+    const checked = await inspectSnapshot(root, current);
+    const writer = pauseWriter();
+    const first = saveSnapshot(root, old, checked, true);
+    await writer.reached;
+    await age(lock);
+    const successor = pauseWriter(true);
+    const second = saveSnapshot(root, current, checked, true);
+    await successor.reached;
+    writer.resume();
+    await expect(first).rejects.toThrow("was not saved");
+    expect((await fs.stat(lock)).size).toBe(100);
+    if (kind === "replacement") {expect(await fs.readFile(file, "utf8")).toBe(previous);}
+    else {await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });}
+    successor.resume();
+    await expect(second).resolves.toMatchObject({ status: "current" });
+    expect(await entries()).toEqual(["graph.json"]);
+  });
+
+  it("stops at the end of its lease and removes its own lock", async () => {
+    const writer = pauseWriter();
+    const saving = saveSnapshot(root, old, { status: "absent" }, false);
+    await writer.reached;
+    const now = performance.now();
+    vi.spyOn(performance, "now").mockReturnValue(now + 3 * 60_000);
+    writer.resume();
+    await expect(saving).rejects.toThrow("was not saved");
+    expect(await entries()).toEqual([]);
+  });
+
+  it("recovers a first save that died before it removed its lock", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    const died = async () => {
+      vi.mocked(fs.unlink).mockRejectedValueOnce(Object.assign(new Error("host died"), { code: "EIO" }));
+      await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow("host died");
+      expect((await fs.stat(file)).nlink).toBe(2);
+    };
+    await died();
+    expect((await inspectSnapshot(root, old)).status).toBe("current");
+    await expect(saveSnapshot(root, current, await inspectSnapshot(root, current), true)).rejects.toThrow(lock);
+    await age(lock);
+    const checked = await inspectSnapshot(root, current);
+    expect(checked).toMatchObject({ status: "different", graph: graph("Pay") });
+    await fs.writeFile(file, serializeGraph(graph("Edited elsewhere")));
+    await age(lock);
+    await expect(saveSnapshot(root, current, checked, true)).rejects.toThrow("snapshot changed");
+    expect(await fs.readFile(file, "utf8")).toContain("Edited elsewhere");
+    await fs.unlink(file);
+    await fs.rm(lock, { force: true });
+
+    await died();
+    await age(lock);
+    await saveSnapshot(root, current, await inspectSnapshot(root, current), true);
+    expect(await fs.readFile(file, "utf8")).toBe(current);
+    expect(await entries()).toEqual(["graph.json"]);
+    await fs.unlink(file);
+    await died();
+    await age(lock);
+    await clearCachedGraph(root, signal);
+    expect(await entries()).toEqual([]);
+  });
+
+  it("clears an old leftover from a window that died while breaking a lock", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    const breaking = `${lock}.breaking`;
+    await fs.mkdir(breaking, { recursive: true });
+    await fs.writeFile(`${lock}.clock`, "");
+    await fs.writeFile(lock, "partial graph");
+    await age(lock);
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow(breaking);
+    await age(breaking);
+    await saveSnapshot(root, old, { status: "absent" }, false);
+    expect(await entries()).toEqual(["graph.json"]);
+  });
+
+  it("lets only one of several windows break the same old lock", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(lock, "partial graph");
+    await age(lock);
+    const contenders = [current, old, serializeGraph(graph("Pay with cash"))];
+    const results = await Promise.allSettled(contenders.map((json) => saveSnapshot(root, json, { status: "absent" }, false)));
+    expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(await fs.readFile(file, "utf8")).toBe(contenders[results.findIndex(({ status }) => status === "fulfilled")]);
+    expect(await entries()).toEqual(["graph.json"]);
+  });
+
+  it("never breaks an old lock that is a link or a directory, and names it", async () => {
+    const lock = path.join(path.dirname(file), ".graph.lock");
+    const outside = path.join(root, "outside");
+    await fs.mkdir(path.dirname(file));
+    await fs.mkdir(outside);
+    await fs.symlink(outside, lock, "junction");
+    await age(lock);
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow(lock);
+    expect((await fs.lstat(lock)).isSymbolicLink()).toBe(true);
+    await fs.unlink(lock);
+    await fs.mkdir(lock);
+    await age(lock);
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow(lock);
+    expect(await entries()).toEqual([".graph.lock"]);
+  });
+
+  it.each(["ENOTSUP", "EPERM", "EISDIR"])("publishes the first snapshot without hard links (%s) and never overwrites", async (code) => {
+    const unsupported = () => Promise.reject(Object.assign(new Error("link"), { code }));
+    vi.mocked(fs.link).mockImplementation(unsupported);
+    await saveSnapshot(root, old, { status: "absent" }, false);
+    expect(await fs.readFile(file, "utf8")).toBe(old);
+    expect(await fs.readdir(path.dirname(file))).toEqual(["graph.json"]);
+    await expect(saveSnapshot(root, current, { status: "absent" }, false)).rejects.toThrow();
+    expect(await fs.readFile(file, "utf8")).toBe(old);
+  });
+
+  it("does not copy when linking fails for another reason", async () => {
+    vi.mocked(fs.link).mockRejectedValue(Object.assign(new Error("disk"), { code: "EIO" }));
+    await expect(saveSnapshot(root, old, { status: "absent" }, false)).rejects.toThrow("disk");
+    expect(await fs.readdir(path.dirname(file))).toEqual([]);
   });
 
   it("protects partial, malformed, foreign, linked and out-of-root snapshots", async () => {

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { relativeChildPath } from "./working-dir";
 
 const CONFIG_NAMESPACE = "playwrightBddRunner";
 const FEATURES_GEN_KEY = "featuresGenDir";
@@ -56,8 +57,13 @@ export function workspaceExcludeGlob(): string {
   return buildExcludeGlob(workspaceExcludeFragments());
 }
 
-/** True when a path sits under one of the excluded directories (slash-agnostic). */
+/**
+ * True when a path sits under one of the excluded directories (slash-agnostic). Only the part below
+ * its workspace folder counts, as in findFiles: the folder itself may live under such a name.
+ */
 export function isUnderExcludedDir(fsPath: string, fragments: string[]): boolean {
-  const normalized = fsPath.replaceAll("\\", "/");
+  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(fsPath));
+  const relative = folder && relativeChildPath(folder.uri.fsPath, fsPath);
+  const normalized = (relative ? `/${relative}` : fsPath).replaceAll("\\", "/");
   return fragments.some((frag) => normalized.includes(`/${frag}/`));
 }

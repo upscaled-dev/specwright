@@ -139,6 +139,22 @@ describe("TagIndex", () => {
     idx.dispose();
   });
 
+  it("refreshes in a workspace that sits under an excluded directory name, but not for its own reports", async () => {
+    const root = "/ci/test-results/shop";
+    vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockReturnValue({ uri: vscode.Uri.file(root), name: "shop", index: 0 });
+    try {
+      fileContents.set(`${root}/a.feature`, "@alpha\nFeature: A\n");
+      const idx = new TagIndex(stubLogger, makeConfig());
+      await idx.getAllTags();
+      fileContents.set(`${root}/a.feature`, "@beta\nFeature: A\n");
+      fileContents.set(`${root}/test-results/copy.feature`, "@copy\nFeature: Copy\n");
+      watchers[0]!.triggerChange(vscode.Uri.file(`${root}/a.feature`));
+      watchers[0]!.triggerChange(vscode.Uri.file(`${root}/test-results/copy.feature`));
+      await vi.waitFor(async () => expect(await idx.getAllTags()).toEqual(["@beta"]));
+      idx.dispose();
+    } finally {vi.restoreAllMocks();}
+  });
+
   it("onDidDelete removes that file's tags from the union", async () => {
     fileContents.set("/ws/a.feature", "@alpha @unique\nFeature: A\n");
     fileContents.set("/ws/b.feature", "@beta\nFeature: B\n");

@@ -11,15 +11,18 @@ import { mapAction, type MapAction, type MapMessage } from "../webview/framework
 import { MapBrowser, diagramSvg } from "./browser";
 import { mapDocument } from "./document";
 import { scanFramework, sourceSnippet, type FrameworkScan } from "./scan";
-import { clearCachedGraph, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
+import { clearCachedGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
 
 const unavailable: Snapshot = { status: "unavailable" };
 const folders = () => vscode.workspace.workspaceFolders?.filter((folder) => folder.uri.scheme === "file") ?? [];
+// The workspace folder may be opened through a link. Storage refuses links from there down.
+const realRoot = (root: string) => fs.realpath(root).catch(() => root);
 
 export class FrameworkMapPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel | undefined;
   private folder: vscode.WorkspaceFolder | undefined;
   private scan: FrameworkScan | undefined;
+  private root = "";
   private browser: MapBrowser | undefined;
   private snapshot = unavailable;
   private saved = false;
@@ -128,6 +131,8 @@ export class FrameworkMapPanel implements vscode.Disposable {
       this.render();
       return;
     }
+    // A hidden webview reloads when shown. The watcher already marks the held scan stale.
+    if (action.type === "ready" && this.scan) {this.render(); return;}
     const panel = this.panel;
     this.busy = true;
     this.send({ type: "busy", busy: true });
@@ -136,14 +141,15 @@ export class FrameworkMapPanel implements vscode.Disposable {
     } catch (error) {
       if (this.panel !== panel) {return;}
       if (action.type === "save" && this.scan) {
-        const snapshot = await inspectSnapshot(this.scan.root, this.scan.json);
+        const snapshot = await inspectSnapshot(this.root, this.scan.json);
         if (this.panel !== panel) {return;}
         this.snapshot = snapshot;
-        this.render("Save could not be verified. Check for external changes and refresh before retrying.");
+        this.render(error instanceof GraphLockError ? error.message
+          : "Save could not be verified. Check for external changes and refresh before retrying.");
       } else if (action.type === "export") {
         this.render("Could not export. Choose a new file in a writable folder. Existing files are preserved.");
       } else {
-        const reason = action.type === "cache" ? "Could not update the local cache. Check workspace storage for a .graph.lock file and retry after other writers finish."
+        const reason = error instanceof GraphLockError ? error.message : action.type === "cache" ? "Could not update the local cache. Check workspace storage for a .graph.lock file and retry after other writers finish."
           : error instanceof Error && (error.message.startsWith("Framework Map exceeds")
             || error.message === "Framework Map could not read the root Playwright config."
             || error.message === "Framework Map could not parse a step definition file.") ? error.message
@@ -162,6 +168,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
     if (action.type === "ready" || action.type === "refresh" || action.type === "root") {
       const revision = this.revision;
       this.stale = true;
+      const resolving = realRoot(folder.uri.fsPath);
       const scan = await scanFramework(folder, this.config, this.parser, signal).catch(async (error: unknown) => {
         signal.throwIfAborted();
         if (!this.scan && this.cached && this.cacheRoot) {
@@ -176,13 +183,15 @@ export class FrameworkMapPanel implements vscode.Disposable {
         throw error;
       });
       if (!scan) {return;}
-      const snapshot = await inspectSnapshot(scan.root, scan.json);
+      const root = await resolving;
+      const snapshot = await inspectSnapshot(root, scan.json);
       signal.throwIfAborted();
       this.snapshot = snapshot;
       this.saved = false;
       this.stale = revision !== this.revision;
       this.browser = new MapBrowser(scan.graph, this.browser?.scenario?.id ?? this.context.workspaceState.get<string>(this.cacheKey));
       this.scan = scan;
+      this.root = root;
       if (this.cached && !this.stale) {
         try {await this.cache(true, signal);}
         catch {
@@ -203,7 +212,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const { scan, browser } = this;
     if (!scan || !browser) {return;}
     if (action.type === "check") {
-      const snapshot = await inspectSnapshot(scan.root, scan.json);
+      const snapshot = await inspectSnapshot(this.root, scan.json);
       signal.throwIfAborted();
       this.snapshot = snapshot;
       this.render();
@@ -214,9 +223,9 @@ export class FrameworkMapPanel implements vscode.Disposable {
       case "save": {
         if (!browser.scenarios.length) {return;}
         const fresh = await scanFramework(folder, this.config, this.parser, signal);
-        if (fresh.json !== scan.json || this.stale) {this.invalidate(); this.render("Refresh to review the latest graph before saving."); return;}
+        if (fresh.json !== scan.json || this.stale || await realRoot(scan.root) !== this.root) {this.invalidate(); this.render("Refresh to review the latest graph before saving."); return;}
         signal.throwIfAborted();
-        const snapshot = await saveSnapshot(scan.root, scan.json, this.snapshot, action.replace, signal);
+        const snapshot = await saveSnapshot(this.root, scan.json, this.snapshot, action.replace, signal);
         signal.throwIfAborted();
         this.snapshot = snapshot;
         this.render(`Saved and verified ${graphPath}.`);

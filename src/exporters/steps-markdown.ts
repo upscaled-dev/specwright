@@ -1,4 +1,5 @@
 import { countLabel, detailsTag, renderFooter, renderMasthead } from "./brand";
+import { codeSpan, compareText, portableSource } from "./catalog-text";
 import { MarkdownSlugger } from "./markdown-slugger";
 
 export interface StepDefExport {
@@ -39,7 +40,7 @@ export function renderStepsMarkdown(
     for (const keyword of KEYWORD_ORDER) {
       const defs = section.defs
         .filter((d) => d.keyword === keyword)
-        .sort((a, b) => a.humanized.localeCompare(b.humanized));
+        .sort((a, b) => compareText(a.humanized, b.humanized));
       if (defs.length === 0) {continue;}
       const { link, heading } = slugger.linkedHeading(keywordLevel, keyword);
       contents.push(`${multiRoot ? "  " : ""}- ${link}`);
@@ -80,9 +81,9 @@ function renderGroup(
     heading,
   ];
   for (const def of defs) {
-    lines.push(`- **\`${def.humanized}\`**: ${usageSuffix(def.usageCount)}`);
-    lines.push(`  - Pattern: \`${def.verbatim}\``);
-    lines.push(`  - Source: \`${def.sourceRel}:${def.line}\``);
+    lines.push(`- **${codeSpan(def.humanized)}**: ${usageSuffix(def.usageCount)}`);
+    lines.push(`  - Pattern: ${codeSpan(def.verbatim)}`);
+    lines.push(`  - Source: ${sourceSpan(def)}`);
   }
   lines.push("", "</details>");
   return lines;
@@ -126,7 +127,7 @@ function renderUnused(unused: StepDefExport[], collapsed?: boolean): string[] {
   const ordered = [...unused].sort(
     (a, b) =>
       KEYWORD_ORDER.indexOf(a.keyword) - KEYWORD_ORDER.indexOf(b.keyword) ||
-      a.humanized.localeCompare(b.humanized),
+      compareText(a.humanized, b.humanized),
   );
   const lines = [
     detailsTag(collapsed),
@@ -135,10 +136,14 @@ function renderUnused(unused: StepDefExport[], collapsed?: boolean): string[] {
     "## Unused",
   ];
   for (const def of ordered) {
-    lines.push(`- **\`${def.humanized}\`** (${def.keyword}): \`${def.sourceRel}:${def.line}\``);
+    lines.push(`- **${codeSpan(def.humanized)}** (${def.keyword}): ${sourceSpan(def)}`);
   }
   lines.push("", "</details>");
   return lines;
+}
+
+function sourceSpan(def: StepDefExport): string {
+  return codeSpan(`${portableSource(def.sourceRel)}:${def.line}`);
 }
 
 function usageSuffix(count: number): string {

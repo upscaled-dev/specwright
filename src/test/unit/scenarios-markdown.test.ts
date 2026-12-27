@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { renderScenariosMarkdown } from "../../exporters/scenarios-markdown";
 import { renderFooter, renderMasthead } from "../../exporters/brand";
 
@@ -31,6 +31,27 @@ const PROFILE = [
 ].join("\n");
 
 describe("renderScenariosMarkdown", () => {
+  it("writes the same catalog on every host locale and path style", () => {
+    const feature = (tag: string) => `Feature: F\n  ${tag}\n  Scenario: S\n    Given x\n`;
+    const render = (separator: string) => renderScenariosMarkdown([{ features: ["zebra", "ärende", "apple"].map((name) => ({
+      pathRel: ["features", `${name}.feature`].join(separator), rawText: feature(`@${name}`),
+    })) }]);
+    const catalog = render("/");
+    expect(catalog.match(/`features.*`/g)).toEqual(["`features/apple.feature`", "`features/ärende.feature`", "`features/zebra.feature`"]);
+    expect(catalog.match(/^- \*\*@.*$/gm)).toEqual(["- **@apple**", "- **@ärende**", "- **@zebra**"]);
+    const swedish = new Intl.Collator("sv");
+    const host = vi.spyOn(String.prototype, "localeCompare").mockImplementation(function (this: string, other) {
+      return swedish.compare(String(this), other);
+    });
+    try {expect(render("\\")).toBe(catalog);}
+    finally {host.mockRestore();}
+  });
+
+  it("fences a feature path that contains backticks", () => {
+    const md = renderScenariosMarkdown([{ features: [{ pathRel: "a`b.feature", rawText: PROFILE }] }]);
+    expect(md).toContain("\n``a`b.feature``\n");
+  });
+
   it("renders a single-root catalog with summary, contents, collapsible features, and a verbatim example table", () => {
     const md = renderScenariosMarkdown([
       { features: [{ pathRel: "features/checkout.feature", rawText: CHECKOUT }] },

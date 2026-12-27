@@ -254,6 +254,7 @@ src/
   exporters/
     steps-markdown.ts                     # pure: renders the Export Steps catalog
     scenarios-markdown.ts                 # pure: renders the Export All Scenarios catalog
+    catalog-text.ts                       # pure: cell and code escaping, sort order and paths for both catalogs
     markdown-slugger.ts                   # pure: GitHub-style anchor slugs for the exports' TOC
   parsers/
     feature-parser.ts                     # Gherkin parser

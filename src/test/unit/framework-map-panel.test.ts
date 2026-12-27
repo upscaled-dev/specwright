@@ -287,6 +287,84 @@ it("refreshes changed source before saving, preserves an external replacement, a
   expect(h.host.__disposed).toBe(true);
 });
 
+it("redraws the held map when its tab is shown again, keeping the selection and any missed change", async () => {
+  const h = open();
+  await h.send({ type: "ready" });
+  await h.send({ type: "select", id: "step:pay.feature:2:3" });
+  const shown = h.view();
+  const find = vi.mocked(vscode.workspace.findFiles);
+  find.mockClear();
+  await h.send({ type: "ready" });
+  expect(find).not.toHaveBeenCalled();
+  expect(h.view()).toEqual(shown);
+  expect(h.view().diagram?.selected?.title).toBe("When I pay");
+  await __fireFileWatcher("change", uri("pay.feature"));
+  await h.send({ type: "ready" });
+  expect(find).not.toHaveBeenCalled();
+  expect(h.view()).toMatchObject({ stale: true, diagram: { snippet: "" } });
+  await h.send({ type: "refresh" });
+  expect(find).toHaveBeenCalled();
+  expect(h.view().stale).toBe(false);
+});
+
+it("names a held save lock, then saves once the lock is old enough to be a crash leftover", async () => {
+  const h = open();
+  await h.send({ type: "ready" });
+  const lock = path.join(project, ".specwright", ".graph.lock");
+  await fs.mkdir(path.dirname(lock));
+  await fs.writeFile(lock, "another window");
+  await h.send({ type: "save", replace: false });
+  expect(h.view().notice).toContain(lock);
+  expect(await fs.readFile(lock, "utf8")).toBe("another window");
+  const crashed = new Date(Date.now() - 10 * 60_000);
+  await fs.utimes(lock, crashed, crashed);
+  await h.send({ type: "save", replace: false });
+  expect(h.view()).toMatchObject({ snapshot: "current", notice: "Saved and verified .specwright/graph.json." });
+  expect(await fs.readdir(path.dirname(lock))).toEqual(["graph.json"]);
+});
+
+it("refuses to save when the linked workspace folder now leads somewhere else", async () => {
+  const alias = path.join(directory, "alias");
+  await fs.symlink(project, alias, "junction");
+  hostWorkspace.workspaceFolders = [folder(alias, 0)];
+  const h = open();
+  await h.send({ type: "ready" });
+  const copy = path.join(directory, "copy");
+  await fs.cp(project, copy, { recursive: true });
+  await fs.unlink(alias);
+  await fs.symlink(copy, alias, "junction");
+  await h.send({ type: "save", replace: false });
+  expect(h.view()).toMatchObject({ stale: true, notice: expect.stringContaining("Refresh") });
+  for (const root of [project, copy]) {expect(await fs.readdir(root)).not.toContain(".specwright");}
+  await h.send({ type: "refresh" });
+  await h.send({ type: "save", replace: false });
+  expect(h.view().snapshot).toBe("current");
+  expect(await fs.readdir(copy)).toContain(".specwright");
+  expect(await fs.readdir(project)).not.toContain(".specwright");
+});
+
+it("saves in a workspace opened through a link but never through a linked .specwright directory", async () => {
+  const alias = path.join(directory, "alias");
+  await fs.symlink(project, alias, "junction");
+  hostWorkspace.workspaceFolders = [folder(alias, 0)];
+  const h = open();
+  await h.send({ type: "ready" });
+  expect(h.view()).toMatchObject({ snapshot: "absent", diagram: { heading: "Pay by card" } });
+  await h.send({ type: "save", replace: false });
+  expect(h.view().snapshot).toBe("current");
+  await h.send({ type: "check" });
+  expect(h.view().snapshot).toBe("current");
+  expect(await fs.readFile(path.join(project, graphPath), "utf8")).toContain("Pay by card");
+
+  await fs.rm(path.join(project, ".specwright"), { recursive: true });
+  await h.send({ type: "check" });
+  expect(h.view().snapshot).toBe("absent");
+  await fs.symlink(sibling, path.join(project, ".specwright"), "junction");
+  await h.send({ type: "save", replace: false });
+  expect(h.view()).toMatchObject({ snapshot: "protected", notice: expect.stringContaining("Save could not be verified") });
+  expect(await fs.readdir(sibling)).toEqual(["return.feature"]);
+});
+
 it("exports populated views and evidence, and preserves existing and reserved destinations", async () => {
   const h = open();
   const ui = await mount(h.host);
@@ -574,6 +652,19 @@ it("renders an empty local project with storage controls unable to publish an em
   expect(ui.find("#save").disabled).toBe(true);
   await h.send({ type: "save", replace: false });
   await expect(fs.stat(path.join(project, graphPath))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("marks the map stale when the workspace itself sits under an excluded directory name", async () => {
+  const nested = path.join(directory, "test-results", "shop");
+  await fs.mkdir(path.dirname(nested));
+  await fs.rename(project, nested);
+  hostWorkspace.workspaceFolders = [folder(nested, 0)];
+  const h = open();
+  await h.send({ type: "ready" });
+  await __fireFileWatcher("change", vscode.Uri.file(path.join(nested, "test-results", "copy.feature")));
+  expect(h.view().stale).toBe(false);
+  await __fireFileWatcher("change", vscode.Uri.file(path.join(nested, "pay.feature")));
+  expect(h.view().stale).toBe(true);
 });
 
 it("cancels a pending export if files change while destination selection is open", async () => {

@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { trackingId } from "../defects/execution-case";
@@ -8,6 +9,11 @@ import { exact, record } from "../webview/protocol-validation";
 
 export const graphPath = ".specwright/graph.json";
 const stagingPath = ".specwright/.graph.lock";
+// A writer stops publishing when its lease ends. Others wait twice as long before they break its
+// lock, and a writer whose lock was broken anyway leaves the graph and the next lock alone.
+const lockLeaseMs = 2 * 60 * 1000;
+// Linux reports EPERM and Windows reports EISDIR on file systems without hard links.
+const linkUnsupported = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EISDIR"]);
 export const maxGraphBytes = 16 * 1024 * 1024;
 export const maxPortablePathLength = 2048;
 
@@ -142,13 +148,94 @@ async function checkedDirectory(root: string, create: boolean): Promise<string |
   return `${stat.dev}/${stat.ino}`;
 }
 
+/** The message is complete enough to show as is. */
+export class GraphLockError extends Error {}
+
+const lockedBy = (file: string) =>
+  new GraphLockError(`Another save holds ${file}. Retry when other windows finish. If this is still here after four minutes, delete that path.`);
+
+const lostLock = (file: string) =>
+  new GraphLockError(`The graph was not saved because this window no longer holds ${file}. Retry the save.`);
+
+function createFile(file: string): Promise<fs.FileHandle | undefined> {
+  return fs.open(file, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") {return undefined;}
+    throw error;
+  });
+}
+
+async function removeFile(file: string): Promise<void> {
+  await fs.unlink(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") {throw error;}
+  });
+}
+
+/** The time by the clock that stamps the lock. A file server's can differ from this machine's. */
+async function fileSystemNow(lock: string): Promise<bigint | undefined> {
+  const probe = `${lock}.clock`;
+  await removeFile(probe);
+  const handle = await createFile(probe);
+  if (!handle) {return undefined;}
+  try {return (await handle.stat({ bigint: true })).mtimeMs;}
+  finally {
+    await handle.close();
+    await removeFile(probe);
+  }
+}
+
+/** Removes a lock left by a crash. Throws with the path in the way when it has to stay. */
+async function breakOldLock(root: string, identity: string, lock: string): Promise<void> {
+  const now = await fileSystemNow(lock);
+  const ifOld = async (file: string) => {
+    const stat = await statOrMissing(file);
+    return stat && now !== undefined && now - stat.mtimeMs >= BigInt(2 * lockLeaseMs) ? stat : undefined;
+  };
+  if (!(await ifOld(lock))?.isFile()) {throw lockedBy(lock);}
+  // Only one window may break a lock. A second could otherwise remove the lock the first then takes.
+  const breaking = `${lock}.breaking`;
+  if ((await ifOld(breaking))?.isDirectory()) {await fs.rmdir(breaking).catch(() => undefined);}
+  await fs.mkdir(breaking).catch((error: NodeJS.ErrnoException) => {
+    throw error.code === "EEXIST" ? lockedBy(breaking) : error;
+  });
+  try {
+    if (!(await ifOld(lock))?.isFile() || identity !== await checkedDirectory(root, false)) {throw lockedBy(lock);}
+    await fs.unlink(lock);
+  } finally {
+    if (identity === await checkedDirectory(root, false)) {await fs.rmdir(breaking).catch(() => undefined);}
+  }
+}
+
+async function takeLock(root: string, identity: string) {
+  const lock = path.join(root, stagingPath);
+  let since = performance.now();
+  let handle = await createFile(lock);
+  if (!handle) {
+    await breakOldLock(root, identity, lock);
+    since = performance.now();
+    handle = await createFile(lock);
+  }
+  if (!handle) {throw lockedBy(lock);}
+  const held = handle;
+  // The handle stays open until the end, so no other file can be given the same inode.
+  const owned = async () => identity === await checkedDirectory(root, false)
+    && (await statOrMissing(lock))?.ino === (await held.stat({ bigint: true })).ino;
+  const usable = async () => performance.now() - since < lockLeaseMs && await owned();
+  return { handle: held, lock, owned, usable };
+}
+
+// A first save links its lock to the graph. Dying before the lock is removed leaves both names.
+async function hasOneOwner(root: string, stat: BigIntStats): Promise<boolean> {
+  return stat.nlink === 1n
+    || (stat.nlink === 2n && (await statOrMissing(path.join(root, stagingPath)))?.ino === stat.ino);
+}
+
 export async function inspectSnapshot(root: string, current: string): Promise<Snapshot> {
   try {
     if (!await checkedDirectory(root, false)) {return { status: "absent" };}
     const file = path.join(root, graphPath);
     const stat = await statOrMissing(file);
     if (!stat) {return { status: "absent" };}
-    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(maxGraphBytes)) {return { status: "protected" };}
+    if (!stat.isFile() || !await hasOneOwner(root, stat) || stat.size > BigInt(maxGraphBytes)) {return { status: "protected" };}
     const version = fileVersion(stat);
     const bytes = await nodeEvidenceFs.read(file, maxGraphBytes, version);
     if (!bytes) {return { status: "protected" };}
@@ -171,35 +258,40 @@ export async function saveSnapshot(root: string, current: string, checked: Snaps
   const identity = await checkedDirectory(root, true);
   if (!identity) {throw new Error("Missing snapshot directory.");}
   const file = path.join(root, graphPath);
+  const before = await statOrMissing(file);
   // Use the same exclusive staging file in every window. Renaming it also releases the lock.
-  const temp = path.join(root, stagingPath);
+  const { handle, lock: temp, owned, usable } = await takeLock(root, identity);
+  const readyToPublish = async () => {
+    if (!await usable()) {throw lostLock(temp);}
+    signal?.throwIfAborted();
+  };
   let renamed = false;
-  const handle = await fs.open(temp, "wx", 0o600);
   try {
-    try {
-      await handle.writeFile(current);
-      await handle.sync();
-    } finally {await handle.close();}
-    if (identity !== await checkedDirectory(root, false)) {throw new Error("The directory changed.");}
+    await handle.writeFile(current);
+    await handle.sync();
     if (checked.status === "absent") {
+      await readyToPublish();
       // An exclusive link publishes the entire file or leaves a concurrent creator alone.
-      signal?.throwIfAborted();
-      await fs.link(temp, file);
+      await fs.link(temp, file).catch((error: NodeJS.ErrnoException) => {
+        if (!linkUnsupported.has(error.code ?? "")) {throw error;}
+        // A copy is not atomic, but it still refuses a file that already exists.
+        return fs.copyFile(temp, file, fs.constants.COPYFILE_EXCL);
+      });
     } else {
       const stat = await statOrMissing(file);
-      if (!stat?.isFile() || stat.nlink !== 1n || fileVersion(stat) !== checked.version) {
+      // Breaking the lock of a finished first save removes a link, which changes only the ctime.
+      const unlinked = before?.nlink === 2n && fileVersion(before) === checked.version;
+      if (!stat?.isFile() || stat.nlink !== 1n
+        || fileVersion(unlinked ? { ...stat, ctimeNs: before.ctimeNs } : stat) !== checked.version) {
         throw new Error("The snapshot changed.");
       }
-      signal?.throwIfAborted();
+      await readyToPublish();
       await fs.rename(temp, file);
       renamed = true;
     }
   } finally {
-    if (!renamed && identity === await checkedDirectory(root, false)) {
-      await fs.unlink(temp).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") {throw error;}
-      });
-    }
+    try {if (!renamed && await owned()) {await removeFile(temp);}}
+    finally {await handle.close();}
   }
   const verified = await inspectSnapshot(root, current);
   if (verified.status !== "current") {throw new Error("Snapshot verification failed.");}
@@ -211,19 +303,18 @@ export async function clearCachedGraph(root: string, signal: AbortSignal): Promi
   if (!identity) {return;}
   const file = path.join(root, graphPath);
   // A previous writer may still hold a complete private graph in the staging file.
-  const lock = path.join(root, stagingPath);
   signal.throwIfAborted();
-  const handle = await fs.open(lock, "wx", 0o600);
+  const { handle, lock, owned, usable } = await takeLock(root, identity);
   try {
-    await handle.close();
     const stat = await statOrMissing(file);
     if (!stat) {return;}
-    if (!stat.isFile() || stat.nlink !== 1n || identity !== await checkedDirectory(root, false)) {
+    if (!stat.isFile() || stat.nlink !== 1n || !await usable()) {
       throw new Error("Unsafe local cache.");
     }
     signal.throwIfAborted();
     await fs.unlink(file);
   } finally {
-    if (identity === await checkedDirectory(root, false)) {await fs.unlink(lock);}
+    try {if (await owned()) {await fs.unlink(lock);}}
+    finally {await handle.close();}
   }
 }

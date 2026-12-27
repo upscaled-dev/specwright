@@ -118,6 +118,30 @@ describe("catalog export workflow", () => {
     expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
   });
 
+  it("exports every counted Examples row when comments, blanks or a description split the table", async () => {
+    fs.writeFileSync(files[0]!, [
+      "Feature: Checkout", "  Scenario Outline: Pay", "    Given a <card>", "",
+      "    Examples: Cards", "      Accepted in every store.", "", "      # network names", "      | card |", "      | visa |",
+      "", "      # added later", "      | amex |", "",
+      "    @regional", "    Examples: Regional", "      | card |", "      # Europe", "      | girocard |", "",
+      "  Scenario: Refund", "    Given a table", "      | reason |",
+    ].join("\r\n"));
+    picks({ scope: "all" });
+    await exportScenariosCatalog(context);
+    expect(output()).toContain("| Checkout | 1 | 1 | 3 | 4 |");
+    expect(output()).toContain("Examples: Cards\n```\n| card |\n| visa |\n| amex |\n```");
+    expect(output()).toContain("Examples: Regional\n```\n| card |\n| girocard |\n```");
+    expect(output()).not.toContain("reason");
+  });
+
+  it("keeps Summary and Tags columns aligned when titles and tags contain table syntax", async () => {
+    fs.writeFileSync(files[0]!, "Feature: Pay | refund \\| void\n  @a|b\n  Scenario: Pay\n    Given a basket\n");
+    picks({ scope: "all" });
+    await exportScenariosCatalog(context);
+    expect(output()).toContain(String.raw`| Pay \| refund \\\| void | 1 | 0 | 0 | 1 |`);
+    expect(output()).toContain(String.raw`| @a\|b | 1 |`);
+  });
+
   it("keeps separate folder headings in a multi-root scenario catalog", async () => {
     vi.mocked(vscode.workspace.getWorkspaceFolder).mockImplementation((uri) => ({
       name: uri.fsPath === files[0] ? "checkout" : "accounts", index: 0, uri: vscode.Uri.file(root),

@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
 import {
   buildExcludeGlob,
@@ -101,6 +101,17 @@ describe("discovery-excludes", () => {
       );
       expect(isUnderExcludedDir("C:\\ws\\playwright-report\\data\\x.ts", fragments)).toBe(true);
       expect(isUnderExcludedDir("C:\\ws\\tests\\steps\\a.steps.ts", fragments)).toBe(false);
+    });
+
+    it("tests only the part of the path below its workspace folder", () => {
+      const root = "/ci/node_modules/shop";
+      const owner = vi.spyOn(vscode.workspace, "getWorkspaceFolder")
+        .mockReturnValue({ uri: vscode.Uri.file(root), name: "shop", index: 0 });
+      try {
+        expect(isUnderExcludedDir(`${root}/features/a.feature`, fragments)).toBe(false);
+        expect(isUnderExcludedDir(`${root}/node_modules/pkg/a.feature`, fragments)).toBe(true);
+        expect(isUnderExcludedDir(`${root}/packages/web/.features-gen/a.spec.js`, fragments)).toBe(true);
+      } finally {owner.mockRestore();}
     });
 
     it("does not match a directory whose name merely contains a fragment", () => {

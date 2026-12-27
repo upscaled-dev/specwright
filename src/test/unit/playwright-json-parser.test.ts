@@ -1,8 +1,6 @@
-import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Worker, type WorkerOptions } from "node:worker_threads";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   PlaywrightJsonParser,
@@ -269,7 +267,7 @@ describe("PlaywrightJsonParser", () => {
     }
   });
 
-  it("returns unreadable evidence when file-worker JSON parsing fails", async () => {
+  it("returns unreadable evidence when file JSON parsing fails", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-malformed-"));
     const reportPath = path.join(tempDir, "results.json");
     fs.writeFileSync(reportPath, "not json");
@@ -285,13 +283,27 @@ describe("PlaywrightJsonParser", () => {
     }
   });
 
-  it("rejects a pre-cancelled report read before accessing the file or creating a worker", async () => {
+  it("reads a report without copying it through another thread", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-host-parse-"));
+    const reportPath = path.join(tempDir, "results.json");
+    fs.writeFileSync(reportPath, JSON.stringify({ suites: [{ specs: [{ title: "Pay by card", file: "pay.feature",
+      tests: [{ results: [{ status: "passed" }] }] }] }] }));
+    const started = vi.fn();
+    process.on("worker", started);
+    try {
+      await expect(parser.parseFromFileAsync(reportPath)).resolves.toMatchObject([{ scenarioName: "Pay by card", status: "passed" }]);
+      expect(started).not.toHaveBeenCalled();
+    } finally {
+      process.off("worker", started);
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a pre-cancelled report read before accessing the file", async () => {
     const controller = new AbortController();
     controller.abort("user cancelled");
-    const createWorker = vi.fn();
-    await expect(readPlaywrightReport("/missing/report.json", controller.signal, createWorker))
+    await expect(readPlaywrightReport("/missing/report.json", controller.signal))
       .rejects.toMatchObject({ name: "AbortError", message: "Playwright report parsing was cancelled." });
-    expect(createWorker).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -321,115 +333,22 @@ describe("PlaywrightJsonParser", () => {
     } finally {open.mockRestore();}
   });
 
-  it("terminates a worker when cancellation wins its creation", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-start-cancel-"));
-    const reportPath = path.join(root, "results.json");
-    fs.writeFileSync(reportPath, JSON.stringify({ suites: [{ title: "Checkout" }] }));
-    const controller = new AbortController();
-    const worker = Object.assign(new EventEmitter(), {
-      postMessage: vi.fn(), terminate: vi.fn().mockResolvedValue(1),
-    });
-    try {
-      await expect(readPlaywrightReport(reportPath, controller.signal, () => {
-        controller.abort("user cancelled");
-        return worker as unknown as Worker;
-      })).rejects.toMatchObject({ name: "AbortError" });
-      expect(worker.postMessage).not.toHaveBeenCalled();
-      expect(worker.terminate).toHaveBeenCalledOnce();
-      expect(worker.eventNames()).toEqual([]);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("isolates the report worker from parent memory flags and environment", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-options-"));
-    const reportPath = path.join(tempDir, "results.json");
-    fs.writeFileSync(reportPath, "{}");
-    const inheritedExecArgv = [...process.execArgv];
-    const inheritedNodeOptions = process.env["NODE_OPTIONS"];
-    let workerOptions: WorkerOptions | undefined;
-    try {
-      process.execArgv.push("--max-old-space-size=8");
-      process.env["NODE_OPTIONS"] = "--max-old-space-size=8";
-
-      await expect(readPlaywrightReport(reportPath, undefined, (source, options) => {
-        workerOptions = options;
-        return new Worker(source, options);
-      })).resolves.toEqual({});
-
-      expect(workerOptions).toMatchObject({
-        eval: true,
-        execArgv: [],
-        env: {},
-        resourceLimits: {
-          maxOldGenerationSizeMb: EXECUTION_LIMITS.reportParserWorkerHeapMb,
-        },
-      });
-    } finally {
-      process.execArgv.splice(0, process.execArgv.length, ...inheritedExecArgv);
-      if (inheritedNodeOptions === undefined) {delete process.env["NODE_OPTIONS"];}
-      else {process.env["NODE_OPTIONS"] = inheritedNodeOptions;}
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it.each([
-    ["error", () => new Worker('throw new Error("worker failed")', { eval: true }), /worker failed/],
-    ["exit", () => new Worker("process.exit(7)", { eval: true }), /exited with code 7/],
-    ["empty exit", () => new Worker("process.exit(0)", { eval: true }), /exited before returning a result/],
-    ["missing result", () => new Worker('require("node:worker_threads").parentPort.postMessage({})', { eval: true }), /returned no result/],
-  ])("rejects and terminates when the report worker emits an %s", async (_kind, factory, failure) => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-fault-"));
-    const reportPath = path.join(tempDir, "results.json");
-    fs.writeFileSync(reportPath, "{}");
-    let worker: Worker | undefined;
-    try {
-      await expect(readPlaywrightReport(reportPath, undefined, () => {
-        worker = factory();
-        vi.spyOn(worker, "terminate");
-        return worker;
-      })).rejects.toThrow(failure);
-      expect(worker?.terminate).toHaveBeenCalledOnce();
-      expect(worker?.listenerCount("message")).toBe(0);
-      expect(worker?.listenerCount("error")).toBe(0);
-      expect(worker?.listenerCount("exit")).toBe(0);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("terminates a cancelled worker and ignores its late completion", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pw-worker-cancel-"));
-    const reportPath = path.join(tempDir, "results.json");
-    fs.writeFileSync(reportPath, "{}");
-    const worker = new EventEmitter() as EventEmitter & {
-      postMessage: ReturnType<typeof vi.fn>;
-      terminate: ReturnType<typeof vi.fn>;
-    };
-    worker.postMessage = vi.fn();
-    worker.terminate = vi.fn().mockResolvedValue(1);
+  it("stops between reads when a report read is cancelled", async () => {
     const controller = new AbortController();
     const reason = new Error("stop parsing");
-    try {
-      const reading = readPlaywrightReport(
-        reportPath,
-        controller.signal,
-        () => worker as unknown as Worker
-      );
-      await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledOnce());
-      const rejected = expect(reading).rejects.toBe(reason);
+    const close = vi.fn();
+    const read = vi.fn(async (target: Buffer) => {
       controller.abort(reason);
-      await rejected;
-
-      expect(worker.terminate).toHaveBeenCalledOnce();
-      expect(worker.eventNames()).toEqual([]);
-      worker.emit("message", { value: { suites: [] } });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(worker.terminate).toHaveBeenCalledOnce();
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+      return { bytesRead: 1, buffer: target };
+    });
+    const open = vi.spyOn(fs.promises, "open").mockResolvedValue({
+      stat: async () => ({ size: 10, isFile: () => true }), read, close,
+    } as unknown as fs.promises.FileHandle);
+    try {
+      await expect(readPlaywrightReport("/not-read.json", controller.signal)).rejects.toBe(reason);
+      expect(read).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledOnce();
+    } finally {open.mockRestore();}
   });
 
   it("parses a 10,000-scenario report within the host resource budget", async () => {

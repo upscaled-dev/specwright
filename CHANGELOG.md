@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Clear Local Run History…** asks you to wait while results are being imported or attachments are uploading.
 - Save a feature file before creating tests from several scenarios or pushing scenario text to Xray. Specwright refuses both while the file has unsaved changes, so it does not create a test it cannot tag or push text you have not saved.
 - Test Insights rejects imported Playwright reports that start or end more than five minutes in the future. When its history is full, it shows one warning per session for test runs it cannot save.
+- Stop a Framework Map save that runs longer than two minutes and report that the graph was not saved. Save again to retry.
 
 ### Fixed
 
@@ -39,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow scenarios with long paths and names to be selected, unlinked, pushed and dropped onto a test. These actions previously did nothing.
 - Apply board searches typed while the lists are still updating, and keep keyboard focus on the Matrix page controls after changing page.
 - Show that a search did not complete in the link picker even when its list is also cut short.
+- Keep the Framework Map scan and selection when you return to its tab, instead of scanning the workspace again.
+- Save the Framework Map again after a crash leaves its lock file behind, once the lock is at least four minutes old. Saving also works in a workspace folder opened through a symbolic link and on drives without hard links.
+- Include every Examples row in **Export All Scenarios** when comments, blank lines or a description split the table. Titles and tags containing `|` no longer shift catalog columns, and catalogs use the same order and path style on every machine.
+- Refresh the Framework Map, steps and tags when the workspace is inside a folder named like an excluded one, such as `test-results` or `node_modules`.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

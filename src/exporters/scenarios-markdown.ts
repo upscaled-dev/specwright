@@ -1,6 +1,7 @@
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
 import { OutlineExampleRow, OutlineStub, RegularScenario, Scenario } from "../types/index";
 import { countLabel, detailsTag, renderFooter, renderMasthead } from "./brand";
+import { codeSpan, compareText, portableSource, tableCell } from "./catalog-text";
 import { escapeHtml } from "./html-escape";
 import { MarkdownSlugger } from "./markdown-slugger";
 
@@ -123,17 +124,18 @@ function prepareSection(
   for (const feature of section.features) {
     const parsed = parser.parseFeatureContent(feature.rawText);
     const rawLines = feature.rawText.split("\n");
+    const pathRel = portableSource(feature.pathRel);
     if (!parsed) {
       // A tag filter can never include a feature we couldn't parse (no tags to match).
       if (filter) {continue;}
-      collected.push({ pathRel: feature.pathRel, title: null, units: [], rawLines });
+      collected.push({ pathRel, title: null, units: [], rawLines });
       continue;
     }
     const units = buildUnits(parsed.scenarios).filter((u) => unitMatches(u, filter));
     if (filter && units.length === 0) {continue;}
-    collected.push({ pathRel: feature.pathRel, title: parsed.feature, units, rawLines });
+    collected.push({ pathRel, title: parsed.feature, units, rawLines });
   }
-  collected.sort((a, b) => a.pathRel.localeCompare(b.pathRel));
+  collected.sort((a, b) => compareText(a.pathRel, b.pathRel));
   return { folderName: section.folderName, features: collected };
 }
 
@@ -206,8 +208,8 @@ function renderSummary(
       grand.outlines += c.outlines;
       grand.exampleRows += c.exampleRows;
       grand.total += c.total;
-      const folder = multiRoot ? `| ${escapeHtml(section.folderName ?? "")} ` : "";
-      const name = escapeHtml(feature.title ?? feature.pathRel);
+      const folder = multiRoot ? `| ${tableCell(section.folderName ?? "")} ` : "";
+      const name = tableCell(feature.title ?? feature.pathRel);
       lines.push(
         `${folder}| ${name} | ${c.regular} | ${c.outlines} | ${c.exampleRows} | ${c.total} |`,
       );
@@ -239,7 +241,7 @@ function collectTagCounts(sections: PreparedSection[]): Map<string, number> {
 /** Tags sorted for display: most-used first, ties broken alphabetically. */
 function sortedTagCounts(sections: PreparedSection[]): Array<[string, number]> {
   return [...collectTagCounts(sections).entries()].sort(
-    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    (a, b) => b[1] - a[1] || compareText(a[0], b[0]),
   );
 }
 
@@ -260,8 +262,8 @@ function renderTags(sorted: Array<[string, number]>, collapsed?: boolean): strin
     const left = sorted[i];
     if (!left) {continue;}
     const right = sorted[i + 1];
-    const rightCells = right ? `${right[0]} | ${right[1]}` : " | ";
-    lines.push(`| ${left[0]} | ${left[1]} | ${rightCells} |`);
+    const rightCells = right ? `${tableCell(right[0])} | ${right[1]}` : " | ";
+    lines.push(`| ${tableCell(left[0])} | ${left[1]} | ${rightCells} |`);
   }
   lines.push("", "</details>");
   return lines;
@@ -325,7 +327,7 @@ function renderFeature(
     `<summary><strong>${title}</strong>: ${count}</summary>`,
     "",
     heading,
-    `\`${feature.pathRel}\``,
+    codeSpan(feature.pathRel),
   ];
   for (const unit of units) {
     const rendered = renderUnit(unit, scenarioLevel, feature.rawLines, slugger);
@@ -409,7 +411,7 @@ function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[], slugg
       "",
       examplesLabel(row),
       "```",
-      ...sliceExamplesTable(rawLines, row.examplesBlockLineNumber),
+      ...examplesTable(rawLines, unit.rows.filter((r) => r.examplesBlockLineNumber === row.examplesBlockLineNumber)),
       "```",
     );
   }
@@ -437,16 +439,13 @@ function examplesLabel(row: OutlineExampleRow): string {
   return row.examplesBlockName ? `Examples: ${escapeHtml(row.examplesBlockName)}` : "Examples:";
 }
 
-// The table is copied straight from the source so cell alignment survives; we take the
-// contiguous run of `|...|` rows immediately after the Examples: line.
-function sliceExamplesTable(rawLines: string[], examplesBlockLineNumber: number): string[] {
-  const rows: string[] = [];
-  for (let i = examplesBlockLineNumber; i < rawLines.length; i++) {
-    const trimmed = (rawLines[i] ?? "").trim();
-    if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {break;}
-    rows.push(trimmed);
-  }
-  return rows;
+// The table is copied straight from the source so cell alignment survives. The parsed rows say
+// which lines belong to it, so the table always agrees with the Summary counts.
+function examplesTable(rawLines: string[], rows: OutlineExampleRow[]): string[] {
+  const block = rows[0]?.examplesBlockLineNumber ?? 0;
+  const header = rawLines.slice(block).map((line) => line.trim())
+    .find((line) => line.startsWith("|") && line.endsWith("|"));
+  return [header ?? "", ...rows.map((row) => (rawLines[row.lineNumber - 1] ?? "").trim())];
 }
 
 function pushBlock(out: string[], block: string[]): void {

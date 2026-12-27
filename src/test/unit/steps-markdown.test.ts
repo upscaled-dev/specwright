@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { renderStepsMarkdown, StepDefExport } from "../../exporters/steps-markdown";
 import { renderFooter, renderMasthead } from "../../exporters/brand";
 
@@ -13,6 +13,22 @@ function def(overrides: Partial<StepDefExport> & Pick<StepDefExport, "keyword" |
 }
 
 describe("renderStepsMarkdown", () => {
+  it("sorts independently of the host locale and keeps backticks and Windows paths readable", () => {
+    const definitions = ["zoom", "ändra", "`apply`"].map((humanized) => def({
+      keyword: "When", humanized, verbatim: `run \`\`${humanized}\`\``, sourceRel: "steps\\a.steps.ts", usageCount: 0,
+    }));
+    const catalog = renderStepsMarkdown([{ defs: definitions }]);
+    expect(catalog).toContain("- **`` `apply` ``** (When): `steps/a.steps.ts:1`");
+    expect(catalog).toContain("  - Pattern: ``` run ``zoom`` ```");
+    const swedish = new Intl.Collator("sv");
+    const host = vi.spyOn(String.prototype, "localeCompare").mockImplementation(function (this: string, other) {
+      return swedish.compare(String(this), other);
+    });
+    try {expect(renderStepsMarkdown([{ defs: definitions }])).toBe(catalog);}
+    finally {host.mockRestore();}
+    expect(catalog.indexOf("`ändra`")).toBeLessThan(catalog.indexOf("`zoom`"));
+  });
+
   it("renders an unnamed workspace section alongside a named section", () => {
     const md = renderStepsMarkdown([
       { defs: [def({ keyword: "Given", humanized: "a basket", usageCount: 1 })] },
