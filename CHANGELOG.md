@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Name the limit when a feature or folder run stops because the generated spec directory has more than 12,000 entries or is nested more than 32 levels deep.
 - The release script stops before changing any file when `CHANGELOG.md` has no entries under Unreleased. It also refuses unknown or repeated flags, and its own flags when npm kept them because they came before `--`, and says which flags to add after `--`. Use `npm run release:minor -- --dry-run`.
 - Write a line to the Specwright log when a background process left by `playwrightBddRunner.preRunCommand` is stopped on macOS or Linux. If your tests need that process, start it outside the hook, for example with Playwright's `webServer`.
+- Replay and pilot forms from an earlier build must be generated again if their Git comparison includes an unsupported file, even one that was deleted or only changed its executable bit.
 
 ### Fixed
 
@@ -70,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Count a scenario once in its tag group when the feature and the scenario have the same tag.
 - The release script no longer starts a real release from `--type=minor --dry-run` or `npm run release --dry-run`. If the version bump, a source check or the release commit fails, it restores `package.json`, `package-lock.json` and `CHANGELOG.md`. If one of them holds your own edit, it restores nothing and prints the command to run. It also stops before the release commit when one of those files changed during the run or something else was staged.
 - The release script checks the packaged extension against the release commit and version. `npm run package:vsix` adds `-dirty` to the file name only when the tree had changes before its own version bump.
+- Impact analysis in Git mode no longer stops when a commit touches a lockfile, image, symbolic link or submodule. It analyzes the source files and names each unsupported file that was added, edited or removed in a warning.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

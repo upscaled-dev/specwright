@@ -1,9 +1,9 @@
 import { portablePath } from "../framework-map/storage";
 import { wordGroups, words } from "../framework-map/search";
-import { exact, record } from "../webview/protocol-validation";
+import { exact, exactOrOptional, record } from "../webview/protocol-validation";
 import type { SourceChange } from "./changes";
 import { phraseTerms } from "./search-lexicon";
-import { isImpactSource, type ImpactSource } from "./snapshot";
+import { isFullCommitId, isImpactSource, type ImpactSource } from "./snapshot";
 import { isContentTerm } from "./terms";
 
 export type Requirement = {
@@ -65,13 +65,17 @@ function validChanges(value: unknown): value is SourceChange[] {
   const files = new Set<string>();
   let total = 0;
   for (const change of value) {
-    if (!record(change) || !exact(change, ["file", "before", "after"])) {return false;}
-    const file = change["file"];
-    if (typeof file !== "string" || !portablePath(file) || files.has(file)
+    if (!record(change) || !exactOrOptional(change, ["file", "before", "after"], ["unread"])) {return false;}
+    const { file, unread } = change;
+    if ((unread !== undefined && unread !== true) || typeof file !== "string" || !portablePath(file) || files.has(file)
       || (change["before"] === null && change["after"] === null)) {return false;}
     files.add(file);
     for (const source of [change["before"], change["after"]]) {
       if (source === null) {continue;}
+      if (unread) {
+        if (!isFullCommitId(source)) {return false;}
+        continue;
+      }
       if (typeof source !== "string" || source.length > maxSourceBytes) {return false;}
       const bytes = Buffer.byteLength(source);
       total += bytes;

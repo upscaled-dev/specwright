@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import type { SourceChange } from "./changes";
+import { isSourceFile, type SourceChange } from "./changes";
 import { maxFiles, maxSourceBytes, maxTotalBytes } from "./input";
 import { isFullCommitId } from "./snapshot";
 
@@ -54,17 +54,23 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
   if (fields.pop() !== "" || fields.length % 2 || fields.length > 2 * maxFiles) {
     throw new Error("Invalid or oversized Git diff. Compare at most 50 files.");
   }
-  const entries: { file: string; from: string; to: string }[] = [];
-  for (let i = 0; i < fields.length; i += 2) {
-    const meta = fields[i]?.match(/^:(?:100644|100755|000000) (?:100644|100755|000000) ([a-f0-9]+) ([a-f0-9]+) [AMD]$/);
-    const file = fields[i + 1];
-    const from = meta?.[1];
-    const to = meta?.[2];
-    if (!file || !isFullCommitId(from) || !isFullCommitId(to)) {break;}
-    entries.push({ file, from, to });
-  }
   const absent = (id: string) => /^0+$/.test(id);
-  const ids = entries.flatMap(({ from, to }) => [from, to]).filter((id) => !absent(id));
+  const entries: { file: string; from: string; to: string; unread: SourceChange | undefined }[] = [];
+  for (let i = 0; i < fields.length; i += 2) {
+    const [, fromMode, toMode, from, to] = /^:(100644|100755|120000|160000|000000) (100644|100755|120000|160000|000000) ([a-f0-9]+) ([a-f0-9]+) [AMDT]$/
+      .exec(fields[i] ?? "") ?? [];
+    const file = fields[i + 1];
+    if (!file || !isFullCommitId(from) || !isFullCommitId(to)) {throw new Error("Invalid Git diff entry.");}
+    const regular = [fromMode, toMode].every((mode) => mode !== "120000" && mode !== "160000");
+    let unread: SourceChange | undefined;
+    if (!regular || !isSourceFile(file)) {
+      // An executable bit flip changes no content, so it is an identical pair. A type change can also keep its object ID.
+      unread = regular && from === to ? { file, before: "", after: "" }
+        : { file, before: absent(from) ? null : from, after: absent(to) ? null : to, unread: true };
+    }
+    entries.push({ file, from, to, unread });
+  }
+  const ids = entries.flatMap(({ from, to, unread }) => (unread ? [] : [from, to])).filter((id) => !absent(id));
   // Room for the last blob that can still pass and every header. A longer batch stops early, past the first oversized blob.
   const batch = ids.length ? run(["cat-file", "--batch"], maxTotalBytes + 2 * maxSourceBytes, `${ids.join("\n")}\n`) : undefined;
   let offset = 0;
@@ -83,8 +89,8 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
     if (remaining < 0 || text.includes("\0")) {throw new Error("Git diff contains binary or oversized source.");}
     return text;
   }
-  const changes: SourceChange[] = entries.map(({ file, from, to }) => ({ file, before: source(from), after: source(to) }));
+  const changes: SourceChange[] = entries.map(({ file, from, to, unread }) =>
+    unread ?? { file, before: source(from), after: source(to) });
   if (batch?.failed) {throw unreadable();}
-  if (2 * entries.length < fields.length) {throw new Error("Only regular files in local Git revisions are supported.");}
   return changes;
 }

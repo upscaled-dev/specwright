@@ -9,7 +9,11 @@ export interface SourceChange {
   file: string;
   before: string | null;
   after: string | null;
+  /** The type or extension is unsupported, so before and after hold Git object IDs, not source text. */
+  unread?: true | undefined;
 }
+
+export const isSourceFile = (file: string) => /\.(?:[cm]?[jt]s)$/i.test(file);
 
 interface Region {
   key: string;
@@ -226,8 +230,8 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
   const unresolvedFiles = new Set<string>();
   const handlers: ChangedHandler[] = [];
   for (const change of changes) {
-    const { file, before, after } = change;
-    if (before === after) {continue;}
+    const { file, before, after, unread } = change;
+    if (before === after && !unread) {continue;}
     changedFiles.add(file);
     const warn = (...entries: typeof warnings) => {
       if (!entries.length) {return;}
@@ -238,7 +242,7 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
       warn(sourceWarning("file-removed", file));
       continue;
     }
-    if (!/\.(?:[cm]?[jt]s)$/i.test(file)) {
+    if (unread || !isSourceFile(file)) {
       warn(sourceWarning("unsupported-file", file));
       continue;
     }

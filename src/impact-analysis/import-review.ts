@@ -108,8 +108,8 @@ function reviewSide(changes: readonly SourceChange[], side: "before" | "after") 
   const sources = changes.flatMap((change): SourceModule[] => {
     const text = change[side];
     if (text === null) {return [];}
-    const { file } = change;
-    const supported = /\.[cm]?[jt]s$/.test(file) && !/\.d\.[cm]?ts$/.test(file);
+    const { file, unread } = change;
+    const supported = !unread && /\.[cm]?[jt]s$/.test(file) && !/\.d\.[cm]?ts$/.test(file);
     return [{ file, text, skipped: supported ? undefined : "unsupported", dependencies: new Map(), dependents: [], unresolved: {} }];
   });
   const modules = new Map(sources.map((module) => [module.file, module]));

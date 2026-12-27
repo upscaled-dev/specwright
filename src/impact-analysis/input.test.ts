@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import { gitChanges } from "./git";
 import { impactRequest } from "./input";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import sample from "./example/graph.json";
+import request from "./example/request.json";
 import { analyzeImpact } from "./index";
 
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
@@ -26,6 +27,43 @@ function objects(...values: string[]) {
 }
 
 const blob = (id: string, text: string) => `${id} blob ${Buffer.byteLength(text)}\n${text}\n`;
+
+async function repositories() {
+  const { execFileSync: exec } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+  const root = mkdtempSync(path.join(tmpdir(), "impact-git-"));
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const repository = (name: string) => {
+    const cwd = path.join(root, name);
+    const git = (args: string[], input = "") => exec("git",
+      ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", ...args],
+      { cwd, env: clean, input, encoding: "utf8" }).trim();
+    exec("git", ["init", "--bare", "--quiet", cwd], { env: clean });
+    const commit = (...rows: string[]) => git(["commit-tree", git(["mktree"], rows.join("")), "-m", "fixture"]);
+    const row = (file: string, text: string, mode = "100644") => `${mode} blob ${git(["hash-object", "-w", "--stdin"], text)}\t${file}\n`;
+    return { cwd, commit, row };
+  };
+  const readFrom = (cwd: string) => vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) =>
+    exec(file, args, { ...options, cwd })) as typeof execFileSync);
+  return { root, repository, readFrom };
+}
+
+const blobReads = () => vi.mocked(execFileSync).mock.calls.filter(([, args]) => args?.includes("cat-file"));
+
+it("accepts unread entries only with full object IDs and without charging them to the source limits", () => {
+  const accepts = (...changes: object[]) => () => impactRequest({ changes });
+  const source = { file: "a.ts", before: "", after: "body" };
+  const unread = { file: "alias.ts", before: base, after: head, unread: true };
+  const full = Array.from({ length: 4 }, (_, i) => ({ ...source, file: `${i}.ts`, after: "x".repeat(524288) }));
+  expect(accepts(...full, unread, { ...unread, file: "logo.png", before: null, after: "a".repeat(64) })).not.toThrow();
+  for (const flag of [false, null, 1, "true"]) {
+    expect(accepts({ ...source, unread: flag })).toThrow(/set of changes/);
+    expect(accepts({ ...unread, unread: flag })).toThrow(/set of changes/);
+  }
+  for (const id of ["", "text", head.slice(1), "A".repeat(40), 1, "x".repeat(524289)]) {
+    expect(accepts({ ...unread, before: id })).toThrow(/set of changes/);
+    expect(accepts({ ...unread, after: id })).toThrow(/set of changes/);
+  }
+});
 
 it("handles only explicit CLI arguments and keeps Git opt-in", () => {
   expect(() => run([])).toThrow(/Usage/);
@@ -64,7 +102,7 @@ it("reads stored committer times only for dated Git and rejects either future co
   }
 });
 
-it("rejects invalid revisions, unavailable objects, malformed diffs, links and binary input", () => {
+it("rejects invalid revisions, unavailable objects, malformed diffs and binary input", () => {
   expect(() => gitChanges("--help", head)).toThrow(/commit IDs/);
   expect(execFileSync).not.toHaveBeenCalled();
   vi.mocked(execFileSync).mockImplementationOnce(() => {throw new Error("private error");});
@@ -73,8 +111,10 @@ it("rejects invalid revisions, unavailable objects, malformed diffs, links and b
   expect(() => gitChanges(base, head)).toThrow(/full commit IDs/);
   objects(base, head, "truncated");
   expect(() => gitChanges(base, head)).toThrow(/Invalid or oversized/);
-  objects(base, head, `:120000 120000 ${head} ${base} M\0link.ts\0`);
-  expect(() => gitChanges(base, head)).toThrow(/regular files/);
+  for (const meta of [`:100644 100600 ${head} ${base} M`, `:100644 100644 ${head} ${base} X`, `:100644 100644 ${head} short M`]) {
+    objects(base, head, `${meta}\0image.png\0`);
+    expect(() => gitChanges(base, head)).toThrow(/Invalid Git diff entry/);
+  }
   objects(base, head, `:100644 100644 ${head} ${base} M\0a.ts\0`, blob(head, "private\0"));
   expect(() => gitChanges(base, head)).toThrow(/binary/);
 });
@@ -149,30 +189,86 @@ it("compares new, unchanged and ambiguous registrations without assigning an arb
 });
 
 it("reads fifty files in one blob request from the working directory's repository, despite an inherited GIT_DIR", async () => {
-  const { execFileSync: exec } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
-  const root = mkdtempSync(path.join(tmpdir(), "impact-git-"));
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const { root, repository, readFrom } = await repositories();
   try {
-    const repository = (name: string, files: [string, string][]) => {
-      const cwd = path.join(root, name);
-      const git = (args: string[], input = "") => exec("git",
-        ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", ...args],
-        { cwd, env: clean, input, encoding: "utf8" }).trim();
-      exec("git", ["init", "--bare", "--quiet", cwd], { env: clean });
-      const commit = (rows: string) => git(["commit-tree", git(["mktree"], rows), "-m", "fixture"]);
-      const rows = files.map(([file, text]) => `100644 blob ${git(["hash-object", "-w", "--stdin"], text)}\t${file}\n`);
-      return { cwd, base: commit(""), head: commit(rows.join("")) };
-    };
     // Same text twice, no text and text that imitates a batch header.
     const files = Array.from({ length: 50 }, (_, i): [string, string] =>
       [`${String(i).padStart(2, "0")}.ts`, ["same", "", `${head} blob 4\nfake\n`][i % 3]!]);
-    const { cwd, base: start, head: end } = repository("checkout", files);
-    vi.stubEnv("GIT_DIR", repository("other", [["other.ts", "other"]]).cwd);
-    vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) =>
-      exec(file, args, { ...options, cwd })) as typeof execFileSync);
+    const { cwd, commit, row } = repository("checkout");
+    const start = commit();
+    const end = commit(...files.map(([file, text]) => row(file, text)));
+    const other = repository("other");
+    other.commit(other.row("other.ts", "other"));
+    vi.stubEnv("GIT_DIR", other.cwd);
+    readFrom(cwd);
     expect(gitChanges(start, end)).toEqual(files.map(([file, after]) => ({ file, before: null, after })));
-    const reads = vi.mocked(execFileSync).mock.calls.filter(([, args]) => args?.includes("cat-file"));
-    expect(reads).toHaveLength(1);
+    expect(blobReads()).toHaveLength(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("analyzes the source edit and names the lockfile, image, links and submodule in the same Git comparison without reading them", async () => {
+  const { root, repository, readFrom } = await repositories();
+  try {
+    const { cwd, commit, row } = repository("checkout");
+    const { before, after } = request.changes[0]!;
+    const start = commit(row("checkout.ts", before), row("linked.ts", "target.ts"), row("package-lock.json", "{}"),
+      row("removed.lock", "old"), row("run.sh", "echo"));
+    const end = commit(row("checkout.ts", after), row("alias.ts", "private-target", "120000"),
+      row("linked.ts", "target.ts", "120000"), row("package-lock.json", "{\"lockfileVersion\":3}"), row("run.sh", "echo", "100755"),
+      row("screenshot.png", "\x89PNG\0"), `160000 commit ${head}\tvendor.js\n`);
+    readFrom(cwd);
+    const empty = path.join(root, "input.json");
+    writeFileSync(empty, "{}");
+    const args = [map, empty, "--git", start, end];
+    const output = run(args);
+    const report = JSON.parse(output);
+    expect(report).toMatchObject({ mapped: 2, changed: [{ title: "Checkout.submit" }] });
+    // An executable bit flip on run.sh is not a content change.
+    const unsupported = ["alias.ts", "linked.ts", "package-lock.json", "screenshot.png", "vendor.js"];
+    expect(report.warnings).toEqual([
+      ...unsupported.map((file) => `Source changes in ${file} use an unsupported file type.`),
+      "Source file removed.lock was removed. The after graph may omit its former callers.",
+    ]);
+    expect(output).not.toContain("private-target");
+
+    const [sourceEdit] = gitChanges(start, end).filter(({ unread }) => !unread);
+    expect(sourceEdit).toEqual({ file: "checkout.ts", before, after });
+    const sourceIds = [before, after].map((text) => row("checkout.ts", text).split(/[ \t]/)[2]);
+    expect(blobReads()).toHaveLength(2);
+    for (const [, , options] of blobReads()) {expect(options).toMatchObject({ input: `${sourceIds.join("\n")}\n` });}
+
+    const { importReview } = JSON.parse(run([...args, "--review-imports"]));
+    const skipped = (...files: string[]) => files.map((file) => ({ file, reason: "unsupported" }));
+    expect(importReview.before.skipped).toEqual(skipped("linked.ts", "package-lock.json", "removed.lock", "run.sh"));
+    expect(importReview.after.skipped).toEqual(skipped("alias.ts", "linked.ts", "package-lock.json", "run.sh", "screenshot.png", "vendor.js"));
+    expect(JSON.parse(run([...args, "--pilot"])).changedFiles)
+      .toEqual(["alias.ts", "checkout.ts", "linked.ts", "package-lock.json", "removed.lock", "screenshot.png", "vendor.js"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20000);
+
+it("gives a deleted or mode-only unsupported file the same report in Git mode as in an explicit request", async () => {
+  const { root, repository, readFrom } = await repositories();
+  try {
+    const { cwd, commit, row } = repository("checkout");
+    const start = commit(row("notes.md", "old"), row("run.sh", "echo"));
+    const end = commit(row("run.sh", "echo", "100755"));
+    readFrom(cwd);
+    const file = path.join(root, "input.json");
+    const report = (value: object, ...args: string[]) => {
+      writeFileSync(file, JSON.stringify(value));
+      return { ...JSON.parse(run([map, file, ...args, "--review-imports"])), revision: undefined };
+    };
+    const actual = report({}, "--git", start, end);
+    expect(actual).toEqual(report({ changes: [
+      { file: "notes.md", before: "old", after: null }, { file: "run.sh", before: "echo", after: "echo" },
+    ] }));
+    expect(actual.warnings).toEqual(["Source file notes.md was removed. The after graph may omit its former callers."]);
+    expect(actual.importReview.after.skipped).toEqual([{ file: "run.sh", reason: "unsupported" }]);
+    expect(blobReads()).toHaveLength(0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
