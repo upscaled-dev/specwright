@@ -500,7 +500,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     commandManager = CommandManager.create(sharedContext);
     commandManager.registerCommands(context);
     context.subscriptions.push(commandManager);
-    commandManager.setTestProvider(testProvider as unknown);
+    commandManager.setTestProvider(testProvider);
     commandManager.setUsageIndexHost(providerRegistry);
     commandManager.setCredentialStore(credentialStore);
     commandManager.setXrayProbe(probe);

@@ -20,7 +20,7 @@ import {
   scopeArtifactDetails,
 } from "../../traceability/run-artifact-store";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import { captureHandlers, fakeDoc, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import { captureHandlers, fakeDoc, fakeTestProvider, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import {
   ExecutionFailure,
   LegacyDirectExecutionGateway,
@@ -299,9 +299,9 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
     const manager = CommandManager.create(context);
     const complete = vi.fn();
     const end = vi.fn();
-    manager.setTestProvider({
+    manager.setTestProvider(fakeTestProvider({
       beginExternalRun: () => ({ progress: {}, complete, end }),
-    });
+    }));
 
     await expect(handlers(manager).runFeature("/abs/x.feature"))
       .rejects.toThrow("Test failed: worker teardown failed");
@@ -536,7 +536,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
     const beginExternalRun = vi.fn(() => ({ progress: {}, complete, end }));
     const registered = captureHandlers(
       makeContext({ testExecutor: exec as unknown as TestExecutor }),
-      (manager) => manager.setTestProvider({ beginExternalRun })
+      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
     );
     const progressSpy = vi.spyOn(vscode.window, "withProgress").mockImplementation((
       _options,
@@ -1005,7 +1005,7 @@ describe("CommandManager run command admission", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const handlers = captureHandlers(
       makeContext({ executionGateway: gateway }),
-      (manager) => manager.setTestProvider({ beginExternalRun })
+      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
     );
     const filePath = writeTempFeature("Feature: F\n\nScenario: S\n  Given a step");
     const uri = vscode.Uri.file(filePath);
@@ -1408,7 +1408,7 @@ describe("context-menu run boundaries", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const handlers = captureHandlers(
       makeContext({ executionGateway: gateway }),
-      (manager) => manager.setTestProvider({ beginExternalRun })
+      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
     );
 
     await handlers.get("playwrightBddRunner.runFeatureFileWithContext")!(vscode.Uri.file("/ws/a.feature"));
@@ -1431,7 +1431,7 @@ describe("context-menu run boundaries", () => {
     const applyExternalRunResult = vi.fn();
     const handlers = captureHandlers(
       makeContext({ executionGateway: testGateway(async () => completed) }),
-      (manager) => manager.setTestProvider({ applyExternalRunResult })
+      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun: vi.fn(), applyExternalRunResult }))
     );
 
     await handlers.get("playwrightBddRunner.runFeatureFileWithContext")!(vscode.Uri.file("/ws/a.feature"));

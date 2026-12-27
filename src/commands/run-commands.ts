@@ -60,13 +60,13 @@ interface ParsedFeatureState {
 }
 
 interface ExternalRunProvider {
-  refreshExternalRunSource?: (filePath: string) => Promise<void>;
-  applyExternalRunResult?: (
+  refreshExternalRunSource: (filePath: string) => Promise<void>;
+  applyExternalRunResult: (
     filePath: string,
     result: RunOutputResult,
     target?: { lineNumber?: number }
   ) => void;
-  beginExternalRun?: (
+  beginExternalRun: (
     filePath: string,
     target?: { lineNumber?: number },
     sourceSnapshots?: readonly SourceSnapshot[]
@@ -78,7 +78,7 @@ export class RunCommands {
 
   public constructor(
     private readonly context: PlaywrightBddExtensionContext,
-    private readonly provider: () => unknown
+    private readonly provider: () => ExternalRunProvider | undefined
   ) {}
 
   public readonly runScenario = this.singleRun((...args) => this.runScenarioCommand("run", args));
@@ -241,13 +241,13 @@ export class RunCommands {
     lineNumber: number | undefined,
     intent: RunIntent
   ): Promise<void> {
-    const provider = this.provider() as ExternalRunProvider | undefined;
+    const provider = this.provider();
     if (intent.mode === "run" && intent.sourceSnapshots?.length) {
-      await provider?.refreshExternalRunSource?.(filePath);
+      await provider?.refreshExternalRunSource(filePath);
     }
     requireIdleGateway(this.context.executionGateway);
     const target = lineNumber === undefined ? undefined : { lineNumber };
-    const session = provider?.beginExternalRun?.(filePath, target, intent.sourceSnapshots);
+    const session = provider?.beginExternalRun(filePath, target, intent.sourceSnapshots);
     const title = `Running ${label.toLowerCase()}: ${path.basename(filePath)}`;
     const result = await runGatewayWithProgress(
       title,
@@ -258,7 +258,7 @@ export class RunCommands {
       vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath ?? path.dirname(filePath)
     );
     if (!session && result.error !== "Cancelled") {
-      provider?.applyExternalRunResult?.(filePath, result, lineNumber === undefined ? undefined : { lineNumber });
+      provider?.applyExternalRunResult(filePath, result, lineNumber === undefined ? undefined : { lineNumber });
     }
     this.finishGatewayRun(label, result);
   }

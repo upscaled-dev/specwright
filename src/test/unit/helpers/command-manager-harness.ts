@@ -67,6 +67,22 @@ export function makeContext(
   };
 }
 
+type TestProvider = Parameters<CommandManager["setTestProvider"]>[0];
+
+export function fakeTestProvider(overrides: Partial<TestProvider>): TestProvider {
+  const { organizationManager, discoveryManager } = makeContext();
+  return {
+    organizationManager,
+    discoveryManager,
+    discoverTests: () => Promise.resolve(),
+    persistOrganizationStrategy: () => {},
+    beginExternalRun: () => ({ progress: {}, complete: () => {}, end: () => {} }),
+    refreshExternalRunSource: () => Promise.resolve(),
+    applyExternalRunResult: () => {},
+    ...overrides,
+  };
+}
+
 export function memento(): vscode.Memento {
   const store = new Map<string, unknown>();
   return {

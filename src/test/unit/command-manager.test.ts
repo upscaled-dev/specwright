@@ -13,7 +13,7 @@ import type {
 import { Logger } from "../../utils/logger";
 import { ExtensionConfig } from "../../core/extension-config";
 import type { TraceabilitySubsystem } from "../../traceability/traceability-subsystem";
-import { captureHandlers, fakeDoc, makeContext } from "./helpers/command-manager-harness";
+import { captureHandlers, fakeDoc, fakeTestProvider, makeContext } from "./helpers/command-manager-harness";
 
 const EXECUTION_IDENTITY = { engine: "legacy-direct", schemaProfile: "legacy.v1" } as const;
 
@@ -259,9 +259,9 @@ describe("Command diagnostics", () => {
 
   it("reports a rejected Discover Tests request to the user", async () => {
     const error = vi.spyOn(vscode.window, "showErrorMessage");
-    const handlers = captureHandlers(makeContext(), (manager) => manager.setTestProvider({
+    const handlers = captureHandlers(makeContext(), (manager) => manager.setTestProvider(fakeTestProvider({
       discoverTests: () => Promise.reject(new Error("the feature scanner stopped")),
-    }));
+    })));
 
     try {
       await handlers.get("playwrightBddRunner.discoverTests")!();
@@ -290,12 +290,12 @@ describe("CommandManager onboarding discovery ordering", () => {
         stepDefinitionPaths: ["steps/**/*.ts"],
       }),
     });
-    manager.setTestProvider({
+    manager.setTestProvider(fakeTestProvider({
       discoverTests: () => {
         events.push("discovery:start");
         return discovery.then(() => {events.push("discovery:end");});
       },
-    });
+    }));
     vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue("Open Testing" as never);
     const registered = new Map<string, (...args: unknown[]) => Promise<void>>();
     vi.spyOn(vscode.commands, "registerCommand").mockImplementation((command, handler) => {
@@ -516,7 +516,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       }
     );
     const manager = CommandManager.create(makeContext());
-    manager.setTestProvider({ discoverTests });
+    manager.setTestProvider(fakeTestProvider({ discoverTests }));
     manager.registerCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext);
     try {
       await handlers.get("playwrightBddRunner.discoverTests")!();
@@ -605,20 +605,20 @@ describe("command contributions ↔ handler registrations parity", () => {
       ...parse("Feature: A\n@smoke\nScenario: checkout\n  Given a cart\n@regression\nScenario Outline: totals\n  Given <count> items\nExamples:\n  | count |\n  | 2 |", "/ws/a.feature"),
       ...parse("Feature: B\nScenario: refund\n  Given an order", "/ws/b.feature"),
     ];
-    const clearCache = vi.fn();
+    const clearCache = vi.spyOn(context.discoveryManager, "clearCache");
     const persist = vi.fn();
     const groups: string[][] = [];
     const picker = vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (choices) => (await choices)[0] as never);
     const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-    const handlers = captureHandlers(context, (manager) => manager.setTestProvider({
+    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(fakeTestProvider({
       organizationManager: context.organizationManager,
-      discoveryManager: { clearCache },
+      discoveryManager: context.discoveryManager,
       persistOrganizationStrategy: persist,
       discoverTests: () => {
         groups.push(context.organizationManager.organizeTests(scenarios).map(({ label }) => label));
         return Promise.resolve();
       },
-    }));
+    })));
     try {
       await handlers.get(`playwrightBddRunner.${name}`)!();
       expect(context.organizationManager.getStrategy().strategyType).toBe(strategyType);
@@ -635,11 +635,26 @@ describe("command contributions ↔ handler registrations parity", () => {
   it("reports the current test grouping from the connected provider", async () => {
     const context = makeContext();
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const handlers = captureHandlers(context, (manager) => manager.setTestProvider({ organizationManager: context.organizationManager }));
+    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(fakeTestProvider({ organizationManager: context.organizationManager })));
     try {
       await handlers.get("playwrightBddRunner.debugOrganization")!();
       expect(info).toHaveBeenCalledWith(`Current test grouping: ${context.organizationManager.getStrategy().strategyType}`);
     } finally {info.mockRestore();}
+  });
+
+  it.each([
+    ["discoverTests", "Failed to discover tests: Test provider not available"],
+    ["setTagBasedOrganization", "Failed to change test grouping: Organization manager not available"],
+    ["debugOrganization", "Failed to debug test grouping: Organization manager not available"],
+  ])("%s tells the user when no test provider is connected", async (name, message) => {
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const handlers = captureHandlers(makeContext());
+    try {
+      await handlers.get(`playwrightBddRunner.${name}`)!();
+      expect(error.mock.calls).toEqual([[message]]);
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it("navigates to one step definition, offers ambiguous matches, and explains missing matches", async () => {

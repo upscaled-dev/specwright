@@ -3,6 +3,7 @@ import { StepDefinitionProvider } from "../providers/step-definition-provider";
 import { StepResolver, UnmatchedStep } from "../providers/step-resolver";
 import { StepUsageIndex } from "../providers/step-usage-index";
 import { StepDefinitionNode, UnmatchedFileNode, UnmatchedStepNode } from "../providers/steps-tree-data-provider";
+import type { PlaywrightBddTestProvider } from "../test-providers/playwright-bdd-test-provider";
 import type { PublishLedger } from "../traceability/publish-ledger";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import {
@@ -24,24 +25,16 @@ import { ExecutionAdmissionBlockedError } from "../core/execution-admission";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
 import { OnboardingCommands, type ProjectCapabilitySource } from "./onboarding-commands";
 
-interface OrganizationStrategy {
-  strategyType: string;
-  getDescription(): string;
-}
-interface OrganizationManagerLike {
-  getAvailableStrategies(): Array<{ name: string; description: string; strategy: OrganizationStrategy }>;
-  getStrategy(): OrganizationStrategy;
-  setStrategy(strategy: OrganizationStrategy): void;
-}
-interface DiscoveryManagerLike {
-  clearCache(): void;
-}
-interface TestProviderLike {
-  organizationManager?: OrganizationManagerLike;
-  discoveryManager?: DiscoveryManagerLike;
-  discoverTests?: () => Promise<void>;
-  persistOrganizationStrategy?: (strategyType: string) => void;
-}
+type CommandTestProvider = Pick<
+  PlaywrightBddTestProvider,
+  | "discoverTests"
+  | "organizationManager"
+  | "discoveryManager"
+  | "persistOrganizationStrategy"
+  | "beginExternalRun"
+  | "refreshExternalRunSource"
+  | "applyExternalRunResult"
+>;
 
 interface UsageIndexHost extends ProjectCapabilitySource {
   getUsageIndex(): StepUsageIndex;
@@ -105,7 +98,7 @@ export const PRIVILEGED_COMMANDS: ReadonlySet<string> = new Set([
 export class CommandManager {
   private readonly commands = new Map<string, { title: string; disposable: vscode.Disposable }>();
   private readonly context: PlaywrightBddExtensionContext;
-  private testProvider: unknown;
+  private testProvider: CommandTestProvider | undefined;
   private generateStepsCommand: GenerateStepsCommand | undefined;
   private generateStepsResolver: StepResolver | undefined;
   private stepDefinitionProvider: StepDefinitionProvider | undefined;
@@ -157,7 +150,7 @@ export class CommandManager {
     return this.context.logger;
   }
 
-  public setTestProvider(testProvider: unknown): void {
+  public setTestProvider(testProvider: CommandTestProvider): void {
     this.testProvider = testProvider;
   }
 
@@ -332,11 +325,10 @@ export class CommandManager {
       this.showErrorMessage("Failed to discover tests: Test provider not available");
       return Promise.resolve();
     }
-    const provider = this.testProvider as TestProviderLike;
-    return provider.discoverTests?.().catch((error) => {
+    return this.testProvider.discoverTests().catch((error) => {
       this.logger.error("Failed to discover tests", { error: errMsg(error) });
       this.showErrorMessage(`Failed to discover tests: ${errMsg(error)}`);
-    }) ?? Promise.resolve();
+    });
   }
 
   private showErrorMessage(message: string): void {
@@ -374,9 +366,9 @@ export class CommandManager {
 
   private async setStrategyByValue(strategyValue: string): Promise<void> {
     try {
-      const provider = this.testProvider as TestProviderLike | undefined;
-      const organizationManager = provider?.organizationManager;
-      if (!organizationManager) {throw new Error("Organization manager not available");}
+      const provider = this.testProvider;
+      if (!provider) {throw new Error("Organization manager not available");}
+      const { organizationManager } = provider;
 
       const choice = ORGANIZATION_CHOICES.find(({ value }) => value === strategyValue);
       const targetType = choice?.strategyType;
@@ -385,14 +377,14 @@ export class CommandManager {
       if (!strategy) {throw new Error(`Strategy not found: ${strategyValue}`);}
 
       organizationManager.setStrategy(strategy.strategy);
-      provider?.persistOrganizationStrategy?.(strategy.strategy.strategyType);
+      provider.persistOrganizationStrategy(strategy.strategy.strategyType);
       // discoverTests() clears the controller items and the internal id maps, then rebuilds
       // the tree from the now-active strategy. A single `items.replace()` is the canonical
       // way to refresh the Test Explorer. The previous triple-step dance (discover +
       // forceRefresh + testing.refreshTests) re-cleared the tree mid-flight and leaned on a
       // refreshHandler that didn't exist, which is why the view appeared stuck.
-      provider?.discoveryManager?.clearCache();
-      await provider?.discoverTests?.();
+      provider.discoveryManager.clearCache();
+      await provider.discoverTests();
 
       vscode.window.showInformationMessage(`Tests grouped by: ${choice?.label ?? strategy.name}`);
     } catch (error) {
@@ -575,9 +567,9 @@ export class CommandManager {
 
   private debugOrganization(): void {
     try {
-      const provider = this.testProvider as TestProviderLike | undefined;
-      const organizationManager = provider?.organizationManager;
-      if (!organizationManager) {throw new Error("Organization manager not available");}
+      const provider = this.testProvider;
+      if (!provider) {throw new Error("Organization manager not available");}
+      const { organizationManager } = provider;
 
       const current = organizationManager.getStrategy();
       this.logger.info("Current test grouping", {
