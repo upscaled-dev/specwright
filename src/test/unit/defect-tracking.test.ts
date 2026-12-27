@@ -22,6 +22,7 @@ import { readFileVersion } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
 import { normalizePathKey } from "../../utils/playwright-json-parser";
 import { parseDefectsClientMessage, type DefectsHostMessage, type TrackedDefect } from "../../webview/defects-protocol";
+import { jiraIssueIdentity } from "../../webview/jira-issue-id";
 import { jiraBasicAuthHeader, type FetchLike } from "../../xray/jira-project-search";
 import { makeConfig } from "./helpers/test-executor-driver";
 
@@ -160,6 +161,15 @@ describe("repository identity", () => {
       "Feature: Checkout", "@SW_CASE_stub", "Scenario Outline: Refund <card>", "  Given a <card>",
     ].join("\n"), { deferExampleSubstitution: true })!;
     expect(executionCase(stub.scenarios[0]!)).toBeUndefined();
+  });
+});
+
+describe("saved issue identity", () => {
+  it("uses a valid Jira ID and falls back to the key", () => {
+    expect(jiraIssueIdentity({ id: "30500", key: "SHOP-305" })).toBe("30500");
+    for (const id of [undefined, "000722", "0", "", { value: "4112" }, "1".repeat(33)]) {
+      expect(jiraIssueIdentity({ id, key: "SHOP-305" })).toBe("key:SHOP-305");
+    }
   });
 });
 
@@ -1397,6 +1407,34 @@ describe("refresh lifecycle", () => {
     expect(reopened.state(scope).issues.map(({ key }) => key)).toEqual(["PAY-305", "SHOP-306"]);
     await tracking.refresh(connection, scope);
     expect(tracking.state(scope).issues).toEqual([]);
+  });
+
+  it("keeps only the saved row with a valid ID when an incomplete search confirms neither row for its key", async () => {
+    const cache = "specwright.defects.tracking.v1";
+    const saved = wireIssue();
+    const legacy = { ...wireIssue("SHOP-306"), id: "30600" };
+    const found = { ...wireIssue("PAY-307"), id: "30700" };
+    const connection = jira(vi.fn<FetchLike>()
+      .mockResolvedValueOnce(Response.json({ issues: [saved, legacy], isLast: true }))
+      .mockResolvedValueOnce(Response.json({ issues: [found] })));
+    const shared = storage();
+    const first = new DefectTracking(shared, () => undefined, () => Promise.resolve(undefined));
+    first.connect(connection, scope);
+    await first.refresh(connection, scope);
+    await first.settled();
+    const stored = shared.get<{ key: string; snapshot: { issues: TrackedDefect[] } }>(cache)!;
+    const [valid, other] = stored.snapshot.issues as [TrackedDefect, TrackedDefect];
+    stored.snapshot.issues = [{ ...valid, id: "000722" }, valid, { ...other, id: "000723" }];
+    await shared.update(cache, stored);
+
+    const reopened = new DefectTracking(shared, () => undefined, () => Promise.resolve(undefined));
+    reopened.connect(connection, scope);
+    expect(reopened.state(scope).issues).toHaveLength(3);
+    await reopened.refresh(connection, scope);
+    expect(reopened.state(scope).incomplete).toBe(true);
+    expect(reopened.state(scope).issues.map(({ id, key }) => ({ id, key }))).toEqual([
+      { id: "30700", key: "PAY-307" }, { id: "30500", key: "SHOP-305" }, { id: "000723", key: "SHOP-306" },
+    ]);
   });
 
   it("merges the selected case's own results even if Jira search did not return them in the suite list", async () => {

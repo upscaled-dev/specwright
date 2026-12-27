@@ -1,6 +1,6 @@
 import { trackedExecutionCases, type DefectCase, type DefectVerification, type DefectsClientMessage, type DefectsHostMessage,
   type TrackedDefect, type TrackingState } from "./defects-protocol";
-import { jiraIssueId } from "./jira-issue-id";
+import { jiraIssueId, jiraIssueIdentity } from "./jira-issue-id";
 
 type TrackedDetail = Extract<DefectsHostMessage, { type: "trackedDetail" }>;
 type Verification = Extract<DefectsHostMessage, { type: "verification" }>;
@@ -33,9 +33,7 @@ function options(select: HTMLSelectElement, entries: readonly string[]): void {
 
 function sameTrackedIssue(issue: TrackedDefect | undefined, selection: TrackedDefect | undefined): boolean {
   if (!issue || !selection) {return issue === selection;}
-  const issueId = jiraIssueId(issue.id);
-  const selectionId = jiraIssueId(selection.id);
-  return issueId || selectionId ? issueId === selectionId : issue.key === selection.key;
+  return jiraIssueIdentity(issue) === jiraIssueIdentity(selection);
 }
 
 export class DefectsTeamView {

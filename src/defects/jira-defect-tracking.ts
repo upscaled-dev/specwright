@@ -4,7 +4,9 @@ import { projectFromKey } from "../xray/xray-adapter";
 import { jqlString } from "../xray/xray-search";
 import type { DefectCase, TrackedDefect, TrackedDefectActivity } from "../webview/defects-protocol";
 import { associatedCases, caseLabel, suiteLabel, type DefectTrackingScope } from "./defect-tracking-scope";
-import { DefectJiraAccessError, defectIssueKey, jiraIssueId, requestDefectJira, type DefectJiraConnection } from "./jira-defects";
+import {
+  DefectJiraAccessError, defectIssueKey, jiraIssueId, jiraIssueIdentity, requestDefectJira, type DefectJiraConnection,
+} from "./jira-defects";
 
 export const TRACKED_DEFECT_LIMIT = 200;
 const PAGE_SIZE = 25;
@@ -32,7 +34,7 @@ export function mergeTrackedDefects(
   for (const issue of previous) {
     if (issues.size >= TRACKED_DEFECT_LIMIT) {break;}
     const id = jiraIssueId(issue.id);
-    const identity = id ?? `key:${issue.key}`;
+    const identity = jiraIssueIdentity(issue);
     if (!issues.has(identity) && !confirmedKeys.has(issue.key) && (id || !cachedKeysWithId.has(issue.key))) {
       issues.set(identity, issue);
     }

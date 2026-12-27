@@ -8,7 +8,7 @@ import { requestJira } from "../xray/jira-request";
 import type { XrayJiraCredentials } from "../xray/xray-credential-store";
 import { canonicalizeXrayKey, JIRA_KEY_SHAPE, JIRA_PROJECT_KEY_SHAPE, projectFromKey } from "../xray/xray-adapter";
 
-export { jiraIssueId } from "../webview/jira-issue-id";
+export { jiraIssueId, jiraIssueIdentity } from "../webview/jira-issue-id";
 
 const MAX_PROJECT_KEY_LENGTH = 64;
 const MAX_ISSUE_NUMBER_LENGTH = 19;
