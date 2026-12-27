@@ -110,7 +110,7 @@ describe("XrayMetadataCapability sync", () => {
     const client = new XrayClient({
       region: "global", logger: silentLogger(), credentials: async () => ({ clientId: "id", clientSecret: "secret" }),
       fetchImpl: async (url, init) => {
-        if (url.endsWith("/authenticate")) {return Response.json("test-jwt");}
+        if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
         const start = Number(/start: (\d+)/.exec(String(init.body))?.[1]);
         starts.push(start);
         const results = Array.from({ length: 50 }, (_, index) => ({ jira: { key: `CALC-${start + index + 1}` } }));
@@ -1415,7 +1415,7 @@ it.each([
     fetchImpl: async (url) => {
       const auth = url.endsWith("/authenticate");
       const code = auth || !failed ? 200 : status;
-      const text = auth ? JSON.stringify("test-jwt") : failed ? body : JSON.stringify({ data: { getTests: {
+      const text = auth ? JSON.stringify("test.jwt.token") : failed ? body : JSON.stringify({ data: { getTests: {
         total: 1, results: [{ issueId: "1", jira: { key: "CALC-1", summary: "Known checkout" } }],
       } } });
       return new Response(text, { status: code });

@@ -26,7 +26,7 @@ describe("container response boundaries", () => {
       region: "global",
       logger: Logger.create(),
       credentials: () => Promise.resolve({ clientId: "test-client", clientSecret: "test-secret" }),
-      fetchImpl: (url) => Promise.resolve(Response.json(url.endsWith("/authenticate") ? "token" : body)),
+      fetchImpl: (url) => Promise.resolve(Response.json(url.endsWith("/authenticate") ? "test.jwt.token" : body)),
     });
 
     await expect(client.addTestsToContainer("test-set", "12", ["71"])).resolves.toEqual({});

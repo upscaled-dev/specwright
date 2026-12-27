@@ -5,7 +5,9 @@ import { normalizeSiteUrl, projectFromKey } from "./xray-adapter";
 import { XrayCredentialStore, XrayJiraCredentials } from "./xray-credential-store";
 import { XrayRegion, xrayBaseUrl } from "./xray-region";
 import { JiraAccessError, JiraProject, fetchJiraIdentity, searchJiraProjects } from "./jira-project-search";
-import { describeJwt, describeShape, errorShapeVerdict, graphqlErrorSummaries } from "./xray-diagnostics";
+import {
+  describeJwt, describeShape, errorShapeVerdict, graphqlErrorSummaries, NO_TOKEN_MESSAGE, readAuthToken,
+} from "./xray-diagnostics";
 import { buildKeysJql, jqlString } from "./xray-search";
 import {
   abortableRemoteSleep,
@@ -121,7 +123,8 @@ async function classifiedFetch(
       if (response.status === 429 || response.status >= 500) {
         throw new RetryableRemoteError(
           `HTTP ${response.status}`,
-          retryAfterMilliseconds(response.headers.get("retry-after"))
+          retryAfterMilliseconds(response.headers.get("retry-after")),
+          response.status
         );
       }
       return response;
@@ -130,7 +133,7 @@ async function classifiedFetch(
       if (error instanceof RetryableRemoteError) {throw error;}
       // Discard transport text at this boundary: remote-operation logging receives a stable
       // classification, never an echoed request value or service-supplied detail.
-      throw new RetryableRemoteError("request-failed");
+      throw new RetryableRemoteError(NETWORK_FAILURE);
     }
   }, {
     identity: operationIdentity(operation),
@@ -140,6 +143,10 @@ async function classifiedFetch(
     random: Math.random,
     abortError: () => signal?.reason ?? new Error("Aborted"),
   });
+}
+
+function transportFailure(error: unknown): string {
+  return error instanceof RetryableRemoteError ? error.message : NETWORK_FAILURE;
 }
 
 function parseBody(bodyText: string): unknown {
@@ -242,9 +249,6 @@ export function graphqlFailureMessage(probe: Pick<GraphqlResult, "status" | "bod
   if (probe.status === 401) {
     return "Xray authenticated the client, but the data host rejected the call (HTTP 401): check the playwrightBddRunner.xray.apiRegion setting and that this site has an Xray license.";
   }
-  if (probe.status === 429) {
-    return "Xray rate-limited the connection test (HTTP 429): wait a minute before testing again.";
-  }
   const first = probe.errors[0];
   if (first !== undefined) {
     return `Xray accepted the login but refused the query, usually a permission problem: ${first}`;
@@ -346,7 +350,7 @@ async function probeErrorShape(
   }
 }
 
-type AuthResult = { ok: true; jwt: string } | { ok: false; status: number };
+type AuthResult = { ok: true; jwt: string } | { ok: false; message: string };
 
 async function authenticate(
   base: string,
@@ -366,15 +370,13 @@ async function authenticate(
     logger.error(
       `Authentication failed (HTTP ${response.status}); response body:\n${serverText(maskValues(response.bodyText, [credentials.clientSecret, credentials.clientId]))}`
     );
-    return { ok: false, status: response.status };
+    return { ok: false, message: authFailureMessage(response.status) };
   }
   const raw = response.bodyText;
-  let token: string;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    token = typeof parsed === "string" ? parsed : raw.trim();
-  } catch {
-    token = raw.trim();
+  const token = readAuthToken(raw);
+  if (token === undefined) {
+    logger.error(`${NO_TOKEN_MESSAGE} Response shape:\n${stringifyShape(parseBody(raw))}`);
+    return { ok: false, message: NO_TOKEN_MESSAGE };
   }
   logger.info(describeJwt(token));
   logger.info(
@@ -494,11 +496,11 @@ export async function probeXrayConnection(
       ok: false,
       stage: "network",
       site,
-      message: NETWORK_FAILURE,
+      message: transportFailure(error),
     };
   }
   if (!auth.ok) {
-    return { ok: false, stage: "auth", site, message: authFailureMessage(auth.status) };
+    return { ok: false, stage: "auth", site, message: auth.message };
   }
   const jwt = auth.jwt;
 
@@ -580,7 +582,7 @@ async function runGraphqlLeg(
   } catch (error) {
     if (signal?.aborted) {throw signal.reason ?? error;}
     logger.error(`GraphQL request error: ${scrubJwtLike(errMsg(error))}`);
-    return { ok: false, stage: "network", message: NETWORK_FAILURE };
+    return { ok: false, stage: "network", message: transportFailure(error) };
   }
 }
 

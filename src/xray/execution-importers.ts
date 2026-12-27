@@ -6,6 +6,7 @@ import type { PublishableResult } from "../traceability/publish-core";
 import type { EmbeddedEvidence } from "../traceability/evidence-resolution";
 import { normalizePath, type ScenarioRef } from "../traceability/scenario-ref";
 import { JIRA_KEY_SHAPE } from "./xray-adapter";
+import { receiptIssueId } from "./xray-receipt";
 import { serverMessageOf } from "../utils/text";
 
 // Resolves a publishable result's evidence to base64-embeddable blobs (empty when none applies for the
@@ -108,8 +109,9 @@ function parseImportResponse(body: unknown): ExecutionImportResponse {
     if (!JIRA_KEY_SHAPE.test(key)) {return {};}
     out.key = key;
   }
-  if ((typeof id === "string" || typeof id === "number") && /^\d+$/.test(String(id))) {
-    out.id = String(id);
+  const issueId = receiptIssueId(id);
+  if (issueId !== undefined) {
+    out.id = issueId;
   }
   if (typeof self === "string" && /^https:\/\/[^/\s]+\/\S+$/.test(self)) {
     out.self = self;

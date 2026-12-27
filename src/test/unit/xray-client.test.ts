@@ -1122,7 +1122,7 @@ describe("XrayClient existing containers", () => {
       ),
     });
 
-    await expect(client.resolveTestContainer("test-set", "CALC-90")).rejects.toThrow("Query failed (HTTP 403)");
+    await expect(client.resolveTestContainer("test-set", "CALC-90")).rejects.toThrow("Query failed (HTTP 403): forbidden");
   });
 
   it("sends one addTestsToTestSet mutation addressed by container and member issue ids", async () => {
@@ -1357,7 +1357,7 @@ describe("XrayClient response normalization", () => {
     ));
     const client = makeClient({ fetchImpl });
     await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
-      .rejects.toThrow("Mutation failed (HTTP 400)");
+      .rejects.toThrow("Mutation failed (HTTP 400): bad request");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
@@ -1475,4 +1475,266 @@ it("keeps a refused metadata read incomplete when Jira returns plain text", asyn
   const result = await client.fetchTestsByKeys(["CALC-1"]);
   expect(result.tests).toEqual([]);
   expect(result.complete).toBe(false);
+});
+
+describe("XrayClient token handling", () => {
+  it.each([
+    ["an HTML sign-in page", "<!DOCTYPE html><html><body>Sign in</body></html>"],
+    ["a JSON object", JSON.stringify({ message: "Sign in first" })],
+    ["an empty body", ""],
+    ["an empty JSON string", '""'],
+    ["OK", "OK"], ["Unauthorized", "Unauthorized"], ["Forbidden", "Forbidden"], ["/login", "/login"],
+    ["a quoted word", '"error"'], ["two segments", "abc.def"],
+  ])("rejects %s from authenticate and asks again on the next request", async (_label, body) => {
+    const bearers: string[] = [];
+    let signedIn = false;
+    const client = makeClient({ fetchImpl: (url, init) => {
+      if (url.endsWith("/authenticate")) {
+        return Promise.resolve(response(200, signedIn ? JSON.stringify(JWT) : body));
+      }
+      bearers.push((init.headers as Record<string, string>)["Authorization"] ?? "");
+      return Promise.resolve(response(200, JSON.stringify(testsPage(["CALC-1"]))));
+    } });
+
+    await expect(client.readGraphql("{ x }")).rejects.toBeInstanceOf(XrayAuthError);
+    expect(bearers).toEqual([]);
+    signedIn = true;
+    await expect(client.fetchTestsByKeys(["CALC-1"])).resolves.toMatchObject({ complete: true });
+    expect(bearers).toEqual([`Bearer ${JWT}`]);
+  });
+
+  it.each([
+    ["a bare refusal", "expired", XrayAuthError],
+    ["a refusal that carries a receipt", JSON.stringify({ data: { createTest: { test: { issueId: "7" } } } }), RemoteOutcomeUnknownError],
+  ])("drops the cached token when a write gets a 401 with %s, without replaying the write", async (_label, body, errorType) => {
+    const tokens = [JWT, JWT2];
+    const bearers: string[] = [];
+    const client = makeClient({ fetchImpl: (url, init) => {
+      if (url.endsWith("/authenticate")) {return Promise.resolve(response(200, JSON.stringify(tokens.shift())));}
+      bearers.push((init.headers as Record<string, string>)["Authorization"] ?? "");
+      return Promise.resolve(bearers.length === 1
+        ? response(401, body)
+        : response(200, JSON.stringify(testsPage(["CALC-1"]))));
+    } });
+
+    await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
+      .rejects.toBeInstanceOf(errorType);
+    expect(bearers).toEqual([`Bearer ${JWT}`]);
+    await client.fetchTestsByKeys(["CALC-1"]);
+    expect(bearers).toEqual([`Bearer ${JWT}`, `Bearer ${JWT2}`]);
+  });
+});
+
+describe("XrayClient shared authenticate cancellation", () => {
+  function parkedAuth(): { client: XrayClient; release: () => void; authSignals: AbortSignal[] } {
+    const authSignals: AbortSignal[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {release = resolve;});
+    const client = makeClient({ fetchImpl: async (url, init) => {
+      if (!url.endsWith("/authenticate")) {return response(200, JSON.stringify(testsPage(["CALC-1"])));}
+      const signal = init.signal!;
+      authSignals.push(signal);
+      await Promise.race([gate, new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      })]);
+      return response(200, JSON.stringify(JWT));
+    } });
+    return { client, release, authSignals };
+  }
+
+  it("lets a joined sync finish when the search that started authenticate is cancelled", async () => {
+    const { client, release, authSignals } = parkedAuth();
+    const search = new AbortController();
+    const searching = client.searchTests("project = CALC", search.signal);
+    const syncing = client.fetchProjectCatalogue("CALC", new AbortController().signal);
+    await vi.waitFor(() => expect(authSignals).toHaveLength(1));
+
+    search.abort();
+    await expect(searching).rejects.toBeInstanceOf(XrayAbortError);
+    expect(authSignals[0]?.aborted).toBe(false);
+    release();
+
+    await expect(syncing).resolves.toMatchObject({ complete: true, tests: [{ key: "CALC-1" }] });
+    expect(authSignals).toHaveLength(1);
+  });
+
+  it("cancels a joined caller at once while the first caller keeps waiting", async () => {
+    const { client, release, authSignals } = parkedAuth();
+    const joined = new AbortController();
+    const first = client.fetchProjectCatalogue("CALC");
+    const second = client.searchTests("project = CALC", joined.signal);
+    await vi.waitFor(() => expect(authSignals).toHaveLength(1));
+
+    joined.abort();
+    await expect(second).rejects.toBeInstanceOf(XrayAbortError);
+    release();
+    await expect(first).resolves.toMatchObject({ complete: true });
+  });
+
+  it("aborts authenticate once every caller has left and starts a new one for the next caller", async () => {
+    const { client, release, authSignals } = parkedAuth();
+    const controllers = [new AbortController(), new AbortController()];
+    const pending = controllers.map(({ signal }) => client.searchTests("project = CALC", signal));
+    await vi.waitFor(() => expect(authSignals).toHaveLength(1));
+
+    for (const [index, controller] of controllers.entries()) {
+      expect(authSignals[0]?.aborted).toBe(false);
+      controller.abort();
+      await expect(pending[index]).rejects.toBeInstanceOf(XrayAbortError);
+    }
+    expect(authSignals[0]?.aborted).toBe(true);
+
+    const next = client.fetchProjectCatalogue("CALC");
+    release();
+    await expect(next).resolves.toMatchObject({ complete: true });
+    expect(authSignals).toHaveLength(2);
+  });
+});
+
+describe("XrayClient rejected GraphQL requests", () => {
+  const rejecting = (body: unknown): FetchLike => (url) => Promise.resolve(url.endsWith("/authenticate")
+    ? response(200, JSON.stringify(JWT)) : response(400, JSON.stringify(body)));
+  const refusal = { errors: [{ message: "Project CALC has no Test issue type", extensions: { code: "BAD_USER_INPUT" } }] };
+
+  it("shows and logs why a mutation was refused with HTTP 400", async () => {
+    const { logger, lines } = capturingLogger();
+    const client = makeClient({ fetchImpl: rejecting({ ...refusal, data: { createTest: null } }), logger });
+    const error = await client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" })
+      .catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(XrayMutationError);
+    expect((error as Error).message)
+      .toBe("Mutation failed (HTTP 400): errors[0] [BAD_USER_INPUT]: Project CALC has no Test issue type");
+    expect(lines.join("\n")).toContain("Project CALC has no Test issue type");
+  });
+
+  it("shows why a read was refused with HTTP 400", async () => {
+    const result = await makeClient({ fetchImpl: rejecting(refusal) }).fetchTestsByKeys(["CALC-1"]);
+    expect(result.complete).toBe(false);
+    expect(result.errors[0]).toContain("Project CALC has no Test issue type");
+  });
+});
+
+describe("XrayClient import timeout", () => {
+  const MIB = 1024 * 1024;
+
+  it.each([
+    ["JSON", (client: XrayClient, evidence: string) => client.postJson("/import/execution", { evidence })],
+    ["Cucumber", (client: XrayClient, evidence: string) =>
+      client.postMultipart("/import/execution/cucumber/multipart", { results: evidence, info: "{}" })],
+  ])("gives a 33 MiB %s import time to upload, then reports an unknown outcome", async (_label, send) => {
+    vi.useFakeTimers();
+    try {
+      let upload: AbortSignal | undefined;
+      let posts = 0;
+      const client = makeClient({ fetchImpl: (url, init) => {
+        if (url.endsWith("/authenticate")) {return Promise.resolve(response(200, JSON.stringify(JWT)));}
+        posts += 1;
+        upload = init.signal!;
+        return new Promise((_resolve, reject) => {
+          init.signal!.addEventListener("abort", () => reject(new Error("timed out")), { once: true });
+        });
+      } });
+      const settled = expect(send(client, "x".repeat(33 * MIB))).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(upload?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settled;
+      expect(posts).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("XrayClient retry limits", () => {
+  const refusing = (status: number, retryAfter: string) => {
+    const sleep = vi.fn(() => Promise.resolve());
+    const reads = vi.fn(() => ({ ...response(status, "busy"), headers: new Headers({ "retry-after": retryAfter }) }) as Response);
+    const client = new XrayClient({
+      region: "global", logger: Logger.create(undefined, LogLevel.ERROR), sleep, random: () => 0, now: () => 0,
+      credentials: () => Promise.resolve({ clientId: "id", clientSecret: SECRET }),
+      fetchImpl: (url) => Promise.resolve(url.endsWith("/authenticate") ? response(200, JSON.stringify(JWT)) : reads()),
+    });
+    return { client, sleep, reads };
+  };
+
+  it.each(["86400", "Fri, 02 Jan 1970 00:00:00 GMT"])("fails a read at once when Retry-After is %s", async (retryAfter) => {
+    const { client, sleep, reads } = refusing(429, retryAfter);
+    const result = await client.fetchTestsByKeys(["CALC-1"]);
+    expect(result.complete).toBe(false);
+    expect(result.errors[0]).toContain("Xray rate-limited the request (HTTP 429): try again in 24 hours.");
+    expect(sleep).not.toHaveBeenCalled();
+    expect(reads).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["61", "try again in 2 minutes."], ["3600", "try again in 1 hour."], ["5400", "try again in 2 hours."],
+  ])("words a Retry-After of %s seconds as a wait", async (retryAfter, wait) => {
+    const result = await refusing(429, retryAfter).client.fetchTestsByKeys(["CALC-1"]);
+    expect(result.errors[0]).toContain(wait);
+  });
+
+  it("waits out a Retry-After of one minute", async () => {
+    const { client, sleep, reads } = refusing(503, "60");
+    const result = await client.fetchTestsByKeys(["CALC-1"]);
+    expect(result.errors[0]).toContain("Xray is temporarily unavailable (HTTP 503): try again in 1 minute.");
+    expect(sleep.mock.calls).toEqual([[60_000, undefined], [60_000, undefined], [60_000, undefined]]);
+    expect(reads).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("XrayClient write receipts", () => {
+  const spec = { project: "CALC", summary: "S", gherkin: "Scenario: S" };
+  const created = { data: { createTest: { test: { issueId: "51", jira: { key: "CALC-51" } }, warnings: [] } } };
+  const imported = { id: "777", key: "CALC-900", self: "https://acme.atlassian.net/rest/api/2/issue/777" };
+
+  it.each([
+    ["createTest", created, "CALC-51 (issue id 51)", (client: XrayClient) => client.createTest(spec)],
+    ["JSON import", imported, "CALC-900 (issue id 777)", (client: XrayClient) => client.postJson("/import/execution", {})],
+    ["numeric-id import", { ...imported, id: 777 }, "CALC-900 (issue id 777)", (client: XrayClient) =>
+      client.postJson("/import/execution", {})],
+    ["Cucumber import", imported, "CALC-900 (issue id 777)", (client: XrayClient) =>
+      client.postMultipart("/import/execution/cucumber/multipart", { results: "[]", info: "{}" })],
+    ["Gherkin update", { data: { updateGherkinTestDefinition: { issueId: "51", gherkin: "Scenario: S" } } }, "issue id 51",
+      (client: XrayClient) => client.updateGherkinTestDefinition("51", "Scenario: S")],
+  ])("keeps the issue a clean %s receipt confirmed when the site changes mid-request", async (_label, body, issue, write) => {
+    let switched = false;
+    let writes = 0;
+    const client = makeClient({
+      fetchImpl: (url) => {
+        if (url.endsWith("/authenticate")) {return Promise.resolve(response(200, JSON.stringify(JWT)));}
+        writes += 1;
+        switched = true;
+        return Promise.resolve(response(200, JSON.stringify(body)));
+      },
+      requireCurrent: () => {if (switched) {throw new Error("site changed");}},
+    });
+    const error = await write(client).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(RemoteOutcomeUnknownError);
+    expect((error as Error).message).toContain(
+      `Xray returned ${issue}. The site changed during the request. Check the previous site.`
+    );
+    expect(writes).toBe(1);
+  });
+
+  it("names the issue of an other-project create when another object precedes it in the result", async () => {
+    const test = { issueId: "9", jira: { key: "OTHER-9" } };
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => ({ data: { createTest: { meta: { took: 3 }, test } } })) });
+    await expect(client.createTest(spec)).rejects.toMatchObject({
+      name: "RemoteOutcomeUnknownError",
+      message: expect.stringContaining("Xray returned OTHER-9 (issue id 9) for a create in CALC."),
+    });
+  });
+
+  it.each([null, []])("accepts a complete receipt whose errors field is %j", async (errors) => {
+    const client = makeClient({ fetchImpl: jwtThenGraphql(() => ({ ...created, errors })) });
+    await expect(client.createTest(spec)).resolves.toEqual({ key: "CALC-51", issueId: "51", warnings: [] });
+  });
+
+  it.each([200, 400])("reports the key of a mixed receipt with HTTP %s", async (status) => {
+    const body = { ...created, errors: [{ message: "Partial write" }] };
+    const client = makeClient({ fetchImpl: (url) => Promise.resolve(url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT)) : response(status, JSON.stringify(body))) });
+    await expect(client.createTest(spec)).rejects.toMatchObject({
+      name: "RemoteOutcomeUnknownError", message: expect.stringContaining("for CALC-51 (issue id 51)"),
+    });
+  });
 });

@@ -96,10 +96,13 @@ export async function requestJira<T>(
   if (url.hostname !== site) {throw new JiraAccessError("Enter a bare Jira site host.");}
   const writing = REMOTE_OPERATION_POLICY[options.operation].class !== "read";
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(new RetryableRemoteError(JIRA_UNREACHABLE)), writing ? 20_000 : 30_000);
+  // What the deadline reports: a refusal while waiting to retry it, otherwise an unanswered request.
+  let fault = new RetryableRemoteError(JIRA_UNREACHABLE);
+  const timer = setTimeout(() => deadline.abort(fault), writing ? 20_000 : 30_000);
   const signal = deps.signal ? AbortSignal.any([deps.signal, deadline.signal]) : deadline.signal;
   try {
     return await runRemoteOperation(async () => {
+      fault = new RetryableRemoteError(JIRA_UNREACHABLE);
       let response: Response;
       let body: Awaited<ReturnType<typeof readBody>>;
       try {
@@ -122,7 +125,8 @@ export async function requestJira<T>(
           if (signal.aborted || response.status >= 500 || response.status === 408 || (!writing && response.status === 429)) {
             response.body?.cancel().catch(() => undefined);
             signal.throwIfAborted();
-            throw new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")));
+            fault = new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")), response.status);
+            throw fault;
           }
           // A terminal refusal remains authoritative even when its diagnostic body is unreadable.
           body = response.ok ? await readBody(response, signal) : await readBody(response, signal).catch(() => ({ text: "", bytes: 0, validUtf8: true }));
@@ -160,7 +164,7 @@ export async function readJira<T>(
   try {
     return await requestJira(deps, endpoint, options, parse);
   } catch (error) {
-    if (error instanceof RetryableRemoteError) {throw new JiraAccessError(JIRA_UNREACHABLE);}
+    if (error instanceof RetryableRemoteError) {throw new JiraAccessError(error.message);}
     throw error;
   }
 }

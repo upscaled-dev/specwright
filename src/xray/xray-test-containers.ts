@@ -32,7 +32,7 @@ export type TestContainerTargetParse =
   | { readonly kind: "missing" }
   | { readonly kind: "malformed" };
 
-function record(value: unknown): value is Record<string, unknown> {
+export function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+
+- Stop retrying a sign-in or read when Xray or Jira asks for a pause of more than one minute. The request fails at once and the error says how long to wait.
+
 ### Fixed
 
 - Match Scenario Outline steps through their Examples values in Go to Definition, hover, Find All References and usage counts. Step definitions written with escaped characters, such as `'I\'m logged in'`, now match, and regular expressions without `^` or `# Changelog
@@ -23,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep a `playwrightBddRunner.preRunCommand` that reads keyboard input from hanging the run. It now gets an immediate end of input.
 - Show a warning when a run starts at the same moment as another one, instead of marking its tests as failed.
 - Start runs while another VS Code window is saving or clearing its own run record, instead of reporting that the record needs repair or cannot be read.
+- Name the rate limit or server outage when Xray or Jira reads and connection tests run out of retries, in place of advice to check your network connection.
+- Show Xray's reason when it refuses a query or change with an error such as HTTP 400. A proxy or sign-in page that answers for Xray is no longer accepted as a successful sign-in.
+- Allow more upload time for large result imports. Cancelling a search no longer stops a sync that is waiting on the same Xray sign-in.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

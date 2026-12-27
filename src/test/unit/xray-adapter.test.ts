@@ -342,7 +342,7 @@ describe("createXrayAdapterFactory organization sync", () => {
     let rejectMath = false;
     vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
       if (url.endsWith("/authenticate")) {
-        return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("token")) } as Response);
+        return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("test.jwt.token")) } as Response);
       }
       const query = (JSON.parse(String(init.body)) as { query: string }).query;
       queries.push(query);
@@ -401,7 +401,7 @@ describe("createXrayAdapterFactory organization sync", () => {
     } as unknown as XrayCredentialStore;
     vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
       if (url.endsWith("/authenticate")) {
-        return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("token")) } as Response);
+        return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("test.jwt.token")) } as Response);
       }
       // The organization sync runs once the catalogue has landed, so failing the account read from
       // here reaches its lookup only.
@@ -511,7 +511,7 @@ describe("live Xray adapter capability wiring", () => {
     const queries: string[] = [];
     vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
       let body: unknown;
-      if (url.endsWith("/authenticate")) { body = "token"; }
+      if (url.endsWith("/authenticate")) { body = "test.jwt.token"; }
       else if (url.includes("/project/search")) { body = { isLast: true, values: [{ key: "SHOP", name: "Shop" }] }; }
       else {
         const query = (JSON.parse(String(init.body)) as { query: string }).query;

@@ -445,6 +445,32 @@ describe("fetchJiraIdentity", () => {
     await expect(identity(fetchImpl, logger)).rejects.toThrow("Could not reach Jira");
   });
 
+  it.each([
+    [429, "Jira rate-limited the request (HTTP 429): try again later."],
+    [503, "Jira is temporarily unavailable (HTTP 503): try again later."],
+  ])("names HTTP %s once retries are exhausted", async (status, message) => {
+    const fetchImpl = vi.fn<FetchLike>(async () => response(status, "busy"));
+    await expect(fetchJiraIdentity({
+      site: SITE, credentials: { email: EMAIL, token: TOKEN }, logger: capturingLogger().logger,
+      fetchImpl, sleep: async () => undefined,
+    })).rejects.toThrow(message);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it("names the rate limit when the deadline ends the wait for a retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = fetchJiraIdentity({
+        site: SITE, credentials: { email: EMAIL, token: TOKEN }, logger: capturingLogger().logger,
+        fetchImpl: async () => new Response("busy", { status: 429, headers: { "Retry-After": "45" } }),
+      });
+      const rejected = expect(pending).rejects.toThrow("Jira rate-limited the request (HTTP 429): try again in 1 minute.");
+      await vi.advanceTimersByTimeAsync(30_000);
+      await rejected;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("uses one deadline for a stalled body and clears it after the safe failure", async () => {
     vi.useFakeTimers();
     try {

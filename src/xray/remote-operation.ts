@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { RemoteOperationName as CoreRemoteOperationName } from "../core/remote-operation-name";
 import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import type { Logger } from "../utils/logger";
+import { plural } from "../utils/text";
 
 export type RemoteOperationClass = "read" | "idempotent-write" | "non-idempotent-write";
 export type RetryBudget = "authentication" | "read" | "write";
@@ -56,11 +57,20 @@ export function operationIdentity(name: RemoteOperationName, id: string = random
 export class RetryableRemoteError extends Error {
   constructor(
     message: string,
-    public readonly retryAfterMs?: number
+    public readonly retryAfterMs?: number,
+    public readonly status?: number
   ) {
     super(message);
     this.name = "RetryableRemoteError";
   }
+}
+
+// Enough for a 4 Mbit/s uplink. An import can carry 33 MiB of evidence.
+const UPLOAD_MS_PER_MIB = 2_000;
+
+/** `baseMs` plus an allowance for each whole MiB sent, so a small request keeps its usual timeout. */
+export function uploadTimeoutMs(baseMs: number, bytes: number): number {
+  return baseMs + Math.floor(bytes / 1024 / 1024) * UPLOAD_MS_PER_MIB;
 }
 
 export function retryAfterMilliseconds(value: string | null, now = Date.now()): number | undefined {
@@ -85,10 +95,26 @@ export function abortableRemoteSleep(ms: number, signal?: AbortSignal): Promise<
 
 const BACKOFF_BASE_MS = 300;
 const BACKOFF_CAP_MS = 8_000;
+// A server asking for a longer pause gets no retry: the read fails and names the wait instead.
+const RETRY_AFTER_CAP_MS = 60_000;
 
 function delayFor(attempt: number, random: () => number, retryAfterMs?: number): number {
   const exponential = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (attempt - 1));
   return Math.max(retryAfterMs ?? 0, exponential + Math.floor(random() * BACKOFF_BASE_MS));
+}
+
+function retryAdvice(retryAfterMs: number | undefined): string {
+  if (!retryAfterMs) {return "try again later";}
+  const minutes = Math.ceil(retryAfterMs / 60_000);
+  const [count, unit] = minutes < 60 ? [minutes, "minute"] : [Math.ceil(minutes / 60), "hour"];
+  return `try again in ${count} ${plural(count, unit)}`;
+}
+
+// The wording a surface shows if this refusal is the last answer. Reads only: a write must not invite a retry.
+function describeRefusal(name: RemoteOperationName, status: number, retryAfterMs: number | undefined): string {
+  const service = name.startsWith("jira.") ? "Jira" : "Xray";
+  const problem = status === 429 ? "rate-limited the request" : "is temporarily unavailable";
+  return `${service} ${problem} (HTTP ${status}): ${retryAdvice(retryAfterMs)}.`;
 }
 
 export interface RunRemoteOperationDeps {
@@ -133,7 +159,12 @@ export async function runRemoteOperation<T>(
           "The response did not prove whether the operation committed."
         );
       }
-      if (!retryable || attempt >= policy.attempts || deps.signal?.aborted) {
+      if (retryable && error.status !== undefined) {
+        // requestJira keeps this same object as its deadline's abort reason, so it reports the new message too.
+        error.message = describeRefusal(deps.identity.name, error.status, error.retryAfterMs);
+      }
+      if (!retryable || attempt >= policy.attempts || deps.signal?.aborted
+        || (error.retryAfterMs ?? 0) > RETRY_AFTER_CAP_MS) {
         deps.logger?.warn("Remote operation failed", {
           operationId: deps.identity.id,
           operation: deps.identity.name,

@@ -66,6 +66,19 @@ export function errorShapeVerdict(probe: { readonly status: number; readonly err
   return "unexpected-response";
 }
 
+export const NO_TOKEN_MESSAGE =
+  "Xray sign-in did not return a token: a proxy or sign-in page may be answering for Xray.";
+
+// Three non-empty base64url segments: a proxy's one-word answer must not pass for a token.
+const JWT_SHAPE = /^[\w-]+\.[\w-]+\.[\w-]+$/;
+
+/** The token in an /authenticate body, JSON-quoted or bare; undefined when the body is anything else. */
+export function readAuthToken(bodyText: string): string | undefined {
+  let token: unknown = bodyText.trim();
+  try {token = JSON.parse(bodyText) as unknown;} catch { /* a bare token is not JSON */ }
+  return typeof token === "string" && JWT_SHAPE.test(token) ? token : undefined;
+}
+
 // Describes a JWT for the log without ever emitting it; length and segment count are enough to
 // verify the wire shape.
 export function describeJwt(jwt: string): string {

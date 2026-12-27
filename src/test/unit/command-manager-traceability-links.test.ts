@@ -744,7 +744,7 @@ describe("traceability linkScenario command", () => {
       const remoteTests: Array<{ issueId: string; gherkin: string; testType: { name: string; kind: string }; jira: { key: string; summary: string } }> = [];
       vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
         if (url.endsWith("/authenticate")) {
-          return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("token")) } as Response);
+          return Promise.resolve({ status: 200, ok: true, headers: new Headers(), text: () => Promise.resolve(JSON.stringify("test.jwt.token")) } as Response);
         }
         const query = (JSON.parse(String(init.body)) as { query: string }).query;
         queries.push(query);
@@ -2160,7 +2160,7 @@ describe("standalone execution creation through the board", () => {
       const adapter = (await registry.activate("xray", { config: context.config, logger: context.logger }))!;
       const writes: string[] = [];
       vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
-        if (url.endsWith("/authenticate")) {return Promise.resolve(Response.json("token"));}
+        if (url.endsWith("/authenticate")) {return Promise.resolve(Response.json("test.jwt.token"));}
         const { query } = JSON.parse(String(init.body)) as { query: string };
         if (!query.startsWith("mutation")) {
           return Promise.resolve(Response.json({ data: { getTests: { total: 0, results: [] } } }));

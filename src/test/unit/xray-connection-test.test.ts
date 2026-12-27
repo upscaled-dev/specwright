@@ -51,10 +51,6 @@ describe("graphqlFailureMessage", () => {
     expect(message).toContain("xray.apiRegion");
   });
 
-  it("says rate-limited and asks for a pause on a 429", () => {
-    expect(graphqlFailureMessage({ status: 429, bodyText: "", errors: [] })).toContain("rate-limited");
-  });
-
   it("quotes the first GraphQL error of a 200 as a likely permission problem", () => {
     const message = graphqlFailureMessage({
       status: 200,
@@ -792,14 +788,42 @@ describe("connection probe failure presentation and cancellation", () => {
     expect(show).toHaveBeenCalledOnce();
   });
 
-  it.each([FAKE_JWT, JSON.stringify({ token: "unexpected shape" })])(
-    "handles a non-string authentication body without crashing", async body => {
-      const deps = await seededDeps();
-      vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(makeResponse(200, body))));
-      await expect(probeXrayConnection(deps, { authOnly: true })).resolves.toMatchObject({ ok: true });
-      expect(deps.lines.join("\n")).not.toContain(FAKE_SECRET);
+  it("accepts a token that arrives without JSON quotes", async () => {
+    const deps = await seededDeps();
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(makeResponse(200, FAKE_JWT))));
+    await expect(probeXrayConnection(deps, { authOnly: true })).resolves.toMatchObject({ ok: true });
+  });
+
+  it.each([
+    "<!DOCTYPE html><html><body>Sign in</body></html>",
+    JSON.stringify({ token: "unexpected shape" }),
+    "", "OK", "Unauthorized", "Forbidden", "/login", '"error"', "abc.def",
+  ])("does not report a connection when authenticate returns %j", async body => {
+    const deps = await seededDeps(() => ["CALC-1"]);
+    const fetchMock = vi.fn(() => Promise.resolve(makeResponse(200, body)));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(probeXrayConnection(deps, { authOnly: true })).resolves.toMatchObject({
+      ok: false, stage: "auth", message: expect.stringContaining("did not return a token"),
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(deps.lines.join("\n")).not.toContain("JWT received");
+  });
+
+  it.each([
+    [429, "Xray rate-limited the request (HTTP 429): try again later."],
+    [503, "Xray is temporarily unavailable (HTTP 503): try again later."],
+  ])("names HTTP %s when sign-in or a query runs out of retries", async (status, message) => {
+    vi.useFakeTimers();
+    const deps = await seededDeps(() => ["CALC-1"]);
+    for (const refused of ["/authenticate", "/graphql"]) {
+      vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(
+        url.endsWith(refused) ? makeResponse(status, "busy") : makeResponse(200, JSON.stringify(FAKE_JWT))
+      )));
+      const pending = probeXrayConnection(deps);
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toMatchObject({ ok: false, stage: "network", message });
     }
-  );
+  });
 
   it.each([1, 2])("reports a rejected GraphQL shape probe %s", async rejected => {
     const deps = await seededDeps(() => ["CALC-1"]);

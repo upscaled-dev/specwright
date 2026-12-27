@@ -318,7 +318,7 @@ describe("traceability view client", () => {
       ...bulkTests,
     ];
     const fetchImpl: FetchLike = (_url, init) => {
-      if (!init.body || !String(init.body).includes("query")) {return Promise.resolve(jsonResponse("token"));}
+      if (!init.body || !String(init.body).includes("query")) {return Promise.resolve(jsonResponse("test.jwt.token"));}
       const query = (JSON.parse(String(init.body)) as { query: string }).query;
       if (query.includes("getTestSets")) {
         const emptyLegacySet = {

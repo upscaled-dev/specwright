@@ -321,7 +321,7 @@ describe("createXrayResultPublishing: Test Plan validation before import", () =>
       logger: Logger.create(),
       credentials: () => Promise.resolve({ clientId: "id", clientSecret: "secret" }),
       fetchImpl: (url, init) => {
-        if (url.endsWith("/authenticate")) {return Promise.resolve(new Response(JSON.stringify("test-jwt")));}
+        if (url.endsWith("/authenticate")) {return Promise.resolve(new Response(JSON.stringify("test.jwt.token")));}
         queries.push((JSON.parse(String(init.body)) as { query: string }).query);
         return Promise.resolve(new Response(JSON.stringify(body)));
       },
@@ -354,7 +354,7 @@ describe("createXrayResultPublishing: Test Plan validation before import", () =>
         if (url.endsWith("/authenticate")) {
           return Promise.resolve(failure === "authentication"
             ? new Response("unauthorized", { status: 401 })
-            : new Response(JSON.stringify("test-jwt")));
+            : new Response(JSON.stringify("test.jwt.token")));
         }
         return failure === "network"
           ? Promise.reject(new Error("offline"))

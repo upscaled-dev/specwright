@@ -646,7 +646,7 @@ describe("traceability openBoard command handler", () => {
     ).create({ config: context.config, logger: context.logger });
     const queries: string[] = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      if (url.endsWith("/authenticate")) {return new Response(JSON.stringify("test-jwt"));}
+      if (url.endsWith("/authenticate")) {return new Response(JSON.stringify("test.jwt.token"));}
       if (url.includes("/rest/api/3/project/search")) {
         return new Response(JSON.stringify({ values: [{ key: "APEX", name: "Apex" }], isLast: true }));
       }
@@ -836,7 +836,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     const queries: string[] = [];
     const imports: Array<{ info: string; results: string }> = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-      if (url.endsWith("/authenticate")) {return new Response(JSON.stringify("test-jwt"));}
+      if (url.endsWith("/authenticate")) {return new Response(JSON.stringify("test.jwt.token"));}
       if (url.endsWith("/graphql")) {
         const { query } = JSON.parse(String(init.body)) as { query: string };
         queries.push(query);
