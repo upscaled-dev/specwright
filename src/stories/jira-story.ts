@@ -7,6 +7,18 @@ import { criterionDefinition } from "./criterion-id";
 export const MAX_CRITERIA = 200;
 export const MAX_REVIEW_TEXT = 8_000;
 
+const checkAccess = "Check Connections and your issue access.";
+const failureMessages = {
+  field: "Invalid criteria field. Set playwrightBddRunner.stories.criteriaField to description or a Jira text field ID such as customfield_12345.",
+  limit: `Too many acceptance criteria. Story Explorer can load up to ${MAX_CRITERIA} criteria per story. Reduce the criteria in Jira and retry.`,
+  connection: checkAccess,
+  access: checkAccess,
+};
+
+export class JiraStoryError extends Error {
+  constructor(readonly kind: keyof typeof failureMessages) {super(failureMessages[kind]);}
+}
+
 interface CriterionRevision {
   readonly text: string;
   readonly childId?: string;
@@ -102,10 +114,12 @@ function issueId(value: unknown): string | undefined {
 }
 
 export function fetchStory(connection: JiraConnection, key: string, field: string, subtaskType: string): Promise<JiraStory> {
-  if (jiraCloudSite(connection.site) !== connection.site || defectIssueKey(key) !== key ||
-    !/^(description|customfield_\d+)$/.test(field)) {throw new Error("Invalid Jira story request.");}
-  return readJira(connection, `issue/${key}?fields=summary,subtasks,${field}`, { operation: "jira.issues.read" },
-    ({ ok, data }) => {
+  if (!/^(description|customfield_\d+)$/.test(field)) {throw new JiraStoryError("field");}
+  if (jiraCloudSite(connection.site) !== connection.site || defectIssueKey(key) !== key) {throw new Error("Invalid Jira story request.");}
+  return readJira(connection, `issue/${key}?fields=summary,subtasks,${field}`,
+    { operation: "jira.issues.read", skipAccessDeniedBody: "includingNotFound" }, ({ ok, data, status }) => {
+      if (status === 401) {throw new JiraStoryError("connection");}
+      if (status === 403 || status === 404) {throw new JiraStoryError("access");}
       if (!ok || !record(data) || data["key"] !== key || !record(data["fields"])) {
         throw new Error("Jira could not confirm this story.");
       }
@@ -126,7 +140,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
           criteria.set(id, { ...criterion, label });
           if (revision) {revisions.set(id, revision);}
         }
-        else {throw new Error("Too many acceptance criteria.");}
+        else {throw new JiraStoryError("limit");}
       };
       const value = fields[field];
       const readable = value === null || typeof value === "string" ||

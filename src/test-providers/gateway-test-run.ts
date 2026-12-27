@@ -1,9 +1,5 @@
 import * as vscode from "vscode";
-import {
-  EXECUTION_ALREADY_RUNNING,
-  ExecutionAlreadyRunningError,
-  ExecutionFailure,
-} from "../core/execution-gateway";
+import { ExecutionAlreadyRunningError, ExecutionFailure } from "../core/execution-gateway";
 import { ExecutionAdmissionBlockedError } from "../core/execution-admission";
 import {
   ExecutionDiagnosticError,
@@ -18,6 +14,8 @@ import { runOutputFromCompletion, scenarioResultFromExecution } from "../ui/exec
 import type { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
+import { WorkspaceTrustRequiredError } from "../core/workspace-trust";
+import { requireIdleGateway, withRunUiReservation } from "../ui/run-ui-reservation";
 import type { LiveTestRunProgress } from "./live-test-run-progress";
 import { SELECTED_SOURCE_CHANGED_MESSAGE, sourceSnapshotsCurrent } from "../core/test-executor";
 
@@ -31,11 +29,10 @@ function appendFailureLine(live: LiveTestRunProgress, completion: RunCompletion)
   live.appendOutput("stderr", `${failure}\n`);
 }
 
-export async function runGatewayTestRequest(options: {
+interface GatewayTestRequest {
   readonly controller: vscode.TestController;
   readonly request: vscode.TestRunRequest;
   readonly token: vscode.CancellationToken;
-  readonly gateway: ExecutionGateway;
   readonly intent: RunIntent;
   readonly roots: readonly vscode.TestItem[];
   readonly parser: PlaywrightJsonParser;
@@ -59,25 +56,35 @@ export async function runGatewayTestRequest(options: {
     run: vscode.TestRun,
     live: LiveTestRunProgress
   ) => void;
-}): Promise<void> {
-  if (options.gateway.running) {
-    vscode.window.showWarningMessage(EXECUTION_ALREADY_RUNNING);
-    return;
-  }
+}
+
+export async function runGatewayTestRequest(
+  gateway: ExecutionGateway,
+  prepare: () => Promise<GatewayTestRequest | undefined>
+): Promise<void> {
   try {
-    await requireExecutionAvailable(options.gateway);
+    await withRunUiReservation(gateway, async () => {
+      const options = await prepare();
+      if (!options) {return;}
+      await requireExecutionAvailable(gateway);
+      requireIdleGateway(gateway);
+      await runPreparedGatewayTestRequest(gateway, options);
+    });
   } catch (error) {
     if (error instanceof ExecutionDiagnosticError) {
-      await vscode.window.showErrorMessage(`${error.diagnostic.code}: ${error.message}`);
+      vscode.window.showErrorMessage(`${error.diagnostic.code}: ${error.message}`);
       return;
     }
     if (error instanceof ExecutionAdmissionBlockedError) {
-      await vscode.window.showErrorMessage(`${error.message} ${error.recovery}`);
+      vscode.window.showErrorMessage(`${error.message} ${error.recovery}`);
       return;
     }
     if (await explainWorkspaceTrust(error)) {return;}
     throw error;
   }
+}
+
+async function runPreparedGatewayTestRequest(gateway: ExecutionGateway, options: GatewayTestRequest): Promise<void> {
   const run = options.controller.createTestRun(options.request);
   const live = options.createLive(run);
   const abort = new AbortController();
@@ -91,7 +98,7 @@ export async function runGatewayTestRequest(options: {
     }
     if (tokens.some((token) => token.isCancellationRequested)) {abort.abort();}
     options.roots.forEach((root) => options.start(root, run));
-    completion = await startExecution(options.gateway, options.intent, {
+    completion = await startExecution(gateway, options.intent, {
       signal: abort.signal,
       onEvent: (event) => {
         if (event.kind === "started") {
@@ -108,12 +115,11 @@ export async function runGatewayTestRequest(options: {
   } catch (error) {
     if (error instanceof ExecutionFailure) {
       completion = error.completion;
-    } else if (error instanceof ExecutionAlreadyRunningError) {
-      vscode.window.showWarningMessage(error.message);
-    } else if (error instanceof ExecutionAdmissionBlockedError) {
-      vscode.window.showErrorMessage(`${error.message} ${error.recovery}`);
-    } else if (await explainWorkspaceTrust(error)) {
-      // The actionable trust message is the whole failure surface.
+    } else if (
+      error instanceof ExecutionAlreadyRunningError || error instanceof ExecutionAdmissionBlockedError ||
+      error instanceof WorkspaceTrustRequiredError
+    ) {
+      throw error;
     } else {
       unrecoverable = errMsg(error);
       options.logger.error("Test execution failed", { error: unrecoverable });

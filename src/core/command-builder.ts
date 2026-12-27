@@ -14,6 +14,20 @@ function nonEmptyValues(values: readonly string[] | undefined): string[] {
   return values?.filter((value) => value !== "") ?? [];
 }
 
+export interface PlaywrightCommands {
+  readonly playwrightCommand: string;
+  readonly reportCommand: string;
+}
+
+type RunCommandParts = PlaywrightCommands & { bddgenCommand: string | undefined };
+
+function jsonReporters(reporter: string): string {
+  const reporters = reporter.split(",").map((part) => part.trim()).filter(Boolean);
+  const json = reporters.indexOf("json");
+  return json === -1 ? [...reporters, "json"].join(",")
+    : reporters.filter((part, index) => part !== "json" || index === json).join(",");
+}
+
 /**
  * Builds shell commands to drive playwright-bdd.
  *
@@ -70,10 +84,10 @@ export class CommandBuilder {
    */
   public buildScenarioCommandParts(
     options: TestExecutionOptions
-  ): { bddgenCommand: string | undefined; playwrightCommand: string } {
+  ): RunCommandParts {
     return {
       bddgenCommand: this.buildBddgen(options.tags),
-      playwrightCommand: this.buildPlaywright(options, /*greppedByName*/ true),
+      ...this.buildPlaywright(options),
     };
   }
 
@@ -85,7 +99,7 @@ export class CommandBuilder {
    * `titles` intersects that filter with an anchored title grep, so several scenarios of one feature
    * run in one pass and a same-titled scenario in another feature cannot join them.
    */
-  public buildPathFilterPlaywrightCommand(pathFilter: string, titles: readonly string[]): string {
+  public buildPathFilterPlaywrightCommands(pathFilter: string, titles: readonly string[]): PlaywrightCommands {
     const playwrightParts: string[] = [this.config.playwrightCommand, this.quote(pathFilter)];
     if (titles.length > 0) {
       playwrightParts.push(
@@ -93,12 +107,7 @@ export class CommandBuilder {
         this.quote(titles.map((title) => this.exactTitlePattern(title)).join("|"))
       );
     }
-    this.appendCommonFlags(playwrightParts, {
-      reporter: this.config.reporter,
-      parallel: this.config.parallelExecution,
-      dryRun: this.config.dryRun,
-    });
-    return playwrightParts.join(" ");
+    return this.finishPlaywright(playwrightParts);
   }
 
   public buildTagCommand(tag: string): string {
@@ -106,16 +115,10 @@ export class CommandBuilder {
     return [commands.bddgenCommand, commands.playwrightCommand].filter(Boolean).join(" && ");
   }
 
-  public buildTagCommandParts(tag: string): { bddgenCommand: string | undefined; playwrightCommand: string } {
-    const playwrightParts: string[] = [this.config.playwrightCommand];
-    this.appendCommonFlags(playwrightParts, {
-      reporter: this.config.reporter,
-      parallel: this.config.parallelExecution,
-      dryRun: this.config.dryRun,
-    });
+  public buildTagCommandParts(tag: string): RunCommandParts {
     return {
+      ...this.finishPlaywright([this.config.playwrightCommand]),
       bddgenCommand: this.buildBddgen(tag),
-      playwrightCommand: playwrightParts.join(" "),
     };
   }
 
@@ -151,9 +154,7 @@ export class CommandBuilder {
     if (options.jsonReportPath) {
       // The debugged run reports through PLAYWRIGHT_JSON_OUTPUT_NAME (file output); keep the
       // user-visible reporter alongside json so the terminal output stays legible.
-      const reporter = this.config.reporter;
-      const reporters = reporter ? `${reporter},json` : "json";
-      playwrightParts.push(`--reporter=${reporters}`);
+      playwrightParts.push(`--reporter=${jsonReporters(this.config.reporter)}`);
     }
     // Keep a paused debug attempt from launching another copy after it fails.
     playwrightParts.push("--retries=0");
@@ -165,23 +166,17 @@ export class CommandBuilder {
     return [commands.bddgenCommand, commands.playwrightCommand].filter(Boolean).join(" && ");
   }
 
-  public buildAllTestsCommandParts(): { bddgenCommand: string | undefined; playwrightCommand: string } {
-    const playwrightParts: string[] = [this.config.playwrightCommand];
-    this.appendCommonFlags(playwrightParts, {
-      reporter: this.config.reporter,
-      parallel: this.config.parallelExecution,
-      dryRun: this.config.dryRun,
-    });
+  public buildAllTestsCommandParts(): RunCommandParts {
     return {
+      ...this.finishPlaywright([this.config.playwrightCommand]),
       bddgenCommand: this.buildBddgen(this.config.tags),
-      playwrightCommand: playwrightParts.join(" "),
     };
   }
 
   /**
-   * Build the playwright test command for a single scenario; used by both run and debug paths.
+   * Build the Playwright test command for a single scenario.
    */
-  private buildPlaywright(options: TestExecutionOptions, greppedByName: boolean): string {
+  private buildPlaywright(options: TestExecutionOptions): PlaywrightCommands {
     const parts: string[] = [this.config.playwrightCommand];
 
     // Grep by the scenario name, or, when targeting a whole Scenario Outline (the Test Explorer
@@ -189,25 +184,22 @@ export class CommandBuilder {
     // example row. Without this, an outline run with no scenarioName produced no `--grep` and ran
     // the entire suite.
     const lineTargets = nonEmptyValues(options.specLineTargets);
-    if (greppedByName && lineTargets.length > 0) {
+    if (lineTargets.length > 0) {
       // Precise `<spec>:<pwTestLine>` targets replace name grep when line maps are available.
       parts.push(...lineTargets.map((target) => this.quote(target)));
     } else {
       const grepName = nonEmpty(options.scenarioName) ?? nonEmpty(options.outlineName);
       const fileFilters = nonEmptyValues(options.specFileFilters);
-      if (greppedByName && grepName) {
+      if (grepName) {
         parts.push(...fileFilters.map((filter) => this.quote(filter)));
         parts.push("--grep", this.quote(this.gripPattern(grepName, options.outlineName)));
       }
     }
 
-    this.appendCommonFlags(parts, {
+    return this.finishPlaywright(parts, {
       reporter: options.reporter,
-      parallel: this.config.parallelExecution,
-      dryRun: options.dryRun ?? this.config.dryRun,
+      dryRun: options.dryRun,
     });
-
-    return parts.join(" ");
   }
 
   // An empty bddgenCommand is the user's statement that generation is delegated to their Playwright
@@ -221,29 +213,27 @@ export class CommandBuilder {
       : cmd;
   }
 
-  private appendCommonFlags(
+  private finishPlaywright(
     parts: string[],
-    opts: { reporter?: string | undefined; parallel?: boolean | undefined; dryRun?: boolean | undefined }
-  ): void {
-    if (opts.dryRun) {parts.push("--list");}
+    opts: { reporter?: string | undefined; dryRun?: boolean | undefined } = {}
+  ): PlaywrightCommands {
+    if (opts.dryRun ?? this.config.dryRun) {parts.push("--list");}
     if (this.forceParallel) {
       const workers = this.forceParallelWorkers ?? resolveWorkerCount(this.config, this.logger);
       parts.push(`--workers=${workers}`);
-    } else if (opts.parallel) {
+    } else if (this.config.parallelExecution) {
       parts.push(`--workers=${resolveWorkerCount(this.config, this.logger)}`);
     }
     // When useConfigReporters is set, defer entirely to the reporters declared in the user's
     // Playwright config; injecting any `--reporter` here would override them (a CLI --reporter
     // replaces the config's reporter array), dropping their custom reporter.
-    if (this.config.useConfigReporters) {
-      return;
-    }
-    // Always emit the reporter explicitly (including the default `list`). The executor adds json
-    // to this same comma-separated reporter list for result mapping, preserving visible output.
+    const command = parts.join(" ");
+    if (this.config.useConfigReporters) {return { playwrightCommand: command, reportCommand: command };}
     const reporter = opts.reporter ?? this.config.reporter;
-    if (reporter) {
-      parts.push(`--reporter=${reporter}`);
-    }
+    return {
+      playwrightCommand: reporter ? `${command} --reporter=${reporter}` : command,
+      reportCommand: `${command} --reporter=${jsonReporters(reporter)}`,
+    };
   }
 
   /**

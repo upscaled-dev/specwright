@@ -32,6 +32,8 @@ Specwright prepares current specs, starts Playwright, and maps each scenario res
 
 Save the feature before running or debugging a scenario from CodeLens or the editor context menu. After changing the feature, use the current CodeLens over the scenario or Examples row you want to run.
 
+If you see **A test run is already in progress**, Specwright is preparing or running another test. Wait for it to finish or cancel it, then try again. Specwright does not queue the second request.
+
 An exact **Run** from Testing or a saved CodeLens selection is tied to the feature text that created it. If that source changes before Playwright starts, refresh Testing or the editor and run the current item again. If you edit the feature during execution, Specwright discards stale results. A cancelled run stays cancelled.
 
 Finishing the steps does not finish the run: After hooks, browser context and video cleanup, and worker shutdown may remain. The live count can also reach its total before configured retries finish. **Finishing run** follows an observed runner completion boundary; reaching the total does not trigger it. The Testing run closes only after Playwright exits and the final JSON report is reconciled. Select the status bar item to open the Specwright output channel.
@@ -102,6 +104,8 @@ If your project writes generated specs outside `.features-gen`, set `playwrightB
 ## Read results
 
 While a run is active, the **Test Results** panel streams Playwright and `bddgen` output, marks each completed scenario, and writes lines such as `[127 / 500]`. After the run, it shows the final scenario summary with Gherkin steps, durations, failures, and clickable stack traces.
+
+When `bddgen` fails, Specwright reports its exit code and records the generation failure in run history. Specwright adds JSON to its Playwright reporter list for result mapping. To use the reporters declared in your Playwright configuration, turn on `playwrightBddRunner.useConfigReporters` and include a `['json']` reporter without an `outputFile` setting.
 
 Specwright keeps only the newest 256 KiB from stdout and stderr as diagnostic tails. The full process output still streams to Test Results. If a tail is truncated, a notice reports its retained and discarded byte counts. A Playwright JSON report larger than 16 MiB stops result ingestion for that run with a specific size-limit message; a workspace report over the limit is skipped for board badges instead of blocking them. File-based reports are checked against this limit before they are read, then parsed in the extension host. Inline attachment bodies are ignored, but their encoded bytes still count toward the whole-report limit; file-based evidence paths are unaffected.
 

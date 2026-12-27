@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { EXECUTION_ALREADY_RUNNING } from "../core/execution-gateway";
 import type { RunIntent } from "../core/run-contracts";
 import type { RunProgressSession } from "../core/run-progress";
 import type { RunOutputResult } from "../core/test-executor";
@@ -20,6 +19,7 @@ import { logCapturedRunOutput, runGatewayWithProgress } from "./captured-run-pro
 import { pathRunIntent, scenarioRunIntent, suiteRunIntent } from "./run-intent";
 import type { ClientRunIntent, RunInitiator } from "../ui/execution-client-context";
 import { resolveWorkerCount } from "./prompt-worker-count";
+import { requireIdleGateway, withRunUiReservation } from "../ui/run-ui-reservation";
 
 const SCENARIO_CHANGED = "The selected scenario changed. Refresh the editor and run the current scenario again.";
 
@@ -81,13 +81,8 @@ export class RunCommands {
     private readonly provider: () => unknown
   ) {}
 
-  public runScenario(...args: CommandArguments): Promise<void> {
-    return this.runScenarioCommand("run", args);
-  }
-
-  public debugScenario(...args: CommandArguments): Promise<void> {
-    return this.runScenarioCommand("debug", args);
-  }
+  public readonly runScenario = this.singleRun((...args) => this.runScenarioCommand("run", args));
+  public readonly debugScenario = this.singleRun((...args) => this.runScenarioCommand("debug", args));
 
   private async runScenarioCommand(mode: RunIntent["mode"], args: CommandArguments): Promise<void> {
     let [filePath, lineNumber, scenarioName] = args as [string | undefined, number | undefined, string | undefined];
@@ -110,7 +105,7 @@ export class RunCommands {
     );
   }
 
-  public async runFeature(...args: CommandArguments): Promise<void> {
+  public readonly runFeature = this.singleRun(async (...args) => {
     let [filePath] = args as [string | undefined];
     const initiatedBy: RunInitiator = filePath ? "code-lens" : "palette";
     filePath ??= await resolvePaletteFeature(this.context);
@@ -121,23 +116,14 @@ export class RunCommands {
       undefined,
       pathRunIntent(filePath, "feature", "run", initiatedBy)
     );
-  }
+  });
 
-  public async runAllTests(): Promise<void> {
+  public readonly runAllTests = this.singleRun(() => {
     this.context.logger.info("Running all playwright-bdd tests");
-    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
-    const result = await runGatewayWithProgress(
-      "Running all tests",
-      undefined,
-      this.context.executionGateway,
-      suiteRunIntent("run", "palette"),
-      this.context.playwrightJsonParser,
-      root
-    );
-    this.finishGatewayRun("All tests", result);
-  }
+    return this.runSuite("All tests");
+  });
 
-  public async runFeatureWithTags(...args: CommandArguments): Promise<void> {
+  public readonly runFeatureWithTags = this.singleRun(async (...args) => {
     let [filePath, tags] = args as [string | undefined, string | undefined];
     const initiatedBy: RunInitiator = filePath ? "code-lens" : "palette";
     if (!filePath) {
@@ -155,9 +141,9 @@ export class RunCommands {
       undefined,
       pathRunIntent(filePath, "feature", "run", initiatedBy, tags)
     );
-  }
+  });
 
-  public async runScenarioWithTags(...args: CommandArguments): Promise<void> {
+  public readonly runScenarioWithTags = this.singleRun(async (...args) => {
     let [filePath, lineNumber, scenarioName, tags] = args as [string | undefined, number | undefined, string | undefined, string | undefined];
     const initiatedBy: RunInitiator = filePath ? "code-lens" : "palette";
     let outlineName: string | undefined;
@@ -175,38 +161,34 @@ export class RunCommands {
       lineNumber,
       this.scenarioIntent(filePath, lineNumber, scenarioName, outlineName, "run", initiatedBy, { tagExpression: tags })
     );
-  }
+  });
 
-  public async runAllTestsParallel(): Promise<void> {
+  public readonly runAllTestsParallel = this.singleRun(async () => {
     this.context.logger.info("Running all playwright-bdd tests in parallel");
     const discovery = await this.context.executionGateway.discover();
     if (discovery.cases.length === 0) {
-      await vscode.window.showWarningMessage("No feature files found to run");
+      vscode.window.showWarningMessage("No feature files found to run");
       return;
     }
+    await this.runSuite("All tests in parallel", resolveWorkerCount(this.context.config, this.context.logger));
+  });
+
+  private async runSuite(label: string, workers?: number): Promise<void> {
+    requireIdleGateway(this.context.executionGateway);
     const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
     const result = await runGatewayWithProgress(
-      "Running all tests in parallel",
+      `Running ${label.toLowerCase()}`,
       undefined,
       this.context.executionGateway,
-      suiteRunIntent(
-        "run",
-        "palette",
-        resolveWorkerCount(this.context.config, this.context.logger)
-      ),
+      suiteRunIntent("run", "palette", workers),
       this.context.playwrightJsonParser,
       root
     );
-    this.finishGatewayRun("All tests in parallel", result);
+    this.finishGatewayRun(label, result);
   }
 
-  public runScenarioWithContext(...args: CommandArguments): Promise<void> {
-    return this.runContextScenario("run", args);
-  }
-
-  public debugScenarioWithContext(...args: CommandArguments): Promise<void> {
-    return this.runContextScenario("debug", args);
-  }
+  public readonly runScenarioWithContext = this.singleRun((...args) => this.runContextScenario("run", args));
+  public readonly debugScenarioWithContext = this.singleRun((...args) => this.runContextScenario("debug", args));
 
   private async runContextScenario(mode: RunIntent["mode"], args: CommandArguments): Promise<void> {
     const [resource, line, name] = args;
@@ -236,7 +218,7 @@ export class RunCommands {
     );
   }
 
-  public async runFeatureWithContext(...args: CommandArguments): Promise<void> {
+  public readonly runFeatureWithContext = this.singleRun(async (...args) => {
     const filePath = singleContextFsPath(args[0], args[1]);
     if (!filePath) {throw new Error("File path is required");}
     await this.runCaptured(
@@ -245,6 +227,12 @@ export class RunCommands {
       undefined,
       pathRunIntent(filePath, "feature", "run", this.contextInitiator(filePath))
     );
+  });
+
+  private singleRun(
+    run: (...args: CommandArguments) => Promise<void>
+  ): (...args: CommandArguments) => Promise<void> {
+    return (...args) => withRunUiReservation(this.context.executionGateway, () => run(...args));
   }
 
   private async runCaptured(
@@ -253,16 +241,11 @@ export class RunCommands {
     lineNumber: number | undefined,
     intent: RunIntent
   ): Promise<void> {
-    // Opening the Test Explorer run first would mark the scenario skipped in the tree before the
-    // gateway ever refused the second run.
-    if (this.context.executionGateway.running) {
-      await vscode.window.showWarningMessage(EXECUTION_ALREADY_RUNNING);
-      return;
-    }
     const provider = this.provider() as ExternalRunProvider | undefined;
     if (intent.mode === "run" && intent.sourceSnapshots?.length) {
       await provider?.refreshExternalRunSource?.(filePath);
     }
+    requireIdleGateway(this.context.executionGateway);
     const target = lineNumber === undefined ? undefined : { lineNumber };
     const session = provider?.beginExternalRun?.(filePath, target, intent.sourceSnapshots);
     const title = `Running ${label.toLowerCase()}: ${path.basename(filePath)}`;

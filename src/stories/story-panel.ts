@@ -3,6 +3,7 @@ import type { PlaywrightBddTestProvider } from "../test-providers/playwright-bdd
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import type { PlaywrightBddExtensionContext } from "../types";
 import type { DefectHistory } from "../defects/defect-history";
+import type { PrivilegedOperation } from "../core/workspace-trust";
 import type { XrayCredentialStore } from "../xray/xray-credential-store";
 import { jiraConnectionSite, onDidSaveJiraConnection } from "../defects/jira-connection-setup";
 import { jiraCloudSite } from "../defects/jira-defects";
@@ -14,7 +15,7 @@ import { StoryLink } from "./story-link";
 import { StoryBrowser } from "./story-browser";
 import { storyCatalog, type StoryTarget } from "./story-catalog";
 import { renderStoryDocument } from "./story-document";
-import { fetchStory, type JiraStory } from "./jira-story";
+import { fetchStory, JiraStoryError, type JiraStory } from "./jira-story";
 import { CriterionReviews, reviewText } from "./criterion-evidence";
 
 const STORY_SETTINGS = [
@@ -58,6 +59,9 @@ export class StoryPanel implements vscode.Disposable {
   private targets: StoryTarget[] = [];
   private catalog: ReturnType<typeof storyCatalog> = { stories: new Map(), failures: new Map(), parentOf: new Map(), evidenceGap: false };
   private readonly jira = new Map<string, JiraStory>();
+  private readonly staleJira = new Map<string, string>();
+  private jiraAccess: { site: string; access: PrivilegedOperation } | undefined;
+  private jiraStatus: { key: string; notice: string } | undefined;
   private readonly reviews = new CriterionReviews();
   private review: StoryCriterionReview | undefined;
   private reviewRequest: AbortController | undefined;
@@ -91,16 +95,7 @@ export class StoryPanel implements vscode.Disposable {
     const panel = vscode.window.createWebviewPanel("playwrightBddRunner.storyExplorer", "Story Explorer",
       vscode.ViewColumn.Active, { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, "dist")] });
     this.panel = panel;
-    const reset = (): void => {
-      this.request?.abort();
-      this.request = undefined;
-      this.notice = "";
-      this.form = undefined;
-      this.jira.clear();
-      this.reviews.clear();
-      this.closeReview();
-      this.rebuild(true);
-    };
+    const reset = (): void => this.resetJira();
     const subscriptions = [
       panel.webview.onDidReceiveMessage((value: unknown) => {
         return this.receive(value).catch(() => {
@@ -112,7 +107,7 @@ export class StoryPanel implements vscode.Disposable {
       provider.onDidChangeDiscovery(() => {if (!this.loading) {this.load("presentation").catch(() => undefined);}}),
       traceability.onDidChangeSnapshot(() => this.rebuild(true)),
       defects.onDidChange(() => this.rebuild(false)),
-      credentials.onDidChange(reset), onDidSaveJiraConnection(reset),
+      credentials.onDidChange(reset), onDidSaveJiraConnection(reset), vscode.workspace.onDidGrantWorkspaceTrust(reset),
       vscode.workspace.onDidChangeConfiguration(e => {
         if (STORY_SETTINGS.some(setting => e.affectsConfiguration(setting))) {reset();}
       }),
@@ -120,16 +115,12 @@ export class StoryPanel implements vscode.Disposable {
     ];
     panel.onDidDispose(() => {
       subscriptions.forEach(s => s?.dispose());
-      this.request?.abort();
-      this.request = undefined;
       this.panel = undefined;
       this.targets = [];
       this.catalog = { stories: new Map(), failures: new Map(), parentOf: new Map(), evidenceGap: false };
       this.browser = new StoryBrowser();
       this.form = undefined;
-      this.jira.clear();
-      this.reviews.clear();
-      this.closeReview();
+      this.disposeJira();
       this.loading = false;
       this.notice = "";
     });
@@ -138,6 +129,33 @@ export class StoryPanel implements vscode.Disposable {
   }
 
   public dispose(): void {this.panel?.dispose();}
+
+  private clearJira(): void {
+    this.jira.clear();
+    this.staleJira.clear();
+    this.jiraStatus = undefined;
+    this.reviews.clear();
+  }
+
+  private disposeJira(): void {
+    this.request?.abort();
+    this.request = undefined;
+    this.jiraAccess?.access.dispose();
+    this.jiraAccess = undefined;
+    this.clearJira();
+    this.closeReview();
+  }
+
+  private resetJira(): void {
+    this.disposeJira();
+    this.form = undefined;
+    this.notice = "";
+    this.rebuild(true);
+  }
+
+  private get jiraAccessChanged(): boolean {
+    return !!this.jiraAccess && (this.jiraAccess.site !== this.site || !this.deps.shared.workspaceTrust.available);
+  }
 
   private async load(source: "ensure" | "presentation"): Promise<void> {
     const panel = this.panel;
@@ -177,6 +195,7 @@ export class StoryPanel implements vscode.Disposable {
 
   private rebuild(mappingChanged: boolean): void {
     if (!this.panel) {return;}
+    if (this.jiraAccessChanged) {this.resetJira(); return;}
     const { shared, defects } = this.deps;
     const snapshot = this.syncedMappings();
     this.catalog = storyCatalog(this.targets, shared.traceabilityAdapter.keyGrammar,
@@ -195,13 +214,17 @@ export class StoryPanel implements vscode.Disposable {
     if (!this.panel) {return;}
     const details = this.jira.get(this.browser.key);
     const jira = !!this.site && this.deps.shared.workspaceTrust.available;
-    const jiraNotice = details?.notice ?? (jira ? "Load Jira details to compare criteria with local mappings."
+    const stale = this.staleJira.get(this.browser.key);
+    const formKey = this.form?.storyKey;
+    const jiraStatus = this.jiraStatus?.key === (this.form ? formKey : this.browser.key) ? this.jiraStatus?.notice : undefined;
+    const jiraNotice = stale ?? details?.notice ?? (this.notice || jiraStatus ? "" : jira ? "Load Jira details to compare criteria with local mappings."
       : "Jira details unavailable. Only known mappings are shown.");
     const busy = this.loading || this.running || this.saving || !!this.request;
     const gapNotice = this.catalog.evidenceGap ? "A recent run was too large to retain. Rerun tests with no result to verify coverage." : "";
     const view = this.browser.render(this.catalog.stories, {
-      notice: [this.notice, gapNotice].filter(Boolean).join(" "), jira, jiraNotice, busy, xray: this.deps.traceability.traceabilityPanelActive,
-    }, this.form?.render(this.catalog, this.jira, jira, this.saving), this.review);
+      notice: [this.notice, jiraStatus, gapNotice].filter(Boolean).join(" "),
+      jira, jiraNotice, staleStories: [...this.staleJira.keys()], busy, xray: this.deps.traceability.traceabilityPanelActive,
+    }, this.form?.render(this.catalog, this.jira, jira, this.saving, formKey ? this.staleJira.get(formKey) : undefined), this.review);
     if (view.view !== "detail" || !view.review) {this.closeReview();}
     this.panel.title = view.view === "coverage" ? "Coverage" : "Story Explorer";
     Promise.resolve(this.panel.webview.postMessage(view)).catch(() => undefined);
@@ -209,6 +232,7 @@ export class StoryPanel implements vscode.Disposable {
 
   private async receive(action: unknown): Promise<void> {
     if (!isStoryAction(action, this.browser.revision)) {return;}
+    if (this.jiraAccessChanged) {this.resetJira(); return;}
     if (action.type === "ready") {this.rebuild(false); return;}
     if (this.saving) {return;}
     if (this.form && action.type === "linkCancel") {this.cancelLink(); return;}
@@ -293,7 +317,7 @@ export class StoryPanel implements vscode.Disposable {
     const { key } = view.story;
     const { criterion } = view;
     const jira = this.jira.get(key);
-    if (!jira?.revision || jira.revision.site !== this.site) {return;}
+    if (!jira?.revision || jira.revision.site !== this.site || this.staleJira.has(key)) {return;}
     if (this.syncedAt !== this.syncedMappings()?.syncedAt) {this.rebuild(true); return;}
     const targets = [this.targets[action.id]];
     if (!this.current(targets)) {this.stale(); return;}
@@ -380,6 +404,7 @@ export class StoryPanel implements vscode.Disposable {
   }
 
   private cancelLink(): void {
+    if (this.request) {this.jiraStatus = undefined;}
     this.request?.abort();
     this.request = undefined;
     this.form = undefined;
@@ -397,7 +422,8 @@ export class StoryPanel implements vscode.Disposable {
     if (!tags || !scope || !target || !key) {this.render(); return;}
     const current = (): boolean => {
       const active = provider.testIdToScenarioMap.get(target.item.id);
-      return this.form === form && (!form.board || this.deps.traceability.traceabilityPanelActive) &&
+      return this.form === form && !this.jiraAccessChanged && (form.mode !== "criterion" || !this.staleJira.has(key)) &&
+        (!form.board || this.deps.traceability.traceabilityPanelActive) &&
         form.current(this.syncedMappings()) &&
         active?.filePath === scope.ref.filePath && active.lineNumber === target.scenario.lineNumber &&
         !!target.version && sourceFileVersion(scope.ref.filePath) === target.version;
@@ -431,48 +457,71 @@ export class StoryPanel implements vscode.Disposable {
     }
   }
 
-  private readJira(key: string, site: string, abort: AbortSignal): Promise<JiraStory> {
+  private async readJira(key: string, site: string, signal: AbortSignal): Promise<JiraStory> {
     const { shared, credentials } = this.deps;
-    return shared.workspaceTrust.run(async signal => {
-      const auth = await credentials.getJiraCredentials(site);
-      if (!auth) {throw new Error("No saved Jira credentials.");}
-      return fetchStory({ site, credentials: auth, logger: shared.logger, signal }, key,
-        shared.config.storyCriteriaField, shared.config.storyCriterionType);
-    }, abort);
+    if (!this.jiraAccess) {
+      const access = shared.workspaceTrust.begin();
+      this.jiraAccess = { site, access };
+      access.signal.addEventListener("abort", () => this.resetJira(), { once: true });
+    }
+    const auth = await credentials.getJiraCredentials(site);
+    signal.throwIfAborted();
+    if (this.jiraAccessChanged) {throw new Error("Jira connection changed.");}
+    if (!auth) {throw new JiraStoryError("connection");}
+    return fetchStory({ site, credentials: auth, logger: shared.logger, signal }, key,
+      shared.config.storyCriteriaField, shared.config.storyCriterionType);
   }
 
   private async loadJira(key = this.browser.key): Promise<void> {
     const site = this.site;
-    if (!key || !site || this.request || this.running) {return;}
+    if (!key || !site || !this.deps.shared.workspaceTrust.available || this.request || this.running) {return;}
     if (this.jira.size >= 50 && !this.jira.has(key)) {
-      this.notice = "Close Story Explorer to clear the 50 loaded Jira stories before loading another.";
-      if (this.form) {this.form.error = this.notice;}
+      const notice = "Close Story Explorer to clear the 50 loaded Jira stories before loading another.";
+      this.jiraStatus = { key, notice };
+      this.form?.finishLoad(notice, false);
       this.render();
       return;
     }
     const request = new AbortController();
     this.closeReview();
     this.request = request;
-    this.notice = "Reading Jira story…";
+    this.notice = "";
+    this.jiraStatus = { key, notice: "Reading Jira story…" };
     this.render();
+    let mappingChanged = false;
     try {
       const details = await this.readJira(key, site, request.signal);
-      if (request.signal.aborted || this.site !== site) {return;}
+      if (request.signal.aborted || this.jiraAccessChanged) {return;}
       this.jira.set(key, details);
+      this.staleJira.delete(key);
       this.reviews.loaded(key, details);
-      this.form?.loaded();
-      this.notice = "";
-    } catch {
-      if (request.signal.aborted) {return;}
-      this.jira.delete(key);
-      this.reviews.loaded(key, undefined);
-      this.form?.loaded();
-      this.notice = "Jira details unavailable. Check Connections and your issue access. Local mappings remain available.";
-      if (this.form) {this.form.error = this.notice;}
+      this.form?.finishLoad("", true);
+      this.jiraStatus = undefined;
+      mappingChanged = true;
+    } catch (error) {
+      if (request.signal.aborted || this.jiraAccessChanged) {return;}
+      const failure = error instanceof JiraStoryError ? error : undefined;
+      if (failure?.kind === "connection") {
+        mappingChanged = this.jira.size > 0;
+        this.clearJira();
+      } else if (failure?.kind === "access") {
+        mappingChanged = this.jira.delete(key);
+        this.staleJira.delete(key);
+        this.reviews.clear(key);
+      }
+      const reason = failure?.message ?? "Try loading Jira details again.";
+      let notice = "";
+      if (this.jira.has(key)) {
+        this.staleJira.set(key, `Jira details are stale. Showing the last loaded details and evidence. ${reason}`);
+      } else {
+        notice = `Jira details unavailable. ${reason} Local mappings remain available.`;
+      }
+      this.jiraStatus = notice ? { key, notice } : undefined;
+      this.form?.finishLoad(notice, mappingChanged);
     } finally {
       if (this.request === request) {
         this.request = undefined;
-        this.rebuild(true);
+        this.rebuild(mappingChanged);
       }
     }
   }

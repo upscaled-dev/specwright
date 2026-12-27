@@ -193,7 +193,15 @@ export class TraceabilityCommands {
   public addToTestSet(): Promise<void> {return this.mutating(() => this.getAuthoringCommands().addToTestSet());}
   public createTestPlan(): Promise<void> {return this.mutating(() => this.getAuthoringCommands().createTestPlan());}
   public addToTestPlan(): Promise<void> {return this.mutating(() => this.getAuthoringCommands().addToTestPlan());}
-  public createTestExecution(): Promise<void> {return this.mutating(() => this.getAuthoringCommands().createTestExecution());}
+  public createTestExecution(): Promise<void> {return this.mutating(() => this.createTestExecutionTrusted());}
+
+  private async createTestExecutionTrusted(): Promise<void> {
+    if (this.deps.publishLedger()?.recovered === false) {
+      vscode.window.showErrorMessage("Creating a Test Execution requires the publish ledger. Reload the window to retry.");
+      return;
+    }
+    await this.getAuthoringCommands().createTestExecution();
+  }
 
   private async privileged(run: (signal: AbortSignal) => Promise<void>): Promise<void> {
     await this.deps.workspaceTrust.run(run);
@@ -386,7 +394,7 @@ export class TraceabilityCommands {
         "Adding tests to a test plan from the board failed"
       ),
       createTestExecution: () => this.fireAndForget(
-        this.boardMutation(() => this.getAuthoringCommands().createTestExecution()),
+        this.boardMutation(() => this.createTestExecutionTrusted()),
         "Creating a test execution from the board failed"
       ),
       publishDelegate: this.getPublishCommands().publishDelegate(),

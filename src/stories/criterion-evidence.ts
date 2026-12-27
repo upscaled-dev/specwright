@@ -73,9 +73,14 @@ function reviewKey(key: string, criterion: string, scenario: Scenario): string {
 export class CriterionReviews {
   private readonly approvals = new Map<string, Approval>();
 
-  public clear(): void {this.approvals.clear();}
+  public clear(key?: string): void {
+    if (key === undefined) {this.approvals.clear(); return;}
+    for (const [id, approval] of this.approvals) {
+      if (approval.key === key) {this.approvals.delete(id);}
+    }
+  }
 
-  public loaded(key: string, jira: JiraStory | undefined): void {
+  public loaded(key: string, jira: JiraStory): void {
     for (const approval of this.approvals.values()) {
       if (approval.key === key && !sameRequirement(approval.requirement, requirement(jira, approval.criterion))) {
         approval.expired = true;

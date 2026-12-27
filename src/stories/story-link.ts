@@ -144,10 +144,12 @@ export class StoryLink {
     this.preview++;
   }
 
-  public loaded(): void {
-    this.checked.clear();
-    this.localId = "";
-    this.error = "";
+  public finishLoad(error: string, resetSelection: boolean): void {
+    if (resetSelection) {
+      this.checked.clear();
+      this.localId = "";
+    }
+    this.error = error;
     this.preview++;
   }
 
@@ -164,7 +166,8 @@ export class StoryLink {
   }
 
   public render(
-    { stories, parentOf }: ReturnType<typeof storyCatalog>, jira: ReadonlyMap<string, JiraStory>, connected: boolean, saving: boolean
+    { stories, parentOf }: ReturnType<typeof storyCatalog>, jira: ReadonlyMap<string, JiraStory>, connected: boolean, saving: boolean,
+    staleNotice?: string,
   ): StoryLinkForm {
     const key = this.storyKey;
     const details = key ? jira.get(key) : undefined;
@@ -197,7 +200,7 @@ export class StoryLink {
       }
     }
     const scope = this.scope;
-    let error = this.error;
+    let error = (criterion ? staleNotice : undefined) ?? this.error;
     let tags: string[] = [];
     let hint = details?.notice ?? "";
     if (conflict) {hint = "A subtask has conflicting parents. Reload both Jira stories before linking that subtask.";}

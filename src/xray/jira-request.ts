@@ -84,14 +84,17 @@ interface JiraResponse {
   readonly validUtf8: boolean;
 }
 
+type AccessDeniedBodyPolicy = boolean | "includingNotFound";
+
 // Parsing stays inside the operation so a missing write receipt still means an unknown outcome.
 export async function requestJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined; skipAccessDeniedBody?: boolean },
+  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined; skipAccessDeniedBody?: AccessDeniedBodyPolicy },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   const { site, credentials, fetchImpl = fetch } = deps;
+  const { skipAccessDeniedBody } = options;
   let url: URL;
   try {url = new URL(`https://${site}/rest/api/3/${endpoint}`);} catch {throw new JiraAccessError("Enter a bare Jira site host.");}
   if (url.hostname !== site) {throw new JiraAccessError("Enter a bare Jira site host.");}
@@ -119,7 +122,8 @@ export async function requestJira<T>(
           signal,
         });
         // Protected snapshots must be cleared on the status, even if the refusal body never arrives.
-        if (options.skipAccessDeniedBody && (response.status === 401 || response.status === 403)) {
+        if (skipAccessDeniedBody && (response.status === 401 || response.status === 403 ||
+          (response.status === 404 && skipAccessDeniedBody === "includingNotFound"))) {
           response.body?.cancel().catch(() => undefined);
           body = { text: "", bytes: 0, validUtf8: true };
         } else {
@@ -159,7 +163,7 @@ export async function requestJira<T>(
 export async function readJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object; skipAccessDeniedBody?: boolean },
+  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object; skipAccessDeniedBody?: AccessDeniedBodyPolicy },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   try {

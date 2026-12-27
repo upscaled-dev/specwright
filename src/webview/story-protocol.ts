@@ -83,6 +83,7 @@ export interface StoryLinkForm {
 
 interface Page {
   form?: StoryLinkForm;
+  staleStories?: string[];
   revision: number;
   query: string;
   page: number;

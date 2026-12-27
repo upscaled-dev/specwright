@@ -258,6 +258,11 @@ export class TraceabilityPublishCommands {
       return;
     }
 
+    if (this.deps.publishLedger()?.recovered === false) {
+      vscode.window.showErrorMessage("Publishing is unavailable until the publish ledger recovers. Reload the window to retry.");
+      return;
+    }
+
     const board = this.deps.board();
     const controller = new AbortController();
     const flow = board.publish.beginFlow(() => controller.abort());
@@ -412,6 +417,10 @@ export class TraceabilityPublishCommands {
       return;
     }
 
+    if (choice === "Clear runs and ledger" && this.deps.publishLedger()?.recovered === false) {
+      vscode.window.showErrorMessage("Clearing the publish ledger requires recovery. Reload the window to retry.");
+      return;
+    }
     const runs = this.deps.runArtifactStore?.clear() ?? 0;
     const cleared = choice === "Clear runs and ledger"
       ? await this.deps.publishLedger()?.clear()

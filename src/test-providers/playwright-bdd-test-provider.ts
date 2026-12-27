@@ -687,57 +687,56 @@ export class PlaywrightBddTestProvider {
     await this.executeGatewayRequest(request, token, "run", maxWorkers);
   }
 
-  private async executeGatewayRequest(
+  private executeGatewayRequest(
     request: vscode.TestRunRequest,
     token: vscode.CancellationToken,
     mode: RunIntent["mode"],
     maxWorkers?: number
   ): Promise<void> {
-    if (!await this.ensureDiscovered()) {return;}
-    const roots = requestedTestItems(request, this.testController);
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
-    const intent = testExplorerRunIntent({
-      request,
-      roots,
-      mode,
-      scenarioFor: (id) => this.scenarioByTestId.get(id),
-      sourceVersionFor: (item) => this.sourceVersionFor(item),
-      scenariosInFile: (filePath) => this.scenariosInFile(filePath),
-      isFeatureFile: (id) => this.isFeatureFileTest(id),
-      ...(maxWorkers !== undefined ? { maxWorkers } : {}),
-    });
-    // Captured output is run-wide, so only a run with one target can read it as that target's own.
-    const singleTarget = intent.targets.length === 1;
-    await runGatewayTestRequest({
-      controller: this.testController,
-      request,
-      token,
-      gateway: this.context.executionGateway,
-      intent,
-      roots,
-      parser: this.context.playwrightJsonParser,
-      workingDir: workspaceRoot,
-      logger: this.context.logger,
-      createLive: (run) => this.createLiveProgress(run, roots),
-      start: (root, run) => {
-        run.started(root);
-        this.markDescendantsStarted(root, run);
-      },
-      summarize: (run, result, targets) => {
-        // One summary per run. Scoping it to a feature only makes sense when the run had exactly
-        // one root to scope it to.
-        const only = targets.length === 1 ? targets[0] : undefined;
-        this.appendRunOutput(run, result, only, only?.uri?.fsPath);
-      },
-      apply: (root, run, live, result) => {
-        if (root.children.size > 0) {
-          this.applyResultsToChildren(root, run, result, singleTarget, root.uri?.fsPath, live);
-        } else if (root.uri) {
-          this.applyStatusToItem(root, run, result, singleTarget, root.uri.fsPath, live);
-        }
-      },
-      cancel: (root, run, live) =>
-        this.markSubtreeSkipped(root, run, (item) => live.hasResult(item)),
+    return runGatewayTestRequest(this.context.executionGateway, async () => {
+      if (!await this.ensureDiscovered()) {return undefined;}
+      const roots = requestedTestItems(request, this.testController);
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
+      const intent = testExplorerRunIntent({
+        request,
+        roots,
+        mode,
+        scenarioFor: (id) => this.scenarioByTestId.get(id),
+        sourceVersionFor: (item) => this.sourceVersionFor(item),
+        scenariosInFile: (filePath) => this.scenariosInFile(filePath),
+        isFeatureFile: (id) => this.isFeatureFileTest(id),
+        ...(maxWorkers !== undefined ? { maxWorkers } : {}),
+      });
+      // Captured output is run-wide, so only a run with one target can read it as that target's own.
+      const singleTarget = intent.targets.length === 1;
+      return {
+        controller: this.testController,
+        request,
+        token,
+        intent,
+        roots,
+        parser: this.context.playwrightJsonParser,
+        workingDir: workspaceRoot,
+        logger: this.context.logger,
+        createLive: (run) => this.createLiveProgress(run, roots),
+        start: (root, run) => {
+          run.started(root);
+          this.markDescendantsStarted(root, run);
+        },
+        summarize: (run, result, targets) => {
+          const only = targets.length === 1 ? targets[0] : undefined;
+          this.appendRunOutput(run, result, only, only?.uri?.fsPath);
+        },
+        apply: (root, run, live, result) => {
+          if (root.children.size > 0) {
+            this.applyResultsToChildren(root, run, result, singleTarget, root.uri?.fsPath, live);
+          } else if (root.uri) {
+            this.applyStatusToItem(root, run, result, singleTarget, root.uri.fsPath, live);
+          }
+        },
+        cancel: (root, run, live) =>
+          this.markSubtreeSkipped(root, run, (item) => live.hasResult(item)),
+      };
     });
   }
 

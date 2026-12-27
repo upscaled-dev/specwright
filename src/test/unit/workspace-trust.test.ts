@@ -19,8 +19,13 @@ describe("WorkspaceTrust", () => {
       const draining = trust.dispose();
       expect(trust.dispose()).toBe(draining);
       expect(operationSignal?.aborted).toBe(true);
-      await vi.advanceTimersByTimeAsync(6_000);
+      let complete = false;
+      void draining.then(() => {complete = true;});
+      await vi.advanceTimersByTimeAsync(999);
+      expect(complete).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       await draining;
+      expect(complete).toBe(true);
       expect(trust.available).toBe(false);
       finish();
       await running;

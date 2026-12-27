@@ -52,7 +52,7 @@ import {
   CompatibleAdmissionStore,
   NamespacedStateStore,
 } from "./core/execution-namespace";
-import type { ExecutionEngine, ExecutionGateway, ExecutionIdentity } from "./core/run-contracts";
+import type { ExecutionEngine, ExecutionIdentity } from "./core/run-contracts";
 import { LegacyExecutionDiscovery } from "./core/legacy-discovery";
 import { LegacyArtifactGateway } from "./ui/legacy-artifact-gateway";
 import { SelectedArtifactCatalog, type ExecutionArtifactCatalog } from "./ui/execution-artifacts";
@@ -66,7 +66,7 @@ import {
 
 let testProvider: PlaywrightBddTestProvider | undefined;
 let commandManager: CommandManager | undefined;
-let activeTestExecutor: TestExecutor | undefined;
+let disposeTestExecutor: (() => Promise<void>) | undefined;
 let isActivated = false;
 let testController: vscode.TestController | undefined;
 let providerRegistry: ProviderRegistry | undefined;
@@ -74,7 +74,8 @@ let traceabilitySubsystem: TraceabilitySubsystem | undefined;
 let traceabilityViewProvider: TraceabilityViewProvider | undefined;
 let activationLogger: Logger | undefined;
 let workspaceTrust: WorkspaceTrust | undefined;
-let activeExecutionGateway: ExecutionGateway | undefined;
+let disposeWorkspaceTrust: (() => Promise<void>) | undefined;
+let disposeExecutionGateway: (() => Promise<void>) | undefined;
 let runArtifactCatalog: SelectedArtifactCatalog | undefined;
 let activeDefectsPanel: DefectsPanel | undefined;
 let activeTestInsights: TestInsights | undefined;
@@ -219,11 +220,16 @@ function buildApi(
   };
 }
 
+// VS Code also disposes subscriptions immediately after calling deactivate.
+function ownDisposal(context: vscode.ExtensionContext, owner: { dispose(): Promise<void> }): () => Promise<void> {
+  let closing: Promise<void> | undefined;
+  const dispose = (): Promise<void> => closing ??= (async () => {await owner.dispose();})();
+  context.subscriptions.push({ dispose: () => dispose().catch(() => undefined) });
+  return dispose;
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<ExtensionApi> {
   const activationStartedAt = Date.now();
-  // Nothing is awaited during activation yet; this keeps the async contract (and the
-  // require-await lint rule) satisfied so future async setup won't change the signature.
-  await Promise.resolve();
 
   if (isActivated) {
     activationLogger?.warn("Extension already activated, skipping duplicate activation");
@@ -239,9 +245,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   const featureParser = FeatureParser.create(logger);
   const discoveryManager = TestDiscoveryManager.create(logger, config);
   const commandBuilder = CommandBuilder.create(config, logger);
-  workspaceTrust = new WorkspaceTrust(() => vscode.workspace.isTrusted);
-  context.subscriptions.push(workspaceTrust);
-
   const testExecutor = TestExecutor.create(
     undefined,
     undefined,
@@ -250,8 +253,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     logger,
     PlaywrightJsonParser.create(logger)
   );
-  activeTestExecutor = testExecutor;
-  context.subscriptions.push(testExecutor);
+  disposeTestExecutor = ownDisposal(context, testExecutor);
+  workspaceTrust = new WorkspaceTrust(() => vscode.workspace.isTrusted);
+  disposeWorkspaceTrust = ownDisposal(context, workspaceTrust);
 
   providerRegistry = new ProviderRegistry(config, featureParser, logger);
   context.subscriptions.push(providerRegistry);
@@ -271,7 +275,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     schemaProfile: CORE_SCHEMA_PROFILE,
   });
   const namespaceMigration = new ExecutionNamespaceMigration(context.workspaceState, legacyIdentity);
-  await namespaceMigration.stateKeys(["specwright.runArtifacts"]);
+  const artifactStateKey = "specwright.runArtifacts";
+  let legacyArtifactKey: string | undefined;
+  try {
+    await namespaceMigration.stateKeys([artifactStateKey]);
+  } catch {
+    logger.error("Execution namespace migration failed");
+    legacyArtifactKey = artifactStateKey;
+  }
   const defectsEnvironment = (root: string | undefined): string =>
     (root ? ExtensionConfig.create(vscode.workspace.getConfiguration("playwrightBddRunner", vscode.Uri.file(root)), false)
       .defectsEnvironment : config.defectsEnvironment);
@@ -285,7 +296,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   // The publishable sibling of the badge store, fed at the same seams and persisted within the
   // selected engine and schema profile so preview engines cannot consume legacy artifacts.
   const runArtifactStore = new RunArtifactStore(
-    new NamespacedStateStore(context.workspaceState, legacyIdentity),
+    new NamespacedStateStore(context.workspaceState, legacyIdentity, legacyArtifactKey),
     logger,
     observeRunCaptures(logger, { Defects: defectHistory, "Test Insights": activeTestInsights.capture })
   );
@@ -337,8 +348,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   ]));
   runArtifactCatalog = artifactCatalog;
   context.subscriptions.push(artifactCatalog);
-  activeExecutionGateway = executionGateway;
-  context.subscriptions.push(executionGateway);
+  disposeExecutionGateway = ownDisposal(context, executionGateway);
   const defects = new DefectsPanel(context, defectHistory, credentialStore, workspaceTrust, config, logger,
     (signal) => readDefectCases(featureParser, signal), {
       gateway: executionGateway,
@@ -349,7 +359,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   // The publish idempotency ledger (last few publishes, current-site scoped) — persisted alongside
   // the artifacts so the "already published" banner survives a reload.
   const publishLedger = new PublishLedger(context.workspaceState, logger);
-  await publishLedger.ready();
+  try {
+    await publishLedger.ready();
+  } catch {
+    logger.error("Publish ledger recovery failed");
+  }
   const traceabilityRegistry = new TraceabilityAdapterRegistry();
   // The setup panel and live adapter have independent cancellation owners. Keep their probes
   // independent so either lifecycle can abort and drain its own request without pinning the other.
@@ -534,16 +548,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   return buildApi(testProvider, providerRegistry, traceabilitySubsystem, traceabilityViewProvider, runArtifactCatalog, context.workspaceState);
 }
 
+// Leave time for VS Code's extension host after bounding the optional cleanup work.
+const OPTIONAL_CLEANUP_BUDGET_MS = 4_000;
+
 export async function deactivate(): Promise<void> {
   const logger = activationLogger;
   const failures: Array<{ owner: string; error: string }> = [];
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<"timed out">((resolve) => {
+    timer = setTimeout(() => resolve("timed out"), OPTIONAL_CLEANUP_BUDGET_MS);
+    timer.unref?.();
+  });
   const settleCleanup = async (
     owner: string,
-    cleanup: (() => void | Promise<void>) | undefined
+    cleanup: (() => void | Promise<void>) | undefined,
+    bounded = true
   ): Promise<void> => {
-    if (!cleanup) {return;}
     try {
-      await cleanup();
+      const closing = cleanup?.();
+      if (!bounded) {await closing;}
+      else if (await Promise.race([closing, deadline]) === "timed out") {
+        failures.push({ owner, error: "cleanup timed out" });
+      }
     } catch (error) {
       failures.push({ owner, error: errMsg(error).slice(0, 500) });
     }
@@ -555,19 +581,20 @@ export async function deactivate(): Promise<void> {
   }
 
   try {
-    // Preserve dependency order while containing each owner independently. In particular, the
-    // execution gateway releases its leases before the executor, and the traceability subsystem
-    // releases its active adapter before the command adapter and trust owner are disposed.
-    await settleCleanup("execution gateway", () => activeExecutionGateway?.dispose());
+    // Start all cancellations before the host disposes subscriptions. Keep awaiting the gateway
+    // until it has confirmed termination or finished recording a proven survivor.
+    const execution = settleCleanup("execution gateway", disposeExecutionGateway, false);
+    const executor = settleCleanup("test executor", disposeTestExecutor);
+    const traceability = settleCleanup("traceability subsystem", () => traceabilitySubsystem?.shutdown());
+    const trust = settleCleanup("workspace trust", disposeWorkspaceTrust);
+    await execution;
     await settleCleanup("command manager", () => commandManager?.dispose());
     await settleCleanup("test provider", () => testProvider?.dispose());
     await settleCleanup("test controller", () => testController?.dispose());
     await settleCleanup("provider registry", () => providerRegistry?.dispose());
     await settleCleanup("Test Insights history", () => activeTestInsights?.dispose());
     await settleCleanup("Defects drafts", () => activeDefectsPanel?.dispose());
-    await settleCleanup("traceability subsystem", () => traceabilitySubsystem?.shutdown());
-    await settleCleanup("workspace trust", () => workspaceTrust?.dispose());
-    await settleCleanup("test executor", () => activeTestExecutor?.dispose());
+    await Promise.all([executor, traceability, trust]);
 
     if (failures.length === 0) {
       logger?.info("✅ Extension cleanup completed");
@@ -579,17 +606,19 @@ export async function deactivate(): Promise<void> {
   } finally {
     // The logger must outlive every report above and is still attempted if reporting itself throws.
     await settleCleanup("logger", () => logger?.dispose());
+    clearTimeout(timer);
     isActivated = false;
     testProvider = undefined;
     commandManager = undefined;
-    activeTestExecutor = undefined;
+    disposeTestExecutor = undefined;
     testController = undefined;
     providerRegistry = undefined;
     traceabilitySubsystem = undefined;
     traceabilityViewProvider = undefined;
     activationLogger = undefined;
     workspaceTrust = undefined;
-    activeExecutionGateway = undefined;
+    disposeWorkspaceTrust = undefined;
+    disposeExecutionGateway = undefined;
     runArtifactCatalog = undefined;
     activeDefectsPanel = undefined;
     activeTestInsights = undefined;

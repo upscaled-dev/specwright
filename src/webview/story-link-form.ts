@@ -98,6 +98,16 @@ export function installStoryLinkForm(post: (action: StoryLinkAction) => void): (
     const model = view.form;
     form.hidden = !model;
     if (!model) {
+      if (current) {
+        for (const field of Object.values(fields)) {field.value = "";}
+        scope.replaceChildren();
+        criteria.replaceChildren();
+        element("link-stories").replaceChildren();
+        element("link-preview").replaceChildren();
+        showText("link-target", "");
+        showText("link-hint", "");
+        showText("link-error", "");
+      }
       current = undefined;
       return;
     }

@@ -276,7 +276,9 @@ it("keeps Jira requests on the trusted site and rejects incomplete or mismatched
   await expect(fetchStory({ ...connection, fetchImpl }, key, "description", "Criterion")).rejects.toThrow("confirm");
   await expect(read({ summary: "" })).rejects.toThrow("summary");
   await expect(read({ summary: null })).rejects.toThrow("summary");
-  for (const response of [new Response(null, { status: 404 }), Response.json(null), Response.json({ key })]) {
+  await expect(fetchStory({ ...connection, fetchImpl: async () => new Response(null, { status: 404 }) }, key, "description", "Criterion"))
+    .rejects.toThrow("Check Connections and your issue access.");
+  for (const response of [Response.json(null), Response.json({ key })]) {
     await expect(fetchStory({ ...connection, fetchImpl: async () => response }, key, "description", "Criterion"))
       .rejects.toThrow("confirm");
   }

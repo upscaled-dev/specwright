@@ -377,6 +377,7 @@ must not be used for managed execution hosts or delegated bridge adapters.
 | Publish has no local runs | Enable the Traceability panel first: with it off, no run is publishable. Then check that the scenarios carry a valid test tag, that you started the run from the Testing view or with **Run Locally and Publish…**, and that preflight did not exclude them, and run them again. Only the last 10 runs are kept, and **Clear Local Run History…** empties them. |
 | A new execution cannot be created | Check project permissions and the Xray Test Execution work-type mapping. If your project uses another standard-level name, set `xray.executionIssueType` to that name. |
 | Attachments are unavailable or fail | Add Jira credentials for issue uploads, check the site's upload limit and file size, then use the pending-attachment retry. A successful result import is not repeated. |
+| Specwright cannot recover the publish ledger | You can still run tests locally. Reload the VS Code window to retry recovery. Until recovery succeeds, Specwright blocks publishing, creating a Test Execution and clearing the ledger so it can keep track of earlier uploads. |
 
 ## Trial cleanup
 

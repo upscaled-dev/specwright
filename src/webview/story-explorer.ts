@@ -14,7 +14,7 @@ const rows = element<HTMLTableSectionElement>("rows");
 const heading = element("heading");
 let current: StoryView | undefined;
 let returnFocus = "";
-let linkReturnFocus: HTMLElement | undefined;
+let linkReturnFocus: HTMLElement | string | undefined;
 
 function post(action: StoryAction): void {
   if (current) {vscode.postMessage({ ...action, revision: current.revision });}
@@ -76,6 +76,10 @@ function evidenceSummary(parent: HTMLElement, total: number, passed: number, fai
   if (missing > 0) {evidence(parent, `${missing} incomplete`, "evidence-gap");}
 }
 
+function showStaleDetails(parent: HTMLElement, key: string): void {
+  if (current?.staleStories?.includes(key)) {appendText(parent, "small", "Stale Jira details");}
+}
+
 function renderStory(row: HTMLTableRowElement, story: StorySummary): void {
   storyLink(cell(row), story.key);
   const summary = cell(row);
@@ -83,13 +87,14 @@ function renderStory(row: HTMLTableRowElement, story: StorySummary): void {
   appendText(summary, story.title ? "small" : "span", story.criteria > 0
     ? `${story.criteria - story.unmapped} of ${count(story.criteria, "criterion", "criteria")} mapped`
     : "No explicit criteria");
+  showStaleDetails(summary, story.key);
   cell(row, count(story.total, "test"));
   evidenceSummary(cell(row), story.total, story.passed, story.failed, "No linked tests");
 }
 
 function renderCriterion(row: HTMLTableRowElement, item: StoryCriterion): void {
   storyLink(cell(row), item.key, item);
-  cell(row, criterionLabel(item));
+  showStaleDetails(cell(row, criterionLabel(item)), item.key);
   cell(row, count(item.total, "test"));
   const result = cell(row);
   if (!item.evidence) {
@@ -184,9 +189,10 @@ function renderReview(view: DetailView | undefined): void {
   form.hidden = !review;
   const body = element("review-text");
   body.replaceChildren();
+  const title = element("review-heading");
+  title.textContent = review ? `Review ${review.name} at ${review.source}` : "";
   form.onsubmit = null;
   if (!view || !review) {return;}
-  element("review-heading").textContent = `Review ${review.name} at ${review.source}`;
   const field = (name: string, content: string): void => {
     appendText(body, "strong", name);
     const block = document.createElement("pre");
@@ -218,6 +224,7 @@ function renderDetail(view: DetailView): void {
   const criterionNote = criteria.length === 0 ? "No explicit acceptance criteria for this story."
     : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion."
     : selectedCriterion?.unlisted ? "Jira does not define this ID or defines it more than once, and the linked tests keep their tags."
+    : jiraCriterion && view.staleStories?.includes(view.story.key) ? "Reload Jira details before reviewing this criterion."
     : jiraCriterion ? "Review each linked test against the loaded Jira criterion, then rerun it to update coverage." : "";
   showText("criterion-note", criterionNote);
   showText("selected", `${view.selected.toLocaleString("en-US")} selected`);
@@ -238,7 +245,14 @@ function render(view: StoryView): void {
   button("refresh").hidden = view.form !== undefined;
   renderLinkForm(view);
   if (view.form) {
-    if (!previous?.form && active instanceof HTMLElement) {linkReturnFocus = active;}
+    if (!previous?.form) {
+      linkReturnFocus = focusKey ?? (active instanceof HTMLElement ? active : undefined);
+      heading.textContent = "";
+      criterion.replaceChildren();
+      rows.replaceChildren();
+      showText("jira-notice", "");
+      renderReview(undefined);
+    }
     button("xray").hidden = true;
     return;
   }
@@ -259,7 +273,10 @@ function render(view: StoryView): void {
   }
   showText("notice", view.notice);
   showText("jira-notice", detail ? view.jiraNotice : "");
-  if (!detail) {showText("criterion-note", "");}
+  if (!detail) {
+    criterion.replaceChildren();
+    showText("criterion-note", "");
+  }
   query.placeholder = detail ? "Test name or source"
     : view.view === "coverage" ? "Story key or criterion" : "Story key or test name, e.g. SHOP-142";
   if (changedView || active !== query || query.value === previous?.query) {query.value = view.query;}
@@ -302,11 +319,14 @@ function render(view: StoryView): void {
   } else if (detail && previousReview && !view.review && (focusKey || active?.closest("#criterion-review"))) {
     if (!focusRow(`review-${previousReview.id}`)) {focusRow(`source-${previousReview.id}`);}
   } else if (previous?.form) {
-    if (linkReturnFocus && linkReturnFocus !== document.body && !linkReturnFocus.closest("[hidden]")) {
-      linkReturnFocus.focus();
-    }
-    if (document.activeElement !== linkReturnFocus || linkReturnFocus === document.body) {heading.focus();}
+    const restore = linkReturnFocus;
     linkReturnFocus = undefined;
+    if (typeof restore === "string") {
+      if (!focusRow(restore)) {heading.focus();}
+    } else {
+      if (restore && restore !== document.body && !restore.closest("[hidden]")) {restore.focus();}
+      if (document.activeElement !== restore || restore === document.body) {heading.focus();}
+    }
   } else if (previous && changedView) {
     if (detail || previous.view !== "detail" || !focusRow(returnFocus)) {heading.focus();}
   } else if (focusKey && !focusRow(focusKey)) {

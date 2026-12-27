@@ -117,6 +117,7 @@ export interface BoundedCommandResult {
   readonly error: string;
   readonly returnCode: number;
   readonly outputStreamed?: boolean;
+  readonly missingExecutable?: string;
   /** A recorded process outlived termination. Set only together with terminationLease. */
   readonly terminationFailure?: string | undefined;
   readonly terminationLease?: TerminationLease | undefined;
@@ -127,6 +128,7 @@ export interface BoundedCommandOptions {
   readonly workingDir: string;
   readonly extraEnv?: NodeJS.ProcessEnv | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly shutdown?: AbortSignal | undefined;
   readonly onOutput?: CommandOutputHandler | undefined;
   readonly logger: Logger;
   /** Explicit compatibility escape hatch for the trusted pre-run hook only. */
@@ -298,13 +300,14 @@ export function parseExecutableCommand(command: string): ExecutableCommand {
 
 /** Spawn one command while streaming every chunk and retaining only bounded diagnostic tails. */
 export function runBoundedCommand(options: BoundedCommandOptions): Promise<BoundedCommandResult> {
-  const { command, workingDir, extraEnv, signal, onOutput, logger, shell = false } = options;
+  const { command, workingDir, extraEnv, signal, shutdown, onOutput, logger, shell = false } = options;
+  const cancellation = signal && shutdown ? AbortSignal.any([signal, shutdown]) : signal ?? shutdown;
   return new Promise((resolve) => {
     if (!command || command.trim() === "") {
       resolve({ success: false, output: "", error: "Command cannot be empty", returnCode: 1 });
       return;
     }
-    if (signal?.aborted) {
+    if (cancellation?.aborted) {
       resolve({ success: false, output: "", error: "Cancelled", returnCode: 130 });
       return;
     }
@@ -335,7 +338,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       // process is alive lets the later survivor probe tell this tree from a reused pid. The query
       // runs beside the command and is never awaited on the run path.
       const windowsIdentity = process.platform === "win32" &&
-        signal !== undefined &&
+        cancellation !== undefined &&
         child.pid !== undefined
         ? readProcessIdentity(child.pid).then(
           (identity): RootCapture => (identity === undefined
@@ -407,7 +410,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       const settle = (code: number | null, termination?: TerminationOutcome): void => {
         if (settled) {return;}
         settled = true;
-        signal?.removeEventListener("abort", onAbort);
+        cancellation?.removeEventListener("abort", onAbort);
         finishOutput();
         if (termination !== undefined) {
           resolve(result(false, termination.failure, 1, termination));
@@ -431,10 +434,10 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         termination = (cancelled && cooperative !== undefined
           // A clean stop proves only the CLI's own exit; on POSIX its group is still checked, as it
           // is after a normal exit.
-          ? stopPlaywrightCli(child).then((stopped) => (stopped && process.platform === "win32"
+          ? stopPlaywrightCli(child, shutdown).then((stopped) => (stopped && process.platform === "win32"
             ? undefined
-            : terminateOwnedTree(child, logger, windowsIdentity)))
-          : terminateOwnedTree(child, logger, windowsIdentity))
+            : terminateOwnedTree(child, logger, windowsIdentity, shutdown)))
+          : terminateOwnedTree(child, logger, windowsIdentity, shutdown))
           // Bookkeeping that throws proves nothing about the tree, and a run left unsettled would
           // hold the execution slot for the rest of the session.
           .catch((error: unknown) => releaseUnproven(
@@ -453,7 +456,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         finishAfterTermination();
       };
 
-      signal?.addEventListener("abort", onAbort);
+      cancellation?.addEventListener("abort", onAbort, { once: true });
       child.stdout?.on("data", onStdout);
       child.stderr?.on("data", onStderr);
       child.on("close", (code: number | null) => {
@@ -484,17 +487,27 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
           return;
         }
         settled = true;
-        signal?.removeEventListener("abort", onAbort);
+        cancellation?.removeEventListener("abort", onAbort);
         finishOutput();
-        resolve(result(false, error.message, 1));
+        const missing = missingSpawnExecutable(error, child.spawnfile, workingDir);
+        resolve({ ...result(false, error.message, 1), ...(missing ? { missingExecutable: missing } : {}) });
       });
-      if (signal?.aborted) {onAbort();}
+      if (cancellation?.aborted) {onAbort();}
     } catch (error) {
       const message = errMsg(error);
       logger.error(`Failed to execute command with output: ${message}`, { command, workingDir });
       resolve({ success: false, output: "", error: message, returnCode: 1 });
     }
   });
+}
+
+function missingSpawnExecutable(error: Error, executable: string, workingDir: string): string | undefined {
+  if ((error as NodeJS.ErrnoException).code !== "ENOENT") {return undefined;}
+  try {
+    if (!fs.statSync(workingDir).isDirectory()) {return undefined;}
+    if (/[\\/]/.test(executable) && fs.existsSync(path.resolve(workingDir, executable))) {return undefined;}
+    return executable;
+  } catch {return undefined;}
 }
 
 function publish(
@@ -546,10 +559,10 @@ interface TerminationOutcome {
   readonly lease: TerminationLease;
 }
 
-/** True as soon as the group is gone, false once the grace has elapsed with it still present. */
-async function waitForGroupGone(pid: number): Promise<boolean> {
+/** Poll until the group is gone or the grace ends. A shutdown can end the pre-escalation grace early. */
+async function waitForGroupGone(pid: number, shutdown?: AbortSignal): Promise<boolean> {
   const deadline = performance.now() + TERMINATION_GRACE_MS;
-  while (performance.now() < deadline) {
+  while (!shutdown?.aborted && performance.now() < deadline) {
     await delay(PROCESS_GROUP_POLL_MS);
     if (!processGroupExists(pid)) {return true;}
   }
@@ -559,14 +572,15 @@ async function waitForGroupGone(pid: number): Promise<boolean> {
   return !processGroupExists(pid);
 }
 
-async function terminatePosixTree(pid: number, logger: Logger): Promise<TerminationOutcome | undefined> {
+async function terminatePosixTree(pid: number, logger: Logger, shutdown?: AbortSignal): Promise<TerminationOutcome | undefined> {
   if (!processGroupExists(pid)) {return undefined;}
   signalProcessGroup(pid, "SIGTERM", logger);
-  if (await waitForGroupGone(pid)) {return undefined;}
+  // On extension shutdown, escalate early and retain the full confirmation window after SIGKILL.
+  if (await waitForGroupGone(pid, shutdown)) {return undefined;}
   signalProcessGroup(pid, "SIGKILL", logger);
   if (await waitForGroupGone(pid)) {return undefined;}
   const failure = "Process-group termination could not be confirmed: the group was still present after " +
-    `SIGTERM and SIGKILL, with a ${TERMINATION_GRACE_MS}ms grace after each.`;
+    "SIGTERM and SIGKILL.";
   return { failure, lease: { kind: "posix-group", pgid: pid, failure } };
 }
 
@@ -770,10 +784,11 @@ function detailed(failure: string, killed: string | undefined): string {
 function terminateOwnedTree(
   child: ChildProcess,
   logger: Logger,
-  identity: Promise<RootCapture>
+  identity: Promise<RootCapture>,
+  shutdown?: AbortSignal
 ): Promise<TerminationOutcome | undefined> {
   if (child.pid === undefined) {return Promise.resolve(undefined);}
   return process.platform === "win32"
     ? terminateWindowsTree(child, identity, logger)
-    : terminatePosixTree(child.pid, logger);
+    : terminatePosixTree(child.pid, logger, shutdown);
 }

@@ -18,7 +18,8 @@ export function playwrightCliInvocation(cli: string | undefined, args: readonly 
 }
 
 /** A requested, acknowledged interrupt followed by the CLI's complete clean close is release evidence. */
-export function stopPlaywrightCli(child: ChildProcess): Promise<boolean> {
+export function stopPlaywrightCli(child: ChildProcess, shutdown?: AbortSignal): Promise<boolean> {
+  if (shutdown?.aborted) {return Promise.resolve(false);}
   return new Promise((resolve) => {
     let accepted = false;
     let finished = false;
@@ -30,6 +31,7 @@ export function stopPlaywrightCli(child: ChildProcess): Promise<boolean> {
       child.removeListener("close", onClose);
       child.removeListener("error", onError);
       child.removeListener("disconnect", onDisconnect);
+      shutdown?.removeEventListener("abort", onError);
       resolve(stopped);
     };
     const onMessage = (message: unknown): void => {
@@ -46,6 +48,7 @@ export function stopPlaywrightCli(child: ChildProcess): Promise<boolean> {
     child.once("close", onClose);
     child.once("error", onError);
     child.once("disconnect", onDisconnect);
+    shutdown?.addEventListener("abort", onError, { once: true });
     if (!child.connected) {complete(false); return;}
     try {
       child.send(PLAYWRIGHT_STOP_REQUEST, (error) => {if (error) {complete(false);}});

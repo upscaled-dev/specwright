@@ -286,6 +286,7 @@ export class DefectHistory {
     const environment = this.environment(shard.workspaceRoot)?.trim().slice(0, 160);
     const { suite } = capture;
     const cases = shard.details.some(({ status }) => status === "failed") ? await capture.cases : undefined;
+    if (this.capture !== capture) {return;}
     for (const result of shard.details) {
       if (result.outcome === "interrupted" || result.finalAttempt === false) {
         capture.unfinished = true;
@@ -294,6 +295,7 @@ export class DefectHistory {
       if (result.status !== "failed") {continue;}
       if (capture.bytes >= MAX_RUN_BYTES) {capture.omitted += 1; continue;}
       const failure = await this.captureFailure(result, shard, parsed, environment, suite, cases);
+      if (this.capture !== capture) {return;}
       const bytes = Buffer.byteLength(JSON.stringify(failure));
       if (capture.bytes + bytes > MAX_RUN_BYTES) {
         capture.bytes = MAX_RUN_BYTES;

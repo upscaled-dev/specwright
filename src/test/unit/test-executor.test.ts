@@ -96,6 +96,33 @@ describe("TestExecutor tagged batch execution", () => {
     expect(result).toMatchObject({ success: false, error: "Cancelled" });
   });
 
+  it.each(["suite", "tag", "path"] as const)("records one failed bddgen shard for a %s run", async (scope) => {
+    const shell = vi.fn<ShellRunner>().mockResolvedValue({
+      success: false, output: "", error: "Missing steps in the payment feature", returnCode: 17,
+    });
+    const { executor } = makeExecutor(
+      makeConfig({ bddgenCommand: "npx bddgen", workingDirectory: fixture.root }), shell
+    );
+    const contributeShard = vi.fn();
+    executor.registerArtifactSink(12, { contributeShard });
+    const runs = {
+      suite: () => executor.runSuiteWithOutput(undefined, 12),
+      tag: () => executor.runAllTestsWithTagsOutput("@payment", undefined, 12),
+      path: () => executor.runPathFilterWithOutput(fixture.featurePath, undefined, 12),
+    };
+
+    const result = await runs[scope]();
+
+    expect(shell).toHaveBeenCalledOnce();
+    expect(result.infrastructureFailure).toBe("bddgen failed (exit code 17): Missing steps in the payment feature");
+    expect(contributeShard).toHaveBeenCalledExactlyOnceWith(12, expect.objectContaining({
+      command: scope === "tag" ? 'npx bddgen --tags "@payment"' : "npx bddgen",
+      success: false,
+      exitCode: 17,
+      details: [],
+    }));
+  });
+
   it("preserves configured reporters while still parsing the JSON report they write", async () => {
     const config = makeConfig({ bddgenCommand: "", workingDirectory: fixture.root });
     vi.spyOn(config, "useConfigReporters", "get").mockReturnValue(true);
@@ -337,6 +364,28 @@ describe("TestExecutor temporary report lifetime", () => {
     await expect(running).resolves.toMatchObject({ success: false, error: "Cancelled" });
     expect(parsedWith).toBe(controller.signal);
   });
+
+  it("uses the final report when an uncancelled run proves a surviving group", async () => {
+    const failure = "Process group survived termination.";
+    const lease = { kind: "posix-group", pgid: 42, failure } as const;
+    const shell: ShellRunner = async (_command, _workingDir, env) => {
+      fs.writeFileSync(env!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, reportJson(fixture, [
+        { title: "Reported only in final JSON", line: 6, status: "passed" },
+      ]));
+      return {
+        success: false, output: "", error: failure, returnCode: 1,
+        terminationFailure: failure, terminationLease: lease,
+      };
+    };
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: fixture.root }), shell);
+
+    await expect(executor.runSuiteWithOutput()).resolves.toMatchObject({
+      success: false,
+      infrastructureFailure: failure,
+      terminationLease: lease,
+      scenarioDetails: [{ scenarioName: "Reported only in final JSON", lineNumber: 4, status: "passed" }],
+    });
+  });
 });
 
 describe("TestExecutor preRunCommand", () => {
@@ -393,10 +442,11 @@ describe("TestExecutor preRunCommand", () => {
   });
 
   it("aborts the test run when the pre-run command exits non-zero", async () => {
-    const config = makeConfig({ preRunCommand: "false" });
+    const preRunCommand = "echo preparing && false";
+    const config = makeConfig({ preRunCommand });
     const failingShell: ShellRunner = async (command, workingDir, extraEnv) => {
       calls.push({ command, workingDir, ...(extraEnv ? { extraEnv } : {}) });
-      if (command === "false") {
+      if (command === preRunCommand) {
         return { success: false, output: "", error: "boom", returnCode: 17 };
       }
       return { success: true, output: "{}", error: "", returnCode: 0 };
@@ -414,7 +464,7 @@ describe("TestExecutor preRunCommand", () => {
     sink.dispose();
 
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.command).toBe("false");
+    expect(calls[0]!.command).toBe(preRunCommand);
     expect(result.success).toBe(false);
     expect(result.error).toContain("preRunCommand");
     expect(result.error).toContain("17");
@@ -424,23 +474,6 @@ describe("TestExecutor preRunCommand", () => {
       details: [],
       invocation: scenario,
     }));
-  });
-
-  it("names a missing pre-run binary in the failure shown to the runner", async () => {
-    const shell: ShellRunner = async (command, workingDir) => {
-      calls.push({ command, workingDir });
-      return { success: false, output: "fixturegen: command not found", error: "", returnCode: 127 };
-    };
-    const { executor } = makeExecutor(
-      makeConfig({ preRunCommand: "fixturegen prepare", bddgenCommand: "" }),
-      shell
-    );
-
-    const result = await executor.runScenarioWithOutput({ filePath: "/tmp/x.feature", lineNumber: 1 });
-
-    expect(calls.map((call) => call.command)).toEqual(["fixturegen prepare"]);
-    expect(result.success).toBe(false);
-    expect(result.error).toContain('The command "fixturegen" was not found.');
   });
 
   it("continues to playwright when the pre-run command exits zero", async () => {

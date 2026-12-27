@@ -61,7 +61,7 @@ interface ActiveOperation {
   settle(): void;
 }
 
-const DRAIN_TIMEOUT_MS = 6_000;
+const DRAIN_TIMEOUT_MS = 1_000;
 
 /** One fail-closed admission and cancellation owner for workspace-controlled effects. */
 export class WorkspaceTrust {

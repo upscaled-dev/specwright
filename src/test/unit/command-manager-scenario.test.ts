@@ -534,8 +534,10 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
     const complete = vi.fn();
     const end = vi.fn();
     const beginExternalRun = vi.fn(() => ({ progress: {}, complete, end }));
-    const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
-    mgr.setTestProvider({ beginExternalRun });
+    const registered = captureHandlers(
+      makeContext({ testExecutor: exec as unknown as TestExecutor }),
+      (manager) => manager.setTestProvider({ beginExternalRun })
+    );
     const progressSpy = vi.spyOn(vscode.window, "withProgress").mockImplementation((
       _options,
       task
@@ -551,7 +553,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
     )));
 
     try {
-      await handlers(mgr).runFeature("/abs/x.feature");
+      await registered.get("playwrightBddRunner.runFeatureFile")!("/abs/x.feature");
     } finally {
       progressSpy.mockRestore();
     }
@@ -562,6 +564,10 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       ...cancelled, duration: expect.any(Number),
     }));
     expect(end).not.toHaveBeenCalled();
+
+    runPathFilterWithOutput.mockResolvedValueOnce({ success: true, output: "ok", error: "", duration: 1 });
+    await registered.get("playwrightBddRunner.runFeatureFile")!("/abs/x.feature");
+    expect(complete).toHaveBeenLastCalledWith(expect.objectContaining({ success: true }));
   });
 });
 
@@ -930,13 +936,32 @@ describe("CommandManager palette run commands", () => {
   });
 });
 
-describe("Run All in Parallel command", () => {
+describe("CommandManager run command admission", () => {
+  const discovered = {
+    cases: [{
+      id: "/ws/a.feature:3",
+      name: "Scenario A",
+      source: { path: "/ws/a.feature", line: 3 },
+      suites: [],
+      tags: [],
+    }],
+    diagnostics: [],
+  };
+  const completed = {
+    identity: EXECUTION_IDENTITY,
+    state: "complete",
+    results: [],
+    passed: 0,
+    failed: 0,
+    durationMs: 1,
+  } as const;
+
   afterEach(() => vi.restoreAllMocks());
 
-  it("warns without launching a process when discovery has no cases", async () => {
-    const execute = vi.fn();
+  it("warns without launching for empty discovery and allows a retry while the warning remains open", async () => {
+    const execute = vi.fn().mockResolvedValue(completed);
     const gateway = testGateway(execute);
-    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(() => new Promise(() => {}));
     const handlers = captureHandlers(makeContext({ executionGateway: gateway }));
 
     await handlers.get("playwrightBddRunner.runAllTestsParallel")!();
@@ -944,28 +969,16 @@ describe("Run All in Parallel command", () => {
     expect(gateway.discover).toHaveBeenCalledOnce();
     expect(warning).toHaveBeenCalledWith("No feature files found to run");
     expect(execute).not.toHaveBeenCalled();
+
+    vi.mocked(gateway.discover).mockResolvedValueOnce(discovered);
+    await handlers.get("playwrightBddRunner.runAllTestsParallel")!();
+    expect(execute).toHaveBeenCalledOnce();
   });
 
   it("runs the discovered suite with the configured worker count", async () => {
-    const execute = vi.fn().mockResolvedValue({
-      identity: EXECUTION_IDENTITY,
-      state: "complete",
-      results: [],
-      passed: 0,
-      failed: 0,
-      durationMs: 1,
-    });
+    const execute = vi.fn().mockResolvedValue(completed);
     const gateway = testGateway(execute);
-    gateway.discover = vi.fn().mockResolvedValue({
-      cases: [{
-        id: "/ws/a.feature:3",
-        name: "Scenario A",
-        source: { path: "/ws/a.feature", line: 3 },
-        suites: [],
-        tags: [],
-      }],
-      diagnostics: [],
-    });
+    vi.mocked(gateway.discover).mockResolvedValueOnce(discovered);
     const config = ExtensionConfig.create({
       get: (key: string, fallback: unknown) => key === "maxParallelProcesses" ? 3 : fallback,
     } as vscode.WorkspaceConfiguration, false);
@@ -979,6 +992,96 @@ describe("Run All in Parallel command", () => {
       targets: [{ kind: "suite" }],
       maxWorkers: 3,
     });
+  });
+
+  it("reserves before discovery and declines every competing run and debug command", async () => {
+    const execute = vi.fn().mockResolvedValue(completed);
+    const gateway = testGateway(execute);
+    let releaseDiscovery!: (value: typeof discovered) => void;
+    const discovery = new Promise<typeof discovered>((resolve) => {releaseDiscovery = resolve;});
+    vi.mocked(gateway.discover).mockReturnValue(discovery);
+    const beginExternalRun = vi.fn();
+    const progress = vi.spyOn(vscode.window, "withProgress");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const handlers = captureHandlers(
+      makeContext({ executionGateway: gateway }),
+      (manager) => manager.setTestProvider({ beginExternalRun })
+    );
+    const filePath = writeTempFeature("Feature: F\n\nScenario: S\n  Given a step");
+    const uri = vscode.Uri.file(filePath);
+    const commands = [
+      ["runAllTests"],
+      ["runAllTestsParallel"],
+      ["runFeatureFile", filePath],
+      ["runFeatureFileWithTags", filePath, "@smoke"],
+      ["runScenario", filePath, 3, "S"],
+      ["runScenarioWithTags", filePath, 3, "S", "@smoke"],
+      ["debugScenario", filePath, 3, "S"],
+      ["runFeatureFileWithContext", uri],
+      ["runScenarioWithContext", uri, 3, "S"],
+      ["debugScenarioWithContext", uri, 3, "S"],
+    ] as const;
+
+    try {
+      const first = handlers.get("playwrightBddRunner.runAllTestsParallel")!();
+      const competing = commands.map(([name, ...args]) => handlers.get(`playwrightBddRunner.${name}`)!(...args));
+      releaseDiscovery(discovered);
+      await Promise.all([first, ...competing]);
+
+      expect(gateway.discover).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        targets: [{ kind: "suite" }],
+        maxWorkers: expect.any(Number),
+      }), expect.anything());
+      expect(warning.mock.calls).toEqual(commands.map(() => ["A test run is already in progress."]));
+      expect(beginExternalRun).not.toHaveBeenCalled();
+      expect(progress).toHaveBeenCalledOnce();
+    } finally {
+      fs.rmSync(path.dirname(filePath), { recursive: true, force: true });
+    }
+  });
+
+  it("checks gateway admission again after discovery before opening progress", async () => {
+    const execute = vi.fn().mockResolvedValue(completed);
+    const gateway = testGateway(execute);
+    let externalRun = false;
+    Object.defineProperty(gateway, "running", { get: () => externalRun });
+    vi.mocked(gateway.discover).mockImplementationOnce(async () => {
+      externalRun = true;
+      return discovered;
+    });
+    const progress = vi.spyOn(vscode.window, "withProgress");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const handlers = captureHandlers(makeContext({ executionGateway: gateway }));
+
+    await handlers.get("playwrightBddRunner.runAllTestsParallel")!();
+    expect(warning).toHaveBeenCalledWith("A test run is already in progress.");
+    expect(progress).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+
+    externalRun = false;
+    await handlers.get("playwrightBddRunner.runAllTests")!();
+    expect(execute).toHaveBeenCalledOnce();
+    expect(progress).toHaveBeenCalledOnce();
+  });
+
+  it("releases the slot when a tag prompt is dismissed and when execution fails", async () => {
+    const execute = vi.fn().mockRejectedValueOnce(new Error("Runner unavailable")).mockResolvedValue(completed);
+    const gateway = testGateway(execute);
+    const prompt = vi.spyOn(vscode.window, "showInputBox").mockResolvedValue(undefined);
+    const error = vi.spyOn(vscode.window, "showErrorMessage").mockImplementation(() => new Promise(() => {}));
+    const handlers = captureHandlers(makeContext({ executionGateway: gateway }));
+
+    await handlers.get("playwrightBddRunner.runFeatureFileWithTags")!("/ws/a.feature");
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(execute).not.toHaveBeenCalled();
+
+    const runAll = handlers.get("playwrightBddRunner.runAllTests")!;
+    await runAll();
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Runner unavailable"));
+
+    await runAll();
+    expect(execute).toHaveBeenCalledTimes(2);
   });
 });
 

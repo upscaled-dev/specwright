@@ -33,7 +33,8 @@ export function executionStorageRoot(root: string, identity: ExecutionIdentity):
 export class NamespacedStateStore implements StateStore {
   constructor(
     private readonly state: StateStore,
-    private readonly identity: ExecutionIdentity
+    private readonly identity: ExecutionIdentity,
+    private readonly legacyKeyOnMigrationFailure?: string
   ) {}
 
   public keys(): readonly string[] {
@@ -46,10 +47,13 @@ export class NamespacedStateStore implements StateStore {
   public get<T>(key: string): T | undefined;
   public get<T>(key: string, defaultValue: T): T;
   public get<T>(key: string, defaultValue?: T): T | undefined {
-    const namespaced = executionStateKey(this.identity, key);
-    return defaultValue === undefined
-      ? this.state.get<T>(namespaced)
-      : this.state.get<T>(namespaced, defaultValue);
+    const value = this.state.get<T>(executionStateKey(this.identity, key));
+    if (value !== undefined) {return value;}
+    if (key === this.legacyKeyOnMigrationFailure) {
+      const legacy = this.state.get<T>(key);
+      if (legacy !== undefined) {return legacy;}
+    }
+    return defaultValue;
   }
 
   public update(key: string, value: unknown): PromiseLike<void> {

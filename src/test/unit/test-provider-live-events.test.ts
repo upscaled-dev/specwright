@@ -37,6 +37,7 @@ import { LegacyArtifactGateway } from "../../ui/legacy-artifact-gateway";
 import { executionClientContext } from "../../ui/execution-client-context";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
+import { captureHandlers } from "./helpers/command-manager-harness";
 import { parseExecutableCommand } from "../../core/bounded-command-runner";
 import {
   LIVE_REPORT_FILE_ENV,
@@ -124,6 +125,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     artifactStore: RunArtifactStore;
     gateway: ExecutionGateway;
     config: ExtensionConfig;
+    context: PlaywrightBddExtensionContext;
     discoveryManager: { discoverTestFiles: ReturnType<typeof vi.fn>; clearCache: ReturnType<typeof vi.fn> };
   } {
     const logger = Logger.create();
@@ -192,15 +194,19 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       undefined,
       () => options.localCapability?.() ?? executionGateway === undefined
     );
-    return { provider, controller, executor, artifactStore, gateway, discoveryManager, config };
+    return { provider, controller, executor, artifactStore, gateway, discoveryManager, config, context };
   }
 
-  async function runItem(controller: FakeTestController, item: FakeTestItem): Promise<void> {
+  async function runItem(
+    controller: FakeTestController,
+    item: FakeTestItem,
+    token = new vscode.CancellationTokenSource().token
+  ): Promise<void> {
     const runProfile = controller.profile("Run");
     if (!runProfile) {throw new Error("Run profile not registered");}
     await runProfile.runHandler(
       new vscode.TestRunRequest([item]),
-      new vscode.CancellationTokenSource().token
+      token
     );
   }
 
@@ -265,6 +271,172 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     );
     expect(controller.runs.at(-1)!.outcome.passed).toContain(`${fixture.featurePath}:4`);
     expect(controller.runs.at(-1)!.outcome.ended).toBe(true);
+  });
+
+  async function passingScenarioRun() {
+    const shell = vi.fn<ShellRunner>(async (_command, _workingDir, env) => {
+      const reportPath = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
+      if (!reportPath) {throw new Error("JSON report path was not provided");}
+      fs.writeFileSync(reportPath, reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "passed" }]));
+      return { success: true, output: "", error: "", returnCode: 0 };
+    });
+    const { provider, controller, context, gateway } = buildProvider(shell);
+    await provider.discoverTests();
+    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(provider));
+    const { featurePath } = fixture;
+    const text = fs.readFileSync(featurePath, "utf8");
+    const lens = context.featureParser.provideScenarioCodeLenses(text, featurePath).find(({ command }) =>
+      command?.command === "playwrightBddRunner.runScenario" && command.arguments?.[1] === 4
+    )!.command!;
+    const click = () => handlers.get(lens.command)!(...lens.arguments!);
+    return { provider, controller, gateway, click, shell };
+  }
+
+  it("shows one populated Test Explorer result when the same CodeLens is clicked twice during source refresh", async () => {
+    const { provider, controller, click, shell } = await passingScenarioRun();
+    const { featurePath } = fixture;
+    const refresh = provider.refreshExternalRunSource.bind(provider);
+    let releaseRefresh!: () => void;
+    const refreshReady = new Promise<void>((resolve) => {releaseRefresh = resolve;});
+    const pausedRefresh = vi.spyOn(provider, "refreshExternalRunSource").mockImplementation(async (filePath) => {
+      await refreshReady;
+      await refresh(filePath);
+    });
+    const progress = vi.spyOn(vscode.window, "withProgress");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(() => new Promise(() => {}));
+
+    try {
+      const first = click();
+      const duplicate = click();
+      releaseRefresh();
+      await Promise.all([first, duplicate]);
+
+      expect(controller.runs).toHaveLength(1);
+      expect(controller.runs[0]?.request).toMatchObject({
+        include: [expect.objectContaining({ id: `${featurePath}:4`, label: "Passing scenario" })],
+      });
+      expect(controller.runs[0]?.outcome).toMatchObject({
+        passed: [`${featurePath}:4`, featurePath], failed: [], skipped: [], ended: true,
+      });
+      expect(shell).toHaveBeenCalledOnce();
+      expect(progress).toHaveBeenCalledOnce();
+      expect(pausedRefresh).toHaveBeenCalledOnce();
+      expect(warning).toHaveBeenCalledExactlyOnceWith("A test run is already in progress.");
+
+      await click();
+      expect(controller.runs.at(-1)?.outcome).toMatchObject({ passed: [`${featurePath}:4`, featurePath], ended: true });
+      expect(shell).toHaveBeenCalledTimes(2);
+      expect(progress).toHaveBeenCalledTimes(2);
+    } finally {
+      pausedRefresh.mockRestore();
+      progress.mockRestore();
+      warning.mockRestore();
+      provider.dispose();
+    }
+  });
+
+  it.each([
+    ["CodeLens", "Test Explorer"],
+    ["Test Explorer", "CodeLens"],
+  ] as const)("%s has the only run and %s can retry after competing during availability checks", async (first, second) => {
+    const { provider, controller, gateway, click, shell } = await passingScenarioRun();
+    const scenario = controller.find(`${fixture.featurePath}:4`)!;
+    const start = { CodeLens: click, "Test Explorer": () => runItem(controller, scenario) };
+    const diagnose = gateway.diagnose.bind(gateway);
+    let finishChecks!: () => void;
+    let firstCheckStarted!: () => void;
+    let secondCheckStarted!: () => void;
+    const checksReleased = new Promise<void>((resolve) => {finishChecks = resolve;});
+    const firstChecking = new Promise<void>((resolve) => {firstCheckStarted = resolve;});
+    const secondChecking = new Promise<void>((resolve) => {secondCheckStarted = resolve;});
+    const availability = vi.spyOn(gateway, "diagnose")
+      .mockImplementationOnce(async () => {
+        firstCheckStarted();
+        await checksReleased;
+        return diagnose();
+      })
+      .mockImplementationOnce(async () => {
+        secondCheckStarted();
+        await checksReleased;
+        return diagnose();
+      });
+    const progress = vi.spyOn(vscode.window, "withProgress");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(() => new Promise(() => {}));
+
+    try {
+      const accepted = start[first]();
+      await firstChecking;
+      const overlapping = start[second]();
+      await Promise.race([overlapping, secondChecking]);
+      finishChecks();
+      await Promise.all([accepted, overlapping]);
+
+      expect(controller.runs).toHaveLength(1);
+      expect(controller.runs[0]?.request).toMatchObject({
+        include: [expect.objectContaining({ id: scenario.id, label: "Passing scenario" })],
+      });
+      expect(controller.runs[0]?.outcome).toMatchObject({
+        passed: expect.arrayContaining([scenario.id]), failed: [], skipped: [], ended: true,
+      });
+      expect(shell).toHaveBeenCalledOnce();
+      expect(progress).toHaveBeenCalledTimes(first === "CodeLens" ? 1 : 0);
+      expect(warning).toHaveBeenCalledExactlyOnceWith("A test run is already in progress.");
+
+      await start[second]();
+      expect(controller.runs).toHaveLength(2);
+      expect(controller.runs[1]?.outcome).toMatchObject({
+        passed: expect.arrayContaining([scenario.id]), failed: [], skipped: [], ended: true,
+      });
+      expect(shell).toHaveBeenCalledTimes(2);
+    } finally {
+      finishChecks();
+      availability.mockRestore();
+      progress.mockRestore();
+      warning.mockRestore();
+      provider.dispose();
+    }
+  });
+
+  it("allows a CodeLens retry after the competing Test Explorer run is cancelled", async () => {
+    const { provider, controller, click, shell } = await passingScenarioRun();
+    const scenario = controller.find(`${fixture.featurePath}:4`)!;
+    const cancellation = new vscode.CancellationTokenSource();
+    let launched!: () => void;
+    const shellStarted = new Promise<void>((resolve) => {launched = resolve;});
+    shell.mockImplementationOnce(async (_command, _cwd, _env, signal) => {
+      if (!signal) {throw new Error("Run signal was not provided");}
+      await new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+        launched();
+      });
+      return { success: false, output: "", error: "Cancelled", returnCode: 130 };
+    });
+    const warning = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(() => new Promise(() => {}));
+
+    try {
+      const pending = runItem(controller, scenario, cancellation.token);
+      await shellStarted;
+      await click();
+      cancellation.cancel();
+      await pending;
+      expect(controller.runs).toHaveLength(1);
+      expect(controller.runs[0]?.outcome).toMatchObject({
+        passed: [], failed: [], skipped: [scenario.id], ended: true,
+      });
+      expect(warning).toHaveBeenCalledExactlyOnceWith("A test run is already in progress.");
+
+      await click();
+      expect(controller.runs).toHaveLength(2);
+      expect(controller.runs[1]?.outcome).toMatchObject({
+        passed: expect.arrayContaining([scenario.id]), skipped: [], ended: true,
+      });
+      expect(shell).toHaveBeenCalledTimes(2);
+    } finally {
+      cancellation.cancel();
+      cancellation.dispose();
+      warning.mockRestore();
+      provider.dispose();
+    }
   });
 
   it("reports one failed Test Explorer leaf after its live event and final result agree", async () => {
@@ -577,8 +749,9 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     const shell: ShellRunner = async () => ({
       success: false,
       output: "raw streamed tail",
-      error: "zsh: command not found: npx",
-      returnCode: 127,
+      error: "spawn npx ENOENT",
+      returnCode: 1,
+      missingExecutable: "npx",
       outputStreamed: true,
     });
     const { controller } = buildProvider(shell);

@@ -157,11 +157,12 @@ function evidenceRef(absPath: string, workspaceRoot: string | undefined): string
 
 // Capture only metadata here. The report paths can be reused by the next run.
 export async function captureFileVersions(
-  details: readonly ScenarioResult[], root: string | undefined
+  details: readonly ScenarioResult[], root: string | undefined, signal?: AbortSignal
 ): Promise<Map<string, string>> {
   const versions = new Map<string, string>();
   for (const detail of details) {
     for (const file of [detail.featurePath, ...detail.attachmentPaths ?? []]) {
+      if (signal?.aborted) {return versions;}
       const key = normalizePathKey(file);
       if (versions.has(key) || evidenceRef(key, root) === undefined) {continue;}
       versions.set(key, await readFileVersion(file) ?? "missing");
@@ -525,9 +526,10 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     return this.openHandle;
   }
 
-  public contributeShard(handle: number, capture: ShardCapture): void | Promise<void> {
+  public contributeShard(handle: number, capture: ShardCapture, skipObservers?: true): void | Promise<void> {
     if (handle !== this.openHandle) {return;}
     this.openBuilder?.addShard(capture);
+    if (skipObservers) {return;}
     return this.captureObserver?.addShard(handle, capture).catch(() => {
       this.logger.warn("Could not capture run details.");
     });

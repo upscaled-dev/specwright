@@ -77,21 +77,23 @@ export class StoryBrowser {
 
   public render(
     stories: ReadonlyMap<string, Story>,
-    state: { busy: boolean; notice: string; xray: boolean; jira: boolean; jiraNotice: string },
+    state: { busy: boolean; notice: string; xray: boolean; jira: boolean; jiraNotice: string; staleStories?: string[] },
     form?: StoryLinkForm,
     review?: StoryCriterionReview,
   ): StoryView {
     // Keep the underlying search and paging state, but skip hidden results while editing.
     if (form) {
-      return { view: "stories", form, revision: this.revision, busy: state.busy, notice: state.notice,
+      this.view = { view: "stories", form, revision: this.revision, busy: state.busy, notice: state.notice,
         xray: state.xray, query: "", page: 1, pageSize: PAGE_SIZE, total: 0, stories: [] };
+      return this.view;
     }
     const current = this.key ? this.detail : this.index;
     const query = current.query.toLowerCase().trim();
-    const { busy, notice, xray, jira, jiraNotice } = state;
+    const { busy, notice, xray, jira, jiraNotice, staleStories } = state;
     const page = (total: number) => {
       current.page = Math.min(current.page, Math.max(1, Math.ceil(total / PAGE_SIZE)));
-      return { ...current, revision: this.revision, total, pageSize: PAGE_SIZE, busy, notice, xray };
+      return { ...current, revision: this.revision, total, pageSize: PAGE_SIZE, busy, notice, xray,
+        ...(staleStories?.length ? { staleStories } : {}) };
     };
     const slice = <T>(rows: T[]): T[] => rows.slice((current.page - 1) * PAGE_SIZE, current.page * PAGE_SIZE);
     if (this.key) {
@@ -104,7 +106,7 @@ export class StoryBrowser {
         const criteria = row.criteria.map(id => story.criteria.get(id)?.displayId ?? id);
         return { ...row, criteria, selected: this.selected.has(row.id), ...(coverage ? { coverage } : {}) };
       });
-      const reviewable = jira && !busy && visible.some(row => canReviewCriterion(row.coverage));
+      const reviewable = jira && !staleStories?.includes(this.key) && !busy && visible.some(row => canReviewCriterion(row.coverage));
       const activeReview = reviewable && review?.key === this.key && review.criterion === this.criterion &&
         visible.some(row => row.id === review.id && canReviewCriterion(row.coverage));
       const criteria = [...story.criteria.values()];

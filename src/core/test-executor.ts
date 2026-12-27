@@ -9,6 +9,7 @@ import {
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { ExtensionConfig } from "./extension-config";
+import type { PlaywrightCommands } from "./command-builder";
 import {
   PlaywrightJsonParser,
   type PlaywrightReportEvidence,
@@ -28,6 +29,7 @@ import {
   captureFileVersions,
   scopeArtifactDetails,
   type ArtifactCaptureTarget,
+  type RunArtifactStore,
 } from "../traceability/run-artifact-store";
 import { openLiveRunSession, type LiveRunHandle } from "./live-run-session";
 import { fileVersion, sourceFileVersion } from "../traceability/file-version";
@@ -52,6 +54,8 @@ import {
   type GenerationReuseAttempt,
 } from "./generated-spec-reuse";
 import { selectedBatchCommandTooLarge } from "./selected-test-batch";
+
+type FinalReportEvidence = PlaywrightReportEvidence & { readonly reportReadFailure?: true };
 
 /**
  * A test run result enriched with the per-scenario outcomes parsed from Playwright's JSON
@@ -146,14 +150,27 @@ function foundNoTests(result: RunOutputResult): boolean {
   );
 }
 
-/** Keep the configured reporter visible while adding JSON as one Playwright reporter list. */
-export function withJsonReporter(command: string): string {
-  const reporterFlag = /--reporter=([^\s]+)/;
-  const match = reporterFlag.exec(command);
-  if (!match?.[1]) {return `${command} --reporter=json`;}
-  const reporters = match[1].split(",");
-  if (reporters.includes("json")) {return command;}
-  return command.replace(reporterFlag, `--reporter=${match[1]},json`);
+function missingExecutableHint(executable: string): string {
+  return `The command "${executable}" was not found. Install the project dependencies ` +
+    "(npm i -D playwright-bdd @playwright/test) or adjust the " +
+    "'playwrightBddRunner.playwrightCommand' / 'playwrightBddRunner.bddgenCommand' settings.";
+}
+
+function withBinaryHint(result: CommandResult): CommandResult {
+  if (!result.missingExecutable) {return result;}
+  const hint = missingExecutableHint(result.missingExecutable);
+  return { ...result, error: result.error.trim() === "" ? hint : `${result.error}\n\n${hint}` };
+}
+
+// Only the explicit pre-run shell interprets commands. Direct runner output is never a spawn error.
+function missingHookExecutable(result: CommandResult): string | undefined {
+  if (result.missingExecutable) {return result.missingExecutable;}
+  const detail = result.error.trim() || result.output;
+  if (process.platform === "win32") {
+    return result.returnCode === 9009 || result.returnCode === 1
+      ? /^'([^'\r\n]+)' is not recognized as an internal or external command/m.exec(detail)?.[1] : undefined;
+  }
+  return result.returnCode === 127 ? /^\/bin\/sh: (?:\d+: )?([^:\r\n]+): (?:command )?not found$/m.exec(detail)?.[1] : undefined;
 }
 
 type CommandResult = BoundedCommandResult;
@@ -186,10 +203,9 @@ export class TestExecutor {
   private context?: PlaywrightBddExtensionContext;
   private readonly defaultShellRunner: ShellRunner;
   private shellRunner: ShellRunner;
+  private readonly shutdown = new AbortController();
   private readonly mirror: BreakpointMirror;
-  private readonly artifactSinks = new Map<number, {
-    contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void | Promise<void>;
-  }>();
+  private readonly artifactSinks = new Map<number, Pick<RunArtifactStore, "contributeShard">>();
   /** One extension-session generation only. Never trusts specs produced before this executor ran bddgen. */
   private readonly generatedSpecReuse = new GeneratedSpecReuse();
 
@@ -261,7 +277,7 @@ export class TestExecutor {
 
   public registerArtifactSink(
     handle: number,
-    sink: { contributeShard(handle: number, capture: import("../traceability/run-artifact-store").ShardCapture): void | Promise<void> }
+    sink: Pick<RunArtifactStore, "contributeShard">
   ): { dispose(): void } {
     if (this.artifactSinks.has(handle)) {throw new Error(`Artifact batch ${handle} is already registered.`);}
     this.artifactSinks.set(handle, sink);
@@ -455,7 +471,8 @@ export class TestExecutor {
         false,
         1,
         [],
-        artifactTarget
+        artifactTarget,
+        preRunFailure.terminationLease
       );
       return infrastructureResult(
         start,
@@ -496,15 +513,14 @@ export class TestExecutor {
         } else {
           requireSourceSnapshots(options.sourceSnapshots);
           reportRunProgress(options.progress, { phase: "generating" });
-          gen = this.withBinaryHint(
+          gen = withBinaryHint(
             await this.shellRunner(
               bddgenCommand,
               workingDir,
               undefined,
               signal,
               options.progress?.onOutput
-            ),
-            bddgenCommand
+            )
           );
         }
         reportRunProgress(options.progress, { phase: "preparing" });
@@ -523,24 +539,7 @@ export class TestExecutor {
         if (gen !== undefined) {this.publishBddgenDiagnostics(gen, workingDir);}
         if (gen !== undefined && !gen.success) {
           this.generatedSpecReuse.clear();
-          await this.contributeArtifactShard(
-            options.artifactBatch,
-            workingDir,
-            bddgenCommand,
-            false,
-            gen.returnCode,
-            [],
-            artifactTarget
-          );
-          const detail = gen.error.trim() === "" ? gen.output : gen.error;
-          return infrastructureResult(
-            start,
-            `bddgen failed (exit code ${gen.returnCode}): ${detail}`,
-            gen.output,
-            gen.outputStreamed,
-            gen.terminationFailure !== undefined,
-            gen.terminationLease
-          );
+          return await this.generationFailure(start, gen, workingDir, bddgenCommand, options.artifactBatch, artifactTarget);
         }
       } catch (error) {
         this.generatedSpecReuse.clear();
@@ -665,15 +664,14 @@ export class TestExecutor {
         );
       }
       reportRunProgress(options.progress, { phase: "generating" });
-      const refreshed = this.withBinaryHint(
+      const refreshed = withBinaryHint(
         await this.shellRunner(
           refreshCommand,
           workingDir,
           undefined,
           signal,
           options.progress?.onOutput
-        ),
-        refreshCommand
+        )
       );
       reportRunProgress(options.progress, { phase: "preparing" });
       if (signal?.aborted) {
@@ -689,23 +687,9 @@ export class TestExecutor {
       }
       this.publishBddgenDiagnostics(refreshed, workingDir);
       if (!refreshed.success) {
-        const detail = refreshed.error.trim() === "" ? refreshed.output : refreshed.error;
-        await this.contributeArtifactShard(
-          options.artifactBatch,
-          workingDir,
-          refreshCommand,
-          false,
-          refreshed.returnCode,
-          [],
-          artifactTarget
-        );
-        return infrastructureResult(
-          start,
-          `bddgen failed while refreshing the exact target (exit code ${refreshed.returnCode}): ${detail}`,
-          refreshed.output,
-          refreshed.outputStreamed,
-          refreshed.terminationFailure !== undefined,
-          refreshed.terminationLease
+        return this.generationFailure(
+          start, refreshed, workingDir, refreshCommand, options.artifactBatch, artifactTarget,
+          " while refreshing the exact target"
         );
       }
       let refreshedTarget: TestExecutionOptions;
@@ -747,7 +731,8 @@ export class TestExecutor {
       attempt.result.success,
       attempt.exitCode,
       attempt.result.scenarioDetails ?? [],
-      artifactTarget
+      artifactTarget,
+      attempt.result.terminationLease
     );
     if (signal?.aborted || attempt.result.infrastructureFailure !== undefined || attempt.result.admissionUnsafe) {
       this.generatedSpecReuse.clear();
@@ -774,11 +759,8 @@ export class TestExecutor {
     progress: RunProgressObserver | undefined,
     allowSelectedBatchSplit = true
   ): Promise<ScenarioPlaywrightAttempt> {
-    const { playwrightCommand } = this.commandBuilder().buildScenarioCommandParts(options);
+    const { reportCommand: command } = this.commandBuilder().buildScenarioCommandParts(options);
 
-    const command = this.config.useConfigReporters
-      ? playwrightCommand
-      : withJsonReporter(playwrightCommand);
     if (options.sourceTargets !== undefined && selectedBatchCommandTooLarge(command)) {
       const result = infrastructureResult(
         start,
@@ -819,7 +801,7 @@ export class TestExecutor {
       } finally {
         live?.stream.finish();
       }
-      const result = this.withBinaryHint(commandResult, command);
+      const result = withBinaryHint(commandResult);
       const sourcesCurrent = sourceSnapshotsCurrent(options.sourceSnapshots);
       if (signal?.aborted) {
         return {
@@ -925,7 +907,7 @@ export class TestExecutor {
     return this.runWithJsonReport(
       () => ({
         bddgenCommand: builder.buildBddgen(tagExpression),
-        playwrightCommand: async (workingDir) => builder.buildPathFilterPlaywrightCommand(
+        scopedPlaywright: async (workingDir: string) => builder.buildPathFilterPlaywrightCommands(
           await scopedGeneratedSpecFilter(workingDir, this.config.featuresGenDir, path.resolve(workingDir, target), signal), titles ?? []
         ),
       }),
@@ -971,7 +953,8 @@ export class TestExecutor {
           false,
           1,
           [],
-          artifactTarget
+          artifactTarget,
+          termination
         );
         return infrastructureResult(start, termination.failure, "", false, true, termination);
       }
@@ -1049,6 +1032,7 @@ export class TestExecutor {
   }
 
   public async dispose(): Promise<void> {
+    this.shutdown.abort();
     const results = await this.mirror.shutdown();
     for (const result of results) {
       if (!result.confirmed) {
@@ -1158,7 +1142,9 @@ export class TestExecutor {
   }
 
   private async runWithJsonReport(
-    buildCommand: () => { bddgenCommand: string | undefined; playwrightCommand: string | ((workingDir: string) => Promise<string>) },
+    buildCommand: () => { bddgenCommand: string | undefined } & (
+      PlaywrightCommands | { scopedPlaywright: (workingDir: string) => Promise<PlaywrightCommands> }
+    ),
     forFile?: string,
     signal?: AbortSignal,
     artifactBatch?: number,
@@ -1188,7 +1174,9 @@ export class TestExecutor {
         this.config.preRunCommand || "pre-run hook",
         false,
         1,
-        []
+        [],
+        undefined,
+        preRunFailure.terminationLease
       );
       return infrastructureResult(
         start,
@@ -1203,15 +1191,14 @@ export class TestExecutor {
     const commands = buildCommand();
     if (commands.bddgenCommand !== undefined) {
       reportRunProgress(progress, { phase: "generating" });
-      const generation = this.withBinaryHint(
+      const generation = withBinaryHint(
         await this.shellRunner(
           commands.bddgenCommand,
           workingDir,
           undefined,
           signal,
           progress?.onOutput
-        ),
-        commands.bddgenCommand
+        )
       );
       reportRunProgress(progress, { phase: "preparing" });
       this.publishBddgenDiagnostics(generation, workingDir);
@@ -1227,15 +1214,7 @@ export class TestExecutor {
             generation.terminationLease
           );
         }
-        const failure = generation.error.trim() === "" ? generation.output : generation.error;
-        return infrastructureResult(
-          start,
-          failure,
-          generation.output,
-          generation.outputStreamed,
-          generation.terminationFailure !== undefined,
-          generation.terminationLease
-        );
+        return this.generationFailure(start, generation, workingDir, commands.bddgenCommand, artifactBatch);
       }
     }
     // Created inside the try so a tmpdir failure becomes a failed result, not a rejection.
@@ -1244,10 +1223,9 @@ export class TestExecutor {
     let live: LiveRunHandle | undefined;
 
     try {
-      const baseCommand = typeof commands.playwrightCommand === "string" ? commands.playwrightCommand : await commands.playwrightCommand(workingDir);
-      // Keep the configured reporters when requested. The environment still routes any JSON reporter.
-      command = this.config.useConfigReporters ? baseCommand : withJsonReporter(baseCommand);
-      if (typeof commands.playwrightCommand !== "string" && selectedBatchCommandTooLarge(command)) {
+      const playwright = "scopedPlaywright" in commands ? await commands.scopedPlaywright(workingDir) : commands;
+      command = playwright.reportCommand;
+      if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(command)) {
         throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
       }
       report = this.createTemporaryReport();
@@ -1265,7 +1243,7 @@ export class TestExecutor {
       } finally {
         live?.stream.finish();
       }
-      const result = this.withBinaryHint(commandResult, command);
+      const result = withBinaryHint(commandResult);
       if (signal?.aborted) {
         const cancelled = this.cancelledResult(
           start,
@@ -1282,7 +1260,9 @@ export class TestExecutor {
           command,
           false,
           result.returnCode,
-          cancelled.scenarioDetails ?? []
+          cancelled.scenarioDetails ?? [],
+          undefined,
+          cancelled.terminationLease
         );
         return cancelled;
       }
@@ -1367,31 +1347,23 @@ export class TestExecutor {
     };
   }
 
-  /**
-   * A missing npx/playwright/bddgen binary differs by platform (ENOENT, exit 127, or a package
-   * manager diagnostic). Detect those shapes and return an actionable hint naming the attempted
-   * binary; undefined otherwise.
-   */
-  private missingBinaryHint(result: CommandResult, command: string): string | undefined {
-    if (result.success) { return undefined; }
-    const haystack = `${result.error}\n${result.output}`;
-    const looksMissing =
-      result.returnCode === 127 ||
-      /command not found|is not recognized as an internal or external command|ENOENT/i.test(haystack);
-    if (!looksMissing) { return undefined; }
-    const bin = command.trim().split(/\s+/)[0] ?? command;
-    return (
-      `The command "${bin}" was not found. Install the project dependencies ` +
-      "(npm i -D playwright-bdd @playwright/test) or adjust the " +
-      "'playwrightBddRunner.playwrightCommand' / 'playwrightBddRunner.bddgenCommand' settings."
+  private async generationFailure(
+    start: number,
+    result: CommandResult,
+    workingDir: string,
+    command: string,
+    artifactBatch: number | undefined,
+    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[],
+    stage = ""
+  ): Promise<RunOutputResult> {
+    await this.contributeArtifactShard(
+      artifactBatch, workingDir, command, false, result.returnCode, [], artifactTarget, result.terminationLease
     );
-  }
-
-  /** Append the missing-binary hint to a failed result's error so it reaches the failure surfaces. */
-  private withBinaryHint(result: CommandResult, command: string): CommandResult {
-    const hint = this.missingBinaryHint(result, command);
-    if (hint === undefined) { return result; }
-    return { ...result, error: result.error.trim() === "" ? hint : `${result.error}\n\n${hint}` };
+    const detail = result.error.trim() || result.output;
+    return infrastructureResult(
+      start, `bddgen failed${stage} (exit code ${result.returnCode}): ${detail}`,
+      result.output, result.outputStreamed, result.terminationFailure !== undefined, result.terminationLease
+    );
   }
 
   /** Mirror bddgen output into the Problems panel: clear on success, publish the errors on failure. */
@@ -1416,26 +1388,47 @@ export class TestExecutor {
     success: boolean,
     exitCode: number,
     details: ScenarioResult[],
-    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
+    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[],
+    terminationLease?: TerminationLease
   ): Promise<void> {
-    if (artifactBatch === undefined) { return; }
-    const workspaceRoot = this.workspaceRootFor(workingDir);
-    const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
-    const invocation = artifactTarget !== undefined && !Array.isArray(artifactTarget)
-      ? artifactTarget as ArtifactCaptureTarget
-      : undefined;
-    await this.artifactSinks.get(artifactBatch)?.contributeShard(artifactBatch, {
-      workingDir,
-      command: this.commandSummary(command, workspaceRoot),
-      success,
-      exitCode,
-      details: scoped,
-      fileVersions: await captureFileVersions(scoped, workspaceRoot),
-      workspaceRoot,
-      ...(invocation
-        ? { invocation: invocation.scenario }
-        : {}),
-    });
+    if (artifactBatch === undefined) {return;}
+    const sink = this.artifactSinks.get(artifactBatch);
+    if (!sink) {return;}
+    const shutdown = this.shutdown.signal;
+    let stop!: () => void;
+    const stopped = new Promise<undefined>((resolve) => {stop = () => resolve(undefined);});
+    if (shutdown.aborted) {stop();}
+    else {shutdown.addEventListener("abort", stop, { once: true });}
+    try {
+      const workspaceRoot = this.workspaceRootFor(workingDir);
+      const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
+      const invocation = artifactTarget !== undefined && !Array.isArray(artifactTarget)
+        ? artifactTarget as ArtifactCaptureTarget
+        : undefined;
+      const versions = shutdown.aborted ? undefined :
+        await Promise.race([stopped, captureFileVersions(scoped, workspaceRoot, shutdown)]);
+      const shard = {
+        workingDir,
+        command: this.commandSummary(command, workspaceRoot),
+        success,
+        exitCode,
+        details: scoped,
+        fileVersions: versions ?? new Map(scoped.flatMap(({ featurePath, attachmentPaths }) =>
+          [featurePath, ...attachmentPaths ?? []].map((file) => [normalizePathKey(file), "unverified"] as const)
+        )),
+        workspaceRoot,
+        ...(invocation ? { invocation: invocation.scenario } : {}),
+      };
+      // Keep the parsed results. Optional capture must yield so the gateway can record any survivor.
+      const observers = shutdown.aborted ? sink.contributeShard(artifactBatch, shard, true) :
+        sink.contributeShard(artifactBatch, shard);
+      await Promise.race([stopped, observers]);
+    } catch (error) {
+      if (!terminationLease && !shutdown.aborted) {throw error;}
+      this.logger.warn("Could not capture run details.");
+    } finally {
+      shutdown.removeEventListener("abort", stop);
+    }
   }
 
   // The workspace folder that owns this run (multi-root aware), mirroring the debug-launch cwd
@@ -1467,7 +1460,7 @@ export class TestExecutor {
     signal: AbortSignal | undefined,
     artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
   ): Promise<RunOutputResult> {
-    const report = await this.readScenarioReport(reportPath, result.output, signal);
+    const report = await this.readRunReport(reportPath, result, signal);
     const scenarioDetails = live?.recoverResults(report.details) ?? report.details;
     const hasAssertionFailure = scenarioDetails.some((detail) =>
       (detail.outcome ?? detail.status) !== "passed" && detail.status !== "skipped"
@@ -1495,7 +1488,8 @@ export class TestExecutor {
       success,
       result.returnCode,
       scenarioDetails,
-      artifactTarget
+      artifactTarget,
+      result.terminationLease
     );
     return {
       success,
@@ -1511,6 +1505,28 @@ export class TestExecutor {
     };
   }
 
+  private async readRunReport(
+    reportPath: string, result: CommandResult, signal?: AbortSignal
+  ): Promise<FinalReportEvidence> {
+    const lease = result.terminationLease;
+    if (!lease) {return this.readScenarioReport(reportPath, result.output, signal);}
+
+    // An open or read can remain pending after abort. Let the caller retain the live rows and the
+    // already proven survivor while the report reader finishes closing its own file handle.
+    const shutdown = this.shutdown.signal;
+    const cancellation = signal ? AbortSignal.any([signal, shutdown]) : shutdown;
+    const fallback: FinalReportEvidence = { details: [], complete: false, failure: lease.failure, failureKind: "unreadable" };
+    if (cancellation.aborted) {return fallback;}
+    let stop!: () => void;
+    const stopped = new Promise<FinalReportEvidence>((resolve) => {stop = () => resolve(fallback);});
+    cancellation.addEventListener("abort", stop, { once: true });
+    try {
+      return await Promise.race([stopped, this.readScenarioReport(reportPath, result.output, cancellation)]);
+    } finally {
+      cancellation.removeEventListener("abort", stop);
+    }
+  }
+
   /**
    * Resolve parsed scenario results from the run: prefer the JSON report file (written via
    * PLAYWRIGHT_JSON_OUTPUT_NAME), falling back to parsing stdout. With useConfigReporters the
@@ -1522,13 +1538,13 @@ export class TestExecutor {
     reportPath: string,
     output: string,
     signal?: AbortSignal
-  ): Promise<PlaywrightReportEvidence & { readonly reportReadFailure?: true }> {
+  ): Promise<FinalReportEvidence> {
     let hasReport = false;
     try {
       await fs.promises.access(reportPath);
       hasReport = true;
     } catch { /* no report file; fall back to legacy JSON stdout */ }
-    let report: PlaywrightReportEvidence & { readonly reportReadFailure?: true };
+    let report: FinalReportEvidence;
     try {
       report = hasReport
         ? await this.playwrightJsonParser.inspectFromFileAsync(reportPath, signal)
@@ -1668,8 +1684,8 @@ export class TestExecutor {
 
     const detail = result.error?.trim() === "" ? result.output : result.error;
     const base = `preRunCommand "${command}" failed with exit code ${result.returnCode}. Test run aborted.`;
-    const hint = this.missingBinaryHint(result, command);
-    const message = hint ? `${base}\n\n${hint}` : base;
+    const missing = missingHookExecutable(result);
+    const message = missing ? `${base}\n\n${missingExecutableHint(missing)}` : base;
     this.logger.error(message, { detail });
     this.logger.showOutput();
     return {
@@ -1701,6 +1717,7 @@ export class TestExecutor {
         command,
         workingDir,
         logger: this.logger,
+        shutdown: this.shutdown.signal,
         ...(extraEnv ? { extraEnv } : {}),
         ...(signal ? { signal } : {}),
         ...(onOutput ? { onOutput } : {}),

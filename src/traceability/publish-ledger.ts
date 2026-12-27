@@ -196,6 +196,7 @@ export class PublishLedger {
   private importing: string | undefined;
   private mutation: Promise<void> = Promise.resolve();
   private readonly initialization: Promise<void>;
+  private initialized = false;
 
   constructor(
     private readonly memento: Memento,
@@ -220,17 +221,25 @@ export class PublishLedger {
     });
     if (legacyCount > 0) {
       this.logger.warn("Discarded legacy pending attachment paths; select the files again", { discarded: legacyCount });
-      this.initialization = this.persist(this.entries);
+      this.initialization = this.persist(this.entries).then(
+        () => {this.initialized = true;},
+        () => {throw new PublishLedgerPersistenceError("Reload the window to retry ledger recovery.");}
+      );
       // Construction cannot await Memento. Keep the rejection observable through `ready` and every
       // mutation while attaching a handler now so an unopened ledger cannot leak an unhandled rejection.
       this.initialization.catch(() => undefined);
     } else {
+      this.initialized = true;
       this.initialization = Promise.resolve();
     }
   }
 
   public ready(): Promise<void> {
     return this.initialization;
+  }
+
+  public get recovered(): boolean {
+    return this.initialized;
   }
 
   public find(artifactId: string, site: string): LedgerEntry | undefined {
@@ -458,7 +467,7 @@ export class PublishLedger {
     try {
       await Promise.resolve(this.memento.update(PublishLedger.STORAGE_KEY, entries));
     } catch (error) {
-      this.logger.error("Failed to persist the publish ledger", { error: String(error) });
+      this.logger.error("Failed to persist the publish ledger");
       throw new PublishLedgerPersistenceError(error);
     }
   }

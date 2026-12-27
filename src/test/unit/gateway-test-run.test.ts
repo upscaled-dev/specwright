@@ -110,11 +110,10 @@ function rig(options: {
   const cancelled: string[] = [];
   const request = new vscode.TestRunRequest(options.roots as unknown as vscode.TestItem[]);
   const run = async (): Promise<FakeTestRun | undefined> => {
-    await runGatewayTestRequest({
+    await runGatewayTestRequest(options.gateway, async () => ({
       controller: controller as unknown as vscode.TestController,
       request,
       token: options.requestToken ?? new vscode.CancellationTokenSource().token,
-      gateway: options.gateway,
       intent: options.intent ?? intent(),
       roots: options.roots as unknown as vscode.TestItem[],
       parser: PlaywrightJsonParser.create(Logger.create()),
@@ -134,7 +133,7 @@ function rig(options: {
         applied.push(root.id);
       },
       cancel: (root) => cancelled.push(root.id),
-    });
+    }));
     return controller.runs.at(-1);
   };
   return { controller, run, summaries, applied, cancelled };

@@ -69,6 +69,12 @@ const windowStub = vscode.window as unknown as {
 const artifacts: RunArtifact[] = [];
 const directories: string[] = [];
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(accept => {resolve = accept;});
+  return { promise, resolve };
+}
+
 afterEach(() => {
   windowStub.__resetWebviewPanels();
   for (const dir of directories.splice(0)) {fs.rmSync(dir, { recursive: true, force: true });}
@@ -158,7 +164,7 @@ async function open(options: {
     return data;
   };
   return { defects, refreshExternalRunSource, send, story, view, detail, change, reset, discovery, host, metadata, items, file, panel, shared,
-    getSnapshot, getMetadata, getJiraCredentials, version, runHandler, cases, versions, testIdToScenarioMap, sourceVersionFor };
+    getSnapshot, getMetadata, getJiraCredentials, state, version, runHandler, cases, versions, testIdToScenarioMap, sourceVersionFor };
 }
 
 function passedScenarios(h: Awaited<ReturnType<typeof open>>, cases = h.cases, selection: BatchSelection = { kind: "suite" }) {
@@ -231,10 +237,241 @@ async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
     expect(h.host.webview.__posted).toHaveLength(before + 1);
     show();
   };
-  return { click, select, search, ready, find, show, close: () => dom.window.close() };
+  return { click, select, search, ready, find, show, document, close: () => dom.window.close() };
 }
 
 describe("Story Explorer", () => {
+  it("keeps loaded criteria and approvals after a failed Jira reload, then expires only the changed requirement", async () => {
+    const h = await open();
+    const details = (requirement: string) => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Card authorization", description: `AC-CARD: ${requirement}\nAC-REFUND: Refund a payment`,
+    } });
+    const fetchStory = vi.fn(async () => details("Authorize a funded card"));
+    vi.stubGlobal("fetch", fetchStory);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.select("#criterion", "AC-CARD");
+      expect(page.find("#heading").textContent).toContain("Card authorization");
+      await page.click('[aria-label^="Review criterion link for Authorize Visa"]');
+      await page.click("#review-save");
+      recordPassedScenarios(h);
+      page.show();
+      expect(page.find("#rows").textContent).toMatch(/Authorize Visa.*Passed.*Current/);
+
+      fetchStory.mockResolvedValueOnce(Response.json({ message: "private diagnostic" }, {
+        status: 503, headers: { "Retry-After": "120" },
+      }));
+      await page.click("#jira");
+      expect(page.find("#heading").textContent).toContain("Card authorization");
+      expect(page.find<HTMLSelectElement>("#criterion").selectedOptions[0]?.textContent).toContain("Authorize a funded card");
+      expect(page.find("#rows").textContent).toMatch(/Authorize Visa.*Passed.*Current/);
+      expect(page.find("#jira-notice").textContent).toContain("stale");
+      expect(page.find("#jira-notice").textContent).not.toContain("private diagnostic");
+      expect(page.find("#rows").querySelector('button[aria-label^="Review criterion link"]')).toBeNull();
+      await page.click("#back");
+      expect(page.find("#rows").textContent).toMatch(/SHOP-142.*Card authorization.*Stale Jira details/);
+      await page.click("#coverage");
+      expect(page.find("#rows").textContent).toMatch(/Authorize a funded card.*Stale Jira details.*1 current pass/);
+      await page.click('[aria-label^="Open SHOP-142, AC-CARD"]');
+      await page.click("#jira");
+      expect(page.find("#jira-notice").textContent).not.toContain("stale");
+      expect(page.find("#rows").textContent).toMatch(/Authorize Visa.*Passed.*Current/);
+
+      fetchStory.mockResolvedValueOnce(details("Authorize after checking the balance"));
+      await page.click("#jira");
+      expect(page.find<HTMLSelectElement>("#criterion").selectedOptions[0]?.textContent).toContain("checking the balance");
+      expect(page.find("#rows").textContent).toMatch(/Authorize Visa.*Passed.*Requirement changed/);
+    } finally {
+      page.close();
+    }
+  });
+
+  it.each(["criterion limit", "invalid field", "Jira refusal"])("shows safe guidance after an initial %s failure in detail and the link form", async failure => {
+    const h = await open();
+    const field = vi.spyOn(h.shared.config, "storyCriteriaField", "get");
+    const sensitive = "private #field=token";
+    if (failure === "invalid field") {field.mockReturnValue(sensitive);}
+    const fetchStory = vi.fn(async () => failure === "Jira refusal" ? Response.json({ message: sensitive }, { status: 403 }) :
+      Response.json({ key: "SHOP-142", fields: { summary: "Card authorization", description: Array.from({ length: 201 }, (_, i) =>
+        `AC-ITEM_${i}: Check item ${i}`).join("\n") } }));
+    vi.stubGlobal("fetch", fetchStory);
+    const guidance = failure === "invalid field" ? /stories\.criteriaField.*description.*customfield_12345/
+      : failure === "criterion limit" ? /200.*criteria.*Jira/ : /Check Connections and your issue access/;
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      expect(page.find("#notice").textContent).toMatch(guidance);
+      expect(page.find("#notice").textContent).not.toContain(sensitive);
+      expect(page.find("#jira-notice").hidden).toBe(true);
+      expect(page.find("#rows").textContent).toContain("Authorize Visa");
+      expect(page.find("#heading").textContent).not.toContain("Card authorization");
+      await page.click("#linkCriterion");
+      await page.click("#link-load");
+      expect(page.find("#link-error").textContent).toMatch(guidance);
+      expect(page.find("#link-error").textContent).not.toContain(sensitive);
+      expect(page.find<HTMLButtonElement>("#link-load").disabled).toBe(false);
+      expect(page.find<HTMLInputElement>("#link-local-id").disabled).toBe(false);
+      expect(fetchStory).toHaveBeenCalledTimes(failure === "invalid field" ? 0 : 2);
+    } finally {
+      page.close();
+    }
+  });
+
+  it.each([401, 403, 404, "credentials", "site", "trust"] as const)("clears stale Jira details when access is lost through %s", async lost => {
+    const h = await open();
+    const transport = vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Restricted card story", description: "AC-CARD: Approve a restricted card",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    await h.story();
+    await h.send({ type: "jira" });
+    await h.send({ type: "filter", criterion: "AC-CARD" });
+    transport.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "120" } }));
+    await h.send({ type: "jira" });
+    expect(h.detail().jiraNotice).toContain("stale");
+    expect(h.detail().story.title).toBe("Restricted card story");
+
+    if (lost === "trust") {await h.shared.workspaceTrust.dispose();}
+    else if (lost === "credentials") {h.reset.fire();}
+    else if (lost === "site") {
+      await h.state.update(JIRA_SITE_KEY, "another.atlassian.net");
+      await h.host.__receive({ type: "ready" });
+    }
+    else {
+      transport.mockResolvedValueOnce(Response.json({ message: "restricted diagnostic" }, { status: lost }));
+      await h.send({ type: "jira" });
+      expect(h.detail().notice).not.toContain("restricted diagnostic");
+    }
+    expect(h.detail().story.title).toBeUndefined();
+    expect(h.detail().jiraNotice).not.toContain("stale");
+    expect(h.detail().criteria).toMatchObject([{ id: "AC-CARD", label: "Local mapping" }]);
+    expect(h.detail().rows.map(row => row.name)).toEqual(["Authorize Visa", "Authorize Amex"]);
+  });
+
+  it("keeps a rejected load scoped to its story when another story opens before it finishes", async () => {
+    const h = await open();
+    const transport = vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Card authorization", description: "AC-CARD: Authorize a funded card",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-143"]');
+
+      const started = deferred<void>();
+      const response = deferred<Response>();
+      transport.mockImplementationOnce(() => {started.resolve(); return response.promise;});
+      const loading = page.click("#jira");
+      await started.promise;
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-142"]');
+      response.resolve(Response.json({ key: "SHOP-143", fields: { summary: "Receipts", description: Array.from({ length: 201 }, (_, i) =>
+        `AC-ITEM_${i}: Check item ${i}`).join("\n") } }));
+      await loading;
+      expect(page.find("#heading").textContent).toContain("Card authorization");
+      expect(page.find("#notice").textContent).not.toContain("Too many acceptance criteria");
+      await page.click("#linkCriterion");
+      expect(page.find("#link-error").hidden).toBe(true);
+      await page.click("#link-cancel");
+      await page.click("#back");
+      expect(page.find("#notice").textContent).not.toContain("Too many acceptance criteria");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      expect(page.find("#notice").textContent).toContain("Too many acceptance criteria");
+    } finally {
+      page.close();
+    }
+  });
+
+  it("acts on a 404 before the body arrives and requires a new review after access returns", async () => {
+    const h = await open({ content: feature.replace("@REQ_SHOP-143", "@REQ_SHOP-143 @AC_SHOP-143_RECEIPT") });
+    const transport = vi.fn(async (url: string) => Response.json(url.includes("/SHOP-143?") ? {
+      id: "101", key: "SHOP-143", fields: { summary: "Payment receipt", description: "AC-RECEIPT: Record a payment" },
+    } : { id: "100", key: "SHOP-142", fields: {
+      summary: "Confidential story title", description: "AC-CARD: Confidential card criterion",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-143"]');
+      await page.click("#jira");
+      await page.select("#criterion", "AC-RECEIPT");
+      await page.click('[aria-label^="Review criterion link for Receipt"]');
+      await page.click("#review-save");
+      expect(page.find("#rows").textContent).toMatch(/Receipt.*Rerun needed/);
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.select("#criterion", "AC-CARD");
+      await page.click('[aria-label^="Review criterion link for Authorize Visa"]');
+      await page.click("#review-save");
+      expect(page.find("#rows").textContent).toContain("Rerun needed");
+
+      page.find("#linkCriterion").focus();
+      await page.click("#linkCriterion");
+      const body = deferred<"read" | "cancelled">();
+      const refusal = new Response(new ReadableStream({
+        pull: () => {body.resolve("read");},
+        cancel: () => {body.resolve("cancelled");},
+      }, { highWaterMark: 0 }), { status: 404 });
+      transport.mockResolvedValueOnce(refusal);
+      const loading = page.click("#link-load");
+      const handling = await body.promise;
+      if (handling === "read") {await page.click("#link-cancel");}
+      await loading;
+      expect(handling).toBe("cancelled");
+      expect(page.find("#link-error").textContent).toContain("Check Connections and your issue access");
+      expect(page.document.body.textContent).not.toContain("Confidential story title");
+      expect(page.document.body.textContent).not.toContain("Confidential card criterion");
+      await page.click("#link-cancel");
+      expect(page.document.activeElement).toBe(page.find("#linkCriterion"));
+      expect(page.find("#heading").textContent).toBe("SHOP-142");
+
+      await page.click("#jira");
+      expect(page.find("#rows").textContent).toMatch(/Authorize Visa.*Review needed/);
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      await page.select("#criterion", "AC-RECEIPT");
+      expect(page.find("#rows").textContent).toMatch(/Receipt.*Rerun needed/);
+    } finally {
+      page.close();
+    }
+  });
+
+  it("clears a closed link form and hidden criterion selector when Jira access is revoked", async () => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Private story title", description: "AC-CARD: Private criterion text",
+    } })));
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#linkCriterion");
+      expect(page.find("#link-criteria").textContent).toContain("Private criterion text");
+      await page.click("#link-cancel");
+      expect(page.find("#link-form").textContent).not.toContain("Private criterion text");
+      await page.click("#back");
+      expect(page.find("#criterion").textContent).not.toContain("Private criterion text");
+      await h.shared.workspaceTrust.dispose();
+      page.show();
+      expect(page.document.body.textContent).not.toContain("Private story title");
+      expect(page.document.body.textContent).not.toContain("Private criterion text");
+    } finally {
+      page.close();
+    }
+  });
+
   it("keeps a numbered Jira criterion and its review linked through spelling changes", async () => {
     const key = "SPW-41";
     const h = await open({ content: `Feature: Cards
@@ -1407,6 +1644,48 @@ describe("story linking form", () => {
   const local = (value: string) => ({ type: "linkField", field: "localId", value } as const);
   const scope = (id: number) => ({ type: "linkScope", id } as const);
   const save = (preview: number) => ({ type: "linkSave", preview } as const);
+
+  it("keeps the visible criterion and target after a failed form reload and requires a fresh preview to save", async () => {
+    const h = await open();
+    const { apply, doc } = editor();
+    const transport = vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Card payments", description: "AC-REFUND: Refund a duplicate payment",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#linkCriterion");
+      await page.click("#link-load");
+      await page.select("#link-scope", "1");
+      const check = '#link-criteria input[value="AC-REFUND"]';
+      await page.click(check);
+      const preview = h.view().form!.preview;
+      expect(page.find("#link-target").textContent).toMatch(/Receipt .*:10/);
+      expect(page.find("#link-preview").textContent).toContain("@AC_SHOP-142_REFUND");
+
+      transport.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "Retry-After": "120" } }));
+      await page.click("#link-load");
+      expect(page.find("#link-error").textContent).toContain("stale");
+      expect(page.find("#link-criteria").textContent).toContain("Refund a duplicate payment");
+      expect(page.find<HTMLInputElement>(check).checked).toBe(true);
+      expect(page.find<HTMLButtonElement>("#link-save").disabled).toBe(true);
+      expect(page.find<HTMLButtonElement>("#link-load").disabled).toBe(false);
+      await h.send(save(preview));
+      await h.send(save(h.view().form!.preview));
+      expect(apply).not.toHaveBeenCalled();
+
+      await page.click("#link-load");
+      await page.click(check);
+      await page.click("#link-save");
+      expect(doc.getText()).toBe(feature.replace("  @REQ_SHOP-143\n", "  @REQ_SHOP-143 @REQ_SHOP-142 @AC_SHOP-142_REFUND\n"));
+      expect(h.refreshExternalRunSource).toHaveBeenCalledExactlyOnceWith(h.file);
+      expect(page.find("#link-form").hidden).toBe(true);
+    } finally {
+      page.close();
+    }
+  });
 
   it("loads all five captured Jira criteria and credits only the linked, reviewed scenario", async () => {
     const { key, fields } = jiraSpw46.response;
