@@ -10,6 +10,7 @@ import {
   type RunCompletion,
   type RunIntent,
 } from "./run-contracts";
+import { ExecutionAlreadyRunningError } from "./execution-gateway";
 
 type EventListener = NonNullable<NonNullable<ExecutionOptions>["onEvent"]>;
 
@@ -121,7 +122,7 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
   }
 
   public async prepare(intent: RunIntent): Promise<PreparedExecution> {
-    if (this.active.size > 0) {throw new Error("A test run is already in progress.");}
+    if (this.active.size > 0) {throw new ExecutionAlreadyRunningError();}
     const gateway = this.selected();
     const prepared = await gateway.prepare(intent);
     if (this.prepared.has(prepared.operationId)) {
@@ -188,12 +189,14 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
     options: ExecutionOptions,
     method: "run" | "debug"
   ): Promise<RunCompletion> {
-    if (this.active.size > 0) {throw new Error("A test run is already in progress.");}
     const binding = this.prepared.get(prepared.operationId);
-    if (binding?.exposed !== prepared) {
+    const owned = binding?.exposed === prepared;
+    // An invocation consumes its handle even when it loses the start race: nothing retries one.
+    if (owned) {this.prepared.delete(prepared.operationId);}
+    if (this.active.size > 0) {throw new ExecutionAlreadyRunningError();}
+    if (!owned) {
       throw new Error("The prepared execution does not belong to this gateway or was already consumed.");
     }
-    this.prepared.delete(prepared.operationId);
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => {settle = resolve;});
     const active = { binding, settled, settle };

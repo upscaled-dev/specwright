@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generate step definitions that match steps containing slashes, parentheses or backslashes. An unquoted `<placeholder>` becomes `{}`, so it accepts any Examples value.
 - Keep usage counts and unused-step warnings on the right definitions while a step file has unsaved edits. Accepting a step suggestion replaces the text you typed after the keyword.
 - Keep the whole scenario when comparing it with Xray or pushing it. The text no longer stops at a comment between tags and their Examples block, or at a description line that starts with a word such as "Background".
+- Finish stopping a run on macOS and Linux as soon as its processes exit, instead of after a fixed wait of at least two seconds. Processes left behind after Playwright stops cleanly are ended too.
+- Keep a `playwrightBddRunner.preRunCommand` that reads keyboard input from hanging the run. It now gets an immediate end of input.
+- Show a warning when a run starts at the same moment as another one, instead of marking its tests as failed.
+- Start runs while another VS Code window is saving or clearing its own run record, instead of reporting that the record needs repair or cannot be read.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

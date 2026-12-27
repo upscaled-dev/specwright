@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "../utils/logger";
 import { plural } from "../utils/text";
 import { isCanonicalBootId, systemBootId } from "./system-boot-id";
@@ -15,6 +16,9 @@ import {
 const MAX_ADMISSION_ENTRIES = 256;
 const MAX_ADMISSION_RECORDS = 64;
 const MAX_ADMISSION_RECORD_BYTES = 16_384;
+// Ample for a healthy writer to rename a file of at most MAX_ADMISSION_RECORD_BYTES.
+const TEMPORARY_RECORD_SETTLE_MS = 250;
+const MAX_ADMISSION_LISTINGS = 3;
 // Leave room for the failure text within the existing durable record byte limit.
 const MAX_WINDOWS_MEMBERS_PER_RECORD = 200;
 const END_LEFTOVER_PROCESSES =
@@ -152,7 +156,43 @@ export class FileAdmissionStore implements AdmissionStore {
   constructor(private readonly directory: string) {}
 
   public async readAll(): Promise<readonly AdmissionRecord[]> {
+    const records: AdmissionRecord[] = [];
+    for (const name of await this.settledNames()) {
+      const id = name.slice(0, -5);
+      try {
+        records.push({ id, value: JSON.parse(await this.readRecord(name)) });
+      } catch (error) {
+        // Another window cleared this lease after the listing.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {continue;}
+        throw new Error(`Execution admission record ${id} could not be read: ${errorMessage(error)}`);
+      }
+    }
+    return records;
+  }
+
+  /**
+   * The records of a listing that shows no temporaries. One still there at the next listing is an
+   * orphan. A rename can add a lease an earlier listing missed, so every look lists again.
+   */
+  private async settledNames(): Promise<readonly string[]> {
+    let awaited: readonly string[] = [];
+    for (let listing = 1; ; listing += 1) {
+      const { names, temporaries } = await this.list();
+      if (temporaries.length === 0) {return names;}
+      const orphan = temporaries.find((name) => awaited.includes(name)) ??
+        (listing === MAX_ADMISSION_LISTINGS ? temporaries[0] : undefined);
+      if (orphan !== undefined) {
+        throw new Error("Execution admission store could not be read: " +
+          `orphan temporary record ${orphan} requires repair`);
+      }
+      awaited = temporaries;
+      await delay(TEMPORARY_RECORD_SETTLE_MS);
+    }
+  }
+
+  private async list(): Promise<{ readonly names: readonly string[]; readonly temporaries: readonly string[] }> {
     const names: string[] = [];
+    const temporaries: string[] = [];
     let entries = 0;
     try {
       const directory = await fs.opendir(this.directory);
@@ -162,7 +202,7 @@ export class FileAdmissionStore implements AdmissionStore {
           throw new Error(`more than ${MAX_ADMISSION_ENTRIES} directory entries require repair`);
         }
         if (entry.name.endsWith(".tmp")) {
-          throw new Error(`orphan temporary record ${entry.name} requires repair`);
+          temporaries.push(entry.name);
         }
         if (!entry.name.endsWith(".json")) {continue;}
         names.push(entry.name);
@@ -171,19 +211,10 @@ export class FileAdmissionStore implements AdmissionStore {
         }
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {return [];}
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {return { names: [], temporaries: [] };}
       throw new Error(`Execution admission store could not be read: ${errorMessage(error)}`);
     }
-    const records: AdmissionRecord[] = [];
-    for (const name of names) {
-      const id = name.slice(0, -5);
-      try {
-        records.push({ id, value: JSON.parse(await this.readRecord(name)) });
-      } catch (error) {
-        throw new Error(`Execution admission record ${id} could not be read: ${errorMessage(error)}`);
-      }
-    }
-    return records;
+    return { names, temporaries };
   }
 
   public async write(record: AdmissionRecord): Promise<void> {

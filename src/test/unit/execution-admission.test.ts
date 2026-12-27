@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 import {
   ExecutionAdmission,
   ExecutionAdmissionBlockedError,
@@ -10,6 +12,11 @@ import {
   type AdmissionStore,
   type TerminationLease,
 } from "../../core/execution-admission";
+import { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
+import { startExecution } from "../../core/run-contracts";
+import type { TestExecutor } from "../../core/test-executor";
+import { WorkspaceTrust } from "../../core/workspace-trust";
+import type { FeatureParser } from "../../parsers/feature-parser";
 import { readProcessTable, type ProcessMember } from "../../core/windows-process-tree";
 import { Logger } from "../../utils/logger";
 
@@ -19,6 +26,10 @@ vi.mock("../../core/system-boot-id", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../core/system-boot-id")>(),
   systemBootId: () => "win32:4182",
 }));
+
+// Spreading the namespace makes its members spyable; every call still reaches the real file system.
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...await importOriginal<typeof import("node:fs/promises")>() }));
+vi.mock("node:timers/promises", async (importOriginal) => ({ ...await importOriginal<typeof import("node:timers/promises")>() }));
 
 class MemoryStore implements AdmissionStore {
   public readonly records = new Map<string, unknown>();
@@ -638,6 +649,123 @@ describe("FileAdmissionStore", () => {
         recovery: expect.stringContaining("as a backup"),
       });
     fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  it("waits for a lease another window is still renaming and then reads it", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "admission-store-"));
+    const rename = fsp.rename;
+    const opendir = fsp.opendir;
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {release = resolve;});
+    let reached!: () => void;
+    const renaming = new Promise<void>((resolve) => {reached = resolve;});
+    vi.spyOn(fsp, "rename").mockImplementationOnce(async (from, to) => {
+      reached();
+      await released;
+      await rename(from, to);
+    });
+    const written = new FileAdmissionStore(directory).write({ id: "lease", value: identifiedLease() });
+    try {
+      await renaming;
+      let listings = 0;
+      vi.spyOn(fsp, "opendir").mockImplementation(async (target) => {
+        listings += 1;
+        if (listings === 2) {
+          release();
+          await written;
+        }
+        return opendir(target);
+      });
+
+      const records = await new FileAdmissionStore(directory).readAll();
+
+      expect(records).toEqual([{ id: "lease", value: identifiedLease() }]);
+    } finally {
+      release();
+      await written;
+      vi.restoreAllMocks();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  describe("when a run starts beside temporary records", () => {
+    const FIRST = "a.json.one.tmp";
+    const SECOND = "b.json.two.tmp";
+    const THIRD = "c.json.three.tmp";
+
+    /**
+     * Starts a run through the real gateway. The first check lists an empty store; `listings` then
+     * names the temporaries each later listing finds. One that disappears was renamed to its record.
+     */
+    async function startBeside(listings: readonly (readonly string[])[]) {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "admission-store-"));
+      const opendir = fsp.opendir;
+      const wait = vi.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+      let present: readonly string[] = [];
+      let listed = 0;
+      vi.spyOn(fsp, "opendir").mockImplementation(async (target) => {
+        const next = listed === 0 ? [] : listings[listed - 1] ?? present;
+        listed += 1;
+        for (const name of present.filter((candidate) => !next.includes(candidate))) {
+          fs.renameSync(path.join(directory, name), path.join(directory, name.replace(/\.[^.]+\.tmp$/, "")));
+        }
+        for (const name of next.filter((candidate) => !present.includes(candidate))) {
+          fs.writeFileSync(path.join(directory, name), JSON.stringify(groupLease));
+        }
+        present = next;
+        return opendir(target);
+      });
+      const launch = vi.fn(() => Promise.resolve({ success: true, output: "", error: "", duration: 1 }));
+      const executor = { setForceParallel: () => undefined, runSuiteWithOutput: launch } as unknown as TestExecutor;
+      const gateway = new LegacyDirectExecutionGateway(executor, {} as FeatureParser, new WorkspaceTrust(() => true),
+        new ExecutionAdmission(new FileAdmissionStore(directory), { processGroupExists: () => false }));
+      const failure = await startExecution(gateway, { mode: "run", targets: [{ kind: "suite" }] })
+        .then(() => undefined, (error: unknown) => error);
+      const waits = wait.mock.calls.length;
+      vi.restoreAllMocks();
+      fs.rmSync(directory, { recursive: true, force: true });
+      return { failure, launches: launch.mock.calls.length, waits };
+    }
+
+    it.each([
+      ["one is renamed before the next listing", [[FIRST], []], 1],
+      ["a different one is in flight at each of two listings", [[FIRST], [SECOND], []], 2],
+    ] as const)("launches when %s", async (_case, listings, waits) => {
+      const started = await startBeside(listings);
+
+      expect(started.launches, String(started.failure)).toBe(1);
+      expect(started.waits).toBe(waits);
+    });
+
+    it.each([
+      ["a second writer crashes while the first is awaited", [[FIRST], [SECOND], [SECOND]], SECOND, 2],
+      ["every listing finds a different one", [[FIRST], [SECOND], [THIRD]], THIRD, 2],
+      ["the same one is still there at the next listing", [[FIRST], [FIRST]], FIRST, 1],
+    ] as const)("refuses without launching when %s", async (_case, listings, orphan, waits) => {
+      const started = await startBeside(listings);
+
+      expect(started.launches).toBe(0);
+      expect(started.failure).toBeInstanceOf(ExecutionAdmissionBlockedError);
+      expect(String(started.failure)).toContain(`orphan temporary record ${orphan} requires repair`);
+      expect(started.waits).toBe(waits);
+    });
+  });
+
+  it("treats a record another window cleared after the listing as gone", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "admission-store-"));
+    const other = new FileAdmissionStore(directory);
+    await other.write({ id: "lease", value: identifiedLease() });
+    const open = fsp.open;
+    vi.spyOn(fsp, "open").mockImplementationOnce(async (file, flags) => {
+      await other.remove("lease");
+      return open(file, flags);
+    });
+    try {
+      await expect(new ExecutionAdmission(new FileAdmissionStore(directory)).ensureAvailable()).resolves.toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("bounds durable record count and record bytes", async () => {

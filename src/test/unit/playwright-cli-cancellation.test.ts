@@ -2,13 +2,25 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { build } from "esbuild";
 import { playwrightCliInvocation, stopPlaywrightCli, PLAYWRIGHT_STOP_ACCEPTED, PLAYWRIGHT_STOP_REQUEST,
   PLAYWRIGHT_STOP_GRACE_MS } from "../../core/playwright-cli-cancellation";
+import { runBoundedCommand } from "../../core/bounded-command-runner";
+import { Logger } from "../../utils/logger";
 import { provePlaywrightCancellation } from "../helpers/playwright-cancellation";
 
 vi.mock("node:fs", async (importOriginal) => ({ ...await importOriginal<typeof import("node:fs")>() }));
+
+/** A project whose installed Playwright CLI is the given script. */
+function projectWithCli(script: readonly string[]): string {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-fake-cli-"));
+  const bin = path.join(directory, "node_modules", ".bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "playwright"), script.join("\n"));
+  return directory;
+}
 
 describe("Playwright cooperative CLI cancellation", () => {
   beforeAll(async () => {
@@ -19,6 +31,57 @@ describe("Playwright cooperative CLI cancellation", () => {
   });
   it("tears down the populated resource test, exits its worker and admits the next named run",
     () => provePlaywrightCancellation(), 90_000);
+  it.skipIf(process.platform === "win32")("reaps a grandchild left behind by an acknowledged clean stop", async () => {
+    // The leftover holds no inherited pipe, so the CLI closes cleanly while it is still running. Its
+    // own lifetime bounds it if the reap never comes.
+    const directory = projectWithCli([
+      'const leftover = require("node:child_process").spawn(process.execPath,',
+      '  ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });',
+      "leftover.unref();",
+      "const alive = setInterval(() => {}, 1000);",
+      'process.on("SIGINT", () => { clearInterval(alive); process.exitCode = 130; });',
+      'console.log("leftover:" + leftover.pid);',
+    ]);
+    const controller = new AbortController();
+    let leftover = 0;
+    try {
+      let output = "";
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      const result = await runBoundedCommand({
+        command: "npx playwright test", workingDir: directory, logger: Logger.create(), signal: controller.signal,
+        onOutput: (_stream, text) => {
+          output += text;
+          const pid = /leftover:(\d+)\n/.exec(output)?.[1];
+          if (pid === undefined || leftover > 0) {return;}
+          leftover = Number(pid);
+          controller.abort();
+        },
+      });
+      clearTimeout(timeout);
+
+      expect(leftover, output + result.error).toBeGreaterThan(0);
+      expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
+      expect(() => process.kill(leftover, 0)).toThrow("ESRCH");
+    } finally {
+      if (leftover > 0) {try {process.kill(leftover, "SIGKILL");} catch { /* already reaped */ }}
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 30_000);
+  it.skipIf(process.platform === "win32")("gives a cooperative CLI that reads stdin an immediate end of input", async () => {
+    // Only the cooperative launch has a control channel, so the reported state proves the path taken.
+    const directory = projectWithCli([
+      'process.stdin.resume().on("end", () => console.log("end of input, channel " + process.connected));',
+    ]);
+    try {
+      const result = await runBoundedCommand({
+        command: "npx playwright test", workingDir: directory, logger: Logger.create(),
+        signal: AbortSignal.timeout(5_000),
+      });
+      expect(result).toMatchObject({ success: true, output: "end of input, channel true\n" });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
   it.runIf(process.env["SPECWRIGHT_BROWSER_CANCELLATION_ACCEPTANCE"] === "1")(
     "tears down the populated browser test, exits its worker and admits the next named run",
     () => provePlaywrightCancellation({ withBrowser: true }), 90_000);

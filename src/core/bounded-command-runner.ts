@@ -22,6 +22,7 @@ export type CommandOutputHandler = (stream: "stdout" | "stderr", text: string) =
 
 /** Flush grace after an exit, and the wait between kill escalations on cancellation. */
 export const TERMINATION_GRACE_MS = 2_000;
+const PROCESS_GROUP_POLL_MS = 25;
 
 export const WINDOWS_TASKKILL_TIMEOUT_MS = 10_000;
 // A pending identity, four inventories, two kill attempts and two settle windows must fit.
@@ -328,7 +329,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         // shell would orphan playwright. Windows uses awaited taskkill /T instead.
         ...(process.platform === "win32" ? {} : { detached: true }),
         env: { ...process.env, ...(extraEnv ?? {}) },
-        stdio: cooperative ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
+        stdio: cooperative ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       });
       // Windows terminates the tree only on cancellation, and only an identity captured while the
       // process is alive lets the later survivor probe tell this tree from a reused pid. The query
@@ -428,7 +429,9 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       const finishAfterTermination = (): void => {
         if (termination !== undefined) {return;}
         termination = (cancelled && cooperative !== undefined
-          ? stopPlaywrightCli(child).then((stopped) => (stopped
+          // A clean stop proves only the CLI's own exit; on POSIX its group is still checked, as it
+          // is after a normal exit.
+          ? stopPlaywrightCli(child).then((stopped) => (stopped && process.platform === "win32"
             ? undefined
             : terminateOwnedTree(child, logger, windowsIdentity)))
           : terminateOwnedTree(child, logger, windowsIdentity))
@@ -543,15 +546,27 @@ interface TerminationOutcome {
   readonly lease: TerminationLease;
 }
 
+/** True as soon as the group is gone, false once the grace has elapsed with it still present. */
+async function waitForGroupGone(pid: number): Promise<boolean> {
+  const deadline = performance.now() + TERMINATION_GRACE_MS;
+  while (performance.now() < deadline) {
+    await delay(PROCESS_GROUP_POLL_MS);
+    if (!processGroupExists(pid)) {return true;}
+  }
+  // A child that exited during a stall still reads as present until the event loop turns and Node
+  // reaps it, so let it turn before the final look.
+  await delay(PROCESS_GROUP_POLL_MS);
+  return !processGroupExists(pid);
+}
+
 async function terminatePosixTree(pid: number, logger: Logger): Promise<TerminationOutcome | undefined> {
   if (!processGroupExists(pid)) {return undefined;}
   signalProcessGroup(pid, "SIGTERM", logger);
-  await delay(TERMINATION_GRACE_MS);
-  if (!processGroupExists(pid)) {return undefined;}
+  if (await waitForGroupGone(pid)) {return undefined;}
   signalProcessGroup(pid, "SIGKILL", logger);
-  await delay(TERMINATION_GRACE_MS);
-  if (!processGroupExists(pid)) {return undefined;}
-  const failure = `Process-group termination could not be confirmed within ${2 * TERMINATION_GRACE_MS}ms after SIGTERM and SIGKILL.`;
+  if (await waitForGroupGone(pid)) {return undefined;}
+  const failure = "Process-group termination could not be confirmed: the group was still present after " +
+    `SIGTERM and SIGKILL, with a ${TERMINATION_GRACE_MS}ms grace after each.`;
   return { failure, lease: { kind: "posix-group", pgid: pid, failure } };
 }
 

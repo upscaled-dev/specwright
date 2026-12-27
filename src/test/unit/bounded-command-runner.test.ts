@@ -7,6 +7,7 @@ import {
   parseExecutableCommand,
   resolveExecutableCommand,
   runBoundedCommand,
+  TERMINATION_GRACE_MS,
   WINDOWS_TERMINATION_WORST_CASE_MS,
 } from "../../core/bounded-command-runner";
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
@@ -261,6 +262,65 @@ describe("runBoundedCommand", () => {
     expect(childPid).toBeGreaterThan(0);
     await vi.waitFor(() => expect(stillRunning(childPid)).toBe(false), { timeout: 5_000, interval: 50 });
   }, 45_000);
+
+  it("gives a shell hook that reads stdin an immediate end of input", async () => {
+    const result = await runBoundedCommand({
+      command: nodeCommand("process.stdin.resume().on('end',()=>process.stdout.write('end of input'))"),
+      workingDir: process.cwd(),
+      logger,
+      shell: true,
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    expect(result).toMatchObject({ success: true, output: "end of input" });
+  }, 20_000);
+
+  it.skipIf(process.platform === "win32")("settles a Stop when the process group exits, not at the end of the grace", async () => {
+    const controller = new AbortController();
+    let abortedAt = 0;
+    const result = await runBoundedCommand({
+      command: nodeCommand(
+        "process.on('SIGTERM',()=>process.stdout.write('stopped',()=>process.exit(0)));" +
+        `setTimeout(()=>{},${FLOOD_LIFETIME_MS});process.stdout.write('ready ');`
+      ),
+      workingDir: process.cwd(),
+      logger,
+      signal: controller.signal,
+      onOutput: () => {
+        if (abortedAt > 0) {return;}
+        abortedAt = Date.now();
+        controller.abort();
+      },
+    });
+
+    expect(Date.now() - abortedAt).toBeLessThan(TERMINATION_GRACE_MS);
+    expect(result).toMatchObject({ error: "Cancelled", returnCode: 130, output: "ready stopped" });
+  }, 20_000);
+
+  it.skipIf(process.platform === "win32")("releases a Stop whose child exits while the event loop is stalled past the grace", async () => {
+    const controller = new AbortController();
+    const kill = vi.spyOn(process, "kill");
+    try {
+      const result = await runBoundedCommand({
+        command: nodeCommand(`setTimeout(()=>{},${FLOOD_LIFETIME_MS});process.stdout.write('ready');`),
+        workingDir: process.cwd(),
+        logger,
+        signal: controller.signal,
+        onOutput: () => {
+          if (controller.signal.aborted) {return;}
+          controller.abort();
+          // SIGTERM is already sent. Blocking this thread keeps Node from reaping the exited child.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TERMINATION_GRACE_MS + 200);
+        },
+      });
+
+      expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
+      expect(result.terminationLease).toBeUndefined();
+      expect(kill.mock.calls.map(([, signal]) => signal).filter((signal) => signal !== 0)).toEqual(["SIGTERM"]);
+    } finally {
+      kill.mockRestore();
+    }
+  }, 20_000);
 
   it("preserves a UTF-8 code point split across process chunks", async () => {
     let streamed = "";

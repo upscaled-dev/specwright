@@ -67,6 +67,9 @@ class FakeChild extends EventEmitter {
   public readonly kill = vi.fn(() => true);
 }
 
+// The POSIX grace, then the one poll that lets an exited child be reaped before the final look.
+const POSIX_ESCALATION_MS = TERMINATION_GRACE_MS + 25;
+
 describe("runBoundedCommand cancellation", () => {
   const logger = Logger.create();
   let groupAlive: boolean;
@@ -184,6 +187,62 @@ describe("runBoundedCommand cancellation", () => {
     expect(signals()).toEqual([]);
   });
 
+  it("gives a surviving POSIX group the full grace after each signal before leasing it", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const run = cancelledRun();
+    await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS - 1);
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals()).toEqual([[-4242, "SIGTERM"], [-4242, "SIGKILL"]]);
+    await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS - 1);
+    expect(run.settled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(run.result).resolves.toMatchObject({
+      returnCode: 1, terminationLease: { kind: "posix-group", pgid: 4242 },
+    });
+  });
+
+  /** Runs `afterProbe` following each liveness probe, with a way to stall the monotonic clock. */
+  function onEachProbe(afterProbe: (stall: (ms: number) => void) => void): void {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const now = performance.now.bind(performance);
+    let stalled = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now() + stalled);
+    const kill = vi.mocked(process.kill).getMockImplementation();
+    vi.mocked(process.kill).mockImplementation((pid, signal) => {
+      const alive = kill?.(pid, signal) ?? true;
+      if (signal === 0) {afterProbe((ms) => {stalled += ms;});}
+      return alive;
+    });
+  }
+
+  it("holds the POSIX grace to elapsed time when the event loop runs late", async () => {
+    // Every 25ms poll costs 125ms, so a grace counted in polls would run for ten seconds.
+    onEachProbe((stall) => stall(100));
+    const run = cancelledRun();
+    await vi.advanceTimersByTimeAsync(TERMINATION_GRACE_MS / 5);
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(signals()).toEqual([[-4242, "SIGTERM"], [-4242, "SIGKILL"]]);
+    await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS);
+    await run.result;
+  });
+
+  it.each([["forward", 3_600_000], ["back", -3_600_000]])("keeps the POSIX grace when the wall clock steps %s", async (_direction, step) => {
+    let probes = 0;
+    onEachProbe(() => {
+      probes += 1;
+      if (probes === 2) {vi.setSystemTime(Date.now() + step);}
+    });
+    const run = cancelledRun();
+    await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS - 1);
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signals()).toEqual([[-4242, "SIGTERM"], [-4242, "SIGKILL"]]);
+    await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS);
+    await run.result;
+  });
+
   it("reports a taskkill spawn failure without stranding cancellation", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
@@ -254,7 +313,7 @@ describe("runBoundedCommand cancellation", () => {
       const run = cancelledRun();
 
       run.child.emit("exit", 130);
-      await vi.advanceTimersByTimeAsync(TERMINATION_GRACE_MS + 1);
+      await vi.advanceTimersByTimeAsync(POSIX_ESCALATION_MS);
 
       expect(signals()).toEqual([[-4242, "SIGTERM"], [-4242, "SIGKILL"]]);
       expect(run.settled()).toBe(false);
@@ -286,7 +345,7 @@ describe("runBoundedCommand cancellation", () => {
     async () => {
       const run = cancelledRun();
 
-      await vi.advanceTimersByTimeAsync(2 * TERMINATION_GRACE_MS + 2);
+      await vi.advanceTimersByTimeAsync(2 * POSIX_ESCALATION_MS);
 
       await expect(run.result).resolves.toMatchObject({
         success: false,

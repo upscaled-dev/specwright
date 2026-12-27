@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { BoundedOutputTail, DetailBudget } from "../../core/execution-limits";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BoundedOutputTail, DetailBudget, EXECUTION_LIMITS } from "../../core/execution-limits";
 
 describe("DetailBudget", () => {
   it("holds the cap steady while the same share is charged and released repeatedly", () => {
@@ -56,6 +56,41 @@ describe("DetailBudget", () => {
 });
 
 describe("BoundedOutputTail", () => {
+  afterEach(() => {vi.restoreAllMocks();});
+
+  /** Bytes the tail copies while `act` runs, counted at the two Buffer calls that can copy them. */
+  function copiedBytes(act: () => void): number {
+    const from = vi.spyOn(Buffer, "from");
+    const concat = vi.spyOn(Buffer, "concat");
+    act();
+    return [...from.mock.results, ...concat.mock.results]
+      .reduce((total, { value }) => total + (value as Buffer).length, 0);
+  }
+
+  it("does not recopy a full tail for every small chunk", () => {
+    const cap = EXECUTION_LIMITS.outputTailBytesPerStream;
+    const tail = new BoundedOutputTail(cap);
+    tail.append(Buffer.alloc(cap, "a"));
+    const line = Buffer.alloc(80, "b");
+    const appends = 1_000;
+
+    const copied = copiedBytes(() => {
+      for (let index = 0; index < appends; index += 1) {tail.append(line);}
+    });
+
+    expect(copied / appends).toBeLessThan(cap / 32);
+    expect(tail.retained()).toBe("a".repeat(cap - 80 * appends) + "b".repeat(80 * appends));
+  });
+
+  it("copies the kept end of an oversized chunk so the chunk itself is released", () => {
+    const tail = new BoundedOutputTail(100);
+    const oversized = Buffer.alloc(100_000, "x");
+
+    expect(copiedBytes(() => tail.append(oversized))).toBe(100);
+    oversized.fill("y");
+    expect(tail.retained()).toBe("x".repeat(100));
+  });
+
   it("preserves a long stream of tiny chunks through compaction and later trimming", () => {
     const tail = new BoundedOutputTail(100);
     tail.append("");

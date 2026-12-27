@@ -142,8 +142,10 @@ export class BoundedOutputTail {
         this.retainedBytes -= first.length;
         excess -= first.length;
       } else {
-        // Copy the retained tail so a small slice cannot keep one oversized source chunk alive.
-        this.chunks[0] = Buffer.from(first.subarray(excess));
+        // Copy only once the slice is under half its allocation: a small slice cannot keep an
+        // oversized source chunk alive, and small appends do not recopy a full tail each time.
+        const kept = first.subarray(excess);
+        this.chunks[0] = kept.length * 2 < first.buffer.byteLength ? Buffer.from(kept) : kept;
         this.retainedBytes -= excess;
         excess = 0;
       }

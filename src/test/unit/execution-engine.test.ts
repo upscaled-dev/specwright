@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as vscode from "vscode";
 import {
   CORE_SCHEMA_PROFILE,
   developmentHostEngine,
@@ -11,6 +12,12 @@ import {
   CoreClientUnavailableError,
   UnavailableCoreExecutionGateway,
 } from "../../core/core-client";
+import { ExecutionAlreadyRunningError } from "../../core/execution-gateway";
+import { runGatewayTestRequest } from "../../test-providers/gateway-test-run";
+import { LiveTestRunProgress } from "../../test-providers/live-test-run-progress";
+import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
+import { Logger } from "../../utils/logger";
+import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
 import type {
   ExecutionDiagnostic,
   ExecutionDiscovery,
@@ -108,14 +115,62 @@ describe("SelectedExecutionGateway", () => {
     const router = new SelectedExecutionGateway(new ExecutionSelectionOwner(), { "legacy-direct": legacy, "core-client": gateway(complete.identity) });
     const prepared = await router.prepare(intent);
     const running = router.run(prepared);
-    await expect(router.prepare(intent)).rejects.toThrow("already in progress");
-    await expect(router.debug(prepared)).rejects.toThrow("already in progress");
+    await expect(router.prepare(intent)).rejects.toBeInstanceOf(ExecutionAlreadyRunningError);
+    await expect(router.debug(prepared)).rejects.toBeInstanceOf(ExecutionAlreadyRunningError);
     await router.cancel({ ...prepared });
     expect(legacy.cancel).not.toHaveBeenCalled();
     expect(router.running).toBe(true);
     resolve(complete);
     await running;
     expect(router.running).toBe(false);
+  });
+
+  it("warns the request that loses the start race, fails none of its roots and drops its handle", async () => {
+    const legacy = gateway(complete.identity);
+    let operations = 0;
+    vi.mocked(legacy.prepare).mockImplementation(async (preparedIntent) => ({
+      operationId: `operation-${++operations}`, identity: complete.identity, intent: preparedIntent,
+    }));
+    let finish!: (completion: RunCompletion) => void;
+    vi.mocked(legacy.run).mockReturnValue(new Promise((done) => {finish = done;}));
+    const router = new SelectedExecutionGateway(new ExecutionSelectionOwner(), { "legacy-direct": legacy, "core-client": gateway(complete.identity) });
+    const warn = vi.spyOn(vscode.window, "showWarningMessage");
+    const logger = Logger.create();
+    const request = () => {
+      const controller = new FakeTestController();
+      const roots = [new FakeTestItem("root", "root", { fsPath: "/ws/a.feature" })] as unknown as vscode.TestItem[];
+      const done = runGatewayTestRequest({
+        controller: controller as unknown as vscode.TestController,
+        request: new vscode.TestRunRequest(roots),
+        token: new vscode.CancellationTokenSource().token,
+        gateway: router,
+        intent,
+        roots,
+        parser: PlaywrightJsonParser.create(logger),
+        workingDir: "/ws",
+        logger,
+        createLive: (run) => LiveTestRunProgress.create({ run, roots, scenarioFor: () => undefined }),
+        start: (root, run) => run.started(root),
+        summarize: () => undefined,
+        apply: () => undefined,
+        cancel: () => undefined,
+      });
+      return { controller, done };
+    };
+
+    const winner = request();
+    const loser = request();
+    await loser.done;
+
+    expect(legacy.prepare).toHaveBeenCalledTimes(2);
+    expect(legacy.run).toHaveBeenCalledOnce();
+    expect(loser.controller.runs[0]?.outcome.failed).toEqual([]);
+    expect(warn).toHaveBeenCalledWith("A test run is already in progress.");
+    finish(complete);
+    await winner.done;
+    await router.dispose();
+    // Disposal cancels every handle still prepared, so a leaked one would show up here.
+    expect(legacy.cancel).not.toHaveBeenCalled();
   });
 
   it("cancels an active run before disposing both engines and rejects later selection", async () => {
