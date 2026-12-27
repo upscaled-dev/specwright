@@ -110,11 +110,6 @@ export class CommandBuilder {
     return this.finishPlaywright(playwrightParts);
   }
 
-  public buildTagCommand(tag: string): string {
-    const commands = this.buildTagCommandParts(tag);
-    return [commands.bddgenCommand, commands.playwrightCommand].filter(Boolean).join(" && ");
-  }
-
   public buildTagCommandParts(tag: string): RunCommandParts {
     return {
       ...this.finishPlaywright([this.config.playwrightCommand]),
@@ -159,11 +154,6 @@ export class CommandBuilder {
     // Keep a paused debug attempt from launching another copy after it fails.
     playwrightParts.push("--retries=0");
     return { bddgenCommand, playwrightCommand: playwrightParts.join(" ") };
-  }
-
-  public buildAllTestsCommand(): string {
-    const commands = this.buildAllTestsCommandParts();
-    return [commands.bddgenCommand, commands.playwrightCommand].filter(Boolean).join(" && ");
   }
 
   public buildAllTestsCommandParts(): RunCommandParts {

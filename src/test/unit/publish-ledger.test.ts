@@ -6,10 +6,10 @@ import {
   LedgerEntry,
   PublishLedger,
   PublishLedgerPersistenceError,
+  publicationIdentity,
   publishAttempt,
   STANDALONE_ARTIFACT_PREFIX,
   withLedgerEntry,
-  withUpdatedPending,
 } from "../../traceability/publish-ledger";
 import { buildExecutionRows } from "../../traceability/board-data";
 import type { RunArtifact } from "../../traceability/contracts";
@@ -119,34 +119,6 @@ describe("findLedgerEntry", () => {
   });
 });
 
-describe("withUpdatedPending", () => {
-  const entries = [
-    entry({ artifactId: "run-1", site: "acme.atlassian.net", pendingAttachments: ["/a", "/b"] }),
-    entry({ artifactId: "run-1", site: "other.atlassian.net", pendingAttachments: ["/c"] }),
-  ];
-
-  it("replaces the matching entry's pending list, leaving other-site entries untouched", () => {
-    const updated = withUpdatedPending(entries, "run-1", "acme.atlassian.net", ["/b"] as never);
-    expect(updated[0]!.pendingAttachments).toEqual(["/b"]);
-    expect(updated[1]!.pendingAttachments).toEqual(["/c"]);
-  });
-
-  it("is a no-op when nothing matches", () => {
-    expect(withUpdatedPending(entries, "run-9", "acme.atlassian.net", [])).toEqual(entries);
-  });
-
-  it("touches only the newest entry when the same run was published more than once", () => {
-    // recordPublish prepends, so index 0 is the newest publish of run-1 and index 1 the earlier one.
-    const republished = [
-      entry({ artifactId: "run-1", executionRef: "XNP-2", pendingAttachments: ["/new-a", "/new-b"] }),
-      entry({ artifactId: "run-1", executionRef: "XNP-1", pendingAttachments: ["/old-a"] }),
-    ];
-    const updated = withUpdatedPending(republished, "run-1", "acme.atlassian.net", ["/new-b"] as never);
-    expect(updated[0]!.pendingAttachments).toEqual(["/new-b"]);
-    expect(updated[1]!.pendingAttachments).toEqual(["/old-a"]);
-  });
-});
-
 // A standalone execution create: no run behind it, so it borrows the artifactId slot under the
 // namespace and carries no counts and nothing pending.
 function standalone(key = "XNP-7"): LedgerEntry {
@@ -178,17 +150,22 @@ describe("standalone execution entries", () => {
     expect(reloaded[0]!.passed).toBeUndefined();
   });
 
-  it("is never what a run's republish lookup finds, and never eats its pending update", () => {
-    const entries = [standalone(), entry({ artifactId: "run-1", executionRef: "XNP-1", pendingAttachments: ["/a"] })];
+  it("is never what a run's republish lookup finds, and never eats its pending update", async () => {
+    const [a, b] = [snapshot("a"), snapshot("b")];
+    const run = entry({ artifactId: "run-1", executionRef: "XNP-1", pendingAttachments: [a] });
+    const entries = [standalone(), run];
 
     // The republish banner looks up a run's randomUUID, which can never carry the namespace.
     expect(findLedgerEntry(entries, "run-1", "acme.atlassian.net")?.executionRef).toBe("XNP-1");
     expect(findLedgerEntry(entries, "standalone:XNP-7", "acme.atlassian.net")?.mode).toBe("created-empty");
 
-    const updated = withUpdatedPending(entries, "run-1", "acme.atlassian.net", ["/b"] as never);
+    const ledger = new PublishLedger(fakeMemento(entries), logger);
+    await ledger.addPendingAttachment("run-1", run.site, publicationIdentity(run), b);
+    await ledger.reservePendingAttachment("run-1", run.site, publicationIdentity(run), a.ref);
 
+    const updated = ledger.entriesForSite(run.site);
     expect(updated[0]).toEqual(standalone());
-    expect(updated[1]!.pendingAttachments).toEqual(["/b"]);
+    expect(updated[1]!.pendingAttachments).toEqual([b]);
   });
 
   // The parent history includes the empty creation and every publish that later named the same key.
@@ -226,12 +203,17 @@ describe("standalone execution entries", () => {
 
 describe("PublishLedger", () => {
   it("rejects corrupt persisted records while keeping a readable published entry", async () => {
+    const file = snapshot("a");
     const valid = entry({ kind: "published" });
-    const ledger = new PublishLedger(fakeMemento([null, { ...entry(), kind: "unrecognized" }, valid]), logger);
+    const unreadable = { ...entry(), kind: "unrecognized" };
+    const memento = fakeMemento([null, unreadable, valid]);
+    const ledger = new PublishLedger(memento, logger);
     await ledger.ready();
     expect(ledger.entriesForSite("acme.atlassian.net")).toEqual([valid]);
-    await expect(ledger.setPendingAttachments("absent-run", "acme.atlassian.net", [])).resolves.toEqual([]);
-    expect(ledger.entriesForSite("acme.atlassian.net")).toEqual([valid]);
+    await ledger.addPendingAttachment(valid.artifactId, valid.site, publicationIdentity(valid), file);
+    const updated = { ...valid, pendingAttachments: [file], unpreparedEvidence: 0 };
+    expect(ledger.entriesForSite("acme.atlassian.net")).toEqual([updated]);
+    expect(memento.get("specwright.publishLedger")).toEqual([null, unreadable, updated]);
   });
 
   it("keeps a non-Error persistence failure visible to the caller without landing memory state", async () => {
@@ -658,22 +640,6 @@ describe("PublishLedger", () => {
     expect(ledger.entriesForSite("acme.atlassian.net").map((e) => e.artifactId)).toEqual(["a"]);
   });
 
-  it("updates pending attachments and persists (resume/retry clears cleared files)", async () => {
-    const memento = fakeMemento();
-    const ledger = new PublishLedger(memento, logger);
-    const a = snapshot("a");
-    const b = snapshot("b");
-    await ledger.record(entry({ artifactId: "run-1", pendingAttachments: [a, b] }));
-
-    await ledger.setPendingAttachments("run-1", "acme.atlassian.net", [b]);
-    expect(ledger.find("run-1", "acme.atlassian.net")?.pendingAttachments).toEqual([b]);
-
-    await ledger.setPendingAttachments("run-1", "acme.atlassian.net", []);
-    expect(ledger.find("run-1", "acme.atlassian.net")?.pendingAttachments).toEqual([]);
-    const persisted = memento.store.get("specwright.publishLedger") as LedgerEntry[];
-    expect(persisted[0]!.pendingAttachments).toEqual([]);
-  });
-
   it("clear drops every site's entries, persists the empty list, and reports how many went", async () => {
     const memento = fakeMemento([
       entry({ artifactId: "a", site: "acme.atlassian.net" }),
@@ -699,18 +665,35 @@ describe("PublishLedger", () => {
     const ledger = new PublishLedger(memento, logger);
     // Publish the same run twice: two entries, newest first, each with its own pending files.
     const oldA = snapshot("old-a");
-    const newA = snapshot("new-a");
-    const newB = snapshot("new-b");
+    const newA = snapshot("a-new");
+    const newB = snapshot("b-new");
     await ledger.record(entry({ artifactId: "run-1", executionRef: "XNP-1", publishedAt: 1000, pendingAttachments: [oldA] }));
-    await ledger.record(entry({ artifactId: "run-1", executionRef: "XNP-2", publishedAt: 2000, pendingAttachments: [newA, newB] }));
+    await ledger.record(entry({ artifactId: "run-1", executionRef: "XNP-2", publishedAt: 2000, pendingAttachments: [newA] }));
 
     // The banner's attach-pending action replays the newest publish's files.
-    await ledger.setPendingAttachments("run-1", "acme.atlassian.net", [newB]);
+    const newest = publicationIdentity(ledger.find("run-1", "acme.atlassian.net")!);
+    await ledger.addPendingAttachment("run-1", "acme.atlassian.net", newest, newB);
+    await ledger.reservePendingAttachment("run-1", "acme.atlassian.net", newest, newA.ref);
 
     const bySite = ledger.entriesForSite("acme.atlassian.net");
     expect(bySite[0]!.executionRef).toBe("XNP-2");
     expect(bySite[0]!.pendingAttachments).toEqual([newB]);
     expect(bySite[1]!.executionRef).toBe("XNP-1");
     expect(bySite[1]!.pendingAttachments).toEqual([oldA]);
+  });
+
+  it("reserving and restoring a file leaves the run's earlier publish unchanged", async () => {
+    const ledger = new PublishLedger(fakeMemento(), logger);
+    const site = "acme.atlassian.net";
+    const file = snapshot("new");
+    const earlier = entry({ executionRef: "XNP-1", publishedAt: 1000, pendingAttachments: [snapshot("old")] });
+    const newest = entry({ executionRef: "XNP-2", publishedAt: 2000, pendingAttachments: [file] });
+    await ledger.record(earlier);
+    await ledger.record(newest);
+
+    const reservation = await ledger.reservePendingAttachment("run-1", site, publicationIdentity(newest), file.ref);
+    expect(ledger.entriesForSite(site)[1]).toEqual(earlier);
+    await reservation.restore();
+    expect(ledger.entriesForSite(site)[1]).toEqual(earlier);
   });
 });

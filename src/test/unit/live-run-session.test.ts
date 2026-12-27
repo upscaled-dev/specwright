@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { LiveReporterRecord, LiveTestEndRecord } from "../../core/live-reporter-protocol";
 import { LIVE_REPORT_FILE_ENV } from "../../core/live-reporter-protocol";
 import { DetailBudget } from "../../core/execution-limits";
-import { openLiveRunSession, type LiveRunHandle, type LiveRunStatus } from "../../core/live-run-session";
+import { openLiveRunSession, type LiveRunHandle } from "../../core/live-run-session";
 import type { ScenarioResult } from "../../utils/playwright-json-parser";
 import type { RunProgress } from "../../core/run-progress";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
@@ -251,15 +251,13 @@ describe("openLiveRunSession", () => {
     expect(recovered[0]?.finalAttachmentPaths).toBeUndefined();
   });
 
-  it("replaces failed counters when the same logical scenario retry passes", () => {
-    const statuses: LiveRunStatus[] = [];
+  it("keeps only the latest result when the same logical scenario reports again", () => {
     const results: ScenarioResult[] = [];
     const errors: Error[] = [];
     const handle = openLiveRunSession({
       liveReportPath: path.join(root, "live.jsonl"),
       reporterPath: "/extension/specwright-live-reporter.js",
       progress: { onTestEnd: (result) => results.push(result) },
-      onStatus: (status) => statuses.push(status),
       onError: (error) => errors.push(error),
     });
     expect(handle).toBeDefined();
@@ -303,14 +301,6 @@ describe("openLiveRunSession", () => {
 
     handle!.stream.finish();
 
-    expect(statuses).toEqual([
-      { passed: 0, failed: 0, completed: 0, total: 1 },
-      { passed: 0, failed: 1, completed: 1, total: 1 },
-      { passed: 1, failed: 0, completed: 1, total: 1 },
-      { passed: 0, failed: 0, completed: 1, total: 1 },
-      { passed: 1, failed: 0, completed: 1, total: 1 },
-      { passed: 0, failed: 1, completed: 1, total: 1 },
-    ]);
     expect(results.map((result) => result.status)).toEqual(["failed", "passed", "skipped", "passed", "failed"]);
     expect(handle!.recoverResults([])).toEqual([results[4]]);
     const chromiumFinal = {
@@ -327,12 +317,10 @@ describe("openLiveRunSession", () => {
     // Retention serializes the landing case and its compact twin, nothing else. Re-serializing or
     // re-walking what is already retained would square this count.
     const stringify = vi.spyOn(JSON, "stringify");
-    const statuses: LiveRunStatus[] = [];
     const handle = openLiveRunSession({
       liveReportPath: path.join(root, "live.jsonl"),
       reporterPath: "/extension/specwright-live-reporter.js",
       progress: {},
-      onStatus: (status) => statuses.push(status),
       onError: () => {},
     });
     const cases = 300;
@@ -365,9 +353,9 @@ describe("openLiveRunSession", () => {
 
     handle!.stream.finish();
 
-    expect(statuses.at(-1)).toEqual({ passed: 270, failed: 30, completed: cases, total: cases });
     expect(stringify.mock.calls.length - baseline).toBeLessThanOrEqual(3 * cases);
     stringify.mockRestore();
+    expect(handle!.recoverResults([])).toHaveLength(cases);
   });
 
   it("retains every case while dropping the bulky payload past the per-run budget", () => {
@@ -376,7 +364,6 @@ describe("openLiveRunSession", () => {
       liveReportPath: path.join(root, "live.jsonl"),
       reporterPath: "/extension/specwright-live-reporter.js",
       progress: {},
-      onStatus: () => {},
       onError: (error) => errors.push(error),
     });
     const cases = 200;
@@ -448,6 +435,25 @@ describe("openLiveRunSession", () => {
     expect(budget.take(96)).toBe("charged");
   });
 
+  it("gives back the bytes of a replaced result so the next copy keeps its stack", () => {
+    const stack = "s".repeat(3000);
+    const observed: ScenarioResult[] = [];
+    const handle = openLiveRunSession({
+      liveReportPath: path.join(root, "live.jsonl"), reporterPath: "/extension/reporter.js",
+      detailBudget: new DetailBudget(4096), progress: { onTestEnd: (result) => observed.push(result) },
+      onError: (error) => {throw error;},
+    })!;
+    const record: LiveTestEndRecord = {
+      kind: "test-end", file: specPath, line: 7, title: "Login", titlePath: ["Login"],
+      status: "failed", expectedStatus: "passed", durationMs: 1, retry: 0, retries: 1,
+      projectName: "chromium", completed: 1, total: 1, errorStack: stack,
+    };
+    const records = [record, { ...record, retry: 1 }];
+    fs.appendFileSync(handle.env[LIVE_REPORT_FILE_ENV]!, `${records.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    handle.stream.finish();
+    expect(observed.map((result) => result.errorStack)).toEqual([stack, stack]);
+  });
+
   it("spends one detail budget across every session a run opens", () => {
     // Sized so the first case fits and a second copy cannot: with a budget per session instead of
     // per run, the second invocation would retain its stack too.
@@ -460,7 +466,6 @@ describe("openLiveRunSession", () => {
         reporterPath: "/extension/specwright-live-reporter.js",
         progress: {},
         detailBudget: budget,
-        onStatus: () => {},
         onError: (error) => errors.push(error),
       });
       expect(handle).toBeDefined();

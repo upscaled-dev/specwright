@@ -185,36 +185,39 @@ describe("CommandBuilder", () => {
     expect(cmd).not.toContain(".spec.js:");
   });
 
-  it("omits the injected --reporter when useConfigReporters is set, so config reporters survive", async () => {
+  it("omits the injected --reporter when useConfigReporters is set, so config reporters survive", () => {
     const builder = CommandBuilder.create(makeConfig({ useConfigReporters: true }) as never, loggerStub());
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).not.toContain("--reporter");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).not.toContain("--reporter");
   });
 
-  it("still injects --reporter when useConfigReporters is off (default)", async () => {
+  it("still injects --reporter when useConfigReporters is off (default)", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).toContain("--reporter=list");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).toContain("--reporter=list");
   });
 
-  it("passes --tags to bddgen", async () => {
+  it("passes --tags to bddgen", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
-    const cmd = await builder.buildTagCommand("@smoke and not @wip");
-    expect(cmd).toContain('npx bddgen --tags "@smoke and not @wip"');
+    const { bddgenCommand } = builder.buildTagCommandParts("@smoke and not @wip");
+    expect(bddgenCommand).toContain('npx bddgen --tags "@smoke and not @wip"');
   });
 
-  it("omits bddgen when bddgenCommand is empty", async () => {
+  it("omits bddgen when bddgenCommand is empty", () => {
     const builder = CommandBuilder.create(makeConfig({ bddgenCommand: "" }) as never, loggerStub());
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).not.toContain("bddgen");
-    expect(cmd).toMatch(/^npx playwright test/);
+    const { bddgenCommand, playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(bddgenCommand).toBeUndefined();
+    expect(playwrightCommand).not.toContain("bddgen");
+    expect(playwrightCommand).toMatch(/^npx playwright test/);
   });
 
   it("skips bddgen on every route when bddgenCommand is empty, tag expression or not", () => {
     const builder = CommandBuilder.create(makeConfig({ bddgenCommand: "" }) as never, loggerStub());
     const expression = "@smoke and not (@wip or @slow)";
 
-    expect(builder.buildTagCommand(expression)).toMatch(/^npx playwright test/);
+    const tagged = builder.buildTagCommandParts(expression);
+    expect(tagged.bddgenCommand).toBeUndefined();
+    expect(tagged.playwrightCommand).toMatch(/^npx playwright test/);
     expect(builder.buildBddgen(expression)).toBeUndefined();
     expect(builder.buildScenarioCommandParts({
       filePath: "/abs/features/a.feature",
@@ -228,19 +231,19 @@ describe("CommandBuilder", () => {
     }).bddgenCommand).toBeUndefined();
   });
 
-  it("adds --workers when parallel execution is enabled", async () => {
+  it("adds --workers when parallel execution is enabled", () => {
     const builder = CommandBuilder.create(
       makeConfig({ parallelExecution: true, maxParallelProcesses: 6 }) as never,
       loggerStub()
     );
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).toContain("--workers=6");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).toContain("--workers=6");
   });
 
-  it("uses --list for dry run", async () => {
+  it("uses --list for dry run", () => {
     const builder = CommandBuilder.create(makeConfig({ dryRun: true }) as never, loggerStub());
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).toContain("--list");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).toContain("--list");
   });
 
   it("splits debug into a bddgen half and a playwright half grepped without the Inspector --debug flag", () => {
@@ -322,25 +325,25 @@ describe("CommandBuilder", () => {
     expect(playwrightCommand).toContain(".features-gen/features/login");
   });
 
-  it("adds --workers when setForceParallel(true) is set, even if parallelExecution=false", async () => {
+  it("adds --workers when setForceParallel(true) is set, even if parallelExecution=false", () => {
     const builder = CommandBuilder.create(
       makeConfig({ parallelExecution: false, maxParallelProcesses: 3 }) as never,
       loggerStub()
     );
     builder.setForceParallel(true);
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).toContain("--workers=3");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).toContain("--workers=3");
   });
 
-  it("omits --workers after setForceParallel(false) is set", async () => {
+  it("omits --workers after setForceParallel(false) is set", () => {
     const builder = CommandBuilder.create(
       makeConfig({ parallelExecution: false, maxParallelProcesses: 3 }) as never,
       loggerStub()
     );
     builder.setForceParallel(true);
     builder.setForceParallel(false);
-    const cmd = await builder.buildAllTestsCommand();
-    expect(cmd).not.toContain("--workers");
+    const { playwrightCommand } = builder.buildAllTestsCommandParts();
+    expect(playwrightCommand).not.toContain("--workers");
   });
 
   it("passes a positional path filter to playwright, not a --grep", () => {

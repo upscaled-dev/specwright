@@ -78,7 +78,7 @@ const MAX_ENTRIES = 50;
 
 // A standalone execution create has no run artifact, so it borrows the `artifactId` slot under this
 // namespace: `standalone:<KEY>`. Run artifacts are `randomUUID` values, which can never start with it, so
-// every artifactId reader here and on the board (`findLedgerEntry`, `withUpdatedPending`, and by
+// every artifactId reader here and on the board (`findLedgerEntry`, and by
 // extension the republish banner and the pending-attachment replay) is looking up an id a real run gave
 // it and can never resolve to a standalone entry.
 export const STANDALONE_ARTIFACT_PREFIX = "standalone:";
@@ -125,20 +125,6 @@ export function findLedgerPublication(
   return entries.find((entry) =>
     matchesRun(entry, artifactId, site) && publicationIdentity(entry) === publicationId
   );
-}
-
-// Replaces the pending list of the NEWEST matching entry only (order preserved); the resume/retry
-// routine records which files are still pending after a replay. A republished run has one entry per
-// publish (recordPublish prepends), so touching only the first match keeps an earlier publish's
-// pending record intact. A no-op when nothing matches.
-export function withUpdatedPending(
-  entries: readonly LedgerEntry[],
-  artifactId: string,
-  site: string,
-  pendingAttachments: readonly AttachmentSnapshot[]
-): LedgerEntry[] {
-  const newest = entries.findIndex((entry) => matchesRun(entry, artifactId, site));
-  return entries.map((entry, index) => (index === newest ? { ...entry, pendingAttachments } : entry));
 }
 
 function isOptional(value: unknown, guard: (value: unknown) => boolean): boolean {
@@ -342,21 +328,6 @@ export class PublishLedger {
       // The refusal stands even when this save fails, and the next save then clears the stored record.
       this.entries = next;
       return { next, result: undefined };
-    });
-  }
-
-  // Replay result for the resume/retry routine: the still-pending files replace the entry's list, so a
-  // fully-cleared upload leaves an empty `pendingAttachments` and a reload shows no outstanding work.
-  public setPendingAttachments(
-    artifactId: string,
-    site: string,
-    pendingAttachments: readonly AttachmentSnapshot[]
-  ): Promise<AttachmentSnapshot[]> {
-    return this.update((current) => {
-      const before = findLedgerEntry(current, artifactId, site)?.pendingAttachments ?? [];
-      const next = withUpdatedPending(current, artifactId, site, pendingAttachments);
-      const retained = new Set(pendingAttachments.map((snapshot) => snapshot.ref));
-      return { next, result: this.allowsSnapshotCleanup ? before.filter((snapshot) => !retained.has(snapshot.ref)) : [] };
     });
   }
 

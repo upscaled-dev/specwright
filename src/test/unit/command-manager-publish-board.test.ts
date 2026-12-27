@@ -27,7 +27,7 @@ import {
   captureFileVersions,
   RunArtifactStore,
 } from "../../traceability/run-artifact-store";
-import { type LedgerEntry, PublishLedger } from "../../traceability/publish-ledger";
+import { type LedgerEntry, publicationIdentity, PublishLedger } from "../../traceability/publish-ledger";
 import { AttachmentSpool } from "../../traceability/attachment-spool";
 import type { TraceabilitySnapshot, TraceLink } from "../../traceability/traceability-model";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
@@ -3390,9 +3390,10 @@ describe("traceability pending attachments against a reference the response neve
       meta = { enabled: true, uploadLimit: 1024 };
       const [legacySnapshot] = await supportedSpool.seal([paths[0]!]);
       const legacy = { ...legacySnapshot!, name: "legacy%.zip" };
+      const publication = publicationIdentity(ledger.find("run-1", SITE)!);
       const recoverable = snapshots.filter(({ name }) => name !== "uncertain.zip" && name !== "uploaded.zip");
       if (ambiguous) {
-        await ledger.setPendingAttachments("run-1", SITE, [...snapshots, legacy]);
+        await ledger.addPendingAttachment("run-1", SITE, publication, legacy);
         const discard = vi.spyOn(AttachmentSpool.prototype, "discard").mockReturnValue(0);
         failWrites = true;
         const writesBeforeReservation = update.mock.calls.length;
@@ -3425,7 +3426,7 @@ describe("traceability pending attachments against a reference the response neve
         expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("legacy%.zip has characters Jira rejects"));
       } else {
         expect(info).toHaveBeenLastCalledWith("XNP-9: 1 pending attachment(s) uploaded.");
-        await ledger.setPendingAttachments("run-1", SITE, [legacy]);
+        await ledger.addPendingAttachment("run-1", SITE, publication, legacy);
         expect(await delegate.attachPending("run-1")).toEqual({ remaining: 0 });
         expect(warn).toHaveBeenLastCalledWith(expect.stringContaining("Rename the original file and attach it directly in Jira."));
       }

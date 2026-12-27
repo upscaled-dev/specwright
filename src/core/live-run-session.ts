@@ -5,19 +5,12 @@ import { LiveRunStream } from "./live-run-stream";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { DetailBudget } from "./execution-limits";
 import { refIdentity, scenarioRefFromResult } from "../traceability/scenario-ref";
-import { scenarioReportContext, type ScenarioResult, type ScenarioStatus } from "../utils/playwright-json-parser";
+import { scenarioReportContext, type ScenarioResult } from "../utils/playwright-json-parser";
 
 export interface LiveRunHandle {
   readonly stream: LiveRunStream;
   readonly env: NodeJS.ProcessEnv;
   recoverResults(finalResults: readonly ScenarioResult[]): ScenarioResult[];
-}
-
-export interface LiveRunStatus {
-  readonly passed: number;
-  readonly failed: number;
-  readonly completed: number;
-  readonly total: number;
 }
 
 interface LiveRunSessionOptions {
@@ -27,7 +20,6 @@ interface LiveRunSessionOptions {
   readonly signal?: AbortSignal | undefined;
   // Shared by every invocation of one run; absent means this session is the whole run.
   readonly detailBudget?: DetailBudget | undefined;
-  readonly onStatus?: ((status: LiveRunStatus) => void) | undefined;
   readonly onError: (error: Error) => void;
 }
 
@@ -47,8 +39,6 @@ function groupKey(result: ScenarioResult, generatedFile: string, generatedLine: 
 export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandle | undefined {
   try {
     fs.writeFileSync(options.liveReportPath, "", "utf8");
-    let passed = 0;
-    let failed = 0;
     let completed = 0;
     let total = 0;
     let retrying = 0;
@@ -58,14 +48,9 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
     // Each record is the reporter's aggregate across projects, so it replaces the previous one
     // even when a different project is now the worst.
     const resultByGroup = new Map<string, RetainedResult>();
-    const adjustRunCount = (status: ScenarioStatus, by: 1 | -1): void => {
-      if (status === "passed") {passed += by;}
-      else if (status === "failed") {failed += by;}
-    };
     const retain = (key: string, result: ScenarioResult): ScenarioResult => {
       const previous = resultByGroup.get(key);
       if (previous !== undefined) {
-        adjustRunCount(previous.result.status, -1);
         budget.release(
           previous.detailBytes,
           previous.detailBytes > 0 ? previous.result : undefined
@@ -73,7 +58,6 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
       }
       const retained = budget.retain(result);
       resultByGroup.set(key, retained);
-      adjustRunCount(result.status, 1);
       return retained.result;
     };
     const stream = LiveRunStream.watch(options.liveReportPath, {
@@ -84,7 +68,6 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
         completed = 0;
         retrying = 0;
         running();
-        options.onStatus?.({ passed, failed, completed: 0, total: record.total });
         options.progress.onBegin?.(record.total);
       },
       onTestEnd: (result, record) => {
@@ -96,7 +79,6 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
         completed = record.completed;
         total = record.total;
         running();
-        options.onStatus?.({ passed, failed, completed: record.completed, total: record.total });
         options.progress.onTestEnd?.(observed, record.completed, record.total);
       },
       onProgress: (record) => {
