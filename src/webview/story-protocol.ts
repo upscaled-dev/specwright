@@ -19,6 +19,8 @@ export interface StoryCriterion {
   passed: number;
   failed: number;
   evidence?: Partial<Record<CriterionEvidence, number>>;
+  /** Records existing tags that the loaded Jira story does not define. It cannot be linked. */
+  unlisted?: true;
 }
 
 type CriterionLabel = Pick<StoryCriterion, "id" | "displayId" | "label">;

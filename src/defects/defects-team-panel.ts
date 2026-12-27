@@ -43,6 +43,7 @@ export class DefectsTeamPanel {
   private associatedIssues: readonly TrackedDefect[] = [];
   private readonly matched = new Map<string, MatchSnapshot>();
   private lookupRead: AbortController | undefined;
+  private explainedScan: string | undefined;
   private detailRead: { readonly id: string; readonly controller: AbortController } | undefined;
   private detailId: string | undefined;
   private refreshing: Promise<void> | undefined;
@@ -270,7 +271,9 @@ export class DefectsTeamPanel {
       signal.throwIfAborted();
       this.admit(epoch);
       if (this.detailId !== id || this.tab !== "tracked") {return { state: "cancelled", notice: "Verification was cancelled." };}
-      if (!cases) {throw new Error("The current checkout could not be scanned for exact cases.");}
+      if (!cases || cases.incomplete) {
+        throw new Error(`The current checkout could not be scanned for exact cases${cases ? ` because ${cases.incomplete}` : ""}.`);
+      }
       const exact = cases.exact(identity);
       if (!exact?.sourceVersion) {
         throw new Error(`The saved case ${[identity.id, identity.example].filter(Boolean).join(" / ")} is missing or ambiguous in this checkout. Restore a unique case and example ID or link a failure from the intended case.`);
@@ -305,6 +308,7 @@ export class DefectsTeamPanel {
     if (tracking?.health === "denied") {this.clearReads();}
     this.post({ type: "tracking", tracking,
       configError: !scope && Boolean(this.config.defectsSuiteId || this.config.defectsProjects.length) });
+    if (this.selected && !this.selected.identity && this.explainedScan !== this.tracking.blockedScan) {this.lookup(this.selected);}
   }
 
   private lookup(target: Target & { readonly identity?: DefectCase | undefined }): void {
@@ -313,7 +317,11 @@ export class DefectsTeamPanel {
     const identity = target.identity;
     const connection = this.connection;
     if (!identity) {
-      this.associated(target, [], "This run has no unique case and example ID. You can link an issue by key.");
+      const reason = this.tracking.blockedScan;
+      this.explainedScan = reason;
+      this.associated(target, [], reason
+        ? `This run has no saved case and example ID. The current checkout cannot be checked for unique IDs because ${reason}. You can link an issue by key.`
+        : "This run has no unique case and example ID. You can link an issue by key.");
     } else {
       const cached = this.cachedMatches(scope, identity);
       this.associated(target, cached, connection ? "Checking Jira for associated defects…" : "Connect Jira Cloud to check for associated defects.");

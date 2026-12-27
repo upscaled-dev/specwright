@@ -120,7 +120,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     expect(documentUri).toBe("playwrightBddRunner.testInsights");
     dom = new JSDOM(webview.html, { pretendToBeVisual: true, runScripts: "outside-only" });
     dom.window.HTMLElement.prototype.scrollIntoView = () => undefined;
-    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: receive }) });
+    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: receive, getState: () => undefined, setState: () => undefined }) });
     const document = dom.window.document;
     dom.window.eval(browserCode);
     const find = <T extends HTMLElement = HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
@@ -622,7 +622,7 @@ it("handles empty and unavailable reports without inventing chart outcomes or en
   try {
     const { window } = dom;
     const request = vi.fn();
-    Object.defineProperty(window, "acquireVsCodeApi", { value: () => ({ postMessage: request }) });
+    Object.defineProperty(window, "acquireVsCodeApi", { value: () => ({ postMessage: request, getState: () => undefined, setState: () => undefined }) });
     window.eval(bundle);
     const post = (data: unknown): void => {window.dispatchEvent(new window.MessageEvent("message", { data }));};
     const document = window.document;

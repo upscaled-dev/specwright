@@ -12,9 +12,10 @@ import { readDefectCases, type DefectCases } from "../../defects/defect-cases";
 import { DefectHistory } from "../../defects/defect-history";
 import { DefectsPanel } from "../../defects/defects-panel";
 import { FeatureParser } from "../../parsers/feature-parser";
+import { sourceFileVersion } from "../../traceability/file-version";
 import { RunArtifactStore } from "../../traceability/run-artifact-store";
 import { Logger } from "../../utils/logger";
-import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
+import { normalizePathKey, PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
 import type { DefectVerification, DefectsHostMessage } from "../../webview/defects-protocol";
@@ -1542,4 +1543,105 @@ describe("Shared Defects editor", () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+});
+
+it("names the feature file that prevents case matching for a recorded failure", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-blocked-cases-"));
+  const checkout = path.join(root, "checkout.feature");
+  const large = path.join(root, "large.feature");
+  await fs.writeFile(checkout, "Feature: Checkout\n  @SW_CASE_pay-card\n  Scenario: Pay by card\n    Given a card\n");
+  await fs.writeFile(large, `Feature: Private catalogue\n${" ".repeat(300 * 1024)}`);
+  const find = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue([checkout, large].map((file) => vscode.Uri.file(file)));
+  const folder = vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockReturnValue({ uri: vscode.Uri.file(root), name: "checkout", index: 0 });
+  const logger = Logger.create();
+  const parser = FeatureParser.create(logger);
+  const state = memoryState();
+  const readCases = vi.fn((signal: AbortSignal) => readDefectCases(parser, signal));
+  const history = new DefectHistory(state, parser, () => undefined, {
+    suite: () => "checkout", cases: (signal) => readDefectCases(parser, signal),
+  });
+  const config = makeConfig({ workingDirectory: root });
+  vi.spyOn(config, "defectsSuiteId", "get").mockReturnValue("checkout");
+  vi.spyOn(config, "defectsProjects", "get").mockReturnValue(["SHOP"]);
+  vi.spyOn(config, "xraySiteUrl", "get").mockReturnValue("acme.atlassian.net");
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ issues: [], isLast: true })));
+  history.begin(1);
+  await history.addShard(1, {
+    workingDir: root, workspaceRoot: root, command: "playwright test", success: false, exitCode: 1,
+    fileVersions: new Map([[normalizePathKey(checkout), sourceFileVersion(checkout)!]]),
+    details: ["Chromium", "WebKit"].map((projectName) => ({
+      featurePath: checkout, scenarioName: "Pay by card", lineNumber: 3, projectName, status: "failed" as const,
+    })),
+  });
+  await history.seal(1, { id: "checkout-1", createdAt: Date.now(), results: [], shards: [], preflight: [],
+    selection: { kind: "suite" }, state: "complete" });
+  expect(history.list()[0]?.failures[0]?.teamCase).toBeUndefined();
+  const { dom, dispose, creds } = mount(history, state, root, logger, config, () => true, readCases);
+  try {
+    dom.window.eval(await browserClientCode("defects"));
+    const notice = () => dom.window.document.getElementById("associated-notice")?.textContent;
+    await vi.waitFor(() => expect(notice()).toContain("no unique case and example ID"));
+    expect(readCases).not.toHaveBeenCalled();
+    await creds.setJiraCredentials("acme.atlassian.net", "alex@example.com", "test-alex");
+    await vi.waitFor(() => expect(notice()).toContain("large.feature exceeds 256 KiB"));
+    expect(notice()).toContain("link an issue by key");
+    expect(notice()).not.toContain("Private catalogue");
+    const scans = readCases.mock.calls.length;
+    const summary = dom.window.document.getElementById("position");
+    dom.window.document.querySelector<HTMLButtonElement>("#next")!.click();
+    await vi.waitFor(() => expect(notice()).toContain("large.feature exceeds 256 KiB"));
+    expect(summary?.textContent).toBe("2 of 2");
+    expect(readCases).toHaveBeenCalledTimes(scans);
+  } finally {
+    vi.unstubAllGlobals();
+    await dispose();
+    history.dispose();
+    find.mockRestore();
+    folder.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps keyboard focus on the run or failure that was selected", async () => {
+  const root = os.tmpdir();
+  const logger = Logger.create();
+  const state = memoryState();
+  const history = new DefectHistory(state, FeatureParser.create(logger));
+  for (const index of [1, 2]) {
+    history.begin(index);
+    await history.addShard(index, {
+      workingDir: root, command: "playwright test", success: false, exitCode: 1,
+      details: ["Visa", "Amex"].map((card) => ({
+        featurePath: path.join(root, "checkout.feature"), scenarioName: `${card} ${index}`, status: "failed" as const,
+      })),
+    });
+    await history.seal(index, { id: `checkout-${index}`, createdAt: Date.now(), results: [], shards: [], preflight: [],
+      selection: { kind: "suite" }, state: "complete" });
+  }
+  const { dom, dispose } = mount(history, state, root, logger);
+  try {
+    dom.window.eval(await browserClientCode("defects"));
+    const document = dom.window.document;
+    const summary = document.querySelector<HTMLInputElement>("#summary")!;
+    await vi.waitFor(() => expect(summary.value).toBe("Visa 2"));
+    const activate = (list: string): void => {
+      const row = document.querySelectorAll<HTMLButtonElement>(`#${list} .row`)[1]!;
+      row.focus();
+      row.click();
+      const selected = document.querySelectorAll<HTMLButtonElement>(`#${list} .row`)[1]!;
+      expect(selected.getAttribute("aria-pressed")).toBe("true");
+      expect(document.activeElement).toBe(selected);
+    };
+    activate("runs");
+    await vi.waitFor(() => expect(summary.value).toBe("Visa 1"));
+    activate("failures");
+    await vi.waitFor(() => expect(summary.value).toBe("Amex 1"));
+    summary.focus();
+    await history.pin("checkout-2");
+    await vi.waitFor(() => expect(document.getElementById("runs")?.textContent).toContain("(pinned)"));
+    expect(document.activeElement).toBe(summary);
+  } finally {
+    await dispose();
+    history.dispose();
+  }
 });

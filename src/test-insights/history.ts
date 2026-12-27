@@ -81,6 +81,7 @@ export class TestInsightsHistory {
   private readonly index = new Map<string, StoredRun>();
   private readonly failures = new Map<HistoryOperation, string>();
   private scanFailure = "";
+  private capacityReported = false;
   private disposed = false;
 
   constructor(
@@ -141,7 +142,12 @@ export class TestInsightsHistory {
           throw new Error("An imported report ID conflicts with existing history.");
         }
         if (files >= MAX_RUNS || bytes + Buffer.byteLength(payload) > MAX_BYTES) {
-          this.noteFailure(operation, operation === "import" ? `Import failed. ${CAPACITY}` : CAPACITY);
+          if (operation === "import") {this.noteFailure(operation, `Import failed. ${CAPACITY}`);}
+          else if (this.capacityReported) {this.failures.set(operation, CAPACITY);}
+          else {
+            this.capacityReported = true;
+            this.noteFailure(operation, CAPACITY);
+          }
           return "rejected";
         }
         await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });

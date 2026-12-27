@@ -3,7 +3,7 @@ import { JSDOM } from "jsdom";
 import { expect, it, vi } from "vitest";
 import { parseImportedPlaywrightReport } from "../../test-insights/playwright-report-import";
 import { renderTestInsightsDocument } from "../../test-insights/report-document";
-import { PLAYWRIGHT_IMPORT_COMMAND, type InsightReportRun } from "../../webview/test-insights-protocol";
+import { PLAYWRIGHT_IMPORT_COMMAND, utcDay, type InsightReportRun, type InsightsRequest } from "../../webview/test-insights-protocol";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
 function run(origin: "imported" | "specwright" | undefined, startedAt: number): InsightReportRun {
@@ -18,7 +18,7 @@ it("imports from the toolbar and selects the older imported run without retainin
   try {
     const request = vi.fn();
     dom.window.HTMLElement.prototype.scrollIntoView = vi.fn();
-    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: request }) });
+    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: request, getState: () => undefined, setState: () => undefined }) });
     dom.window.eval(bundle);
     const document = dom.window.document;
     const find = <T extends HTMLElement = HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
@@ -49,7 +49,7 @@ it("explains JSON imports, copies only the host command, and keeps a valid sampl
   const dom = new JSDOM(renderTestInsightsDocument("test-nonce", { uri: "test-insights.js" }), { pretendToBeVisual: true, runScripts: "outside-only" });
   try {
     const request = vi.fn();
-    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: request }) });
+    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({ postMessage: request, getState: () => undefined, setState: () => undefined }) });
     dom.window.eval(bundle);
     const document = dom.window.document;
     const find = <T extends HTMLElement = HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
@@ -102,4 +102,70 @@ it("explains JSON imports, copies only the host command, and keeps a valid sampl
     document.body.dispatchEvent(new dom.window.Event("pointerdown", { bubbles: true }));
     expect(dialog.hidden).toBe(true);
   } finally {dom.window.close();}
+});
+
+it("restores the period, filters, run and page after the tab is hidden", async () => {
+  const bundle = await browserClientCode("test-insights");
+  const day = Date.parse("2026-12-20T03:00:00.000Z");
+  const cases = (status: "P" | "F") => Array.from({ length: 120 }, (_, index) => ({ ...run(undefined, day).results[0]!,
+    id: `case-${index}`, name: `Checkout ${index}`, status }));
+  const older = { ...run(undefined, day), results: cases("F"), count: 120 };
+  const newer = { ...run(undefined, day + 1_000), results: cases("P"), count: 120 };
+  const outside = run(undefined, Date.parse("2026-12-23T03:00:00.000Z"));
+  let saved: unknown;
+  const show = (runs = [older, newer, outside]) => {
+    const dom = new JSDOM(renderTestInsightsDocument("test-nonce", { uri: "test-insights.js" }), { pretendToBeVisual: true, runScripts: "outside-only" });
+    dom.window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    const send = (data: unknown): void => {dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data }));};
+    Object.defineProperty(dom.window, "acquireVsCodeApi", { value: () => ({
+      postMessage: (message: InsightsRequest) => {
+        if (message.type !== "report") {return;}
+        const { from, through } = message.period;
+        send({ type: "report", period: message.period, notice: "",
+          runs: runs.filter(({ startedAt }) => utcDay(startedAt) >= from && utcDay(startedAt) <= through) });
+      },
+      getState: () => saved, setState: (state: unknown) => {saved = structuredClone(state);},
+    }) });
+    dom.window.eval(bundle);
+    send({ type: "catalog", runs, notice: "" });
+    const find = <T extends HTMLElement = HTMLElement>(selector: string): T => dom.window.document.querySelector<T>(selector)!;
+    const set = (selector: string, value: string, event: string): void => {
+      find<HTMLInputElement>(selector).value = value;
+      find(selector).dispatchEvent(new dom.window.Event(event));
+    };
+    return { dom, find, set };
+  };
+  const first = show();
+  try {
+    first.set("#from", "2026-12-20", "input");
+    first.set("#through", "2026-12-20", "input");
+    first.set("#run-selection", "0", "change");
+    first.set("#query", "checkout", "input");
+    first.set("#result", "F", "change");
+    first.set(".pager input", "2", "change");
+  } finally {first.dom.window.close();}
+  const view = (page: ReturnType<typeof show>) => [
+    ...["#period", "#from", "#through", "#run-selection", "#query", "#result", "#size", ".pager input"]
+      .map((selector) => page.find<HTMLInputElement>(selector).value),
+    page.find("#cases tr").textContent, page.find("#summary").textContent];
+  const second = show();
+  try {
+    expect(view(second)).toEqual(["custom", "2026-12-20", "2026-12-20", "0", "checkout", "F", expect.any(String), "2",
+      expect.stringContaining("Checkout"), expect.stringContaining(older.id.slice(0, 8))]);
+    second.set("#period", "7", "change");
+  } finally {second.dom.window.close();}
+  const third = show();
+  try {
+    expect(third.find<HTMLInputElement>("#period").value).toBe("7");
+    expect(third.find<HTMLInputElement>("#through").value).toBe("2026-12-23");
+    expect(third.find<HTMLInputElement>("#query").value).toBe("checkout");
+  } finally {third.dom.window.close();}
+  saved = { period: "custom", from: "2026-12-01", through: "2026-12-01", query: "", status: "", size: "25", page: 2 };
+  const empty = show([older, newer]);
+  try {
+    expect(empty.find("#message").textContent).toBe("No runs in this period.");
+    empty.set("#period", "7", "change");
+    expect(empty.find("#content").hidden).toBe(false);
+    expect(empty.find<HTMLInputElement>(".pager input").value).toBe("1");
+  } finally {empty.dom.window.close();}
 });

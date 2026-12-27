@@ -209,8 +209,7 @@ export function storyCatalog(
       const criterion = criterionTag(tag);
       if (!criterion || !keys.has(criterion.key)) {continue;}
       const { key, id: ref } = criterion;
-      const details = jira.get(key);
-      if (!details?.children.has(ref) && (!details?.readable || details.criteria.has(ref))) {associate(key, ref);}
+      if (!jira.get(key)?.children.has(ref)) {associate(key, ref);}
     }
     const sourceKey = location(scenario.filePath, scenario.lineNumber);
     const prior = evidence.get(sourceKey);
@@ -242,7 +241,8 @@ export function storyCatalog(
         ...(criterionEvidence ? { criterionEvidence } : {}) });
       count(story.summary, status);
       for (const cid of ids) {
-        const criterion = story.criteria.get(cid) ?? { key, id: cid, label: "Local mapping", total: 0, passed: 0, failed: 0,
+        const criterion: StoryCriterion = story.criteria.get(cid) ?? { key, id: cid, total: 0, passed: 0, failed: 0,
+          ...(details?.readable ? { label: "Local mapping, no unique match found in Jira", unlisted: true } : { label: "Local mapping" }),
           ...(details ? { evidence: {} } : {}) };
         if (details && criterion.evidence && criterionEvidence) {
           const state = reviews.evidence(key, cid, details, scenario, reviewVersion, runStart);
@@ -255,8 +255,9 @@ export function storyCatalog(
     }
   }
   for (const { summary, criteria } of stories.values()) {
-    summary.criteria = criteria.size;
-    summary.unmapped = [...criteria.values()].filter(c => !c.total).length;
+    const listed = [...criteria.values()].filter(c => !c.unlisted);
+    summary.criteria = listed.length;
+    summary.unmapped = listed.filter(c => !c.total).length;
   }
   return { stories, failures, parentOf, evidenceGap };
 }

@@ -5,7 +5,24 @@ import { DAY_MS, INSIGHTS_PERIOD_DAYS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, per
   type InsightPeriod, type InsightReportRun, type InsightResult, type InsightRun, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "./test-insights-protocol";
 
-declare function acquireVsCodeApi(): { postMessage(message: InsightsRequest): void };
+interface ViewState {
+  readonly period: string;
+  readonly from: string;
+  readonly through: string;
+  readonly query: string;
+  readonly status: string;
+  readonly size: string;
+  readonly page: number;
+  readonly exactCase?: string | undefined;
+  readonly run?: string | undefined;
+}
+
+interface ViewStorage {
+  getState(): ViewState | undefined;
+  setState(state: ViewState): void;
+}
+
+declare function acquireVsCodeApi(): ViewStorage & { postMessage(message: InsightsRequest): void };
 
 type PopulatedReport = ReturnType<typeof buildInsightsReport>;
 type RenderedRun = PopulatedReport["runs"][number];
@@ -111,6 +128,7 @@ class ReportView {
   private model = buildInsightsReport([]);
   private selected = 0;
   private page = 1;
+  private pendingPage: number | undefined;
   private matches: readonly InsightResult[] = [];
   private exactCase: string | undefined;
   private focusSelection = false;
@@ -123,11 +141,15 @@ class ReportView {
   private readonly singleRun = choice("single-run");
   private readonly runSelection = choice("run-selection");
 
-  constructor(private readonly request?: (message: InsightsRequest) => void) {
+  constructor(private readonly request?: (message: InsightsRequest) => void, private readonly storage?: ViewStorage) {
     element("limits").textContent = `Up to ${INSIGHTS_PERIOD_DAYS} days · ${number(INSIGHTS_RESULT_LIMIT)} results`;
-    this.singleRun.onchange = () => this.refresh();
-    this.period.onchange = () => {this.preset();};
-    this.from.oninput = this.through.oninput = () => {this.period.value = "custom"; this.refresh();};
+    this.singleRun.onchange = () => {this.pendingPage = undefined; this.refresh();};
+    this.period.onchange = () => {this.pendingPage = undefined; this.preset();};
+    this.from.oninput = this.through.oninput = () => {
+      this.pendingPage = undefined;
+      this.period.value = "custom";
+      this.refresh();
+    };
     button("resetPeriod").onclick = () => {this.reset();};
     button("cleanup").onclick = () => {
       const run = element("content").hidden ? undefined : this.model.runs[this.selected];
@@ -150,6 +172,29 @@ class ReportView {
       };
     }
     this.pagers.forEach((pager, i) => {this.bindPager(pager, i);});
+    const saved = this.storage?.getState();
+    if (saved) {this.restore(saved);}
+  }
+
+  private restore(saved: ViewState): void {
+    this.period.value = saved.period;
+    this.from.value = saved.from;
+    this.through.value = saved.through;
+    this.query.value = saved.query;
+    this.status.value = saved.status;
+    choice("size").value = saved.size;
+    this.exactCase = saved.exactCase;
+    this.offlineSelection = saved.run;
+    this.pendingPage = saved.page;
+  }
+
+  private save(): void {
+    this.storage?.setState({
+      period: this.period.value, from: this.from.value, through: this.through.value,
+      query: this.query.value, status: this.status.value, size: choice("size").value,
+      exactCase: this.exactCase, run: this.offlineSelection ?? this.model.runs[this.selected]?.id,
+      page: this.pendingPage ?? this.page,
+    });
   }
 
   private bindSectionNavigation(): void {
@@ -178,6 +223,7 @@ class ReportView {
         this.query.value = "";
         this.status.value = "";
         this.page = 1;
+        this.pendingPage = undefined;
         this.focusSelection = true;
         this.period.value = "custom";
         this.from.value = this.through.value = utcDay(selected.startedAt);
@@ -293,6 +339,7 @@ class ReportView {
     const dates = { from: utcDay(Date.parse(utcDay(latest.startedAt)) - 6 * DAY_MS), through: utcDay(latest.startedAt) };
     const count = this.inPeriod(this.catalog, dates).reduce((sum, run) => sum + run.count, 0);
     this.period.value = count > INSIGHTS_RESULT_LIMIT ? "1" : "7";
+    this.pendingPage = undefined;
     this.preset();
     this.period.focus();
   }
@@ -314,6 +361,7 @@ class ReportView {
   }
 
   private refresh(): void {
+    this.save();
     const previous = this.offlineSelection ?? this.singleRun.value;
     this.singleRun.replaceChildren();
     element("single-run-picker").hidden = true;
@@ -382,6 +430,9 @@ class ReportView {
     this.drawRanking();
     const previous = report.findIndex((run) => run.id === selectedId);
     this.select(previous < 0 ? runs.length - 1 : previous);
+    const page = this.pendingPage;
+    this.pendingPage = undefined;
+    if (page) {this.showPage(page);}
     if (this.focusSelection) {
       this.focusSelection = false;
       this.runSelection.focus();
@@ -539,6 +590,7 @@ class ReportView {
         node.disabled = move === "first" || move === "prev" ? this.page === 1 : this.page === this.pages;
       }
     }
+    this.save();
   }
 
   private resetTableScroll(id: "ranking" | "cases"): void {
@@ -592,7 +644,7 @@ if (offline) {
   new ReportView().loadOffline(data);
 } else {
   const vscode = acquireVsCodeApi();
-  const view = new ReportView((message) => {vscode.postMessage(message);});
+  const view = new ReportView((message) => {vscode.postMessage(message);}, vscode);
   window.addEventListener("message", (event: MessageEvent<InsightsUpdate>) => {view.update(event.data);});
   vscode.postMessage({ type: "ready" });
 }

@@ -230,12 +230,14 @@ it("does not keep the import action busy while its notification is unresolved", 
   const expiredOne = path.join(directory, "expired-one.json");
   const expiredTwo = path.join(directory, "expired-two.json");
   const oversized = path.join(directory, "oversized.json");
+  const future = path.join(directory, "future.json");
   const at = (startedAt: string) => ({ ...report(), stats: { ...report().stats, startTime: startedAt } });
   await fs.writeFile(first, JSON.stringify(at(new Date().toISOString())));
   await fs.writeFile(second, JSON.stringify(at(new Date(Date.now() + 1).toISOString())));
   await fs.writeFile(malformed, "PRIVATE_RAW_REPORT_CONTENT");
   await fs.writeFile(expiredOne, JSON.stringify(at("2000-01-01T00:00:00.000Z")));
   await fs.writeFile(expiredTwo, JSON.stringify(at("2001-01-01T00:00:00.000Z")));
+  await fs.writeFile(future, JSON.stringify(at("2999-01-01T00:00:00.000Z")));
   await fs.writeFile(oversized, "");
   await fs.truncate(oversized, 16 * 1024 * 1024 + 1);
   let receive: ((value: unknown) => void) | undefined;
@@ -245,10 +247,10 @@ it("does not keep the import action busy while its notification is unresolved", 
     onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };},
     postMessage: async (message: { type: string }) => {if (message.type === "catalog") {catalog(message);} return true;},
   }, dispose() {}, onDidDispose: () => ({ dispose() {} }) } as unknown as vscode.WebviewPanel);
-  const opaque = Array.from({ length: 93 }, () => vscode.Uri.parse("untitled:report.json"));
+  const opaque = Array.from({ length: 92 }, () => vscode.Uri.parse("untitled:report.json"));
   const picker = vi.spyOn(vscode.window, "showOpenDialog")
     .mockResolvedValueOnce([vscode.Uri.file(first), vscode.Uri.file(second), vscode.Uri.file(first), vscode.Uri.file(second),
-      vscode.Uri.file(expiredOne), vscode.Uri.file(expiredTwo), vscode.Uri.file(oversized), vscode.Uri.file(malformed), ...opaque])
+      vscode.Uri.file(expiredOne), vscode.Uri.file(expiredTwo), vscode.Uri.file(oversized), vscode.Uri.file(malformed), vscode.Uri.file(future), ...opaque])
     .mockResolvedValue([vscode.Uri.file(first)]);
   const notice = vi.spyOn(vscode.window, "showInformationMessage").mockImplementation(() => new Promise(() => undefined));
   const warning = vi.spyOn(vscode.window, "showWarningMessage");
@@ -270,6 +272,7 @@ it("does not keep the import action busy while its notification is unresolved", 
     expect(warning.mock.calls[0]?.[0]).toContain("expired-one.json: Outside your retention period");
     expect(warning.mock.calls[0]?.[0]).toContain("oversized.json: Exceeds the 16 MiB import limit");
     expect(warning.mock.calls[0]?.[0]).toContain("malformed.json: Could not be read as a Playwright JSON report");
+    expect(warning.mock.calls[0]?.[0]).toContain("future.json: Has a start or end time in the future");
     expect(warning.mock.calls[0]?.[0]).not.toContain("PRIVATE_RAW_REPORT_CONTENT");
     expect(warning.mock.calls[0]?.[0]).toContain("1 additional files: import is limited to 100 files");
     expect(await fs.readdir(path.join(directory, "test-insights", "v1"))).toHaveLength(2);
@@ -347,3 +350,59 @@ it("reports a parsed import that workspace storage cannot save", async () => {
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+it("rejects a report that starts in the future and keeps loading one saved earlier", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-import-future-"));
+  const file = path.join(directory, "report.json");
+  const save = (startedAt: number) => fs.writeFile(file, JSON.stringify({ ...report(),
+    stats: { ...report().stats, startTime: new Date(startedAt).toISOString() } }));
+  const history = new TestInsightsHistory(path.join(directory, "history"), () => 30, vi.fn());
+  try {
+    await save(Date.now() + 60_000);
+    const run = await readImportedPlaywrightReport(file);
+    expect(run.count).toBe(4);
+    await save(Date.now() + 24 * 60 * 60 * 1000);
+    await expect(readImportedPlaywrightReport(file)).rejects.toThrow("has a start or end time in the future");
+    const ending = (minutesAhead: number) => ({ ...report(), stats: { ...report().stats,
+      startTime: new Date(Date.now() - 60 * 60_000).toISOString(), duration: (60 + minutesAhead) * 60_000 } });
+    expect(parseImportedPlaywrightReport(ending(-30)).count).toBe(4);
+    expect(parseImportedPlaywrightReport(ending(4)).count).toBe(4);
+    expect(() => parseImportedPlaywrightReport(ending(10))).toThrow("has a start or end time in the future");
+    const saved = { ...run, startedAt: Date.now() + 24 * 60 * 60 * 1000 };
+    await history.record(saved);
+    await expect(history.catalog()).resolves.toMatchObject([{ id: run.id, startedAt: saved.startedAt }]);
+  } finally {
+    await history.dispose();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("warns once per session when full history rejects new runs and keeps every saved run", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-insights-full-"));
+  const saved = path.join(directory, "test-insights", "v1");
+  await fs.mkdir(saved, { recursive: true });
+  const startedAt = Date.now();
+  await Promise.all(Array.from({ length: 2_000 }, (_, index) => {
+    const id = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    return fs.writeFile(path.join(saved, `${id}.json`), JSON.stringify({ id, title: "Checkout", startedAt, elapsedMs: 1,
+      state: "missing", count: 0, results: [] }));
+  }));
+  const warning = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+  const state = { keys: () => [], get: () => undefined, update: async () => undefined } as unknown as vscode.Memento;
+  const view = new TestInsights({ storageUri: vscode.Uri.file(directory), extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext,
+    ExtensionConfig.create(undefined, false), new DefectHistory(state, FeatureParser.create(Logger.create())), Logger.create(), () => "");
+  try {
+    for (const handle of [1, 2, 3]) {
+      view.capture.begin(handle);
+      await view.capture.seal(handle, { id: `10000000-0000-4000-8000-00000000000${handle}`, createdAt: startedAt, results: [], shards: [],
+        preflight: [], selection: { kind: "suite" }, state: "complete" });
+    }
+    expect(warning.mock.calls.map(([message]) => message)).toEqual([expect.stringContaining("reached its storage limit")]);
+    expect((await view.overview()).notice).toContain("reached its storage limit");
+    expect(await fs.readdir(saved)).toHaveLength(2_000);
+  } finally {
+    await view.dispose();
+    warning.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

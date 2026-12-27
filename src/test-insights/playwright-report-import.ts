@@ -8,6 +8,7 @@ import { INSIGHTS_SUMMARY_BYTES_LIMIT } from "./capture";
 const MAX_NESTING = 100;
 const MAX_TEXT = 1_024;
 const MAX_CONTEXT = 512;
+const CLOCK_SKEW_MS = 5 * 60 * 1000;
 type JsonObject = Record<string, unknown>;
 interface SuiteContext {
   readonly identity: string;
@@ -77,6 +78,7 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
     || startedAt < 0 || startedAt > 253_402_300_799_999 || new Date(startedAt).toISOString() !== started || elapsedMs === undefined) {
     throw new Error("is missing valid stats.startTime or stats.duration.");
   }
+  if (startedAt + elapsedMs > Date.now() + CLOCK_SKEW_MS) {throw new Error("has a start or end time in the future.");}
   const config = object(raw["config"]);
   const suites = raw["suites"];
   if (!config || !Array.isArray(suites)) {throw new Error("is not a Playwright JSON reporter report.");}

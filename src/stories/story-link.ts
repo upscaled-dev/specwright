@@ -173,9 +173,12 @@ export class StoryLink {
     const code = local ? localCriterionId(this.localId) : undefined;
     const story = key && criterion ? stories.get(key) : undefined;
     const ambiguous = (id: string): boolean => !!details?.children.has(id) && parentOf.get(id) !== key;
+    const listed = [...story?.criteria.values() ?? []].filter(c => !c.unlisted);
+    // The detail filter can name a kept mapping, which the form does not offer and the user could not uncheck.
+    for (const id of this.checked) {if (story?.criteria.get(id)?.unlisted) {this.checked.delete(id);}}
     const criteria: StoryLinkForm["criteria"] = [];
     let conflict = false;
-    for (const { id, label, displayId } of story?.criteria.values() ?? []) {
+    for (const { id, label, displayId } of listed) {
       if (ambiguous(id)) {conflict = true; continue;}
       if (criteria.length < MAX_CRITERIA || this.checked.has(id)) {
         criteria.push({ id, label, ...(displayId ? { displayId } : {}) });
@@ -198,11 +201,11 @@ export class StoryLink {
     let tags: string[] = [];
     let hint = details?.notice ?? "";
     if (conflict) {hint = "A subtask has conflicting parents. Reload both Jira stories before linking that subtask.";}
-    else if (story && story.criteria.size > MAX_CRITERIA) {
+    else if (listed.length > MAX_CRITERIA) {
       hint = `Showing the first ${MAX_CRITERIA} criteria. Enter another local ID to link it.`;
     }
     if (!error) {
-      if ([...this.checked].some(id => !story?.criteria.has(id) || ambiguous(id))) {error = "Criterion unavailable. Reload the story and review its mappings.";}
+      if ([...this.checked].some(id => !listed.some(c => c.id === id) || ambiguous(id))) {error = "Criterion unavailable. Reload the story and review its mappings.";}
       else if (!this.scopes.length) {error = "No matching scenarios. Refresh discovery and try again.";}
       else if (!key) {hint = "Enter a story key such as SHOP-142.";}
       else if (local && this.localId.trim() && !code) {error = "Use up to 48 letters, digits or underscores for the criterion ID.";}

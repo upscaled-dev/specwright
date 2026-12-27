@@ -87,7 +87,7 @@ Use 1 to 32 lowercase ASCII letters, digits or internal hyphens for each suite, 
 
 For the Visa row, Specwright adds `sw-checkout`, `sw1.checkout.pay-card` and `sw1.checkout.pay-card.visa` while preserving unrelated labels. A later failure of the Amex row will not match the Visa issue. Each tester needs access to the relevant issues. Registering associations requires permission to edit **Labels**.
 
-Specwright captures IDs during the run. If the ID was missing or ambiguous, use **Link existing**. **Share with team** can register an older linked issue in the suite without an exact case match. Run the test again after adding IDs to capture them.
+Specwright captures IDs during the run. If the ID was missing or ambiguous, use **Link existing**. IDs are captured only when every feature file in the workspace can be checked: up to 2,000 files, 256 KiB each and 24 MiB in total, with no symbolic links. When the current checkout does not meet this and Jira is connected, the notice under **Associated defects** names the file or limit. **Share with team** can register an older linked issue in the suite without an exact case match. Run the test again after adding IDs to capture them.
 
 ### When someone has already reported the bug
 

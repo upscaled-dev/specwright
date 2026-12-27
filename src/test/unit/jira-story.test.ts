@@ -281,3 +281,29 @@ it("keeps Jira requests on the trusted site and rejects incomplete or mismatched
       .rejects.toThrow("confirm");
   }
 });
+
+it("reads criteria from Jira task and decision items", async () => {
+  const item = (type: string, value: string) => ({ type, attrs: { localId: value }, content: [
+    { type: "text", text: value.slice(0, 5) }, { type: "text", text: value.slice(5), marks: [{ type: "strong" }] },
+  ] });
+  const story = await read({ description: { type: "doc", content: [
+    { type: "taskList", attrs: { localId: "list" }, content: [
+      item("taskItem", "AC-CARD: Approve a card"),
+      { type: "taskList", content: [item("taskItem", "AC2: Send a receipt")] },
+    ] },
+    { type: "decisionList", content: [item("decisionItem", "AC-REFUND: Offer a refund")] },
+  ] } });
+  expect([...story.criteria]).toEqual([
+    ["AC-CARD", { label: "Approve a card" }], ["AC-2", { displayId: "AC2", label: "Send a receipt" }],
+    ["AC-REFUND", { label: "Offer a refund" }],
+  ]);
+  // Task state is not part of the review text, so these criteria cannot be reviewed.
+  expect(story.revision?.criteria.size ?? 0).toBe(0);
+});
+
+it("reports criterion IDs that have no text on their line", async () => {
+  const story = await read({ description: "AC-CARD:\nApprove a card\nAC2\nSend a receipt\nAC-REFUND: Offer a refund\nAC-REFUND\nCARD" });
+  expect([...story.criteria.keys()]).toEqual(["AC-REFUND"]);
+  expect(story.notice).toContain("Skipped 2 criterion IDs without text on the same line: AC2, AC-CARD.");
+  expect((await read({ description: "AC1:\nGiven a card" })).notice).toBe("Showing identified criteria from Jira.");
+});

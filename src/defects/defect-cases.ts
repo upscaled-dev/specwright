@@ -18,6 +18,9 @@ export class DefectCases {
   private readonly cases = new ExecutionCaseIndex<{ scenario: ScenarioRef; sourceVersion?: string | undefined }>();
   private readonly names = new Map<string, string>();
 
+  /** A blocked scan carries the reason and no cases, since uniqueness cannot be proven from part of the checkout. */
+  constructor(public readonly incomplete?: string) {}
+
   public add(filePath: string, feature: ParsedFeature, sourceVersion?: string): void {
     const file = normalizePathKey(filePath);
     for (const scenario of feature.scenarios) {
@@ -55,7 +58,7 @@ export class DefectCases {
 
 export async function readDefectCases(
   parser: Pick<FeatureParser, "parseFeatureContent">, signal?: AbortSignal,
-): Promise<DefectCases | undefined> {
+): Promise<DefectCases> {
   const cancellation = new vscode.CancellationTokenSource();
   const abort = (): void => cancellation.cancel();
   signal?.addEventListener("abort", abort, { once: true });
@@ -64,16 +67,23 @@ export async function readDefectCases(
     const files = await vscode.workspace.findFiles(
       "**/*.feature", "**/{node_modules,.git,.features-gen}/**", FILE_LIMIT + 1, cancellation.token,
     );
-    if (files.length > FILE_LIMIT) {return undefined;}
+    if (files.length > FILE_LIMIT) {return new DefectCases(`it has more than ${FILE_LIMIT.toLocaleString("en-US")} feature files`);}
     const cases = new DefectCases();
     let total = 0;
     for (const file of files) {
       signal?.throwIfAborted();
       const root = vscode.workspace.getWorkspaceFolder(file)?.uri.fsPath;
       const ref = root && file.scheme === "file" ? await captureDefectFile(file.fsPath, root) : undefined;
-      if (!ref || ref.size > FILE_BYTES || total + ref.size > TOTAL_BYTES) {return undefined;}
-      const buffer = await readDefectFile(ref, FILE_BYTES, signal).catch(() => undefined);
-      if (!buffer) {return undefined;}
+      const name = vscode.workspace.asRelativePath(file);
+      if (ref && ref.size > FILE_BYTES) {return new DefectCases(`${name} exceeds ${FILE_BYTES / 1024} KiB`);}
+      if (ref && total + ref.size > TOTAL_BYTES) {
+        return new DefectCases(`its feature files exceed ${TOTAL_BYTES / 1024 ** 2} MiB in total`);
+      }
+      const buffer = ref && await readDefectFile(ref, FILE_BYTES, signal).catch(() => undefined);
+      signal?.throwIfAborted();
+      if (!ref || !buffer) {
+        return new DefectCases(`${name} is a symbolic link, exceeds ${FILE_BYTES / 1024} KiB or cannot be read`);
+      }
       total += buffer.length;
       const text = buffer.toString("utf8");
       if (!text.includes(CASE_TAG)) {continue;}

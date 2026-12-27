@@ -38,7 +38,6 @@ export function associatedCases(scope: DefectTrackingScope, labels: readonly str
     if (version !== "sw1" || suite !== scope.suite || !id || !trackingId(id) || extra !== undefined) {continue;}
     if (example !== undefined && !trackingId(example)) {continue;}
     cases.push({ id, example });
-    if (cases.length >= 30) {break;}
   }
   return cases;
 }

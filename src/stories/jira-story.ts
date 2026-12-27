@@ -59,7 +59,7 @@ export function* jiraLines(value: unknown, depth = 0, indent = "", supported = t
   }
   const heading = type === "heading";
   const codeBlock = type === "codeBlock";
-  if (type === "paragraph" || heading || codeBlock) {
+  if (type === "paragraph" || heading || codeBlock || type === "taskItem" || type === "decisionItem") {
     const attrs = value["attrs"];
     const level = record(attrs) && typeof attrs["level"] === "number" ? attrs["level"] : 0;
     const validLevel = Number.isSafeInteger(level) && level >= 1 && level <= 6;
@@ -116,6 +116,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
       const revisions = new Map<string, CriterionRevision>();
       const ambiguous = new Set<string>();
       const seen = new Set<string>();
+      const unlabelled = new Map<string, string>();
       const add = (id: string, criterion: JiraCriterion, revision?: CriterionRevision): void => {
         if (seen.has(id)) {ambiguous.add(id); return;}
         seen.add(id);
@@ -146,6 +147,7 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
       const finish = (): void => {
         if (!criterion) {return;}
         const { id, label, displayId } = criterion;
+        if (!label.trim()) {unlabelled.set(id, displayId ?? id);}
         const text = criterion.lines.join("\n").trimEnd();
         add(id, { label, ...(displayId && displayId !== id ? { displayId } : {}) },
           criterion.complete && section && text.length <= MAX_REVIEW_TEXT
@@ -155,6 +157,8 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
         const match = criterionDefinition(line.text);
         const text = (line.indent ?? "") + (match?.label ?? line.text);
         const level = line.heading;
+        const bareId = match ? undefined : criterionDefinition(`${line.text}:`);
+        if (bareId && !bareId.label) {unlabelled.set(bareId.id, bareId.displayId);}
         if (level !== undefined) {
           finish();
           criterion = undefined;
@@ -214,9 +218,13 @@ export function fetchStory(connection: JiraConnection, key: string, field: strin
         }
       }
       for (const id of ambiguous) {criteria.delete(id); revisions.delete(id);}
-      const notice = ambiguous.size ? "Duplicate criterion IDs were ignored. Review Jira."
+      const skipped = [...unlabelled].flatMap(([id, displayId]) => (criteria.has(id) || ambiguous.has(id) ? [] : [displayId]));
+      const summary = ambiguous.size ? "Duplicate criterion IDs were ignored. Review Jira."
         : !readable ? "Criteria text unavailable. Local mappings and visible subtasks are shown."
         : criteria.size ? "Showing identified criteria from Jira." : "Jira returned no explicit criteria.";
+      const notice = skipped.length
+        ? `${summary} Skipped ${skipped.length} criterion ${skipped.length === 1 ? "ID" : "IDs"} without text on the same line: ${
+          skipped.slice(0, 5).join(", ")}${skipped.length > 5 ? " and more" : ""}.` : summary;
       const context = [title, contextLines.join("\n").trimEnd()].filter(Boolean).join("\n\n");
       const id = issueId(data["id"]);
       const revision = id && contextComplete && context.length <= MAX_REVIEW_TEXT

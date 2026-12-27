@@ -1186,7 +1186,8 @@ ${cases}
     await h.send({ type: "jira" });
     await h.send({ type: "select", id: 0, selected: true });
     const selection = h.detail();
-    expect(selection).toMatchObject({ selected: 1, criteria: [expect.objectContaining({ id: "AC-NEXT", label: "Pay later" })] });
+    expect(selection).toMatchObject({ selected: 1, criteria: [
+      expect.objectContaining({ id: "AC-NEXT", label: "Pay later" }), expect.objectContaining({ id: "AC-CARD", total: 2 })] });
     changeSetting("playwrightBddRunner.testInsights.retentionDays");
     expect(h.detail()).toEqual(selection);
     await h.send({ type: "linkCriterion" });
@@ -1341,8 +1342,12 @@ it("keeps local AC tags with a missing field, blocks duplicate IDs and refuses c
   await h.story();
   expect(h.detail().rows).toHaveLength(2);
   await h.send({ type: "jira" });
-  expect(h.detail().criteria).toEqual([]);
+  expect(h.detail().criteria).toMatchObject([{ id: "AC-CARD", label: "Local mapping, no unique match found in Jira", total: 2 }]);
   expect(h.detail().jiraNotice).toContain("Duplicate");
+  expect(h.detail().story.criteria).toBe(0);
+  expect((await h.send({ type: "linkCriterion" })).form?.criteria).toEqual([]);
+  await h.send({ type: "linkScope", id: 0 });
+  expect((await h.send({ type: "linkCheck", id: "AC-CARD", checked: true })).form).toMatchObject({ selected: [], tags: [] });
 });
 
 it("surfaces run errors and refuses source, board and failure actions without a matching row", async () => {
@@ -1719,4 +1724,69 @@ describe("story linking form", () => {
       expect(isStoryAction({ ...value, revision: 2 }, 2)).toBe(false);
     }
   });
+});
+
+it("keeps a local criterion mapping that the loaded Jira text does not contain", async () => {
+  const h = await open();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+    summary: "Payments", description: "AC-NEW: Future", subtasks: [],
+  } })));
+  await h.story();
+  const mapped = h.detail().criteria.find(({ id }) => id === "AC-CARD");
+  expect(mapped).toMatchObject({ label: "Local mapping", total: 2 });
+  await h.send({ type: "jira" });
+  expect(h.detail().criteria).toMatchObject([
+    { id: "AC-NEW", label: "Future", total: 0 },
+    { id: "AC-CARD", label: "Local mapping, no unique match found in Jira", total: 2, evidence: { "Baseline unknown": 2 } },
+  ]);
+  expect(h.detail().rows.map(({ criteria }) => criteria)).toEqual([["AC-CARD"], ["AC-CARD"]]);
+});
+
+it.each([
+  ["duplicated in", "AC-CARD: One\nAC-CARD: Two\nAC-NEXT: Pay later"], ["absent from", "AC-NEXT: Pay later"],
+])("lists tests for a local ID %s Jira without offering it for new links", async (_state, description) => {
+  const h = await open();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: { summary: "Payments", description, subtasks: [] } })));
+  await h.story();
+  await h.send({ type: "jira" });
+  expect(h.detail().story).toMatchObject({ criteria: 1, unmapped: 1 });
+  expect(h.detail().jiraNotice).toContain("Kept 1 local mapping with no unique match in Jira.");
+  await h.send({ type: "filter", criterion: "AC-CARD" });
+  expect(h.detail()).toMatchObject({ criterion: "AC-CARD", total: 2 });
+  const filtered = (await h.send({ type: "linkCriterion" })).form!;
+  expect(filtered.criteria.map(({ id }) => id)).toEqual(["AC-NEXT"]);
+  expect(filtered).toMatchObject({ selected: [], error: "" });
+  await h.send({ type: "linkScope", id: 1 });
+  expect((await h.send({ type: "linkCheck", id: "AC-CARD", checked: true })).form).toMatchObject({ selected: [], tags: [] });
+  expect((await h.send({ type: "linkCheck", id: "AC-NEXT", checked: true })).form?.tags)
+    .toEqual(["@REQ_SHOP-142", "@AC_SHOP-142_NEXT"]);
+  const page = await mountStoryPanel(h);
+  try {
+    await page.ready();
+    expect(page.find<HTMLButtonElement>("#link-save").disabled).toBe(false);
+  } finally {
+    page.close();
+  }
+});
+
+it("explains a kept mapping without asking for a review against Jira", async () => {
+  const h = await open();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+    summary: "Payments", description: "AC-NEXT: Pay later", subtasks: [
+      { key: "SHOP-143", fields: { summary: "Receipt", issuetype: { name: "Acceptance Criterion" } } },
+    ],
+  } })));
+  await h.story();
+  await h.send({ type: "jira" });
+  const page = await mountStoryPanel(h);
+  try {
+    await page.ready();
+    await page.select("#criterion", "AC-CARD");
+    expect(page.find("#criterion-note").textContent)
+      .toBe("Jira does not define this ID or defines it more than once, and the linked tests keep their tags.");
+    await page.select("#criterion", "SHOP-143");
+    expect(page.find("#criterion-note").textContent).toContain("Review each linked test against the loaded Jira criterion");
+  } finally {
+    page.close();
+  }
 });

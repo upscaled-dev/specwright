@@ -35,6 +35,8 @@ export class DefectTracking {
   public get signal(): AbortSignal {return this.session.signal;}
   public get revision(): number {return this.epoch;}
   public get writable(): boolean {return this.health === "ready";}
+  /** Why the last checkout scan could not confirm unique case IDs. */
+  public get blockedScan(): string | undefined {return this.names?.incomplete;}
 
   public reset(purge: boolean): Promise<void> {
     this.session.abort();

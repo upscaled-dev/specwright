@@ -685,6 +685,26 @@ describe("tracked issue actions", () => {
     expect(await view.panel.beforeCreate(target, withCase)).toBe(true);
   });
 
+  it("keeps an association with an issue that carries more than 30 case labels after a refresh", async () => {
+    const fixture = wireIssue();
+    fixture.fields.labels = ["sw-checkout", ...Array.from({ length: 35 }, (_, index) => `sw1.checkout.case-${index}`)];
+    let suiteReads = 0;
+    const view = editor(async (_url, init) => {
+      if (!String(init.body).includes("sw1.checkout.")) {suiteReads += 1;}
+      return Response.json({ issues: [fixture], isLast: true });
+    });
+    const target = { runId: "run-1", failureId: "failure-1" };
+    await view.ready();
+    view.panel.select(target, { teamCase: { suite: "checkout", identity: { id: "case-34" } } } as CapturedFailure);
+    const associated = () => view.messages.filter((message) => message.type === "associated");
+    await vi.waitFor(() => expect(associated().at(-1)).toMatchObject({ issues: [{ key: "SHOP-305" }], notice: "" }));
+    const count = associated().length;
+    await view.panel.receive({ type: "trackingRefresh" }, view.connection.signal);
+    await vi.waitFor(() => expect(associated().length).toBeGreaterThan(count));
+    expect(suiteReads).toBe(2);
+    expect(view.panel.contribution(target, "SHOP-305")).toBe("30500");
+  });
+
   it("uses cached matches for the selected case and clears them immediately when Jira denies access", async () => {
     const fixture = wireIssue();
     let response = 0;
@@ -751,9 +771,9 @@ describe("tracking resource and recovery boundaries", () => {
         .mockResolvedValueOnce(Array.from({ length: 2001 }, () => noTags));
       expect(await readDefectCases(parser)).toBeInstanceOf(DefectCases);
       expect(parse).not.toHaveBeenCalled();
-      await expect(readDefectCases(parser)).resolves.toBeUndefined();
-      await expect(readDefectCases(parser)).resolves.toBeUndefined();
-      await expect(readDefectCases(parser)).resolves.toBeUndefined();
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("large.feature exceeds 256 KiB") });
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("missing.feature") });
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("2,000 feature files") });
       const controller = new AbortController();
       controller.abort();
       await expect(readDefectCases(parser, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
@@ -761,10 +781,15 @@ describe("tracking resource and recovery boundaries", () => {
 
       read.mockRejectedValueOnce(new Error("Source changed while reading"));
       find.mockResolvedValueOnce([noTags]);
-      await expect(readDefectCases(parser)).resolves.toBeUndefined();
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("plain.feature") });
       folder.mockReturnValueOnce(undefined);
       find.mockResolvedValueOnce([noTags]);
-      await expect(readDefectCases(parser)).resolves.toBeUndefined();
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringContaining("plain.feature") });
+
+      const linked = vscode.Uri.file(path.join(root, "linked.feature"));
+      await fs.symlink(noTags.fsPath, linked.fsPath);
+      find.mockResolvedValueOnce([linked]);
+      await expect(readDefectCases(parser)).resolves.toMatchObject({ incomplete: expect.stringMatching(/linked\.feature.*symbolic link/) });
 
       const stopped = new AbortController();
       find.mockImplementationOnce(async () => {
@@ -845,7 +870,7 @@ describe("tracking resource and recovery boundaries", () => {
     await cache.refresh(connection, scope);
     expect(cache.state(scope).incomplete).toBe(true);
     expect(cache.state(scope).issues).toHaveLength(200);
-    expect(cache.state(scope).issues[0]?.cases).toHaveLength(30);
+    expect(cache.state(scope).issues[0]?.cases).toHaveLength(35);
     expect(page).toBe(8);
     const reopened = new DefectTracking(shared, () => undefined, () => Promise.resolve(undefined));
     reopened.connect(connection, scope);
@@ -1475,4 +1500,46 @@ it("reconciles case matches with partial and complete suite refreshes and keeps 
   await team.receive({ type: "trackingRefresh" }, connection.signal);
   await vi.waitFor(() => expect(display()?.issues).toEqual([]));
   await team.reset(false);
+});
+
+it("names the file that blocks verification of a tracked defect", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-blocked-verification-"));
+  const large = path.join(root, "large.feature");
+  await fs.writeFile(large, " ".repeat(300 * 1024));
+  const find = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue([vscode.Uri.file(large)]);
+  const folder = vi.spyOn(vscode.workspace, "getWorkspaceFolder").mockReturnValue({ name: "checkout", index: 0, uri: vscode.Uri.file(root) });
+  const config = makeConfig();
+  vi.spyOn(config, "defectsSuiteId", "get").mockReturnValue("checkout");
+  vi.spyOn(config, "defectsProjects", "get").mockReturnValue(["SHOP"]);
+  const issue = wireIssue();
+  const connection = jira(async (url) => {
+    const route = new URL(url).pathname;
+    return Response.json(route.endsWith("/search/jql") ? { issues: [issue], isLast: true }
+      : route.endsWith("/changelog") ? { values: [] } : issue);
+  });
+  const execute = vi.fn<ExecutionGateway["run"]>();
+  const messages: DefectsHostMessage[] = [];
+  const parser = FeatureParser.create(logger);
+  const panel = new DefectsTeamPanel(storage() as Memento, config, { list: () => [] } as unknown as DefectHistory,
+    (message) => messages.push(message), (signal) => readDefectCases(parser, signal),
+    { gateway: verificationGateway(execute), trust: new WorkspaceTrust(() => true), environment: () => undefined });
+  const tracking = () => messages.filter((message) => message.type === "tracking").at(-1)?.tracking;
+  try {
+    panel.bind();
+    panel.connect(connection);
+    await vi.waitFor(() => expect(tracking()?.health).toBe("ready"));
+    const epoch = tracking()!.epoch;
+    await panel.receive({ type: "trackingTab", tab: "tracked" }, connection.signal);
+    await panel.receive({ type: "trackedIssue", id: issue.id, epoch }, connection.signal);
+    await panel.receive({ type: "verifyFix", id: issue.id, epoch }, connection.signal);
+    await vi.waitFor(() => expect(messages.filter((message) => message.type === "verification").at(-1)?.verification).toMatchObject({
+      state: "unavailable", notice: expect.stringMatching(/could not be scanned for exact cases because .*large\.feature exceeds 256 KiB\./),
+    }));
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    await panel.reset(false);
+    find.mockRestore();
+    folder.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

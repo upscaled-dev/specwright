@@ -105,6 +105,7 @@ function showRows(resetRun = false, keepEditing = false): void {
   }
   runId = run?.id;
   const list = element("runs");
+  const restoreFocus = list.contains(document.activeElement);
   list.replaceChildren();
   let previousDate: string | undefined;
   for (const row of visible) {
@@ -140,6 +141,7 @@ function showRows(resetRun = false, keepEditing = false): void {
     } else {list.append(select);}
   }
   if (!visible.length) {list.textContent = "No runs match these filters.";}
+  if (restoreFocus) {list.querySelector<HTMLButtonElement>(".selected")?.focus({ preventScroll: true });}
   element("run-actions").hidden = run === undefined || managing;
   element("management-actions").hidden = !managing;
   updateCleanupAction();
@@ -157,6 +159,7 @@ function showRows(resetRun = false, keepEditing = false): void {
 
 function showFailures(omitted: number): void {
   const failures = element("failures");
+  const restoreFocus = failures.contains(document.activeElement);
   failures.replaceChildren();
   for (const row of listedFailures) {
     const button = buttonRow(row.name, [row.project, row.key ?? row.status].filter(Boolean).join(" · "), row.id === failureId, () => {
@@ -168,6 +171,7 @@ function showFailures(omitted: number): void {
     failures.append(button);
   }
   if (!listedFailures.length) {failures.textContent = "No failures match these filters.";}
+  if (restoreFocus) {failures.querySelector<HTMLButtonElement>(".selected")?.focus({ preventScroll: true });}
   if (omitted) {
     const note = document.createElement("p");
     note.className = "muted";

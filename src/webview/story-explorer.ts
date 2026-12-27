@@ -217,6 +217,7 @@ function renderDetail(view: DetailView): void {
   const jiraCriterion = !!selectedCriterion?.evidence;
   const criterionNote = criteria.length === 0 ? "No explicit acceptance criteria for this story."
     : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion."
+    : selectedCriterion?.unlisted ? "Jira does not define this ID or defines it more than once, and the linked tests keep their tags."
     : jiraCriterion ? "Review each linked test against the loaded Jira criterion, then rerun it to update coverage." : "";
   showText("criterion-note", criterionNote);
   showText("selected", `${view.selected.toLocaleString("en-US")} selected`);

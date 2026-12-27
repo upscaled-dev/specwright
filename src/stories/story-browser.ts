@@ -107,8 +107,11 @@ export class StoryBrowser {
       const reviewable = jira && !busy && visible.some(row => canReviewCriterion(row.coverage));
       const activeReview = reviewable && review?.key === this.key && review.criterion === this.criterion &&
         visible.some(row => row.id === review.id && canReviewCriterion(row.coverage));
-      this.view = { ...page(rows.length), view: "detail", origin: this.list, story: story.summary, jira, jiraNotice,
-        criteria: [...story.criteria.values()], criterion: this.criterion, selected: this.selected.size,
+      const criteria = [...story.criteria.values()];
+      const kept = criteria.filter(c => c.unlisted).length;
+      const keptNotice = kept ? ` Kept ${kept} local ${kept === 1 ? "mapping" : "mappings"} with no unique match in Jira.` : "";
+      this.view = { ...page(rows.length), view: "detail", origin: this.list, story: story.summary, jira,
+        jiraNotice: jiraNotice + keptNotice, criteria, criterion: this.criterion, selected: this.selected.size,
         rows: visible, ...(reviewable ? { reviewRevision: ++this.reviewRevision } : {}),
         ...(activeReview ? { review } : {}) };
     } else if (this.list === "coverage") {

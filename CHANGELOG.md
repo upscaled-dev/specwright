@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Publish saves a recovery record before it sends results, and sends nothing if that record cannot be saved. If the window closes during an import, the run is shown as possibly succeeded when you return.
 - **Clear Local Run History…** asks you to wait while results are being imported or attachments are uploading.
 - Save a feature file before creating tests from several scenarios or pushing scenario text to Xray. Specwright refuses both while the file has unsaved changes, so it does not create a test it cannot tag or push text you have not saved.
+- Test Insights rejects imported Playwright reports that start or end more than five minutes in the future. When its history is full, it shows one warning per session for test runs it cannot save.
 
 ### Fixed
 
@@ -38,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unlink a test tag that is separated from its scenario by blank, comment or description lines. If the tag is above `Feature:`, Specwright tells you to remove it by hand. Scenarios without a title can be linked and unlinked, and creating a test from one asks for a title first.
 - Find Matrix rows by feature file name in the board search. Each Matrix file header counts all of the file's matching rows, and issue keys sort by number, so CALC-2 comes before CALC-10.
 - Keep Test Sets visible when the Repository tab reaches its row limit. Each tab now has its own limit.
+- Name the feature file or limit that prevents Defects from checking case IDs in the current checkout. Jira issues with more than 30 case labels keep their associations after a refresh.
+- Read acceptance criteria from Jira task and decision lists, and list criterion IDs skipped because they have no text. Tests you already tagged stay listed under **Local mapping, no unique match found in Jira** when the loaded Jira text has no unique match.
+- Keep the Test Insights period, filters, run and page when its tab is hidden. Keyboard focus stays on the run or failure you select in Defects.
 
 ## [0.12.0] - 2026-12-23
 ### Changed
