@@ -175,7 +175,10 @@ function attachmentsOf(
     : undefined;
 }
 
-/** Keeps passive adapter data available while every remote boundary shares trust admission. */
+/**
+ * Admits every remote call through workspace trust. Cached reads need no trust, but they and the remote
+ * calls both throw once `requireCurrent` does, so an adapter kept past a site switch serves nothing.
+ */
 export function trustedAdapter(
   adapter: TraceabilityAdapter,
   trust: WorkspaceTrust,

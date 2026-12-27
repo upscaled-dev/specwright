@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as vscode from "vscode";
 import { TestCaseMetadata } from "../traceability/contracts";
+import type { Logger } from "../utils/logger";
 import { XrayCachePage } from "./xray-client";
 import { xrayBaseUrl, type XrayRegion } from "./xray-region";
 
@@ -58,6 +59,29 @@ export function cacheStorageKey(
     : undefined;
 }
 
+/**
+ * Deletes what this account and workspace stored under the region host alone, before the endpoint named
+ * the site. Any site on the host could have written those entries, so none can be trusted for this one.
+ */
+export function removeSitelessEntries(
+  memento: vscode.Memento,
+  identity: XrayCacheIdentity,
+  namespace: string,
+  account: string | undefined,
+  logger?: Logger
+): void {
+  const [host, site] = identity.endpoint.split("/");
+  if (!host || site === undefined || !account) {return;}
+  const prefix = `traceability:${namespace}:${host}:${account}:${identity.workspaceId}:`;
+  for (const key of memento.keys()) {
+    if (!key.startsWith(prefix)) {continue;}
+    // A removal that fails is tried again on the next load.
+    memento.update(key, undefined).then(undefined, (error) => {
+      logger?.debug(`Removing an outdated ${namespace} cache entry failed: ${String(error)}`);
+    });
+  }
+}
+
 // A stable per-workspace segment from the folder paths (not secret, a plain hash keeps the key
 // bounded and separator-safe). No folders open → a fixed sentinel.
 export function currentWorkspaceId(): string {
@@ -80,8 +104,10 @@ export class XrayMetadataCache {
     return cacheStorageKey(this.identity, "xray", CACHE_SCHEMA_VERSION, account);
   }
 
-  public async load(): Promise<CachedMetadata | undefined> {
-    const key = this.keyFor(await this.identity.account());
+  public async load(logger?: Logger): Promise<CachedMetadata | undefined> {
+    const account = await this.identity.account();
+    removeSitelessEntries(this.memento, this.identity, "xray", account, logger);
+    const key = this.keyFor(account);
     if (!key) {
       return undefined;
     }

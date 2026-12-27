@@ -897,7 +897,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(specs).toHaveLength(2);
     expect(workspace.applied).toHaveLength(2);
     expect(associations.addTestsToContainer).toHaveBeenCalledOnce();
-    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Created tests remain: CALC-9, CALC-9. The request outcome is unknown"));
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("Created tests remain: CALC-9, CALC-9. The outcome of adding tests to Test Set CALC-111 is unknown"));
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Association not attempted for Test Plan CALC-222"));
   });
 

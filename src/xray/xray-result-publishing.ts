@@ -382,6 +382,9 @@ export function createXrayResultPublishing(deps: XrayResultPublishingDeps): Resu
         logger: deps.logger,
         ...(signal !== undefined ? { signal } : {}),
       });
+      if (result.truncated && result.issues.length === 0) {
+        throw new Error("Jira returned no readable issues. Search again, or type the key directly.");
+      }
       return result.issues.map(toPublishTarget);
     },
     async publish(artifact, request, signal): Promise<PublishOutcome> {

@@ -360,11 +360,6 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.runScenarioWithTags",
       "playwrightBddRunner.runFeatureFileWithTags",
       "playwrightBddRunner.setOrganizationStrategy",
-      "playwrightBddRunner.setTagBasedOrganization",
-      "playwrightBddRunner.setFileBasedOrganization",
-      "playwrightBddRunner.setScenarioTypeOrganization",
-      "playwrightBddRunner.setFlatOrganization",
-      "playwrightBddRunner.setFeatureBasedOrganization",
       "playwrightBddRunner.debugOrganization",
       "playwrightBddRunner.showOutput",
       "playwrightBddRunner.openSupportSnapshot",
@@ -414,6 +409,11 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.traceability.setupSaved",
       "playwrightBddRunner.traceability.runAndPublishAllMapped",
       "playwrightBddRunner.traceability.find",
+      "playwrightBddRunner.setTagBasedOrganization",
+      "playwrightBddRunner.setFileBasedOrganization",
+      "playwrightBddRunner.setScenarioTypeOrganization",
+      "playwrightBddRunner.setFlatOrganization",
+      "playwrightBddRunner.setFeatureBasedOrganization",
     ],
   };
 

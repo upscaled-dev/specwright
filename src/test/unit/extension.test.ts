@@ -182,7 +182,25 @@ describe("activate", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
       activationEvents: string[];
     };
-    expect(manifest.activationEvents).toEqual(["workspaceContains:**/*.feature", "onWebviewPanel:playwrightBddRunner.defects"]);
+    expect(manifest.activationEvents).toEqual([
+      "workspaceContains:**/*.feature",
+      "onWebviewPanel:playwrightBddRunner.defects",
+      "onWebviewPanel:playwrightBddRunner.coverageBoard",
+    ]);
+  });
+
+  it("activates for every panel whose restored tab it can revive", async () => {
+    const { activationEvents } = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
+      activationEvents: string[];
+    };
+    const serializers = vi.spyOn(vscode.window, "registerWebviewPanelSerializer");
+    vi.spyOn(vscode.tests, "createTestController").mockReturnValue(new FakeTestController() as never);
+
+    await activate(makeStubContext() as unknown as vscode.ExtensionContext);
+
+    const revived = serializers.mock.calls.map(([viewType]) => `onWebviewPanel:${viewType}`);
+    expect(revived).toContain("onWebviewPanel:playwrightBddRunner.coverageBoard");
+    expect(activationEvents.filter((event) => event.startsWith("onWebviewPanel:")).sort()).toEqual(revived.sort());
   });
 
   it("does not discover tests while activation wires the provider", async () => {

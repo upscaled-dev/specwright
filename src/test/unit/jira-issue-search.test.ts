@@ -59,6 +59,18 @@ describe("searchJiraIssues", () => {
     },
   );
 
+  it.each([null, {}, { issues: null }, page([{ key: "", summary: "Unreadable" }, { key: "SHOP-1", summary: "Kept" }])])(
+    "marks a page it could not fully read as truncated: %j", async (body) => {
+      expect((await run(async () => response(200, body), capturingLogger().logger)).truncated).toBe(true);
+    },
+  );
+
+  it("keeps a first unreadable page's truncation through later complete pages", async () => {
+    const bodies = [{ nextPageToken: "next" }, page([{ key: "SHOP-1", summary: "Nightly" }])];
+    const result = await run(async () => response(200, bodies.shift()), capturingLogger().logger);
+    expect(result).toEqual({ issues: [{ key: "SHOP-1", summary: "Nightly" }], truncated: true });
+  });
+
   it("caps an oversized server page at 200 selectable issues", async () => {
     const fetchImpl = vi.fn(async () => response(200, page(Array.from({ length: 205 }, (_, index) => ({ key: `SHOP-${index}`, summary: `Test ${index}` })))));
     const result = await run(fetchImpl, capturingLogger().logger);

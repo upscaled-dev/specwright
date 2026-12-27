@@ -23,7 +23,7 @@ import { PublishLedger, STANDALONE_ARTIFACT_PREFIX } from "../traceability/publi
 import { AttachmentSpool } from "../traceability/attachment-spool";
 import type { ExecutionArtifactCatalog } from "../ui/execution-artifacts";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
-import { runTraceabilitySync } from "../traceability/traceability-sync";
+import { runTraceabilitySync, type TraceabilitySyncResult } from "../traceability/traceability-sync";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { normalizeSiteUrl } from "../xray/xray-adapter";
@@ -74,6 +74,8 @@ export class TraceabilityCommands {
   private authoringCommands: TraceabilityAuthoringCommands | undefined;
   private connectionCommands: XrayConnectionCommands | undefined;
   private syncInFlight: Promise<void> | undefined;
+  // Whether the running sync reports to the user. A user who joins a quiet one turns it on.
+  private syncAnnounced = false;
   private readonly boardChange = new vscode.EventEmitter<void>();
   private readonly operations = new BoardOperationState();
   private readonly projectSyncs: ProjectSyncScheduler;
@@ -460,11 +462,13 @@ export class TraceabilityCommands {
       return Promise.resolve();
     }
     if (this.syncInFlight) {
+      this.syncAnnounced ||= request.announce;
       if (request.explicitKey !== undefined) {
         this.projectSyncs.enqueue(request.explicitKey, request.forceProject === true);
       }
       return this.syncInFlight;
     }
+    this.syncAnnounced = request.announce;
     this.syncInFlight = this.operations.sync(() => this.runTraceabilitySyncCommand(request)).finally(() => {
       this.syncInFlight = undefined;
       this.projectSyncs.poke();
@@ -508,38 +512,52 @@ export class TraceabilityCommands {
     }
     const scope: SyncScope = { projectKeys, testKeys };
     const controller = new AbortController();
+    const site = this.siteUrl();
     const syncedAtBefore = metadata.snapshot().syncedAt;
     let counted = false;
-    const result = await vscode.window.withProgress(
-      {
-        location: { viewId: "playwrightBddRunner.traceability" },
-        title: "Syncing traceability…",
-      },
-      (_progress, token) => {
-        token.onCancellationRequested(() => controller.abort());
-        return runTraceabilitySync({
-          metadata,
-          scope,
-          signal: controller.signal,
-          logger: this.logger,
-          onProgress: (event) => {
-            counted = true;
-            BoardPanel.reportSyncProgress(syncProgressText(event));
-          },
-        });
-      }
-    );
-    const committed = metadata.snapshot().syncedAt !== syncedAtBefore;
+    let committed = false;
+    let result: TraceabilitySyncResult;
+    try {
+      result = await vscode.window.withProgress(
+        {
+          location: { viewId: "playwrightBddRunner.traceability" },
+          title: "Syncing traceability…",
+        },
+        (_progress, token) => {
+          token.onCancellationRequested(() => controller.abort());
+          return this.deps.workspaceTrust.run((signal) => runTraceabilitySync({
+            metadata,
+            scope,
+            signal: AbortSignal.any([controller.signal, signal]),
+            logger: this.logger,
+            onProgress: (event) => {
+              counted = true;
+              BoardPanel.reportSyncProgress(syncProgressText(event));
+            },
+          }));
+        }
+      );
+      committed = metadata.snapshot().syncedAt !== syncedAtBefore;
+    } catch (error) {
+      // An adapter refuses reads once its site is no longer the configured one.
+      if (site === this.siteUrl()) {throw error;}
+      result = {
+        ok: true,
+        cancelled: true,
+        message: "Sync stopped because the tracker connection changed. Sync again for the current connection.",
+      };
+      this.logger.warn(result.message, { error: errMsg(error) });
+    }
     BoardPanel.reportSyncProgress(
       counted && committed && !result.cancelled && result.ok ? RENDERING_PROGRESS : ""
     );
     if (result.ok) {
-      if (request.announce) {
+      if (this.syncAnnounced) {
         vscode.window.showInformationMessage(result.message);
       }
       return;
     }
-    if (!request.announce) {
+    if (!this.syncAnnounced) {
       this.logger.warn("A board load's sync failed", { error: result.message });
       return;
     }
@@ -669,7 +687,10 @@ export class TraceabilityCommands {
   // and let whichever picker the user closed last name the scope. Tracked as board activity so the strip's
   // Select projects button goes dead for as long as a picker is open, whichever door opened it.
   private selectSyncProjectsTrusted(signal: AbortSignal): Promise<void> {
-    if (this.operations.pickerActive || this.operations.syncActive || this.operations.mutationActive) {return Promise.resolve();}
+    if (this.operations.pickerActive || this.operations.syncActive || this.operations.mutationActive) {
+      vscode.window.showInformationMessage("Finish the current sync, board operation or project picker before selecting projects to sync.");
+      return Promise.resolve();
+    }
     return this.operations.picker(() => this.pickSyncProjects(signal));
   }
 

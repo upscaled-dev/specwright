@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { Logger } from "../utils/logger";
 import { errMsg, plural } from "../utils/text";
+import { singleFlight } from "../utils/single-flight";
 import { resolveBoardLink, scenarioDropId } from "../traceability/board-data";
 import { BulkCreateResult, BulkCreateScenario, runBulkCreate } from "../traceability/bulk-create-flow";
 import { containerMemberIssueId, runContainerCreate } from "../traceability/container-create-flow";
@@ -88,7 +89,6 @@ type SeamOf = (authoring: TestAuthoringCapability) => ContainerSeam | undefined;
 export class TraceabilityAuthoringCommands {
   private inFlight: Promise<void> | undefined;
   private containerInFlight: Promise<void> | undefined;
-  private pushInFlight: Promise<void> | undefined;
 
   constructor(
     private readonly logger: Logger,
@@ -357,7 +357,7 @@ export class TraceabilityAuthoringCommands {
   ): Promise<boolean> {
     const siteCurrent = (): boolean => {
       if (site === this.deps.siteUrl()) {return true;}
-      vscode.window.showWarningMessage("The Xray site changed. Reopen the create action for the current connection.");
+      vscode.window.showWarningMessage(CONNECTION_CHANGED);
       return false;
     };
     if (!siteCurrent()) {return false;}
@@ -435,18 +435,28 @@ export class TraceabilityAuthoringCommands {
    * the row. Nothing is written before a fresh read of the remote text agrees with the synced baseline
    * (`runPushGherkin`), and one modal names the test before that write.
    *
-   * Serialized like the bulk create: every row button is a door onto the same remote writes, so an
-   * invocation while one is running joins it instead of starting a second.
+   * One push per remote test at a time: repeating a running push joins it, another scenario's push to the
+   * same test is refused with a message, and a push to another test runs on its own.
    */
-  public pushScenarioText(scenario?: string, key?: string): Promise<void> {
-    if (this.pushInFlight) {
-      return this.pushInFlight;
+  public readonly pushScenarioText = singleFlight(
+    (scenario?: string, key?: string) => JSON.stringify([scenario, key]),
+    async (scenario?: string, key?: string) => {
+      if (key === undefined) {return this.pushRow(scenario, key);}
+      if (this.pushingTests.has(key)) {
+        vscode.window.showWarningMessage(
+          `This scenario's text was not sent to ${key} because another scenario's push to that test is still running. Push again when it finishes.`
+        );
+        return;
+      }
+      this.pushingTests.add(key);
+      try {
+        await this.pushRow(scenario, key);
+      } finally {
+        this.pushingTests.delete(key);
+      }
     }
-    this.pushInFlight = this.pushRow(scenario, key).finally(() => {
-      this.pushInFlight = undefined;
-    });
-    return this.pushInFlight;
-  }
+  );
+  private readonly pushingTests = new Set<string>();
 
   private async pushRow(dropId: string | undefined, key: string | undefined): Promise<void> {
     if (dropId === undefined || key === undefined) {

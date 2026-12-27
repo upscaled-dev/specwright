@@ -104,6 +104,7 @@ interface PushRigOptions {
   snapshot?: TraceabilitySnapshot;
   // What the FRESH single-key read answers with; absent means the remote knows no such test.
   remote?: TestCaseMetadata | undefined;
+  remotes?: TestCaseMetadata[];
   readBack?: string | undefined;
   pushGherkin?: ((issueId: string, gherkin: string) => Promise<string | undefined>) | undefined;
   classify?: AutomationBindingClassification;
@@ -128,7 +129,7 @@ function pushRig(options: PushRigOptions = {}): PushRig {
           remoteSearch: {
             search: (text: string) => {
               searched.push(text);
-              return Promise.resolve({ tests: remote ? [remote] : [], complete: true });
+              return Promise.resolve({ tests: options.remotes ?? (remote ? [remote] : []), complete: true });
             },
             mergeKeys: (keys: readonly string[]) => {
               merged.push(...keys);
@@ -551,5 +552,70 @@ describe("TraceabilityAuthoringCommands.pushScenarioText", () => {
     await Promise.all([first, second]);
 
     expect(pushes).toHaveLength(1);
+  });
+
+  it("writes once when one test's two scenarios are pushed from both rows", async () => {
+    fakeWorkspace();
+    const warning = acceptPush();
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const refusal = "This scenario's text was not sent to CALC-1 because another scenario's push to that test is still running. Push again when it finishes.";
+    const old = { ...REMOTE, gherkin: "Scenario: Log in\n  Given an old step" };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {release = resolve;});
+    const { commands, pushes } = pushRig({
+      snapshot: {
+        ...linkSnapshot(),
+        links: [LOGIN, CHECKOUT].map((scenario) => ({ testKey: "CALC-1", scenario, reqKeys: [], meta: old })),
+      },
+      remote: old,
+      pushGherkin: async (_issueId, gherkin) => {await held; return gherkin;},
+    });
+
+    const first = commands.pushScenarioText(scenarioDropId(LOGIN), "CALC-1");
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    const joined = commands.pushScenarioText(scenarioDropId(LOGIN), "CALC-1");
+    await commands.pushScenarioText(scenarioDropId(CHECKOUT), "CALC-1");
+    expect(warning).toHaveBeenLastCalledWith(refusal);
+    expect(info).not.toHaveBeenCalled();
+    release();
+    await Promise.all([first, joined]);
+
+    expect(pushes).toEqual([{ issueId: "45678", gherkin: LOGIN_TEXT }]);
+    expect(info.mock.calls).toEqual([["Pushed this scenario's text to CALC-1."]]);
+    expect(warning.mock.calls.filter(([message]) => message === refusal)).toHaveLength(1);
+
+    await commands.pushScenarioText(scenarioDropId(CHECKOUT), "CALC-1");
+    expect(pushes.map(({ gherkin }) => gherkin.split("\n")[0])).toEqual(["Scenario: Log in", "Scenario: Checkout"]);
+  });
+
+  it("pushes another test's row while the first row's push is still in flight", async () => {
+    fakeWorkspace();
+    acceptPush();
+    const login = { ...REMOTE, gherkin: "Scenario: Log in\n  Given an old step" };
+    const checkout = { key: "CALC-2", issueId: "45679", gherkin: "Scenario: Checkout\n  Given an old step" };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {release = resolve;});
+    const { commands, pushes } = pushRig({
+      snapshot: {
+        ...linkSnapshot(),
+        links: [
+          { testKey: "CALC-1", scenario: LOGIN, reqKeys: [], meta: login },
+          { testKey: "CALC-2", scenario: CHECKOUT, reqKeys: [], meta: checkout },
+        ],
+      },
+      remotes: [login, checkout],
+      pushGherkin: async (issueId, gherkin) => {
+        if (issueId === "45678") {await held;}
+        return gherkin;
+      },
+    });
+
+    const first = commands.pushScenarioText(scenarioDropId(LOGIN), "CALC-1");
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    const second = commands.pushScenarioText(scenarioDropId(CHECKOUT), "CALC-2");
+    release();
+    await Promise.all([first, second]);
+
+    expect(pushes.map(({ issueId }) => issueId)).toEqual(["45678", "45679"]);
   });
 });

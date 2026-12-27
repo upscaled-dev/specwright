@@ -131,6 +131,18 @@ describe("runInsertStep", () => {
     expect(snippet.value).toBe('I have "${1:string}"$0');
   });
 
+  it("says so when the editor refuses the snippet", async () => {
+    const { editor, insertSnippet } = featureEditor();
+    insertSnippet.mockResolvedValue(false);
+    win.activeTextEditor = editor;
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+
+    await runInsertStep(() => Promise.resolve([]), { pattern: "I pay", isRegex: false });
+
+    expect(warning).toHaveBeenCalledExactlyOnceWith("The step could not be inserted. Check that the feature file is open and editable, then try again.");
+    warning.mockRestore();
+  });
+
   it("inserts the picked definition's snippet from the quick pick", async () => {
     const { editor, insertSnippet } = featureEditor();
     win.activeTextEditor = editor;

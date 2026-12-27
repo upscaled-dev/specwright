@@ -18,9 +18,6 @@ import { JiraProjectSearchResult } from "./jira-project-search";
 import { CachedMetadata, CACHE_SCHEMA_VERSION, XrayMetadataCache } from "./xray-metadata-cache";
 import { buildSearchJql } from "./xray-search";
 
-const GHERKIN_KEYWORD =
-  /^(Feature|Background|Scenario Outline|Scenario|Examples|Given|When|Then|And|But)\b/;
-
 interface MetadataState {
   tests: Map<string, TestCaseMetadata>;
   fetchedScopes: string[];
@@ -115,6 +112,9 @@ export class XrayMetadataCapability
   private accountEpoch = 0;
   private readonly lifecycle = new AbortController();
   private readonly pending = new Set<Promise<unknown>>();
+  // One map per running sync, holding what `mergeKeys` folded in since that sync began. Its commit
+  // replaces the whole test map, so these are the records it would otherwise drop.
+  private readonly mergedDuringSync = new Set<Map<string, TestCaseMetadata>>();
   private disposed = false;
   private disposal: Promise<void> | undefined;
 
@@ -153,7 +153,7 @@ export class XrayMetadataCapability
     if (account !== undefined) {
       let cached: CachedMetadata | undefined;
       try {
-        cached = await this.deps.cache.load();
+        cached = await this.deps.cache.load(this.deps.logger);
       } catch (error) {
         this.deps.logger.warn(`Xray metadata cache load failed: ${String(error)}`);
       }
@@ -309,6 +309,7 @@ export class XrayMetadataCapability
     for (const record of outcome.tests) {
       merged.set(record.key, record);
       found.add(record.key);
+      for (const carried of this.mergedDuringSync) {carried.set(record.key, record);}
     }
     // A key the merge just found can't also be "verified absent"; drop it from the absent set so the
     // snapshot never carries a key in both (internally inconsistent, even if model precedence hides it).
@@ -319,12 +320,17 @@ export class XrayMetadataCapability
   }
 
   public sync(scope: SyncScope, signal?: AbortSignal, onProgress?: SyncProgress): Promise<void> {
-    return this.track(this.syncNow(scope, this.signalFor(signal), onProgress));
+    const carried = new Map<string, TestCaseMetadata>();
+    this.mergedDuringSync.add(carried);
+    return this.track(this.syncNow(scope, this.signalFor(signal), carried, onProgress).finally(() => {
+      this.mergedDuringSync.delete(carried);
+    }));
   }
 
   private async syncNow(
     scope: SyncScope,
     signal: AbortSignal,
+    carried: Map<string, TestCaseMetadata>,
     onProgress?: SyncProgress
   ): Promise<void> {
     if (signal?.aborted) {
@@ -350,13 +356,31 @@ export class XrayMetadataCapability
     const completeProjects: string[] = [];
     let verifiedAbsent: string[] = [];
     let truncated = false;
+    // For each merged record, the position in the current fetch from which every read was requested after
+    // the merge. The page in flight when a merge lands may hold the older copy, so it does not count.
+    const readAfterFrom = new Map<TestCaseMetadata, number>();
+    const markMerged = (position: number): void => {
+      for (const record of carried.values()) {
+        if (!readAfterFrom.has(record)) {readAfterFrom.set(record, position);}
+      }
+    };
+    const beginFetch = (): void => {readAfterFrom.clear(); markMerged(0);};
+    const absorb = (outcome: XrayFetchOutcome): void => {
+      this.absorb(merged, pages, errors, outcome);
+      for (const [position, { key }] of outcome.tests.entries()) {
+        const record = carried.get(key);
+        if (record && position >= (readAfterFrom.get(record) ?? Infinity)) {carried.delete(key);}
+      }
+    };
 
     try {
       for (const projectKey of projectKeys) {
-        const outcome = await this.deps.client.fetchProjectCatalogue(projectKey, signal, (fetched, total) =>
-          onProgress?.({ projectKey, fetched, total })
-        );
-        this.absorb(merged, pages, errors, outcome);
+        beginFetch();
+        const outcome = await this.deps.client.fetchProjectCatalogue(projectKey, signal, (fetched, total) => {
+          markMerged(fetched);
+          onProgress?.({ projectKey, fetched, total });
+        });
+        absorb(outcome);
         truncated ||= outcome.truncated;
         // Per project: a catalogue that paged short or reported an error authorizes nothing for its
         // own project and says nothing about the others, which keep whatever they earned.
@@ -365,10 +389,11 @@ export class XrayMetadataCapability
         }
       }
       if (testKeys.length > 0) {
+        beginFetch();
         const outcome = await this.deps.client.fetchTestsByKeys(testKeys, signal);
         // The key batch supplements the catalogue with out-of-scope keys; its presence or failure
         // never affects catalogue completeness. Its errors surface in `errors` only.
-        this.absorb(merged, pages, errors, outcome);
+        absorb(outcome);
         truncated ||= outcome.truncated;
         // §5 key-batch leniency: getTests silently omits nonexistent keys and still returns 200, so a
         // trustworthy batch (whole outcome complete, no errors) that queried a key and did not get it
@@ -403,8 +428,6 @@ export class XrayMetadataCapability
       return;
     }
 
-    this.logDriftBasis(merged);
-
     // A run that errored and learned nothing at all (no catalogue landed, no absence proved, no
     // metadata fetched) is not a sync: keep the last-known state whole, stamp no `syncedAt`, and
     // surface the errors alone. With data already on screen that avoids blanking the panel; on a first
@@ -418,6 +441,9 @@ export class XrayMetadataCapability
       return;
     }
 
+    for (const [key, record] of carried) {
+      if (!verifiedAbsent.includes(this.canonicalizeKey(key))) {merged.set(key, record);}
+    }
     this.state = {
       tests: merged,
       fetchedScopes: [...projectKeys, ...testKeys],
@@ -446,32 +472,13 @@ export class XrayMetadataCapability
     errors.push(...outcome.errors);
   }
 
-  // §8-P1 drift-basis guard: for the user's first real sync, confirm the local reconstruction's
-  // comparison basis against real stored-gherkin shapes, logging only booleans/counts, never the
-  // Gherkin text (the key is a tag already in the repo, not a secret).
-  private logDriftBasis(tests: Map<string, TestCaseMetadata>): void {
-    for (const test of tests.values()) {
-      if (test.gherkin === undefined) {
-        continue;
-      }
-      const lines = test.gherkin.replaceAll("\r\n", "\n").split("\n");
-      const firstContent = lines.find((line) => line.trim() !== "") ?? "";
-      const startsWithKeyword = GHERKIN_KEYWORD.test(firstContent.trim());
-      const tagLineCount = lines.filter((line) => line.trim().startsWith("@")).length;
-      const leadingIndent = lines.some((line) => line.trim() !== "" && /^\s/.test(line));
-      this.deps.logger.info(
-        `drift-basis ${test.key}: startsWithKeyword=${startsWithKeyword} tagLines=${tagLineCount} lines=${lines.length} leadingIndent=${leadingIndent}`
-      );
-    }
-  }
-
   private async loadFromCache(signal: AbortSignal): Promise<void> {
     const epoch = this.accountEpoch;
     const account = await this.deps.account();
     if (signal.aborted) {return;}
     let cached: CachedMetadata | undefined;
     try {
-      cached = await this.deps.cache.load();
+      cached = await this.deps.cache.load(this.deps.logger);
     } catch (error) {
       this.deps.logger.warn(`Xray metadata cache load failed: ${String(error)}`);
       return;

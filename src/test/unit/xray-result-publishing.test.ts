@@ -1131,6 +1131,24 @@ describe("createXrayResultPublishing: searchTargets", () => {
   });
 });
 
+describe("createXrayResultPublishing: searchTargets over the live Jira search", () => {
+  it.each([
+    { label: "refuses an unreadable answer", body: {}, outcome: "Jira returned no readable issues. Search again, or type the key directly." },
+    { label: "keeps a genuine empty answer", body: { issues: [], isLast: true }, outcome: [] },
+    { label: "keeps the readable part of a partial answer", body: { issues: [null, { key: "XNP-1", fields: { summary: "Nightly" } }], isLast: true },
+      outcome: [{ id: "XNP-1", label: "XNP-1 · Nightly", ref: { key: "XNP-1" } }] },
+  ])("$label", async ({ body, outcome }) => {
+    vi.stubGlobal("fetch", () => Promise.resolve(Response.json(body)));
+    try {
+      const publishing = createXrayResultPublishing(makeDeps({ jiraCredentials: () => Promise.resolve({ email: "a@b.c", token: "t" }) }));
+      const searched = await publishing.searchTargets("execution", "XNP").catch((error: Error) => error.message);
+      expect(searched).toEqual(outcome);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("createXrayResultPublishing: searchTargets (project kind)", () => {
   const JIRA = { email: "a@b.c", token: "t" };
   const PROJECTS = [

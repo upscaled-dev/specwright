@@ -18,6 +18,7 @@ let destination: string;
 let resolver: StepResolver;
 let command: GenerateStepsCommand;
 let save: ReturnType<typeof vi.fn>;
+let dirty: boolean;
 const source = "Feature: Checkout\n  Scenario: Pay\n    Given a basket\n    When I pay 12 dollars\n";
 
 beforeEach(() => {
@@ -40,10 +41,11 @@ beforeEach(() => {
   vi.spyOn(vscode.window, "showInputBox").mockResolvedValue(undefined);
   vi.spyOn(vscode.window, "showTextDocument").mockResolvedValue({} as vscode.TextEditor);
   save = vi.fn(async () => true);
+  dirty = true;
   vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (input) => {
     const uri = input as vscode.Uri;
     return {
-      uri, getText: () => fs.readFileSync(uri.fsPath, "utf-8"),
+      uri, get isDirty() { return dirty; }, getText: () => fs.readFileSync(uri.fsPath, "utf-8"),
       get lineCount() { return fs.readFileSync(uri.fsPath, "utf-8").split("\n").length; },
       lineAt: (line: number) => ({ range: { end: new vscode.Position(line, 0) } }), save,
     } as unknown as vscode.TextDocument;
@@ -124,16 +126,28 @@ describe("generate step definitions workflow", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
-  it("does not save or reveal a rejected edit", async () => {
+  it("says so and does not save or reveal a rejected edit", async () => {
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
     vi.mocked(vscode.workspace.applyEdit).mockResolvedValue(false);
     await command.execute(feature);
     expect(save).not.toHaveBeenCalled();
     expect(vscode.window.showTextDocument).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("could not be added to"));
   });
 
-  it("warns and reveals generated definitions when saving fails", async () => {
+  it("does not warn when autosave wrote the definitions before the save", async () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
-    save.mockRejectedValue(new Error("disk full"));
+    save.mockImplementation(async () => { dirty = false; return false; });
+    await command.execute(feature);
+    expect(warning).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["rejects", () => Promise.reject(new Error("disk full"))],
+    ["resolves false", () => Promise.resolve(false)],
+  ])("warns and reveals generated definitions when saving %s", async (_label, fail) => {
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    save.mockImplementation(fail);
     await command.execute(feature);
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Save manually"));
     expect(resolver.findUnmatchedSteps(source, resolver.parseStepFile(destination))).toEqual([]);

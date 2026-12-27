@@ -114,7 +114,7 @@ describe("TraceabilityAuthoringCommands container creates", () => {
 
     if (step === "name prompt") {expect(modalCall(warn)).toBeUndefined();}
     else {expect(modalCall(warn)?.[0]).toContain("https://acme.atlassian.net");}
-    expect(warn).toHaveBeenLastCalledWith("The Xray site changed. Reopen the create action for the current connection.");
+    expect(warn).toHaveBeenLastCalledWith("The tracker connection changed. Reopen the create action for the current connection.");
     expect(sets).toEqual([]);
     expect(recoveries).toEqual([]);
   });
@@ -566,7 +566,22 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe(
       "Xray reported 1 of 2 selected tests added to Test Plan CALC-91. The others may already be members or may not have been accepted; inspect CALC-91 before retrying. 1 provider warning logged."
     );
-    expect(recoveries).toEqual([{ project: "CALC", diagnostics: ["45679 was already a member"] }]);
+    expect(recoveries).toEqual([{ project: "CALC" }]);
+  });
+
+  it.each([
+    { answer: "an unknown count", addResult: {}, recovery: { project: "CALC" } },
+    { answer: "an unknown count and a warning", addResult: { warning: "membership changed" }, recovery: { project: "CALC" } },
+    { answer: "no added test", addResult: { addedTests: [] }, recovery: { project: "CALC", diagnostics: [] } },
+    { answer: "no added test and a warning", addResult: { addedTests: [], warning: "both were already members" },
+      recovery: { project: "CALC", diagnostics: ["both were already members"] } },
+  ])("syncs after an add unless the answer says nothing was added: $answer", async ({ addResult, recovery }) => {
+    targetAndConfirm("Test Set");
+    const { commands, recoveries } = containerRig({ addResult });
+
+    await commands.addToTestSet();
+
+    expect(recoveries).toEqual([recovery]);
   });
 
   it("reports an empty added list as known zero, which may mean existing membership", async () => {
@@ -592,17 +607,18 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     expect(String(warn.mock.calls.at(-1)?.[0])).not.toContain("0 of 2");
   });
 
-  it("does not retry an ambiguous mutation and tells the user to inspect the exact target", async () => {
+  it("does not retry an ambiguous mutation and tells the user to check the remote service for the named target", async () => {
     targetAndConfirm("Test Set");
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
-    const add = vi.fn(() => Promise.reject(new RemoteOutcomeUnknownError("add tests", "op-1")));
+    const ambiguity = new RemoteOutcomeUnknownError("Adding tests", "op-1");
+    const add = vi.fn(() => Promise.reject(ambiguity));
     const { commands } = containerRig({ add });
 
     await commands.addToTestSet();
 
     expect(add).toHaveBeenCalledOnce();
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe(
-      "The request outcome is unknown. Tests may have been added to Test Set CALC-90. Inspect CALC-90 before retrying. Operation ID op-1."
+      `The outcome of adding tests to Test Set CALC-90 is unknown. ${ambiguity.recoveryMessage}`
     );
   });
 

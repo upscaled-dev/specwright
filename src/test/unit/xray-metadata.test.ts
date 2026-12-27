@@ -655,8 +655,8 @@ describe("XrayMetadataCapability offline cache load", () => {
   });
 });
 
-describe("XrayMetadataCapability drift-basis diagnostic", () => {
-  it("logs only booleans and counts for each stored gherkin, never the gherkin text", async () => {
+describe("XrayMetadataCapability sync logging", () => {
+  it("logs nothing per test, however many tests a sync stores", async () => {
     const lines: string[] = [];
     const channel = {
       name: "t",
@@ -672,21 +672,15 @@ describe("XrayMetadataCapability drift-basis diagnostic", () => {
     const gherkin = "@TEST_CALC-1\nScenario: secret business rule\n  Given a confidential precondition";
     const capability = makeCapability({
       client: fakeClient({
-        fetchProjectCatalogue: () => Promise.resolve(outcome([{ key: "CALC-1", gherkin }])),
+        fetchProjectCatalogue: () => Promise.resolve(outcome([{ key: "CALC-1", gherkin }, { key: "CALC-2", gherkin }])),
       }),
       logger: Logger.create(channel, LogLevel.DEBUG),
     });
 
     await capability.sync({ projectKeys: ["CALC"] });
 
-    const emitted = lines.join("\n");
-    expect(emitted).toContain("drift-basis CALC-1:");
-    expect(emitted).toContain("startsWithKeyword=false");
-    expect(emitted).toContain("tagLines=1");
-    expect(emitted).toContain("lines=3");
-    expect(emitted).toContain("leadingIndent=true");
-    expect(emitted).not.toContain("secret business rule");
-    expect(emitted).not.toContain("confidential");
+    expect(capability.snapshot().tests.size).toBe(2);
+    expect(lines).toEqual([]);
   });
 });
 
@@ -1231,6 +1225,104 @@ describe("XrayMetadataCapability lifecycle", () => {
   });
 });
 
+describe("XrayMetadataCapability merges during a sync", () => {
+  // The catalogue read is held open, so the merge lands while the sync is in flight.
+  function heldSync(fetchTestsByKeys: NonNullable<FakeClient["fetchTestsByKeys"]>) {
+    let release!: () => void;
+    const catalogue = new Promise<XrayFetchOutcome>((resolve) => {
+      release = () => resolve(outcome([{ key: "CALC-1" }]));
+    });
+    const memento = fakeMemento();
+    const capability = makeCapability({
+      client: fakeClient({ fetchProjectCatalogue: () => catalogue, fetchTestsByKeys }),
+      memento,
+    });
+    return { capability, memento, release };
+  }
+
+  it("keeps a key merged while the catalogue was being read, in the snapshot and in the cache", async () => {
+    const { capability, memento, release } = heldSync((keys) => Promise.resolve(outcome(keys.map((key) => ({ key })))));
+    const syncing = capability.sync({ projectKeys: ["CALC"], testKeys: [] });
+    await capability.mergeKeys(["CALC-9"]);
+    release();
+    await syncing;
+
+    expect([...capability.snapshot().tests.keys()].sort()).toEqual(["CALC-1", "CALC-9"]);
+    expect((await cacheFor(memento).load())?.tests.map((test) => test.key).sort()).toEqual(["CALC-1", "CALC-9"]);
+  });
+
+  it("lets a record the sync asked for after the merge win, and keeps the merge over earlier reads", async () => {
+    let release!: () => void;
+    const merged = new Promise<void>((resolve) => {release = resolve;});
+    let keyReads = 0;
+    const capability = makeCapability({
+      client: fakeClient({
+        // One test per page; the merge lands while page two is in flight.
+        fetchProjectCatalogue: async (_project, _signal, onPage) => {
+          onPage?.(1, 3);
+          await merged;
+          onPage?.(2, 3);
+          onPage?.(3, 3);
+          return outcome(["CALC-1", "CALC-2", "CALC-3"].map((key) => ({ key, summary: "catalogue" })));
+        },
+        fetchTestsByKeys: (keys) => {
+          const summary = ++keyReads === 1 ? "merge" : "key batch";
+          return Promise.resolve(outcome(keys.map((key) => ({ key, summary }))));
+        },
+      }),
+    });
+    const syncing = capability.sync({ projectKeys: ["CALC"], testKeys: ["PAY-1"] });
+    await capability.mergeKeys(["CALC-1", "CALC-2", "CALC-3", "PAY-1"]);
+    release();
+    await syncing;
+
+    expect([...capability.snapshot().tests.values()].map(({ key, summary }) => `${key} ${summary}`).sort())
+      .toEqual(["CALC-1 merge", "CALC-2 merge", "CALC-3 catalogue", "PAY-1 key batch"]);
+  });
+
+  it("does not carry a merge from one sync into the next", async () => {
+    const { capability, release } = heldSync((keys) => Promise.resolve(outcome(keys.map((key) => ({ key })))));
+    const syncing = capability.sync({ projectKeys: ["CALC"], testKeys: [] });
+    await capability.mergeKeys(["CALC-9"]);
+    release();
+    await syncing;
+    await capability.sync({ projectKeys: ["CALC"], testKeys: [] });
+
+    expect([...capability.snapshot().tests.keys()]).toEqual(["CALC-1"]);
+  });
+
+  it("reports a key absent when the sync verified that after the merge", async () => {
+    let reads = 0;
+    const { capability, release } = heldSync((keys) =>
+      Promise.resolve(outcome(++reads === 1 ? keys.map((key) => ({ key })) : [])));
+    const syncing = capability.sync({ projectKeys: ["CALC"], testKeys: ["CALC-9", "CALC-404"] });
+    await capability.mergeKeys(["CALC-9"]);
+    release();
+    await syncing;
+
+    expect([...capability.snapshot().tests.keys()]).toEqual(["CALC-1"]);
+    expect(capability.snapshot().verifiedAbsentKeys).toEqual(["CALC-9", "CALC-404"]);
+  });
+
+  it("keeps a merged key beside another key the sync verified absent", async () => {
+    let releaseSecond!: () => void;
+    const second = new Promise<XrayFetchOutcome>((resolve) => {releaseSecond = () => resolve(outcome([]));});
+    const capability = makeCapability({
+      client: fakeClient({
+        fetchProjectCatalogue: () => Promise.resolve(outcome([{ key: "CALC-1" }])),
+        fetchTestsByKeys: (keys) => keys.includes("CALC-404") ? second : Promise.resolve(outcome(keys.map((key) => ({ key })))),
+      }),
+    });
+    const syncing = capability.sync({ projectKeys: ["CALC"], testKeys: ["CALC-404"] });
+    await capability.mergeKeys(["CALC-9"]);
+    releaseSecond();
+    await syncing;
+
+    expect(capability.snapshot().tests.has("CALC-9")).toBe(true);
+    expect(capability.snapshot().verifiedAbsentKeys).toEqual(["CALC-404"]);
+  });
+});
+
 describe("XrayMetadataCapability.mergeKeys", () => {
   it("keeps a remotely found key when merging beyond the organization display limit", async () => {
     let keyFetches = 0;
@@ -1346,13 +1438,10 @@ describe("metadata lifecycle boundaries", () => {
     await capability.dispose();
   });
 
-  it("keeps a remote test with blank Gherkin and logs only its shape", async () => {
-    const logger = silentLogger();
-    const info = vi.spyOn(logger, "info");
-    const capability = makeCapability({ logger, client: fakeClient({ fetchTestsByKeys: () => Promise.resolve(outcome([{ key: "CALC-1", gherkin: " \n\t" }])) }) });
+  it("keeps a remote test with blank Gherkin", async () => {
+    const capability = makeCapability({ client: fakeClient({ fetchTestsByKeys: () => Promise.resolve(outcome([{ key: "CALC-1", gherkin: " \n\t" }])) }) });
     await capability.sync({ testKeys: ["CALC-1"] });
     expect(capability.snapshot().tests.get("CALC-1")?.gherkin).toBe(" \n\t");
-    expect(info).toHaveBeenCalledWith(expect.stringContaining("startsWithKeyword=false"));
     await capability.dispose();
   });
 });

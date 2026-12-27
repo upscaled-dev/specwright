@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import * as vscode from "vscode";
+import { Logger } from "../../utils/logger";
 import {
   CachedMetadata,
   cacheStorageKey,
@@ -7,7 +8,9 @@ import {
   CACHE_SCHEMA_VERSION,
   XrayCacheIdentity,
   XrayMetadataCache,
+  xrayMetadataCacheIdentity,
 } from "../../xray/xray-metadata-cache";
+import { XrayOrganizationCache } from "../../xray/xray-organization";
 
 function fakeMemento(): { memento: vscode.Memento; store: Map<string, unknown> } {
   const store = new Map<string, unknown>();
@@ -128,6 +131,54 @@ describe("XrayMetadataCache", () => {
     expect(await new XrayMetadataCache(memento, identity("client-a")).load()).toBeUndefined();
     expect(store.has(oldKey)).toBe(true);
     expect(store.has(currentKey)).toBe(false);
+  });
+
+  it("removes the entries an earlier build stored before the key named the site", async () => {
+    const { memento, store } = fakeMemento();
+    const current = xrayMetadataCacheIdentity("global", "acme.atlassian.net", () => Promise.resolve("client-a"));
+    const host = current.endpoint.split("/")[0]!;
+    const key = (namespace: string, account: string, workspace: string, version: number): string =>
+      `traceability:${namespace}:${host}:${account}:${workspace}:${version}`;
+    const orphans = [
+      key("xray", "client-a", current.workspaceId, CACHE_SCHEMA_VERSION - 1),
+      key("xray", "client-a", current.workspaceId, CACHE_SCHEMA_VERSION),
+      key("xray-organization", "client-a", current.workspaceId, 1),
+    ];
+    const kept = [
+      key("xray", "client-b", current.workspaceId, CACHE_SCHEMA_VERSION),
+      key("xray", "client-a", "other-workspace", CACHE_SCHEMA_VERSION),
+      "unrelated",
+    ];
+    for (const stored of [...orphans, ...kept]) {store.set(stored, sample());}
+    const cache = new XrayMetadataCache(memento, current);
+    await cache.save(sample());
+
+    expect((await cache.load())?.tests[0]?.key).toBe("CALC-1");
+    new XrayOrganizationCache(memento, current).loadForAccount("client-a");
+
+    expect(orphans.filter((orphan) => store.has(orphan))).toEqual([]);
+    expect(kept.filter((other) => !store.has(other))).toEqual([]);
+    expect((await cache.load())?.tests[0]?.key).toBe("CALC-1");
+  });
+
+  it("logs a refused removal at debug level and still loads", async () => {
+    const { memento, store } = fakeMemento();
+    const current = xrayMetadataCacheIdentity("global", "acme.atlassian.net", () => Promise.resolve("client-a"));
+    const cache = new XrayMetadataCache(memento, current);
+    await cache.save(sample());
+    for (const [namespace, version] of [["xray", CACHE_SCHEMA_VERSION], ["xray-organization", 1]]) {
+      store.set(`traceability:${namespace}:${current.endpoint.split("/")[0]}:client-a:${current.workspaceId}:${version}`, sample());
+    }
+    vi.spyOn(memento, "update").mockRejectedValue(new Error("storage full"));
+    const logger = Logger.create();
+    const debug = vi.spyOn(logger, "debug");
+
+    expect((await cache.load(logger))?.tests[0]?.key).toBe("CALC-1");
+    new XrayOrganizationCache(memento, current).loadForAccount("client-a", logger);
+
+    await vi.waitFor(() => expect(debug).toHaveBeenCalledTimes(2));
+    expect(debug).toHaveBeenCalledWith("Removing an outdated xray cache entry failed: Error: storage full");
+    expect(debug).toHaveBeenCalledWith("Removing an outdated xray-organization cache entry failed: Error: storage full");
   });
 
   it("is a no-op when there is no account to key on", async () => {

@@ -76,5 +76,7 @@ export async function runInsertStep(
     snippet = picked?.snippet;
   }
   if (snippet === undefined) {return;}
-  await editor.insertSnippet(new vscode.SnippetString(snippet));
+  if (!(await editor.insertSnippet(new vscode.SnippetString(snippet)))) {
+    vscode.window.showWarningMessage("The step could not be inserted. Check that the feature file is open and editable, then try again.");
+  }
 }

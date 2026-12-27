@@ -29,8 +29,8 @@ export interface JiraIssue {
 
 export interface JiraIssueSearchResult {
   readonly issues: JiraIssue[];
-  // True when the cap cut the list short (more matches exist); the picker must not treat absence
-  // from a truncated list as "no such execution".
+  // True when the cap cut the list short or a page could not be fully read; the picker must not treat
+  // absence from a truncated list as "no such execution".
   readonly truncated: boolean;
 }
 
@@ -49,6 +49,7 @@ function readString(value: unknown): string | undefined {
 interface IssuePage {
   issues: JiraIssue[];
   isLast: boolean;
+  incomplete: boolean;
   nextPageToken: string | undefined;
 }
 
@@ -67,6 +68,7 @@ function parsePage(body: unknown): IssuePage {
   }
   return {
     issues,
+    incomplete: !Array.isArray(record.issues) || issues.length !== record.issues.length,
     isLast: record.isLast === true,
     nextPageToken: readString(record.nextPageToken),
   };
@@ -103,6 +105,7 @@ class JiraIssueSearch {
   public async run(): Promise<JiraIssueSearchResult> {
     const issues: JiraIssue[] = [];
     let nextPageToken: string | undefined;
+    let truncated = false;
     for (let requested = 0; requested < MAX_PAGES; requested++) {
       const page = await this.requestPage(nextPageToken);
       for (const issue of page.issues) {
@@ -111,11 +114,12 @@ class JiraIssueSearch {
         }
         issues.push(issue);
       }
+      truncated ||= page.incomplete;
       if (issues.length >= MAX_ISSUES) {
-        return { issues, truncated: !page.isLast && page.nextPageToken !== undefined };
+        return { issues, truncated: truncated || !page.isLast && page.nextPageToken !== undefined };
       }
       if (page.isLast || page.nextPageToken === undefined) {
-        return { issues, truncated: false };
+        return { issues, truncated };
       }
       nextPageToken = page.nextPageToken;
     }

@@ -14,7 +14,7 @@ import {
 import type { Logger } from "../utils/logger";
 import { graphqlErrorSummaries } from "./xray-diagnostics";
 import { XrayAbortError, type XrayClient } from "./xray-client";
-import { cacheStorageKey, type XrayCacheIdentity } from "./xray-metadata-cache";
+import { cacheStorageKey, removeSitelessEntries, type XrayCacheIdentity } from "./xray-metadata-cache";
 import { jqlString } from "./xray-search";
 
 const LIST_LIMIT = 50;
@@ -87,7 +87,8 @@ export class XrayOrganizationCache {
     return cacheStorageKey(this.identity, "xray-organization", CACHE_SCHEMA_VERSION, account);
   }
 
-  public loadForAccount(account: string | undefined): CachedOrganization | undefined {
+  public loadForAccount(account: string | undefined, logger?: Logger): CachedOrganization | undefined {
+    removeSitelessEntries(this.memento, this.identity, "xray-organization", account, logger);
     const key = this.keyFor(account);
     const value = key ? this.memento.get<CachedOrganization>(key) : undefined;
     if (value?.schemaVersion !== CACHE_SCHEMA_VERSION) {return undefined;}
@@ -227,15 +228,24 @@ export class XrayOrganizationReader {
     }
     const all = new Map<string, RemoteTestSetMember>();
     let last: RemoteTestSet | undefined;
-    for (let start = 0; start < initial.remoteMemberCount; start += MEMBER_PAGE_LIMIT) {
+    let start = 0;
+    // Shorter pages than requested spend the same request budget as full ones.
+    const pageLimit = MAX_MEMBERS / MEMBER_PAGE_LIMIT;
+    for (let page = 0; start < initial.remoteMemberCount; page += 1) {
+      if (page >= pageLimit) {
+        return { ...initial, truncated: true, errors: [`${initial.key}: reached the ${pageLimit}-page pagination cap; membership truncated, marked incomplete`] };
+      }
       if (signal?.aborted) {throw new XrayAbortError();}
       const body = await this.client.readGraphql(memberPageQuery(initial.issueId, start), signal);
       if (graphqlErrorSummaries(body).length > 0) {return undefined;}
-      const next = parseSet(dataField(body, "getTestSet") as RawSet | null);
+      const raw = dataField(body, "getTestSet") as RawSet | null;
+      const next = parseSet(raw);
       if (next?.key !== initial.key || next.remoteMemberCount !== initial.remoteMemberCount) {return undefined;}
       for (const member of next.members) {all.set(member.key, member);}
       last = next;
-      if (next.members.length === 0 && all.size < next.remoteMemberCount) {return undefined;}
+      const rows = raw?.tests?.results;
+      if (!Array.isArray(rows) || next.members.length === 0) {return undefined;}
+      start += rows.length;
     }
     if (!last || all.size !== initial.remoteMemberCount) {return undefined;}
     return { ...last, members: [...all.values()], membershipComplete: true, truncated: false, errors: [] };
@@ -300,7 +310,7 @@ export class XrayOrganizationCapability implements OrganizationCapability, vscod
   private async load(signal: AbortSignal): Promise<void> {
     const epoch = this.epoch;
     const account = await this.deps.account();
-    const cached = await Promise.resolve().then(() => this.deps.cache.loadForAccount(account)).catch((error) => {
+    const cached = await Promise.resolve().then(() => this.deps.cache.loadForAccount(account, this.deps.logger)).catch((error) => {
       this.deps.logger.warn(`Xray organization cache load failed: ${String(error)}`);
       return undefined;
     });
@@ -376,12 +386,15 @@ export class XrayOrganizationCapability implements OrganizationCapability, vscod
     this.accountStamp ??= account;
     if (this.accountStamp !== account) {return;}
     const projects: TestSetProject[] = [];
+    let learned = false;
     const requested = [...new Set(projectKeys.map((key) => key.toUpperCase()))];
     const hydrated = requested.slice(0, ORGANIZATION_SYNC_PROJECT_LIMIT);
     for (const projectKey of hydrated) {
       if (combined.aborted) {return;}
       try {
         const next = await this.deps.reader.list(projectKey, combined);
+        // A GraphQL refusal resolves to an incomplete, empty catalogue rather than a throw.
+        learned ||= next.complete || next.testSets.length > 0;
         const previous = this.state.projects.find((project) => project.projectKey === projectKey);
         const oldSets = new Map(previous?.testSets.map((set) => [set.key, set]));
         const testSets = next.testSets.map((set) => retainComplete(set, oldSets.get(set.key)));
@@ -403,7 +416,7 @@ export class XrayOrganizationCapability implements OrganizationCapability, vscod
     if (combined.aborted || epoch !== this.epoch || this.accountStamp !== account) {return;}
     const bounded = boundProjects(projects);
     const nextState = {
-      syncedAt: this.now(),
+      syncedAt: learned ? this.now() : this.state.syncedAt,
       projects: bounded.projects,
       omittedTestSetProjectCount: requested.length - hydrated.length + bounded.omitted,
     } satisfies OrganizationState;
@@ -467,6 +480,7 @@ export class XrayOrganizationCapability implements OrganizationCapability, vscod
       return { status: "failed", testSet: this.findSet(key) };
     }
     if (!refreshed.membershipComplete) {
+      for (const error of refreshed.errors) {this.deps.logger.warn(error);}
       return { status: "incomplete", testSet: this.findSet(key) ?? refreshed };
     }
     const projectKey = this.deps.projectOf(key);

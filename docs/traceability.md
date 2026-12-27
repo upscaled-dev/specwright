@@ -190,7 +190,7 @@ A cancelled or partially completed bulk create can leave tests that were already
 
 On a mapped scenario row in **Mapping**, choose **Push** to replace the remote test's Gherkin with the local scenario text.
 
-This is a remote update. Before writing, Specwright reads the remote test again and compares it with the last synced or refreshed version it has recorded. It refuses to overwrite a remote change it has not seen. If it reports drift, run Sync, review the difference, and decide whether to push again.
+This is a remote update. Before writing, Specwright reads the remote test again and compares it with the last synced or refreshed version it has recorded. It refuses to overwrite a remote change it has not seen. If it reports drift, run Sync, review the difference, and decide whether to push again. While a push to a test is running, Specwright refuses a push to the same test from another scenario. Push again when the first one finishes.
 
 Push is available only for a synced Gherkin-compatible Xray test with a remote issue ID. It is not available for an Examples-block-only mapping, because that mapping does not own a complete scenario body. Sync reads remote text into Specwright's cache; it never overwrites your local `.feature` file.
 

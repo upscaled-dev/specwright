@@ -266,7 +266,8 @@ See [Defects troubleshooting](defects.md#troubleshooting) for missing associatio
 Repeated Xray project-health or reindex errors come from the Xray/Jira project
 state. Ask an Xray or Jira administrator to inspect and repair that project
 before retrying. Specwright schedules one quiet, read-only project sync after
-every confirmed create. It also preserves provider warnings as diagnostics and
+every confirmed create, and after adding tests to a Test Set or Test Plan unless
+Xray reports that it added none. It also preserves provider warnings as diagnostics and
 schedules the same recovery when a failed or ambiguous create or add operation
 reports reindex wording. The sync rereads Xray; it does not perform an
 administrator reindex or retry a mutation whose remote outcome could be

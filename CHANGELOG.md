@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Match feature and folder runs by path alone when the `playwrightBddRunner.featuresGenDir` directory does not exist, instead of refusing to run.
 - **Specwright: Search Jira Project** refuses a project key or search that contains the saved Jira token, or is a piece of it 16 characters or longer. You can now search for your account email.
 - Keep ordinary wording such as "Basic checkout" and "Authorization: manager approves refunds" in Framework Map labels and exports. Credential masking now leaves text there if it reads as plain words, so check exports for passwords made of ordinary words. When `Basic` is followed by several groups of capital letters, all of them are masked.
+- Refuse to push a scenario's text to an Xray test while another scenario's push to the same test is running, and say so. Pushes to different tests now run side by side. Previously the second push was dropped without a message.
+- Remove the five separate grouping commands, such as "Specwright: None", from the Command Palette. They stay in the **Group tests by** menu.
 
 ### Fixed
 
@@ -55,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Find words such as `SHA-256` that look like issue keys, and words inside very long camel-case names. A match in a criterion ranks above an equally rare match in a summary, whatever the length of the text.
 - Find names that contain digits by the words inside them in Framework Map and **Search Jira Project**. For example, "checkout" finds `CheckoutV2`.
 - Search Framework Map titles for text such as `cart.ts:20` when no source line matches. The title index also holds twice as many words before search falls back to literal text.
+- Report the result when you choose **Sync** while a background sync is running. If the Xray site changes during a sync you asked for, a message says the sync stopped and to sync again.
+- Keep tests that are linked or created while a sync is running, instead of showing them as missing in Xray. Adding tests to a Test Set or Test Plan is followed by a sync unless Xray reports that it added none.
+- Keep loading members when you refresh a Test Set and Xray returns shorter pages than requested, up to 100 pages. If no project's Test Sets can be read, the last sync time stays unchanged.
+- Show a message when step definitions cannot be added or saved, a step cannot be inserted, the sync project picker cannot open, or Publish receives an unreadable Jira search result.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

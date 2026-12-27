@@ -174,7 +174,7 @@ export function reportContainerAddFailure(
       operationId: ambiguity.operationId,
     });
     vscode.window.showWarningMessage(
-      `${prefix}The request outcome is unknown. Tests may have been added to ${noun} ${key}. Inspect ${key} before retrying. Operation ID ${ambiguity.operationId}.`
+      `${prefix}The outcome of adding tests to ${noun} ${key} is unknown. ${ambiguity.recoveryMessage}`
     );
     return;
   }
@@ -256,7 +256,8 @@ export async function runContainerAddCommand(
       add(kind, resolved.issueId, members.issueIds, signal)
     );
     const report = describeContainerAdd(noun, resolved.key, keys.length, result);
-    const warnings = providerWarnings(result.warning === undefined ? [] : [result.warning]);
+    const diagnostics = result.warning === undefined ? [] : [result.warning];
+    const warnings = providerWarnings(diagnostics);
     if (result.warning !== undefined) {
       logger.warn(`${adapter.label} returned a warning adding tests to a ${noun}`, {
         key: resolved.key,
@@ -264,7 +265,8 @@ export async function runContainerAddCommand(
         warningsOmitted: warnings.omitted,
       });
     }
-    deps.scheduleProjectSync(project, result.warning === undefined ? [] : [result.warning]);
+    // An unreadable count may still have changed membership, so only a known zero supplies diagnostics.
+    deps.scheduleProjectSync(project, result.addedTests?.length === 0 ? diagnostics : undefined);
     const message = warnings.count > 0 ? `${report.message} ${warnings.summary} logged.` : report.message;
     (report.inspect ? vscode.window.showWarningMessage : vscode.window.showInformationMessage)(message);
   } catch (error) {

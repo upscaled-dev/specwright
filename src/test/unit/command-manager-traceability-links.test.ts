@@ -1141,14 +1141,15 @@ describe("traceability sync command handler", () => {
   function managerFor(
     subsystem: TraceabilitySubsystem,
     settings: Record<string, unknown> = {},
-    logger = Logger.create()
+    logger = Logger.create(),
+    workspaceTrust = trustedWorkspace()
   ): CommandManager {
     const workspaceConfig = {
       get: (key: string, fallback: unknown) => (key in settings ? settings[key] : fallback),
       inspect: (key: string) => key in settings ? { key, workspaceValue: settings[key] } : { key },
     } as unknown as vscode.WorkspaceConfiguration;
     const mgr = CommandManager.create(
-      makeContext({ config: ExtensionConfig.create(workspaceConfig, false), logger })
+      makeContext({ config: ExtensionConfig.create(workspaceConfig, false), logger, workspaceTrust })
     );
     mgr.setTraceabilitySubsystem(subsystem);
     return mgr;
@@ -1364,6 +1365,132 @@ describe("traceability sync command handler", () => {
     expect(sync).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { outcome: "result", snapshotErrors: [], toast: "Synced 0 remote tests." },
+    { outcome: "failure", snapshotErrors: ["boom"], toast: "Sync completed with errors: see the output channel for details." },
+  ])("tells a user who joins a quiet sync its $outcome", async ({ outcome, snapshotErrors, toast }) => {
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const errorToast = vi.spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined);
+    let resolveSync!: () => void;
+    const sync = vi.fn(() => new Promise<void>((resolve) => { resolveSync = resolve; }));
+    const { autoSync, runSync } = boardLoads(managerFor(syncSubsystem({ sync, snapshotErrors, tagDerived: ["CALC"] })));
+
+    const quiet = autoSync("PAY");
+    const joined = runSync();
+    resolveSync();
+    await Promise.all([quiet, joined]);
+
+    expect(sync).toHaveBeenCalledOnce();
+    expect(info.mock.calls).toEqual(outcome === "result" ? [[toast]] : []);
+    expect(errorToast.mock.calls).toEqual(outcome === "failure" ? [[toast, "Show Output"]] : []);
+  });
+
+  it("stays quiet on the load after one a user joined", async () => {
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const mgr = managerFor(syncSubsystem({ tagDerived: ["CALC"] }));
+    const { autoSync, runSync } = boardLoads(mgr);
+    await Promise.all([autoSync("PAY"), runSync()]);
+    await autoSync("SHOP");
+    expect(info).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a running sync when workspace trust ends", async () => {
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const trust = trustedWorkspace();
+    const sync = vi.fn((_scope: SyncScope, signal?: AbortSignal) => new Promise<void>((resolve) => {
+      signal?.addEventListener("abort", () => resolve(), { once: true });
+    }));
+    const running = runSyncOn(managerFor(syncSubsystem({ sync, tagDerived: ["CALC"] }), {}, Logger.create(), trust));
+
+    await trust.dispose();
+    await running;
+
+    expect(info).toHaveBeenCalledExactlyOnceWith("Sync cancelled.");
+  });
+
+  // The live adapter refuses reads once its site is no longer the configured one, so the command has to
+  // end the run itself.
+  it.each([true, false])("states the outcome of a sync overtaken by a site switch (announced: %s)", async (announce) => {
+    const settings: Record<string, unknown> = { "xray.siteUrl": "north.atlassian.net", "xray.syncProjectKeys": ["CALC"] };
+    const logger = Logger.create();
+    const { store } = mapCredentialStore();
+    await store.setCredentials("north.atlassian.net", "account", "secret");
+    const trust = trustedWorkspace();
+    const registry = new TraceabilityAdapterRegistry();
+    registry.register(createXrayAdapterFactory(
+      store, () => Promise.resolve(connected("north.atlassian.net")), memento(),
+      { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined }, trust
+    ));
+    const config = ExtensionConfig.create({
+      get: (key: string, fallback: unknown) => (key in settings ? settings[key] : fallback),
+      inspect: (key: string) => ({ key, workspaceValue: settings[key] }),
+    } as unknown as vscode.WorkspaceConfiguration, false);
+    const adapter = (await registry.activate("xray", { config, logger }))!;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {release = resolve;});
+    const read = vi.fn();
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
+      read();
+      await held;
+      return Response.json({ data: { getTests: { total: 0, results: [] } } });
+    });
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const warn = vi.spyOn(logger, "warn");
+    // The subsystem withholds its adapter as soon as the configured site differs from the adapter's.
+    const getActiveAdapter = (): TraceabilityAdapter | undefined =>
+      settings["xray.siteUrl"] === "north.atlassian.net" ? adapter : undefined;
+    const mgr = managerFor({ ...syncSubsystem(), getActiveAdapter } as unknown as TraceabilitySubsystem, settings, logger, trust);
+    try {
+      const panel = await openBoardFor(mgr);
+      const running = traceabilityCommands(mgr).syncTraceability({ announce });
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      settings["xray.siteUrl"] = "south.atlassian.net";
+      release();
+      await running;
+
+      expect(strips(panel).at(-1)).toBe("");
+      const outcome = "Sync stopped because the tracker connection changed. Sync again for the current connection.";
+      expect(info.mock.calls).toEqual(announce ? [[outcome]] : []);
+      expect(warn).toHaveBeenCalledWith(outcome, expect.anything());
+      expect(() => adapter.metadata!.snapshot()).toThrow();
+    } finally {
+      vi.unstubAllGlobals();
+      await adapter.dispose?.();
+    }
+  });
+
+  it.each([undefined, "Test 102 was already associated with the Test Set"])("syncs the project after tests are added to a Test Set (warning: %s)", async (warning) => {
+    const synced: SyncScope[] = [];
+    const subsystem = syncSubsystem({
+      sync: (scope) => {synced.push(scope); return Promise.resolve();},
+      scope: { get: () => "CALC", set: () => Promise.resolve() },
+    });
+    Object.assign(subsystem.getActiveAdapter()!, {
+      label: "Xray",
+      keyGrammar: { projectOf: (key: string) => key.split("-")[0]!, canonicalizeKey: (key: string) => key, keyShape: /^[A-Z]+-\d+$/, testPrefix: "TEST_", reqPrefix: "REQ_" },
+      testAuthoring: {
+        createTest: vi.fn(),
+        resolveTestContainer: (kind: string, key: string) => Promise.resolve({ kind, key, issueId: "5000" }),
+        addTestsToContainer: (_kind: string, _id: string, ids: readonly string[]) => Promise.resolve({ addedTests: ids, ...(warning ? { warning } : {}) }),
+      },
+    });
+    const links = [{ testKey: "CALC-1", scenario: { filePath: "/ws/a.feature", line: 3, name: "Log in", kind: "scenario" }, reqKeys: [], meta: { key: "CALC-1", issueId: "101" } }];
+    const base = subsystem.getSnapshot()!;
+    const mgr = managerFor({ ...subsystem, getSnapshot: () => ({ ...base, links }) } as unknown as TraceabilitySubsystem, { "xray.siteUrl": "acme.atlassian.net" });
+    const { store } = mapCredentialStore();
+    await store.setCredentials("acme.atlassian.net", "account", "secret");
+    mgr.setCredentialStore(store);
+    vi.spyOn(BoardPanel, "selectedTests").mockReturnValue(["CALC-1"]);
+    vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("CALC-90");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Add to Test Set" as never);
+
+    await traceabilityCommands(mgr).addToTestSet();
+    await flush();
+
+    expect(synced).toEqual([{ projectKeys: ["CALC"], testKeys: [] }]);
+  });
+
   // A project picked mid-run cannot be in the running scope, which was resolved before the pick, so it
   // is not allowed to join: it earns exactly one follow-up whose scope covers it.
   it("reruns once for a project picked while a sync is in flight, with the picked key in scope", async () => {
@@ -1540,6 +1667,24 @@ describe("traceability sync command handler", () => {
       [expect.objectContaining({ label: "CALC" })],
       expect.objectContaining({ title: "Select Projects to Sync", canPickMany: true })
     );
+  });
+
+  it("says why the project picker did not open while a sync is running", async () => {
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
+    let resolveSync!: () => void;
+    const sync = (): Promise<void> => new Promise((resolve) => { resolveSync = resolve; });
+    const mgr = managerFor(syncSubsystem({ sync, tagDerived: ["CALC"] }));
+
+    const syncing = runSyncOn(mgr);
+    await traceabilityCommands(mgr).selectSyncProjects();
+    expect(info.mock.calls).toEqual([["Finish the current sync, board operation or project picker before selecting projects to sync."]]);
+    expect(quickPick).not.toHaveBeenCalled();
+
+    resolveSync();
+    await syncing;
+    await traceabilityCommands(mgr).selectSyncProjects();
+    expect(quickPick).toHaveBeenCalledOnce();
   });
 
   // The picker a palette entry opened is the same one the board would open, so the board's button reads as

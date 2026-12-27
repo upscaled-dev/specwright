@@ -93,7 +93,8 @@
   ],
   "activationEvents": [
     "workspaceContains:**/*.feature",
-    "onWebviewPanel:playwrightBddRunner.defects"
+    "onWebviewPanel:playwrightBddRunner.defects",
+    "onWebviewPanel:playwrightBddRunner.coverageBoard"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -172,7 +173,7 @@
             "order": 40,
             "type": "string",
             "default": ".features-gen",
-            "description": "Directory where bddgen writes generated spec files, relative to the working directory. Used to mirror feature-file breakpoints into generated specs when debugging."
+            "description": "Directory where bddgen writes generated spec files, relative to the working directory. Single-scenario and Examples row runs use the specs in it, and feature-file breakpoints are mirrored into them. Feature and folder runs also match specs in other output directories by path."
           },
           "playwrightBddRunner.workingDirectory": {
             "order": 50,
@@ -1135,6 +1136,26 @@
         },
         {
           "command": "playwrightBddRunner.refreshTests",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.setTagBasedOrganization",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.setFileBasedOrganization",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.setScenarioTypeOrganization",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.setFlatOrganization",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.setFeatureBasedOrganization",
           "when": "false"
         },
         {

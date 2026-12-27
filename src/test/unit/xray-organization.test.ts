@@ -94,11 +94,51 @@ describe("XrayOrganizationReader", () => {
     { data: { getTestSet: { ...rawSet(), jira: { key: "SHOP-999" } } } },
     { data: { getTestSet: rawSet({ total: 3, results: [{ jira: { key: "SHOP-101" } }] }) } },
     { data: { getTestSet: rawSet({ total: 2, results: [] }) } },
-    { data: { getTestSet: rawSet({ total: 2, results: [{ jira: { key: "SHOP-101" } }] }) } },
-  ])("never labels a changed, failed or short membership page complete: %j", async (page) => {
+  ])("never labels a changed, failed or empty membership page complete: %j", async (page) => {
     const readGraphql = vi.fn().mockResolvedValueOnce(listBody([rawSet({ total: 2, results: [] })])).mockResolvedValueOnce(page);
     await expect(new XrayOrganizationReader({ readGraphql }).refresh("SHOP-301")).resolves.toBeUndefined();
     expect(readGraphql).toHaveBeenCalledTimes(2);
+  });
+
+  // A server may cap a page below the requested limit, so the next page starts after the rows received.
+  const pagedSet = (total: number, serverLimit: number, available = total) => vi.fn((query: string) => {
+    const start = Number(/start: (\d+)\) \{ total results \{ jira/u.exec(query)?.[1] ?? 0);
+    const results = Array.from({ length: available }, (_, index) => ({ jira: { key: `SHOP-${index + 1}` } }))
+      .slice(start, start + serverLimit);
+    const set = rawSet({ total, results });
+    return Promise.resolve(query.includes("getTestSets") ? listBody([set]) : { data: { getTestSet: set } });
+  });
+
+  it("collects every member when the server returns shorter pages than requested", async () => {
+    const result = await new XrayOrganizationReader({ readGraphql: pagedSet(120, 25) }).refresh("SHOP-301");
+    expect(result).toMatchObject({ membershipComplete: true, remoteMemberCount: 120 });
+    expect(new Set(result?.members.map(({ key }) => key)).size).toBe(120);
+  });
+
+  it("never labels a membership that runs dry before its total complete", async () => {
+    const readGraphql = pagedSet(120, 25, 60);
+    await expect(new XrayOrganizationReader({ readGraphql }).refresh("SHOP-301")).resolves.toBeUndefined();
+    expect(readGraphql).toHaveBeenCalledTimes(5);
+  });
+
+  it("names the page cap, in the result and the log, when it stops a refresh", async () => {
+    const readGraphql = pagedSet(10_000, 1);
+    const logger = Logger.create();
+    const warn = vi.spyOn(logger, "warn");
+    const capability = new XrayOrganizationCapability({
+      reader: new XrayOrganizationReader({ readGraphql }), metadata: metadata(),
+      cache: new XrayOrganizationCache(memento(), { endpoint: "xray.example", account: () => Promise.resolve("account-a"), workspaceId: "ws" }),
+      config: { xrayCacheTtlMinutes: 15 } as ExtensionConfig, logger, account: () => Promise.resolve("account-a"),
+      onCredentialsChange: new vscode.EventEmitter<void>().event, projectOf: () => "SHOP",
+    });
+    const reason = "SHOP-301: reached the 100-page pagination cap; membership truncated, marked incomplete";
+
+    await expect(capability.refreshTestSet("SHOP-301")).resolves.toMatchObject({
+      status: "incomplete", testSet: { membershipComplete: false, truncated: true, errors: [reason] },
+    });
+    expect(readGraphql).toHaveBeenCalledTimes(101);
+    expect(warn).toHaveBeenCalledWith(reason);
+    capability.dispose();
   });
 
   it("stops at the selected-set membership limit before requesting pages", async () => {
@@ -257,6 +297,36 @@ describe("XrayOrganizationCapability cache isolation", () => {
     const result = await capability.refreshTestSet("SHOP-301");
     expect(result).toMatchObject({ status: "failed", testSet: { key: "SHOP-301", membershipComplete: true, remoteMemberCount: 4 } });
     expect(capability.snapshot().testSetProjects[0]?.testSets[0]?.members).toHaveLength(4);
+    capability.dispose();
+  });
+
+  // The real reader over a transport that fails in the two ways Xray does: a throw and a GraphQL error.
+  it.each([
+    ["the request throws", () => Promise.reject(new Error("offline"))],
+    ["Xray answers with an error", () => Promise.resolve({ errors: [{ message: "permission denied" }], data: null })],
+  ])("keeps the last sync time when %s for every project, and moves it once one is read", async (_label, fail) => {
+    const cache = new XrayOrganizationCache(memento(), { endpoint: "xray.example", account: () => Promise.resolve("account-a"), workspaceId: "ws" });
+    await cache.save("account-a", { syncedAt: 1, projects: [project([SHOP_301])], omittedTestSetProjectCount: 0 });
+    const readGraphql = vi.fn<(query: string) => Promise<unknown>>(fail);
+    const capability = new XrayOrganizationCapability({
+      reader: new XrayOrganizationReader({ readGraphql }), metadata: metadata(), cache,
+      config: { xrayCacheTtlMinutes: 15 } as ExtensionConfig,
+      logger: Logger.create(), account: () => Promise.resolve("account-a"),
+      onCredentialsChange: new vscode.EventEmitter<void>().event,
+      projectOf: () => "SHOP", now: () => 3,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    await capability.sync(["SHOP", "PAY"]);
+    expect(capability.snapshot().syncedAt).toBe(1);
+    expect(capability.snapshot().testSetProjects[0]).toMatchObject({ complete: false, testSets: [{ key: "SHOP-301" }] });
+    expect(cache.loadForAccount("account-a")?.syncedAt).toBe(1);
+
+    readGraphql.mockImplementation((query) => query.includes("PAY")
+      ? Promise.resolve({ data: { getTestSets: { total: 0, results: [] } } })
+      : fail());
+    await capability.sync(["SHOP", "PAY"]);
+    expect(capability.snapshot().syncedAt).toBe(3);
     capability.dispose();
   });
 

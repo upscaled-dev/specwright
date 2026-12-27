@@ -188,17 +188,22 @@ export class GenerateStepsCommand {
     const applied = await vscode.workspace.applyEdit(edit);
     if (!applied) {
       this.logger.warn("Generate Steps: workspace edit was rejected", { destPath });
+      vscode.window.showWarningMessage(`The step definitions could not be added to ${path.basename(destPath)}. Check that the file is editable, then try again.`);
       return;
     }
 
     this.workspaceTrust.require();
+    let saved = false;
     try {
-      await destDoc.save();
+      // Only a document that is still dirty needs the manual save the warning asks for.
+      saved = (await destDoc.save()) || !destDoc.isDirty;
     } catch (error) {
       this.logger.warn("Generate Steps: destination file save failed", {
         destPath,
         error: errMsg(error),
       });
+    }
+    if (!saved) {
       vscode.window.showWarningMessage(
         "Stubs were written but the destination file could not be saved (it may be open with unsaved changes). Save manually to use the new step definitions."
       );
