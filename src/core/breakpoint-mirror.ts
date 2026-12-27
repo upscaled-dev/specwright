@@ -55,10 +55,10 @@ export const DEBUG_STOP_TIMEOUT_MS = 2_000;
  * concurrent sessions (e.g. Background steps) are reference-counted: the breakpoint stays until
  * the last session referencing it goes away.
  *
- * Every debug session is tracked, even when nothing mirrors: a `node-terminal` parent session is
- * bound to the terminal, not the test command, so it never terminates on its own. We watch its
- * child (pwa-node) sessions instead and, when the last one ends, release the mirror and stop the
- * lingering parent so the debugger disconnects automatically.
+ * Every debug session is tracked, even when nothing mirrors. The root is a `node` launch of the
+ * test command, and the processes it starts attach as child sessions. When the last child ends we
+ * stop the root if it is still running, then release the mirror, so the debugger disconnects
+ * without waiting for the user.
  */
 export class BreakpointMirror {
   public static readonly SESSION_KEY = "__specwrightMirrorId";

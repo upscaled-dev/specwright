@@ -49,33 +49,15 @@ export class TagBasedOrganization implements TestOrganizationStrategy {
       });
 
       for (const scenario of scenarios) {
-        this.logger.debug("Processing scenario", {
-          name: scenario.name,
-          tags: scenario.tags,
-          hasTags: scenario.tags && scenario.tags.length > 0,
-        });
-
         if (scenario.tags && scenario.tags.length > 0) {
-          for (const tag of scenario.tags) {
-            this.logger.debug("Processing tag", { tag });
+          for (const tag of new Set(scenario.tags)) {
             if (tag && !tagGroups.has(tag)) {
               tagGroups.set(tag, []);
-              this.logger.debug("Created new tag group", { tag });
             }
-            const group = tagGroups.get(tag);
-            if (group) {
-              group.push(scenario);
-              this.logger.debug("Added scenario to tag group", {
-                tag,
-                scenarioName: scenario.name,
-              });
-            }
+            tagGroups.get(tag)?.push(scenario);
           }
         } else {
           untaggedScenarios.push(scenario);
-          this.logger.debug("Added scenario to untagged group", {
-            scenarioName: scenario.name,
-          });
         }
       }
 

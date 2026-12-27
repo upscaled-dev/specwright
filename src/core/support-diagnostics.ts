@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { isRemoteOperationName } from "./remote-operation-name";
 import { truncate } from "../utils/text";
 
-export type SupportLevel = "debug" | "info" | "warn" | "error" | "unknown";
+export type SupportLevel = "info" | "warn" | "error" | "unknown";
 
 export interface SupportRecord { readonly level: SupportLevel; readonly message: string; readonly data?: unknown; }
 export interface SupportSnapshotInput { readonly extensionVersion: string; readonly configuration: unknown; }
@@ -12,6 +12,7 @@ const MAX_RECORD_BYTES = 48 * 1024;
 const MAX_SNAPSHOT_BYTES = 64 * 1024;
 const MAX_DEPTH = 6;
 const MAX_ENTRIES = 40;
+const MAX_SCHEMA_ENTRIES = 100;
 const MAX_STRING = 512;
 const SENSITIVE_KEY = /token|secret|password|credential|auth|cookie|api[-_ ]?key|client[-_ ]?secret|request|response|body|payload|header|env/i;
 const UNSAFE_DETAIL = /\b(?:request|response|body|payload|headers?|cookies?|environment)\b/i;
@@ -38,7 +39,7 @@ function eventCategory(message: string): string {
   return message === "Legacy execution lifecycle" ? "execution-lifecycle" : "operational-event";
 }
 function levelCategory(value: string): SupportLevel {
-  return value === "debug" || value === "info" || value === "warn" || value === "error" ? value : "unknown";
+  return value === "info" || value === "warn" || value === "error" ? value : "unknown";
 }
 function isSensitiveKey(value: string): boolean { return SENSITIVE_KEY.test(value) || ERROR_KEY.test(value); }
 function dataKey(value: string): string { return !OPERATIONAL_DATA_KEYS.has(value) || isSensitiveKey(value) ? "[redacted-key]" : value; }
@@ -128,7 +129,7 @@ function schemaShape(configuration: unknown): SchemaShape {
   let truncated = false;
   let groups: unknown[];
   try { groups = Array.isArray(configuration) ? configuration : [configuration]; } catch { return { entries, knownSkippedNodes: 1, truncated: true }; }
-  let remaining = MAX_ENTRIES;
+  let remaining = MAX_SCHEMA_ENTRIES;
   try {
     for (const groupIndex in groups) {
       if (remaining <= 0) {
@@ -180,6 +181,8 @@ export class SupportDiagnostics implements vscode.Disposable {
   private bytes = 0;
   private dropped = 0;
   public record(level: string, message: string, data?: unknown): void {
+    // Debug volume would evict the lifecycle and error records a support report needs.
+    if (level === "debug") { return; }
     try {
       const unsafe = UNSAFE_DETAIL.test(message);
       const item: SupportRecord = { level: levelCategory(level), message: eventCategory(message), ...(data === undefined ? {} : { data: unsafe ? "[redacted-detail]" : project(data, 0, { remaining: MAX_ENTRIES, seen: new WeakSet() }) }) };

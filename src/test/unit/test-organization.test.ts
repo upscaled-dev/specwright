@@ -42,6 +42,33 @@ describe("test organization", () => {
     expect(groups[0]!.description).toBe("3 scenario(s)");
   });
 
+  it("counts a scenario once when its feature repeats the same tag", () => {
+    const parsed = FeatureParser.create().parseFeatureContent(
+      "@smoke\nFeature: Checkout\n  @smoke @card\n  Scenario: Pay\n    Given a basket\n"
+    )!.scenarios.map((scenario) => ({ ...scenario, filePath: "/shop/checkout.feature" }));
+    const groups = TagBasedOrganization.create(Logger.create()).organizeTests(parsed);
+    expect(groups.map(({ label, description, scenarios: members }) => [label, description, members.length])).toEqual([
+      ["@smoke", "1 scenario(s)", 1],
+      ["@card", "1 scenario(s)", 1],
+    ]);
+  });
+
+  it("leaves earlier support records in place while grouping a workspace by tag", () => {
+    const logger = Logger.create();
+    logger.info("Legacy execution lifecycle", { state: "complete" });
+    logger.error("Run failed", { state: "partial" });
+    const parsed = Array.from({ length: 30 }, scenarios).flat();
+
+    TagBasedOrganization.create(logger).organizeTests(parsed);
+
+    const { logs, truncation } = JSON.parse(logger.supportDiagnostics.snapshot({ extensionVersion: "1", configuration: [] }));
+    expect(logs).toEqual([
+      { level: "info", message: "execution-lifecycle", data: { state: "complete" } },
+      { level: "error", message: "operational-event", data: { state: "partial" } },
+    ]);
+    expect(truncation.droppedRecords).toBe(0);
+  });
+
   it("keeps empty discoveries and absent tags usable", () => {
     const strategy = TagBasedOrganization.create(Logger.create());
     expect(strategy.organizeTests([])).toEqual([

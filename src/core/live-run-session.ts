@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { LIVE_REPORT_FILE_ENV } from "./live-reporter-protocol";
 import { LiveRunStream } from "./live-run-stream";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { DetailBudget } from "./execution-limits";
 import { refIdentity, scenarioRefFromResult } from "../traceability/scenario-ref";
-import type { ScenarioResult, ScenarioStatus } from "../utils/playwright-json-parser";
+import { scenarioReportContext, type ScenarioResult, type ScenarioStatus } from "../utils/playwright-json-parser";
 
 export interface LiveRunHandle {
   readonly stream: LiveRunStream;
@@ -30,29 +31,16 @@ interface LiveRunSessionOptions {
   readonly onError: (error: Error) => void;
 }
 
-interface ScenarioStatusState {
-  readonly byProject: Map<string, ScenarioStatus>;
-  readonly counts: Record<ScenarioStatus, number>;
-  status: ScenarioStatus;
-}
-
 interface RetainedResult {
   readonly result: ScenarioResult;
   readonly detailBytes: number;
 }
 
-function resolvedStatus(counts: Readonly<Record<ScenarioStatus, number>>): ScenarioStatus {
-  if (counts.failed > 0) {return "failed";}
-  if (counts.skipped > 0) {return "skipped";}
-  return "passed";
-}
-
-function scenarioKey(result: ScenarioResult): string {
-  return refIdentity(scenarioRefFromResult(result));
-}
-
-function executionKey(result: ScenarioResult): string {
-  return `${scenarioKey(result)}\0${result.projectName ?? ""}`;
+/** As fine as the reporter's grouping: without a feature line, only the generated location separates tests. */
+function groupKey(result: ScenarioResult, generatedFile: string, generatedLine: number | undefined): string {
+  return result.lineNumber === undefined
+    ? `${generatedFile}\0${generatedLine}\0${result.scenarioName}`
+    : refIdentity(scenarioRefFromResult(result));
 }
 
 /** Create one extension-owned reporter side channel. Failure leaves the test run usable. */
@@ -64,53 +52,33 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
     let completed = 0;
     let total = 0;
     let retrying = 0;
+    let rootDir = "";
     const running = (): void => reportRunProgress(options.progress, { phase: "running", completed, total, retrying });
     const budget = options.detailBudget ?? new DetailBudget();
-    const resultByExecution = new Map<string, RetainedResult>();
-    const statusByScenario = new Map<string, ScenarioStatusState>();
+    // Each record is the reporter's aggregate across projects, so it replaces the previous one
+    // even when a different project is now the worst.
+    const resultByGroup = new Map<string, RetainedResult>();
     const adjustRunCount = (status: ScenarioStatus, by: 1 | -1): void => {
       if (status === "passed") {passed += by;}
       else if (status === "failed") {failed += by;}
     };
-    const updateStatus = (result: ScenarioResult): void => {
-      const logical = scenarioKey(result);
-      const project = result.projectName ?? "";
-      const state = statusByScenario.get(logical);
-      if (state === undefined) {
-        const counts: Record<ScenarioStatus, number> = { passed: 0, failed: 0, skipped: 0 };
-        counts[result.status] = 1;
-        statusByScenario.set(logical, {
-          byProject: new Map([[project, result.status]]),
-          counts,
-          status: result.status,
-        });
-        adjustRunCount(result.status, 1);
-        return;
-      }
-      adjustRunCount(state.status, -1);
-      const previous = state.byProject.get(project);
-      if (previous !== undefined) {state.counts[previous] -= 1;}
-      state.byProject.set(project, result.status);
-      state.counts[result.status] += 1;
-      state.status = resolvedStatus(state.counts);
-      adjustRunCount(state.status, 1);
-    };
-    const retain = (result: ScenarioResult): ScenarioResult => {
-      const key = executionKey(result);
-      const previous = resultByExecution.get(key);
+    const retain = (key: string, result: ScenarioResult): ScenarioResult => {
+      const previous = resultByGroup.get(key);
       if (previous !== undefined) {
+        adjustRunCount(previous.result.status, -1);
         budget.release(
           previous.detailBytes,
           previous.detailBytes > 0 ? previous.result : undefined
         );
       }
       const retained = budget.retain(result);
-      resultByExecution.set(key, retained);
-      updateStatus(result);
+      resultByGroup.set(key, retained);
+      adjustRunCount(result.status, 1);
       return retained.result;
     };
     const stream = LiveRunStream.watch(options.liveReportPath, {
       onBegin: (record) => {
+        rootDir = record.rootDir;
         if (options.signal?.aborted) {return;}
         total = record.total;
         completed = 0;
@@ -120,7 +88,10 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
         options.progress.onBegin?.(record.total);
       },
       onTestEnd: (result, record) => {
-        const observed = retain({ ...result, projectName: record.projectName });
+        const observed = retain(
+          groupKey(result, record.file, record.line),
+          { ...result, projectName: record.projectName }
+        );
         if (options.signal?.aborted) {return;}
         completed = record.completed;
         total = record.total;
@@ -141,15 +112,17 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
     return {
       stream,
       recoverResults: (finalResults) => {
-        // The final report now owns these executions. Refund each live copy exactly once.
+        // The final report now owns these executions. Refund each live copy exactly once. A report
+        // that lacks the live copy's project has not replaced it.
         for (const result of finalResults) {
-          const key = executionKey(result);
-          const live = resultByExecution.get(key);
-          if (!live) {continue;}
+          const reported = scenarioReportContext(result);
+          const key = groupKey(result, path.resolve(rootDir, reported?.generatedFile ?? ""), reported?.generatedLine);
+          const live = resultByGroup.get(key);
+          if (live?.result.projectName !== (result.projectName ?? "")) {continue;}
           budget.release(live.detailBytes, live.result);
-          resultByExecution.delete(key);
+          resultByGroup.delete(key);
         }
-        return [...resultByExecution.values()].map(({ result }) => result).concat(finalResults);
+        return [...resultByGroup.values()].map(({ result }) => result).concat(finalResults);
       },
       env: {
         [LIVE_REPORT_FILE_ENV]: options.liveReportPath,

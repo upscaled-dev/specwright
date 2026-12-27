@@ -8,12 +8,15 @@ import {
   sameFingerprints,
   sameGeneratedSpecFreshness,
 } from "../../core/generated-spec-freshness";
+import type { ShellRunner } from "../../core/test-executor";
+import { withGeneratedRegistrations } from "./helpers/generated-spec";
+import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 
 describe("generated spec freshness", () => {
   let root: string;
 
   beforeEach(() => {
-    root = fs.mkdtempSync(path.join(os.tmpdir(), "generated-freshness-"));
+    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "generated-freshness-")));
   });
 
   afterEach(() => {
@@ -111,4 +114,87 @@ describe("generated spec freshness", () => {
     await expect(captureGenerationInputs(root, ".features-gen")).resolves.toBeUndefined();
   });
 
+  function recordingExecutor() {
+    const calls: string[] = [];
+    const shell: ShellRunner = async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    };
+    const { executor } = makeExecutor(makeConfig({ workingDirectory: root }), shell);
+    return { executor, calls };
+  }
+
+  it.each([
+    ["features/reports/steps.ts", 2],
+    ["src/coverage/steps.ts", 2],
+    ["steps/.cache/steps.ts", 2],
+    ["packages/ui/test-results/steps.ts", 2],
+    ["features/reports/b.feature", 2],
+    ["reports/summary.json", 1],
+    ["artifacts/test-results/.last-run.json", 1],
+    ["e2e/allure-results/abc-result.json", 1],
+    ["packages/ui/node_modules/dep/index.js", 1],
+  ])("regenerates before a repeated run only when %s is a source input", async (edited, generations) => {
+    write("playwright.config.ts", "export default {};");
+    write(".features-gen/features/a.feature.spec.js", withGeneratedRegistrations([
+      "// Generated from: features/a.feature",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":7,"pickleLine":3,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n")));
+    const target = { filePath: write("features/a.feature", "Feature: F"), lineNumber: 3, scenarioName: "S" };
+    const file = write(edited, "before");
+    const { executor, calls } = recordingExecutor();
+
+    await executor.runScenarioWithOutput(target);
+    fs.appendFileSync(file, " after");
+    await executor.runScenarioWithOutput(target);
+
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(generations);
+    expect(calls.filter((command) => command.includes("playwright test"))).toHaveLength(2);
+  });
+
+  function writeFeatureRun(): string {
+    write("playwright.config.ts", "export default {};");
+    write(".features-gen/features/a.feature.spec.js", "// Generated from: features/a.feature\n");
+    return write("features/a.feature", "Feature: F");
+  }
+
+  it("runs a feature beside generated-directory links without following them", async () => {
+    const feature = writeFeatureRun();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "generated-outside-"));
+    try {
+      const linked = path.join(outside, "linked.feature.spec.js");
+      fs.writeFileSync(linked, "// Generated from: features/a.feature\n");
+      fs.symlinkSync(outside, path.join(root, ".features-gen", "linked-directory"), "junction");
+      fs.symlinkSync(linked, path.join(root, ".features-gen", "linked.feature.spec.js"));
+      const { executor, calls } = recordingExecutor();
+
+      const result = await executor.runPathFilterWithOutput(feature);
+
+      expect(result.infrastructureFailure).toBeUndefined();
+      expect(calls.at(-1)).toMatch(/features.+a\\+\.feature\\+\.spec\\+\.js/u);
+      expect(calls.at(-1)).not.toContain("linked");
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["more than 12,000 entries", () => {
+      for (let index = 0; index < 12_000; index += 1) {fs.writeFileSync(path.join(root, ".features-gen", `${index}.txt`), "");}
+    }],
+    ["directories nested more than 32 levels deep", () => {
+      fs.mkdirSync(path.join(root, ".features-gen", ...Array.from({ length: 33 }, () => "d")), { recursive: true });
+    }],
+  ])("names the scan limit when the generated directory has %s", async (limit, exceed) => {
+    const feature = writeFeatureRun();
+    exceed();
+    const { executor, calls } = recordingExecutor();
+
+    const result = await executor.runPathFilterWithOutput(feature);
+
+    expect(result.infrastructureFailure).toContain(limit);
+    expect(calls.some((command) => command.includes("playwright test"))).toBe(false);
+  }, 60_000);
 });

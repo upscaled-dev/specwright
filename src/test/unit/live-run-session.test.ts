@@ -10,6 +10,8 @@ import type { ScenarioResult } from "../../utils/playwright-json-parser";
 import type { RunProgress } from "../../core/run-progress";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import SpecwrightLiveReporter from "../../test-providers/specwright-live-reporter";
+import type { ShellRunner } from "../../core/test-executor";
+import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 
 describe("openLiveRunSession", () => {
   let root: string;
@@ -95,6 +97,111 @@ describe("openLiveRunSession", () => {
       else {process.env[LIVE_REPORT_FILE_ENV] = previous;}
       handle!.stream.finish();
     }
+  });
+
+  interface ReportedTest { file: string; line: number; title: string; project: string }
+  type ReportedAttempt = readonly [test: ReportedTest, status: "passed" | "failed", retry: number];
+
+  /** One executor run whose shell drives the real reporter, then is cancelled or leaves a final report. */
+  async function runReported(
+    attempts: readonly ReportedAttempt[],
+    final?: { readonly tests: readonly ReportedTest[]; readonly globalError?: string }
+  ) {
+    fs.writeFileSync(path.join(root, "playwright.config.ts"), "export default {};");
+    const config = { rootDir: root, configFile: path.join(root, "playwright.config.ts") };
+    const controller = new AbortController();
+    const shell: ShellRunner = async (_command, _workingDir, extraEnv) => {
+      vi.stubEnv(LIVE_REPORT_FILE_ENV, extraEnv?.[LIVE_REPORT_FILE_ENV]);
+      const reporter = new SpecwrightLiveReporter();
+      const cases = new Map([...new Set(attempts.map(([test]) => test))].map((test, index) => [test, {
+        id: String(index), title: test.title, titlePath: () => ["Sample", test.title],
+        location: { file: test.file, line: test.line, column: 1 }, retries: 1, expectedStatus: "passed",
+        parent: { project: () => ({ name: test.project }) },
+      } as unknown as TestCase]));
+      reporter.onBegin(config as FullConfig, { allTests: () => [...cases.values()] } as Suite);
+      for (const [test, status, retry] of attempts) {
+        reporter.onTestEnd(cases.get(test)!, {
+          status, retry, duration: 1,
+          ...(status === "failed" ? { error: { message: `${test.project} timed out` } } : {}),
+        } as TestResult);
+      }
+      if (final === undefined) {
+        controller.abort();
+      } else {
+        fs.writeFileSync(extraEnv!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, JSON.stringify({
+          config,
+          ...(final.globalError ? { errors: [{ message: final.globalError }] } : {}),
+          suites: [{ title: "Sample", specs: final.tests.map((test) => ({
+            title: test.title, file: path.relative(root, test.file), line: test.line,
+            tests: [{ projectName: test.project, expectedStatus: "passed", results: [{ status: "passed" }] }],
+          })) }],
+        }));
+      }
+      return { success: final !== undefined && final.globalError === undefined, output: "", error: "", returnCode: 1 };
+    };
+    try {
+      const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: root }), shell);
+      return await executor.runSuiteWithOutput(controller.signal, undefined, {});
+    } finally {vi.unstubAllEnvs();}
+  }
+
+  it("reports a cancelled run as passed after the failing project changed between retries", async () => {
+    const chromium = { file: specPath, line: 7, title: "First title", project: "chromium" };
+    const firefox = { ...chromium, project: "firefox" };
+    const result = await runReported([
+      [chromium, "failed", 0], [firefox, "failed", 0], [chromium, "passed", 1], [firefox, "passed", 1],
+    ]);
+    expect(result.scenarioDetails?.map(({ scenarioName, status }) => [scenarioName, status]))
+      .toEqual([["First title", "passed"]]);
+  });
+
+  describe("without a feature line map", () => {
+    const unmapped = (relative: string, line: number, project: string): ReportedTest => {
+      const file = path.join(root, relative);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, relative.includes(".feature.") ? "// Generated from: features/sample.feature\n" : "");
+      return { file, line, title: "Pay", project };
+    };
+
+    it.each(["cancelled run", "global-error report holding only the passing project"])(
+      "keeps one project's failure beside another project's pass in a %s", async (ending) => {
+        const chromium = unmapped(".features-gen/chromium/sample.feature.spec.js", 7, "chromium");
+        const firefox = unmapped(".features-gen/firefox/sample.feature.spec.js", 7, "firefox");
+        const result = await runReported(
+          [[chromium, "failed", 0], [firefox, "passed", 0]],
+          ending === "cancelled run" ? undefined : { tests: [firefox], globalError: "worker teardown failed" }
+        );
+        expect(result.scenarioDetails?.map(({ projectName, status }) => [projectName, status]))
+          .toEqual([["chromium", "failed"], ["firefox", "passed"]]);
+        expect(new Set(Object.values(result.scenarioResults ?? {}))).toEqual(new Set(["failed"]));
+      }
+    );
+
+    it.each(["cancelled run", "global-error report holding only the passing line"])(
+      "keeps a failure beside a repeated title that passes on another line in a %s", async (ending) => {
+        const [chromium5, firefox5, chromium20, firefox20] = [
+          unmapped("tests/plain.spec.ts", 5, "chromium"), unmapped("tests/plain.spec.ts", 5, "firefox"),
+          unmapped("tests/plain.spec.ts", 20, "chromium"), unmapped("tests/plain.spec.ts", 20, "firefox"),
+        ] as const;
+        const result = await runReported(
+          [[chromium5, "passed", 0], [firefox5, "failed", 0], [chromium20, "passed", 0], [firefox20, "passed", 0]],
+          ending === "cancelled run" ? undefined : { tests: [chromium20, firefox20], globalError: "worker teardown failed" }
+        );
+        expect(result.scenarioDetails?.filter(({ status }) => status === "failed"))
+          .toMatchObject([{ projectName: "firefox", errorMessage: "firefox timed out" }]);
+        expect(new Set(Object.values(result.scenarioResults ?? {}))).toEqual(new Set(["failed"]));
+      }
+    );
+
+    it("lets a complete final report replace every live copy", async () => {
+      const tests = [
+        unmapped(".features-gen/chromium/sample.feature.spec.js", 7, "chromium"),
+        unmapped(".features-gen/firefox/sample.feature.spec.js", 7, "firefox"),
+      ];
+      const result = await runReported(tests.map((test) => [test, "passed", 0] as const), { tests });
+      expect(result.scenarioDetails).toHaveLength(2);
+      expect(result.success).toBe(true);
+    });
   });
 
   it("keeps a zero-case invocation running so exact-target regeneration cannot falsely finish", async () => {
@@ -205,7 +312,7 @@ describe("openLiveRunSession", () => {
       { passed: 0, failed: 1, completed: 1, total: 1 },
     ]);
     expect(results.map((result) => result.status)).toEqual(["failed", "passed", "skipped", "passed", "failed"]);
-    expect(handle!.recoverResults([])).toEqual([results[3], results[4]]);
+    expect(handle!.recoverResults([])).toEqual([results[4]]);
     const chromiumFinal = {
       ...results[3]!,
       featurePath: results[3]!.featurePath.replaceAll("/", "\\"),

@@ -138,12 +138,12 @@ describe("Logger", () => {
     expect(payload).toContain('"stack"');
   });
 
-  it("contains output channel failures after retaining every level", () => {
+  it("contains output channel failures after retaining every level above debug", () => {
     const channel = { appendLine: (): void => { throw new Error("output unavailable"); }, show: (): void => { throw new Error("show unavailable"); }, dispose: (): void => { throw new Error("dispose unavailable"); } } as unknown as vscode.OutputChannel;
     const diagnostics = new SupportDiagnostics();
     const logger = Logger.create(channel, LogLevel.DEBUG, diagnostics);
     expect(() => { logger.debug("debug"); logger.info("info"); logger.warn("warn"); logger.error("error"); logger.showOutput(); }).not.toThrow();
-    expect(diagnostics.retainedRecords().map(record => record.level)).toEqual(["debug", "info", "warn", "error"]);
+    expect(diagnostics.retainedRecords().map(record => record.level)).toEqual(["info", "warn", "error"]);
     expect(() => logger.dispose()).not.toThrow();
   });
 

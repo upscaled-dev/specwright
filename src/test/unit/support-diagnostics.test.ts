@@ -26,10 +26,10 @@ describe("SupportDiagnostics", () => {
   });
 
   it("bounds a single oversized schema group and treats absent descriptors as empty", () => {
-    const properties = Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`playwrightBddRunner.setting${index}`, index ? { type: "string" } : undefined]));
+    const properties = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [`playwrightBddRunner.setting${index}`, index ? { type: "string" } : undefined]));
     const output = JSON.parse(new SupportDiagnostics().snapshot({ extensionVersion: "1", configuration: { properties } }));
     expect(output.configurationSchema[0]).toEqual({ key: "playwrightBddRunner.setting0" });
-    expect(output.configurationSchema.length).toBeLessThanOrEqual(40);
+    expect(output.configurationSchema.length).toBeLessThanOrEqual(100);
     expect(output.truncation.schemaTruncated).toBe(true);
     expect(output.truncation.knownSkippedSchemaNodes).toBeGreaterThan(0);
   });
@@ -78,7 +78,7 @@ describe("SupportDiagnostics", () => {
     }));
     const snapshot = diagnostics.snapshot({ extensionVersion: "1", configuration });
     const parsed = JSON.parse(snapshot) as { configurationSchema: unknown[]; truncation: { snapshotBytes: number } };
-    expect(parsed.configurationSchema.length).toBeLessThanOrEqual(40);
+    expect(parsed.configurationSchema.length).toBeLessThanOrEqual(100);
     expect(parsed.truncation.snapshotBytes).toBe(Buffer.byteLength(snapshot));
     expect(Buffer.byteLength(snapshot)).toBeLessThanOrEqual(64 * 1024);
   });
@@ -160,13 +160,13 @@ describe("SupportDiagnostics", () => {
 
   it("shares the schema budget across groups and reports known skipped groups", () => {
     const diagnostics = new SupportDiagnostics();
-    const configuration = Array.from({ length: 30 }, (_unused, index) => ({
+    const configuration = Array.from({ length: 60 }, (_unused, index) => ({
       properties: { [`setting.${index}`]: { type: "string" } },
     }));
 
     const snapshot = diagnostics.snapshot({ extensionVersion: "1", configuration });
     const parsed = JSON.parse(snapshot) as { configurationSchema: unknown[]; truncation: { schemaTruncated: boolean; knownSkippedSchemaNodes: number } };
-    expect(parsed.configurationSchema).toHaveLength(20);
+    expect(parsed.configurationSchema).toHaveLength(50);
     expect(parsed.truncation.schemaTruncated).toBe(true);
     expect(parsed.truncation.knownSkippedSchemaNodes).toBe(1);
   });
@@ -208,8 +208,8 @@ describe("SupportDiagnostics", () => {
   });
 
   it("does not count sparse or inherited schema candidates as known skipped nodes", () => {
-    const groups = new Array(100);
-    for (let index = 0; index < 40; index++) { groups[index] = {}; }
+    const groups = new Array(200);
+    for (let index = 0; index < 100; index++) { groups[index] = {}; }
     Object.setPrototypeOf(groups, Object.create(Array.prototype, {
       inherited: { enumerable: true, value: {} },
     }));

@@ -22,9 +22,12 @@ export const GENERATED_SPEC_REUSE_IGNORED_DIRECTORIES = new Set([
   ".nyc_output",
   "reports",
 ]);
-const SOURCE_EXTENSIONS = new Set([
-  ".feature", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".json", ".yaml", ".yml",
+// Dependencies are never step sources at any depth. The output names above are skipped only at the root.
+const DEPENDENCY_DIRECTORIES = new Set(["node_modules", ".git"]);
+const STEP_AND_FEATURE_EXTENSIONS = new Set([
+  ".feature", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
 ]);
+const DATA_EXTENSIONS = new Set([".json", ".yaml", ".yml"]);
 
 export interface GeneratedSpecFreshness {
   readonly inputs: readonly string[];
@@ -34,7 +37,11 @@ export interface GeneratedSpecFreshness {
 function isRelevantInput(relativePath: string): boolean {
   const name = path.basename(relativePath);
   const extension = path.extname(name).toLowerCase();
-  return SOURCE_EXTENSIONS.has(extension) ||
+  if (STEP_AND_FEATURE_EXTENSIONS.has(extension)) {return true;}
+  // A nested folder with an output name can hold steps, but its data files are run results.
+  const folders = path.dirname(relativePath).split(path.sep);
+  if (folders.some((folder) => GENERATED_SPEC_REUSE_IGNORED_DIRECTORIES.has(folder))) {return false;}
+  return DATA_EXTENSIONS.has(extension) ||
     name === "yarn.lock" ||
     name === "bun.lockb" ||
     name.startsWith(".env") ||
@@ -45,14 +52,17 @@ function isGeneratedSpec(relativePath: string): boolean {
   return /\.spec\.(?:[cm]?[jt]s|jsx|tsx)$/i.test(relativePath);
 }
 
+type TreeScan =
+  | { readonly files: Array<{ absolute: string; relative: string }>; readonly skippedEntries: boolean }
+  | { readonly limit: string };
+
 async function listTree(
   root: string,
   include: (relativePath: string) => boolean,
   signal: AbortSignal | undefined,
-  ignoredDirectories: ReadonlySet<string>,
   skipDirectory: ((relativePath: string) => boolean) | undefined,
   deadline: number
-): Promise<Array<{ absolute: string; relative: string }> | undefined> {
+): Promise<TreeScan | undefined> {
   const pending: Array<{ directory: string; relative: string; depth: number }> = [{
     directory: root,
     relative: "",
@@ -60,52 +70,59 @@ async function listTree(
   }];
   const files: Array<{ absolute: string; relative: string }> = [];
   let visited = 0;
+  let skippedEntries = false;
   while (pending.length > 0) {
     if (signal?.aborted || Date.now() > deadline) {return undefined;}
     const current = pending.pop();
     if (current === undefined) {return undefined;}
-    if (current.depth > MAX_DEPTH) {return undefined;}
+    if (current.depth > MAX_DEPTH) {return { limit: `directories nested more than ${MAX_DEPTH} levels deep` };}
     let directory: Dir;
     try {directory = await fs.opendir(current.directory);}
     catch {return undefined;}
     try {
       for await (const entry of directory) {
-        if (signal?.aborted || Date.now() > deadline || ++visited > MAX_FILES) {return undefined;}
+        if (signal?.aborted || Date.now() > deadline) {return undefined;}
+        if (++visited > MAX_FILES) {return { limit: `more than ${MAX_FILES.toLocaleString("en-US")} entries` };}
         const relative = current.relative === "" ? entry.name : path.join(current.relative, entry.name);
         const absolute = path.join(root, relative);
-        if (entry.isSymbolicLink()) {return undefined;}
         if (entry.isDirectory()) {
-          if (!ignoredDirectories.has(entry.name) && !skipDirectory?.(relative)) {
+          if (!skipDirectory?.(relative)) {
             pending.push({ directory: absolute, relative, depth: current.depth + 1 });
           }
           continue;
         }
-        if (!entry.isFile()) {return undefined;}
+        // Links are never followed, so the scan cannot leave its root.
+        if (!entry.isFile()) {skippedEntries = true; continue;}
         if (!include(relative)) {continue;}
         files.push({ absolute, relative });
       }
     } catch {return undefined;}
   }
-  return files;
+  return { files, skippedEntries };
 }
 
 /** Use the same bounded traversal when a path run needs the generated source headers. */
 export async function listGeneratedSpecs(root: string, signal?: AbortSignal): Promise<string[] | undefined> {
   // The short deadline is for the optional cache lookup. A scoped run needs the full result.
-  const files = await listTree(root, isGeneratedSpec, signal, new Set(), undefined, Number.POSITIVE_INFINITY);
-  return files?.map(({ absolute }) => absolute);
+  const scan = await listTree(root, isGeneratedSpec, signal, undefined, Number.POSITIVE_INFINITY);
+  if (scan === undefined) {return undefined;}
+  if ("limit" in scan) {
+    throw new Error(`Could not scan generated specs in ${root}: it has ${scan.limit}. Remove stale output or check playwrightBddRunner.featuresGenDir before retrying.`);
+  }
+  return scan.files.map(({ absolute }) => absolute);
 }
 
 async function fingerprintTree(
   root: string,
   include: (relativePath: string) => boolean,
   signal: AbortSignal | undefined,
-  ignoredDirectories: ReadonlySet<string>,
   skipDirectory: ((relativePath: string) => boolean) | undefined,
   deadline: number
 ): Promise<string[] | undefined> {
-  const files = await listTree(root, include, signal, ignoredDirectories, skipDirectory, deadline);
-  if (!files) {return undefined;}
+  const scan = await listTree(root, include, signal, skipDirectory, deadline);
+  // An entry the scan skipped could change unseen, so its tree has no fingerprint.
+  if (scan === undefined || "limit" in scan || scan.skippedEntries) {return undefined;}
+  const { files } = scan;
   const fingerprints = new Array<string>(files.length);
   let next = 0;
   let failed = false;
@@ -147,7 +164,7 @@ export async function captureGeneratedSpecFreshness(
     const generatedStat = await fs.lstat(generatedRoot);
     if (!generatedStat.isDirectory() || generatedStat.isSymbolicLink()) {return undefined;}
   } catch {return undefined;}
-  const generatedSpecs = await fingerprintTree(generatedRoot, isGeneratedSpec, signal, new Set(), undefined, deadline);
+  const generatedSpecs = await fingerprintTree(generatedRoot, isGeneratedSpec, signal, undefined, deadline);
   if (generatedSpecs === undefined || signal?.aborted) {return undefined;}
   return { inputs, generatedSpecs };
 }
@@ -175,8 +192,9 @@ function captureGenerationInputsAt(
     root,
     isRelevantInput,
     signal,
-    GENERATED_SPEC_REUSE_IGNORED_DIRECTORIES,
-    (relative) => relative === generatedRelative,
+    (relative) => relative === generatedRelative ||
+      DEPENDENCY_DIRECTORIES.has(path.basename(relative)) ||
+      GENERATED_SPEC_REUSE_IGNORED_DIRECTORIES.has(relative),
     deadline
   );
 }

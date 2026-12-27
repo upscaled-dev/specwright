@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep ordinary wording such as "Basic checkout" and "Authorization: manager approves refunds" in Framework Map labels and exports. Credential masking now leaves text there if it reads as plain words, so check exports for passwords made of ordinary words. When `Basic` is followed by several groups of capital letters, all of them are masked.
 - Refuse to push a scenario's text to an Xray test while another scenario's push to the same test is running, and say so. Pushes to different tests now run side by side. Previously the second push was dropped without a message.
 - Remove the five separate grouping commands, such as "Specwright: None", from the Command Palette. They stay in the **Group tests by** menu.
+- Name the limit when a feature or folder run stops because the generated spec directory has more than 12,000 entries or is nested more than 32 levels deep.
 
 ### Fixed
 
@@ -61,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep tests that are linked or created while a sync is running, instead of showing them as missing in Xray. Adding tests to a Test Set or Test Plan is followed by a sync unless Xray reports that it added none.
 - Keep loading members when you refresh a Test Set and Xray returns shorter pages than requested, up to 100 pages. If no project's Test Sets can be read, the last sync time stays unchanged.
 - Show a message when step definitions cannot be added or saved, a step cannot be inserted, the sync project picker cannot open, or Publish receives an unreadable Jira search result.
+- Generate specs again when you repeat a scenario or Examples row after editing a step or feature file in a nested folder with an output name, such as `src/coverage` or `features/reports`. Folders with these names at the top of the project are still ignored. If a nested one has thousands of files, or scripts that every run rewrites, repeated runs may generate specs each time.
+- Run features and folders when the generated spec directory contains a symbolic link, instead of refusing to run. Links are skipped, so specs reached only through a link are left out.
+- List every Specwright setting in **Specwright: Open Support Snapshot**, and leave out debug log entries, which pushed out run and error records.
+- Count a scenario once in its tag group when the feature and the scenario have the same tag.
 
 ## [0.12.0] - 2026-12-23
 ### Changed
