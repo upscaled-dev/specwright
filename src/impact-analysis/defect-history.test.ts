@@ -96,13 +96,13 @@ it("counts each issue once and keeps distinct runs and reopenings unmodified", (
   expect(reviewed.counts).toMatchObject({ issues: 3, reports: 6, confirmed: 1 });
   expect(group).toMatchObject({
     id: "1", title: "A payment", members: [{ id: "1" }, { id: "2" }, { id: "3" }],
-    cases: [amex, visa],
+    cases: [retry, amex, visa],
     reopened: [{ id: "1", key: "SHOP-1", at: reopenedAt }, { id: "2", key: "SHOP-2", at: reopenedAt }],
   });
   expect(group.evidence).toEqual(expect.arrayContaining([first, observedLater, duplicate, tail, secondReport]));
   expect(group.evidence.flatMap(row => row.runs)).toEqual(expect.arrayContaining([original, secondAttempt, verification, later]));
   expect(reviewHistory(history(...reports), amex).confirmed.map(row => row.id)).toEqual(["1"]);
-  expect(reviewHistory(history(...reports), retry).confirmed).toEqual([]);
+  expect(reviewHistory(history(...reports), retry).confirmed.map(row => row.id)).toEqual(["1"]);
   expect(reviewHistory(history(...reports), { id: "retry", example: "discover" }).confirmed).toEqual([]);
   expect(group).not.toHaveProperty("recurrence");
 });
@@ -180,4 +180,20 @@ it("compresses long duplicate chains and bounds repeated wording clues", () => {
   expect(clues).toHaveLength(10);
   expect(clues.map(row => row.key)).toEqual(
     multiple.reports.map(row => row.key).sort().slice(0, 10));
+});
+
+it("keeps a whole-case link when a duplicate links one example of the same case", () => {
+  const reviewed = reviewHistory(history(report(1, { cases: [retry] }), report(2, { duplicateOf: "1", cases: [visa] })));
+  expect(reviewed.confirmed).toMatchObject([{ id: "1", cases: [retry, visa] }]);
+});
+
+it("needs two matching content words before suggesting a defect for a longer query", () => {
+  const data = history(report(1, { title: "The card is declined" }), report(2, { title: "The refund is late" }));
+  const keys = (query: string) => reviewHistory(data, undefined, query).wordingClues.map(row => row.key);
+  expect(keys("the receipt is missing")).toEqual([]);
+  expect(keys("the refund is missing")).toEqual([]);
+  expect(keys("why is the refund late")).toEqual(["SHOP-2"]);
+  expect(keys("refund")).toEqual(["SHOP-2"]);
+  expect(keys("the refund")).toEqual(["SHOP-2"]);
+  expect(keys("the")).toEqual([]);
 });

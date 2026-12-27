@@ -29,6 +29,7 @@ export class JiraAccessError extends Error {
 }
 
 export const JIRA_UNREACHABLE = "Could not reach Jira: check your network connection.";
+export const JIRA_RESPONSE_TOO_LARGE = "Jira response exceeded the size limit.";
 
 function basicAuthValue(credentials: XrayJiraCredentials): string {
   return Buffer.from(`${credentials.email}:${credentials.token}`).toString("base64");
@@ -64,7 +65,7 @@ async function readBody(response: Response, signal: AbortSignal) {
       total += value.byteLength;
       if (total > RESPONSE_LIMIT) {
         cancel();
-        throw new JiraAccessError("Jira response exceeded the size limit.");
+        throw new JiraAccessError(JIRA_RESPONSE_TOO_LARGE);
       }
       chunks.push(value);
     }

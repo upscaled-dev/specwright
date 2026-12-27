@@ -236,3 +236,37 @@ it("invalidates only the lost worker's snapshot and can rebuild the original sco
   session.dispose();
   expect(lost).toHaveBeenCalledTimes(1);
 });
+
+it("records the capture time before the first Jira request", async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-01T10:00:00.000Z") });
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+    vi.setSystemTime(new Date("2026-12-01T10:05:00.000Z"));
+    return Response.json(all);
+  });
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  try {
+    await session.refresh();
+    expect(session.snapshot?.capturedAt).toBe("2026-12-01T10:00:00.000Z");
+  } finally {
+    session.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("stops downloading at the page that passes the index term limit", async () => {
+  const description = "a ".repeat(32_000);
+  let page = 0;
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+    page++;
+    const issues = [1, 2, 3].map(n => {
+      const number = page * 3 + n;
+      return { id: String(number), key: `SHOP-${number}`, fields: { summary: "Long", description, updated: "2026-11-24T12:00:00.000Z" } };
+    });
+    return Response.json(page === 20 ? { issues, isLast: true } : { issues, nextPageToken: String(page) });
+  });
+  const build = vi.fn(inline);
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, build);
+  await expect(session.refresh()).rejects.toMatchObject({ kind: "term-limit", message: expect.stringContaining("index term limit") });
+  expect(fetchImpl).toHaveBeenCalledTimes(11);
+  expect(build).not.toHaveBeenCalled();
+});

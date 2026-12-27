@@ -45,13 +45,13 @@ function* lexicalTerms(text: string, select?: Parameters<typeof selectWords>[1])
   for (const match of text.matchAll(lexical)) {
     const quantity = match[1];
     const offset = match.index;
-    if (match[0].toLowerCase().length > maxTokenLength) {continue;}
     if (quantity !== undefined) {
+      if (quantity.length > maxTokenLength) {continue;}
       yield { term: canonicalQuantity(quantity), offset };
       continue;
     }
     for (const term of selectWords(wordGroups(match[0]), select)) {
-      yield { term, offset };
+      if (term.length <= maxTokenLength) {yield { term, offset };}
     }
   }
 }

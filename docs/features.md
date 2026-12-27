@@ -99,6 +99,8 @@ Run **Specwright: Search Jira Project** in a trusted workspace. The panel uses t
 2. Match the time zone to your Jira profile. Choose **Download**. The read-only search uses issue summaries, descriptions, labels, components and update times.
 3. Search the downloaded snapshot for an issue such as `SHOP-142`, a criterion such as `SHOP-142 AC1`, or words from a requirement. The panel distinguishes exact matches from text matches and shows the source wording. Pages contain up to 50 results. A wording match does not establish test coverage.
 
+If a download fails, the notice names the cause and, for a problem with one record, the issue key. The Specwright log records the same failure kind and key. A scope that passes the [search index limits](../src/impact-analysis/README.md#search-an-offline-jira-project) stops early. Choose a shorter date range.
+
 **Refresh downloaded scope** checks the same project and dates again. If the refresh fails or you cancel it, the last complete snapshot stays searchable and shows **Stale**. If you download a different scope with the same account, the previous snapshot keeps its original project and date range until the replacement succeeds. If the search worker stops, the panel clears the results. Choose **Refresh downloaded scope** to rebuild the index. Closing the panel, changing the saved connection or losing access clears the in-memory index. No project file is saved. To search a file you already have, use the [offline search command](../src/impact-analysis/README.md#search-an-offline-jira-project).
 
 ## Story Explorer and Coverage

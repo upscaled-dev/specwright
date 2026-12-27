@@ -1,5 +1,5 @@
 import { JSDOM } from "jsdom";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { JIRA_SITE_KEY } from "../../defects/jira-connection-setup";
 import fixture from "../../impact-analysis/example/project.json";
@@ -221,7 +221,8 @@ it("clears earlier matches when a search is rejected and keeps the input availab
   view.scope();
   await view.click("#download");
   const tooBroad = Array.from({ length: 101 }, (_, index) => `term${index}`).join(" ");
-  for (const [query, error] of [[email, "without Jira credentials"], [tooBroad, "Narrow your search"]] as const) {
+  for (const [query, error] of [[token, "without Jira credentials"],
+    [jiraBasicAuthHeader({ email, token }), "without Jira credentials"], [tooBroad, "Narrow your search"]] as const) {
     await view.search("SHOP-143 AC2");
     expect(view.text("#results")).toContain("original receipt");
     expect(view.text("#result-count")).toBe("1 match");
@@ -299,7 +300,7 @@ it("retains the old scope when a replacement stops and switches only after a dif
 
   fetch.mockResolvedValueOnce(new Response(null, { status: 400 }));
   await view.click("#download");
-  expect(view.text("#notice")).toContain("Jira download failed. Showing the last complete snapshot.");
+  expect(view.text("#notice")).toMatch(/^Jira download failed\. Jira rejected the request\..* Showing the last complete snapshot\.$/);
   expect(view.text("#results")).toContain("original receipt");
 
   view.scope("OTHER");
@@ -505,3 +506,233 @@ it("keeps Jira reads behind workspace trust and a valid scope action", async () 
   expect(blocked.text("#notice")).toContain("Trust this workspace");
   expect(blocked.text("#results")).toBe("");
 });
+
+it("names the cause of a failed download and logs only the failure kind and issue key", async () => {
+  const [first] = rows;
+  const page = (fields: object) => Response.json({ isLast: true, issues: [{ ...first, fields: { ...first!.fields, ...fields } }] });
+  const logged: string[] = [];
+  let buildFails = false;
+  const { view, fetch, host } = await open({
+    beforeOpen: (_, shared) => {
+      vi.spyOn(shared.logger, "warn").mockImplementation((...entry) => {logged.push(JSON.stringify(entry));});
+    },
+    buildIndex: async (issues, signal) => {
+      if (buildFails) {throw new Error("private worker details");}
+      return inline(issues, signal);
+    },
+  });
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  view.scope();
+  const cases: [Response, string, string[]][] = [
+    [new Response("private refusal details", { status: 400 }), "Jira rejected the request", ['"refused"']],
+    [Response.json({ issues: "private body" }), "incomplete or invalid page", ['"response"']],
+    [new Response("x".repeat(256 * 1024 + 1)), "256 KiB", ['"page-limit"']],
+    [page({ summary: null }), "Jira returned SHOP-142 with missing, oversized or duplicate data", ['"issue"', '"SHOP-142"']],
+    [page({ updated: "2026-10-01T00:00:00.000Z" }), "SHOP-142 was updated outside", ['"revision"', '"SHOP-142"']],
+    [page({ description: `Use ${token}` }), "SHOP-142 contains the saved Jira token", ['"private-data"', '"SHOP-142"']],
+    [page({ description: Array.from({ length: 200 }, (_, i) => `AC${i}- Rule`).join("\n") }), "search index could not be built", ['"index"']],
+  ];
+  for (const [response, notice, log] of cases) {
+    buildFails = log[0] === '"index"';
+    logged.length = 0;
+    fetch.mockResolvedValueOnce(response);
+    await view.click("#download");
+    expect(view.text("#notice")).toContain(notice);
+    expect(view.text("#notice")).toContain("No complete snapshot is available.");
+    const entry = logged.find(line => line.includes("Jira project download failed"));
+    for (const part of log) {expect(entry).toContain(part);}
+    expect(logged.join()).not.toMatch(/private-jira-token|private (?:refusal|body|worker)|reader@|Basic /);
+  }
+  expect(JSON.stringify(host.webview.__posted)).not.toMatch(/private-jira-token|private (?:refusal|body|worker)|reader@/);
+});
+
+it("reads task list criteria, mentions and emoji and accepts the account email as a search", async () => {
+  const { view, fetch, host } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  const text = (value: string) => ({ type: "text", text: value });
+  const issue = (id: string, description: unknown) => ({ id, key: `SHOP-${id}`, fields: { summary: "Order", description, updated } });
+  const task = { type: "taskItem", attrs: { state: "TODO" }, content: [text("AC2: The bank must log quokka refunds.")] };
+  const people = [text("Ask "), { type: "mention", attrs: { id: "abc", text: "@Wombat" } }, text(" "),
+    { type: "emoji", attrs: { shortName: ":ferret:" } }, { type: "status", attrs: { text: "BLOCKED" } }, text(` at ${email}`)];
+  fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: [
+    issue("1", { type: "doc", content: [{ type: "paragraph", content: [text("AC1: Review payouts.")] }, { type: "taskList", content: [task] }] }),
+    issue("2", { type: "doc", content: [{ type: "paragraph", content: people }] }),
+    issue("3", { type: "doc" }),
+  ] }));
+  view.scope();
+  await view.click("#download");
+  expect(view.text("#notice")).toBe("");
+  expect(view.text("#snapshot")).toContain("3 issues, 2 criteria · Complete");
+  await view.search("quokka");
+  expect(view.text(".project-result pre")).toBe("AC2: The bank must log quokka refunds.");
+  for (const query of ["wombat", "ferret", "blocked", email]) {
+    await view.search(query);
+    expect(view.text("#notice")).toBe("");
+    expect(view.text(".project-result h3")).toContain("SHOP-2");
+    expect(view.text(".project-result .workspace-status")).not.toContain("incomplete");
+  }
+  expect(JSON.stringify(host.webview.__posted)).not.toContain(token);
+});
+
+it("counts issues with unread description content in the notice until a complete download replaces them", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  const image = { type: "doc", content: [{ type: "mediaSingle", content: [{ type: "media", attrs: { id: "x", type: "file" } }] }] };
+  const damaged = (count: number) => Response.json({ ...all, issues: rows.map((row, index) =>
+    index < count ? { ...row, fields: { ...row.fields, description: image } } : row) });
+  view.scope();
+  fetch.mockResolvedValueOnce(damaged(2));
+  await view.click("#download");
+  expect(view.text("#notice")).toContain("2 issues have description content that could not be read in full.");
+  await view.search("backlog");
+  expect(view.text("#notice")).toContain("2 issues have");
+  fetch.mockResolvedValueOnce(damaged(1));
+  await view.click("#refresh");
+  expect(view.text("#notice")).toContain("1 issue has description content");
+  fetch.mockResolvedValueOnce(Response.json(all));
+  await view.click("#refresh");
+  expect(view.text("#notice")).toBe("");
+});
+
+async function openWithToken(saved: string) {
+  const logged: string[] = [];
+  const page = await open({
+    saved: false,
+    beforeOpen(store, shared) {
+      vi.spyOn(store, "getJiraCredentials").mockResolvedValue({ email, token: saved });
+      for (const level of ["debug", "info", "warn", "error"] as const) {
+        vi.spyOn(shared.logger, level).mockImplementation((...entry) => {logged.push(JSON.stringify(entry));});
+      }
+    },
+  });
+  await vi.waitFor(() => expect(page.view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  return { ...page, logged };
+}
+
+it.each(["PRIVATE-JIRA-TOKEN", "Private-Jira-Token"])("refuses the saved token %s as a project before contacting Jira", async saved => {
+  const { view, fetch, host, logged } = await openWithToken(saved);
+  fetch.mockImplementation(async () => Response.json(all));
+  view.scope(saved);
+  await view.click("#download");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(view.text("#notice")).toBe("Enter a project key without Jira credentials.");
+  view.scope();
+  await view.click("#download");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(view.text("#snapshot")).toContain("3 issues, 4 criteria · Complete");
+  expect(`${logged.join()}${JSON.stringify(host.webview.__posted)}`.toLowerCase()).not.toContain(saved.toLowerCase());
+});
+
+describe("with a 192-character saved token", () => {
+  const longToken = `ATATT3xFfGF0ab3De6gH9jk2Mn5Pq8St1Vw4_-Yz7Rb${"Kd8wQ3nXe5".repeat(15)}`.slice(0, 192);
+  const piece = longToken.slice(0, 64);
+  const refused = "without Jira credentials.";
+
+  it.each([
+    ["the first 64 characters in upper case", piece.toUpperCase()], ["the first 64 characters", piece],
+    ["16 characters from the middle", longToken.slice(9, 25)],
+  ])("refuses %s as a project and as a search", async (_, value) => {
+    const { view, fetch, host, logged } = await openWithToken(longToken);
+    fetch.mockImplementation(async () => Response.json(all));
+    view.scope(value);
+    await view.click("#download");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(view.text("#notice")).toBe(`Enter a project key ${refused}`);
+    view.scope();
+    await view.click("#download");
+    await view.search(value);
+    expect(view.text("#notice")).toBe(`Enter search terms ${refused}`);
+    expect(`${logged.join()}${JSON.stringify(host.webview.__posted)}`.toLowerCase()).not.toContain(value.toLowerCase());
+  });
+
+  it("accepts a 15-character piece and the account email as searches", async () => {
+    const { view, fetch } = await openWithToken(longToken);
+    fetch.mockResolvedValueOnce(Response.json(all));
+    view.scope();
+    await view.click("#download");
+    for (const query of [longToken.slice(9, 24), email]) {
+      await view.search(query);
+      expect(view.text("#notice")).toBe("");
+      expect(view.text("#result-count")).toBe("No matching issues or criteria.");
+    }
+  });
+});
+
+it.each(["JIRA", "TOKEN", "reader", "shop", "  shop  ", "cmVhZGVy", "AB-CD9"])("downloads the ordinary project '%s'", async typed => {
+  const { view, fetch } = await openWithToken("Private-Jira-Token");
+  fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: [] }));
+  view.scope(typed);
+  await view.click("#download");
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(view.text("#snapshot")).toContain(`${typed.trim().toUpperCase()} · `);
+});
+
+it("withholds an issue key that matches the saved token", async () => {
+  const { view, fetch, host, logged } = await openWithToken("Shop-142");
+  const row = (fields: object) => Response.json({ isLast: true, issues: [{ ...rows[0], fields: { ...rows[0]!.fields, ...fields } }] });
+  const cases: [Response, string][] = [
+    [row({ summary: null }), "Jira returned an issue with missing, oversized or duplicate data."],
+    [row({ updated: "2026-10-01T00:00:00.000Z" }), "An issue was updated outside the selected dates."],
+    [row({}), "An issue contains the saved Jira token or its encoded form."],
+  ];
+  view.scope();
+  for (const [response, notice] of cases) {
+    fetch.mockResolvedValueOnce(response);
+    await view.click("#download");
+    expect(view.text("#notice")).toContain(`Jira download failed. ${notice}`);
+  }
+  expect(logged.filter(line => line.includes("Jira project download failed"))).toHaveLength(3);
+  expect(`${logged.join()}${JSON.stringify(host.webview.__posted)}`.toLowerCase()).not.toContain("shop-142");
+});
+
+it("names a record without a usable key as an issue", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  view.scope();
+  fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: [{ ...rows[0], key: "OTHER-1" }] }));
+  await view.click("#download");
+  expect(view.text("#notice")).toContain("Jira download failed. Jira returned an issue with missing, oversized or duplicate data.");
+});
+
+const pageOf = (page: number, size: number, description: string) => Response.json({
+  nextPageToken: String(page),
+  issues: Array.from({ length: size }, (_, index) => {
+    const number = String(page * size + index + 1);
+    return { id: number, key: `SHOP-${number}`, fields: { summary: "Order", description, updated } };
+  }),
+});
+const twoHundredRules = Array.from({ length: 200 }, (_, index) => `AC${index}- Rule`).join("\n");
+
+it.each<[string, string, (page: number) => Response, string]>([
+  ["Jira is unreachable", "unreachable", () => {throw new TypeError("private network details");},
+    "Could not reach Jira. Check your network connection."],
+  ["Jira keeps limiting the rate", "unavailable", () => new Response("private body", { status: 429 }),
+    "Jira rate-limited the request (HTTP 429): try again later."],
+  ["Jira asks for a long wait", "unavailable", () => new Response("private body", { status: 429, headers: { "retry-after": "180" } }),
+    "Jira rate-limited the request (HTTP 429): try again in 3 minutes."],
+  ["Jira keeps failing", "unavailable", () => new Response("private body", { status: 503 }),
+    "Jira is temporarily unavailable (HTTP 503): try again later."],
+  ["a page is too large", "page-limit", () => new Response("x".repeat(256 * 1024 + 1)),
+    "Jira returned a page over the 256 KiB limit."],
+  ["the download is too large", "download-limit", page => new Response(JSON.stringify({ issues: [], nextPageToken: String(page) }).padEnd(250_000)),
+    "The scope exceeds the download limit of 16 MiB or 1,000 pages. Choose a shorter date range."],
+  ["there are too many criteria", "record-limit", page => pageOf(page, 25, twoHundredRules),
+    "The scope exceeds 10,000 issues or 50,000 criteria. Choose a shorter date range."],
+  ["there are too many terms", "term-limit", page => pageOf(page, 3, "a ".repeat(32_000)),
+    "The scope exceeds the search index limit of 1,000,000 terms or 100,000 distinct terms. Choose a shorter date range."],
+])("explains in the panel that %s", async (_, kind, respond, notice) => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const { view, fetch, logged } = await openWithToken(token);
+  let page = 0;
+  fetch.mockImplementation(async () => respond(++page));
+  view.scope();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const download = view.click("#download");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await download;
+  } finally {vi.useRealTimers();}
+  expect(view.text("#notice")).toBe(`Jira download failed. ${notice} No complete snapshot is available.`);
+  expect(logged.filter(line => line.includes("Jira project download failed")))
+    .toEqual([JSON.stringify(["Jira project download failed", { failure: kind, project: "SHOP" }])]);
+}, 30_000);

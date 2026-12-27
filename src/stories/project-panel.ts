@@ -1,11 +1,14 @@
 import * as vscode from "vscode";
 import type { PrivilegedOperation } from "../core/workspace-trust";
 import { jiraConnectionSite, onDidSaveJiraConnection } from "../defects/jira-connection-setup";
-import { ProjectSession, projectFields, type BuildIndex, type Selection } from "../impact-analysis/project-session";
+import {
+  maxIssues, maxProjectCriteria, maxTerms, maxVocabulary, ProjectFailure, type ProjectFailureKind,
+} from "../impact-analysis/project-input";
+import { hasJiraSecret, ProjectSession, projectFields, type BuildIndex, type Selection } from "../impact-analysis/project-session";
 import type { PlaywrightBddExtensionContext } from "../types";
 import { createNonce } from "../utils/webview";
 import { isProjectSearchAction, type ProjectSearchView } from "../webview/project-search-protocol";
-import { jiraSecrets, type JiraConnection } from "../xray/jira-request";
+import type { JiraConnection } from "../xray/jira-request";
 import type { XrayCredentialStore } from "../xray/xray-credential-store";
 import { renderProjectDocument } from "./project-document";
 
@@ -39,6 +42,36 @@ function maskedAccount(email: string): string {
 function indexLostNotice(session: ProjectSession): string {
   const { project, from, until, timeZone } = session.scope;
   return `The search index for ${project} (${from} to ${until}, exclusive, ${timeZone}) is unavailable. Refresh the downloaded scope to rebuild it.`;
+}
+
+const count = (value: number): string => value.toLocaleString("en-US");
+const withoutCredentials = (input: string): string => `Enter ${input} without Jira credentials.`;
+const failureReasons: Record<ProjectFailureKind, (issue: string | undefined, message: string) => string> = {
+  unreachable: () => "Could not reach Jira. Check your network connection.",
+  unavailable: (_, message) => message,
+  refused: () => "Jira rejected the request. Check the project key and your access to it.",
+  response: () => "Jira returned an incomplete or invalid page.",
+  "page-limit": () => "Jira returned a page over the 256 KiB limit.",
+  "download-limit": () => "The scope exceeds the download limit of 16 MiB or 1,000 pages. Choose a shorter date range.",
+  "record-limit": () => `The scope exceeds ${count(maxIssues)} issues or ${count(maxProjectCriteria)} criteria. Choose a shorter date range.`,
+  "term-limit": () =>
+    `The scope exceeds the search index limit of ${count(maxTerms)} terms or ${count(maxVocabulary)} distinct terms. Choose a shorter date range.`,
+  issue: (issue = "an issue") => `Jira returned ${issue} with missing, oversized or duplicate data.`,
+  revision: (issue = "An issue") => `${issue} was updated outside the selected dates. Check that the time zone matches your Jira profile.`,
+  "private-data": (issue = "An issue") => `${issue} contains the saved Jira token or its encoded form. Remove it from the issue in Jira.`,
+  "private-project": () => withoutCredentials("a project key"),
+  index: () => "The search index could not be built.",
+};
+
+function downloadFailure(error: unknown): string {
+  return error instanceof ProjectFailure
+    ? `Jira download failed. ${failureReasons[error.kind](error.issue, error.message)}` : "Jira download failed.";
+}
+
+function incompleteNotice({ snapshot }: ProjectSession): string {
+  const issues = snapshot?.incomplete;
+  return issues ? `${count(issues)} ${issues === 1 ? "issue has" : "issues have"} description content that could not be read in full. ` +
+    "Search may miss it. Check the issue in Jira." : "";
 }
 
 export class ProjectPanel implements vscode.Disposable {
@@ -190,8 +223,9 @@ export class ProjectPanel implements vscode.Disposable {
     }
     let session: ProjectSession;
     try {session = new ProjectSession(page.connection, selection, this.deps.buildIndex, () => this.indexLost(page, session));}
-    catch {
-      page.notice = "Enter a Jira project key, a valid date range and the time zone from your Jira profile.";
+    catch (error) {
+      page.notice = error instanceof ProjectFailure ? failureReasons[error.kind](error.issue, error.message)
+        : "Enter a Jira project key, a valid date range and the time zone from your Jira profile.";
       this.render(page);
       return;
     }
@@ -210,22 +244,22 @@ export class ProjectPanel implements vscode.Disposable {
     try {
       await session.refresh(cancel.signal);
       if (this.page !== page) {return;}
-      if (!session.snapshot) {throw new Error("Jira search index is unavailable.");}
+      if (!session.snapshot) {throw new ProjectFailure("index", "Jira search index is unavailable.");}
       if (previous !== session) {
         cancel.signal.throwIfAborted();
         previous?.dispose();
         page.session = session;
       }
       page.results = undefined;
-      page.notice = "";
-    } catch {
+      page.notice = incompleteNotice(session);
+    } catch (error) {
       if (this.page !== page) {return;}
       if (session.closed) {
         this.reset(panel, "Jira refused access. Check the saved Jira connection before downloading again.");
         return;
       }
       previous?.markStale();
-      const failure = cancel.signal.aborted ? "Jira download cancelled." : "Jira download failed.";
+      const failure = cancel.signal.aborted ? "Jira download cancelled." : downloadFailure(error);
       const state = previous?.snapshot ? "Showing the last complete snapshot."
         : previous ? indexLostNotice(previous) : "No complete snapshot is available.";
       page.notice = `${failure} ${state}`;
@@ -238,9 +272,9 @@ export class ProjectPanel implements vscode.Disposable {
 
   private async search(page: Page, session: ProjectSession, query: string, requestedPage: number): Promise<void> {
     if (!query || !page.connection) {return;}
-    if (jiraSecrets(page.connection.credentials).some(secret => query.includes(secret))) {
+    if (hasJiraSecret(page.connection, query)) {
       delete page.results;
-      page.notice = "Enter search terms without Jira credentials.";
+      page.notice = withoutCredentials("search terms");
       this.render(page);
       return;
     }
@@ -259,7 +293,7 @@ export class ProjectPanel implements vscode.Disposable {
           text: criterion?.text ?? context?.text ?? "", ...(criterion ? { criterion: criterion.id } : {}),
         };
       }) };
-      page.notice = "";
+      page.notice = incompleteNotice(session);
     } catch {
       delete page.results;
       page.notice = session.snapshot ? "Could not search the downloaded records. Narrow your search or refresh the download."

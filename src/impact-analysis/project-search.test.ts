@@ -246,3 +246,41 @@ it("recognizes a copied numbered heading and bounds dense searches before alloca
   const dense = new ProjectSearch(Array.from({ length: 1200 }, (_, i) => source(i + 1, { summary })));
   expect(() => dense.search(summary)).toThrow(/Narrow/);
 });
+
+it("searches key-shaped words as text unless they name an issue in a downloaded project", () => {
+  const search = new ProjectSearch([
+    source(1, { context: "Store the SHA-256 digest.", blocks: ["AC1: Keep the digest"] }),
+    source(2, { context: "Export as UTF-8. Follows SPW-900." }),
+    source(256, { summary: "Unrelated" }),
+  ]);
+  const keys = (query: string) => search.search(query).results.map(row => row.issue.key);
+  expect(keys("SHA-256")).toEqual(["SPW-1"]);
+  expect(keys("utf-8 export")).toEqual(["SPW-2"]);
+  expect(keys("SPW-900")).toEqual([]);
+  expect(search.search("SPW-256").results).toMatchObject([{ issue: { key: "SPW-256" }, exact: { issueKey: true } }]);
+  expect(keys("OTHER-901 AC1")).toEqual([]);
+});
+
+it.each([[1, 1], [1, 12], [60, 1], [60, 12]])(
+  "ranks a criterion match over a summary match at 5 to 4 when %i of 60 other issues have %i criteria", (numbered, count) => {
+    const blocks = Array.from({ length: count }, (_, i) => `AC${i + 1}: Check the stored records`);
+    const search = new ProjectSearch([
+      source(1, { summary: "refund", context: "Notes" }),
+      source(2, { blocks: ["AC1: The bank must approve every refund before the end of the working day"] }),
+      ...Array.from({ length: 60 }, (_, i) => source(i + 3, { context: "Notes", blocks: i < numbered ? blocks : [] })),
+    ]);
+    expect(search.search("refund").results.map(row => row.issue.key)).toEqual(["SPW-2", "SPW-1"]);
+  });
+
+it("indexes the parts of a camel-case token longer than the token limit", () => {
+  const long = "PaymentAuthorizationReconciliationSettlementNotificationDispatcherFactory";
+  const search = new ProjectSearch([
+    source(1, { context: `The ${long} must retry.` }), source(2, { context: `The ${"x".repeat(65)}Settled must retry.` }),
+  ]);
+  const keys = (query: string) => search.search(query).results.map(row => row.issue.key);
+  expect(keys("settlement")).toEqual(["SPW-1"]);
+  expect(keys(long)).toEqual(["SPW-1"]);
+  expect(keys(long.toLowerCase())).toEqual([]);
+  expect(keys("settled")).toEqual(["SPW-2"]);
+  expect(keys("x".repeat(65))).toEqual([]);
+});

@@ -4,6 +4,7 @@ import { trackedExecutionCases, type DefectCase } from "../webview/defects-proto
 import type { MapNode } from "../webview/framework-map-protocol";
 import { projectFromKey } from "../xray/xray-adapter";
 import type { History, Report } from "./defect-input";
+import { isContentTerm } from "./terms";
 
 type Issue = Pick<Report, "id" | "key" | "classification"> & {
   duplicateOf: Report["duplicateOf"];
@@ -104,8 +105,10 @@ function reviewedGroup(root: Issue, members: Issue[], scope: History["scope"]): 
   for (const member of members) {
     const ordered = [...member.evidence].sort((a, b) => compareText(a[0], b[0])).map(([, report]) => report);
     const times = new Set<string>();
+    for (const identity of trackedExecutionCases({ cases: ordered.flatMap(report => report.cases) })) {
+      cases.set(caseLabel(tracking, identity), identity);
+    }
     for (const report of ordered) {
-      for (const identity of report.cases) {cases.set(caseLabel(tracking, identity), identity);}
       for (const time of report.reopened) {times.add(time);}
       reports.push(report);
     }
@@ -115,7 +118,7 @@ function reviewedGroup(root: Issue, members: Issue[], scope: History["scope"]): 
   return {
     id: root.id, key: root.key, title: root.title, classification: root.classification,
     members: members.map(({ id, key }) => ({ id, key })),
-    cases: trackedExecutionCases({ cases: orderedCases }),
+    cases: orderedCases,
     reopened: reopened.sort((a, b) => compareText(a.at, b.at) || compareText(a.key, b.key)),
     evidence: reports,
   };
@@ -140,13 +143,14 @@ function wording(groups: readonly Group[], query: string | undefined) {
   }
   const index = new TitleSearch([...sources.keys()]);
   if (index.limited) {return { wordingClues, wordingLimited: true };}
-  const terms = [...new Set(words(query, term => index.hasTerm(term)))];
+  const terms = [...new Set(words(query, term => index.hasTerm(term)))].filter(isContentTerm);
   if (terms.length > 100) {throw new Error("Defect wording query exceeds the term limit.");}
   const ranked = [...index.termScores(terms, true)].sort((a, b) => b[1].value - a[1].value || a[0].line - b[0].line);
   const groupsSeen = new Set<string>();
-  for (const [node] of ranked) {
+  const required = Math.min(2, terms.length);
+  for (const [node, { count }] of ranked) {
     const source = sources.get(node);
-    if (!source || groupsSeen.has(source.group.id)) {continue;}
+    if (!source || count < required || groupsSeen.has(source.group.id)) {continue;}
     const { group, report } = source;
     wordingClues.push({
       id: group.id, key: group.key, title: group.title, classification: group.classification,

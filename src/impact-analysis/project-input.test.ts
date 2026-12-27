@@ -50,6 +50,7 @@ it("keeps raw wording, canonical Jira aliases, CRLF offsets and ADF paragraph bo
   expect(item(adf).description).toBe("Open\nAC1- Approve\nUnless exempt");
   expect(item("AC1- First\nAC01- Duplicate").criteria).toEqual([]);
   expect(item(null).criteria).toEqual([]);
+  expect(item({ type: "doc" })).toEqual(item(null));
   expect(item("Unnumbered text").criteria).toEqual([]);
 });
 
@@ -85,7 +86,7 @@ it("distinguishes an empty project from unavailable fields, an invalid export an
   }
   for (const invalid of [null, { id: 1 }, { id: "0" }, { key: "WRONG-1" }, { key: "unavailable" }, { key: null },
     { summary: " " }, { summary: 0 }, { summary: "x".repeat(2001) }, { description: {} },
-    { description: undefined }, { description: { type: "doc" } }, { description: { type: "doc", content: {} } },
+    { description: undefined }, { description: { type: "doc", content: {} } },
     { description: "x".repeat(65537) },
     { description: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "X".repeat(65537) }] }] } },
     { description: "AC1- First\n".repeat(201) }, { labels: [{}] }, { components: null }, { labels: ["X".repeat(257)] },
@@ -144,3 +145,20 @@ it("bounds CSV tags before splitting and reports the file limit separately", () 
     expect(() => run(["--search", file, "SHOP-142"])).toThrow(/16777216 byte file size limit/);
   } finally {rmSync(dir, { recursive: true, force: true });}
 });
+
+it("imports a CSV that starts with a byte order mark and ends with blank lines", () => {
+  const [plain] = readProject({ ...scope, csv }).issues;
+  for (const text of [`\uFEFF${csv}`, `${csv}\r\n`, `\uFEFF${csv}\n\n`]) {
+    expect(readProject({ ...scope, csv: text }).issues).toEqual([plain]);
+  }
+  expect(() => readProject({ ...scope, csv: `\uFEFF\uFEFF${csv}` })).toThrow(/CSV header/);
+});
+
+it.each([
+  ["plain text", "x".repeat(12 * 1024 * 1024)],
+  ["escaped quotes", '""'.repeat(6 * 1024 * 1024)],
+])("applies the text limit to a 12 MB quoted CSV field of %s and rejects it when unclosed", (_, text) => {
+  const header = "key,id,summary,description\n";
+  expect(() => readProject({ ...scope, csv: `${header}SHOP-1,1,Title,"${text}"\n` })).toThrow(/Description exceeds the text limit/);
+  expect(() => readProject({ ...scope, csv: `${header}SHOP-1,1,Title,"${text}` })).toThrow(/Invalid project CSV field/);
+}, 30_000);

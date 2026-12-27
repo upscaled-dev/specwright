@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop a Framework Map save that runs longer than two minutes and report that the graph was not saved. Save again to retry.
 - Run single scenarios and Examples rows from generated specs up to 8 MiB. Above that, Specwright asks you to run the whole feature or split it, instead of telling you to regenerate the spec.
 - Match feature and folder runs by path alone when the `playwrightBddRunner.featuresGenDir` directory does not exist, instead of refusing to run.
+- **Specwright: Search Jira Project** refuses a project key or search that contains the saved Jira token, or is a piece of it 16 characters or longer. You can now search for your account email.
 
 ### Fixed
 
@@ -48,6 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refresh the Framework Map, steps and tags when the workspace is inside a folder named like an excluded one, such as `test-results` or `node_modules`.
 - Run folders with hundreds of feature files without exceeding the command length limit.
 - Include projects whose `outputDir` differs from `playwrightBddRunner.featuresGenDir` in feature and folder runs. Specs there are matched by path, so a run can also include a stale spec or a feature whose path ends the same way. Single-scenario and Scenario Outline runs still use only the configured directory.
+- Explain why a Jira project download failed, such as a rejected request, a size limit or an issue with invalid data, and name the issue when its key is known. A download that passes the search index limit stops early and suggests a shorter date range.
+- Search task lists, decisions, mentions, emoji and status labels in Jira descriptions. The panel says how many issues have description content it could not read in full.
+- Find words such as `SHA-256` that look like issue keys, and words inside very long camel-case names. A match in a criterion ranks above an equally rare match in a summary, whatever the length of the text.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

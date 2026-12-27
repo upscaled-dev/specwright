@@ -1,7 +1,8 @@
 import MiniSearch, { type SearchResult } from "minisearch";
 import { projectPageLimit, projectQueryLimit } from "../webview/project-search-protocol";
 import { criterionTag, localCriterionId } from "../stories/criterion-id";
-import { contextSpans, criterionWording, maxIssues, maxProjectCriteria, type ProjectIssue } from "./project-input";
+import { projectFromKey } from "../xray/xray-adapter";
+import { maxIssues, maxProjectCriteria, ProjectTerms, type ProjectIssue } from "./project-input";
 import { firstSourceTermOffset, identifiers, sourceTerms } from "./search-lexicon";
 
 const boosts = { criterion: 5, summary: 4, components: 2, labels: 2, description: 1 };
@@ -9,8 +10,6 @@ type Field = keyof typeof boosts;
 const fields = Object.keys(boosts) as Field[];
 const pageSize = 50;
 const maxQueryTerms = 100;
-const maxPostings = 1_000_000;
-const maxVocabulary = 100_000;
 const previewLength = 384;
 
 type Span = { start: number; end: number };
@@ -38,7 +37,9 @@ type SearchRow = { issue: ClientIssue; exact: Candidate["exact"]; matches: Retur
 const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const stableScore = (score: number) => Number(score.toPrecision(12));
 
-function queryTerms(query: string, knownKeys: ReadonlySet<string>, vocabulary: ReadonlyMap<string, number>) {
+function queryTerms(
+  query: string, knownKeys: ReadonlySet<string>, projects: ReadonlySet<string>, vocabulary: ReadonlyMap<string, number>,
+) {
   query = query.normalize("NFKC");
   const issueKeys = new Set<string>();
   const issueIds = new Set<string>();
@@ -59,7 +60,11 @@ function queryTerms(query: string, knownKeys: ReadonlySet<string>, vocabulary: R
     } else {
       const criterion = token.startsWith("AC") && !knownKeys.has(token) ? localCriterionId(token) : undefined;
       if (criterion) {criteria.add(criterion);}
-      else {issueKeys.add(token);}
+      else {
+        issueKeys.add(token);
+        // SHA-256 has the shape of a key. Search its wording unless it names an issue in a downloaded project.
+        if (!projects.has(projectFromKey(token))) {continue;}
+      }
     }
     text.push(query.slice(offset, match.index));
     offset = match.index + match[0].length;
@@ -108,57 +113,45 @@ function excerpt({ description, context }: IndexedIssue, matching: readonly stri
 
 export class ProjectSearch {
   // MiniSearch collects every term match before ranking, even on the first page.
-  private readonly occurrences = new Map<string, number>();
+  private readonly occurrences: ReadonlyMap<string, number>;
   private readonly keys = new Set<string>();
+  private readonly projects = new Set<string>();
   private readonly items: IndexedIssue[] = [];
   private readonly index = new MiniSearch<Document>({
     fields,
-    // Account for empty fields in MiniSearch's running length averages.
     extractField: (document, name) => (name === "id" ? document.id : document[name as Field] ?? ""),
     tokenize: text => (text ? text.split(" ") : []),
     // MiniSearch uses plain objects for matched terms. A fixed prefix keeps
     // user terms like constructor and __proto__ away from inherited keys.
     processTerm: term => `t:${term}`,
-    searchOptions: { boost: boosts, prefix: false, fuzzy: false },
+    // Length normalization (b) would let the share of issues with criteria change the field weights.
+    searchOptions: { boost: boosts, bm25: { k: 1.2, b: 0, d: 0.5 }, prefix: false, fuzzy: false },
   });
 
   constructor(issues: readonly ProjectIssue[]) {
     if (issues.length > maxIssues) {throw new Error("Project search exceeds the issue limit.");}
     const ids = new Set<string>();
-    let remaining = maxPostings;
+    const terms = new ProjectTerms();
+    this.occurrences = terms.occurrences;
     let nextDocument = 0;
     let totalCriteria = 0;
-    const field = (text: string, distinct = false) => {
-      const parsed = Array.from(sourceTerms(text, "all"));
-      const unique = new Set(parsed);
-      const tokens = distinct ? [...unique] : parsed;
-      remaining -= tokens.length;
-      for (const token of unique) {this.occurrences.set(token, (this.occurrences.get(token) ?? 0) + 1);}
-      if (remaining < 0 || this.occurrences.size > maxVocabulary) {
-        throw new Error("Project search exceeds the index term limit.");
-      }
-      return tokens.length ? tokens.join(" ") : undefined;
-    };
-    for (const { id, key, summary, updated, description, descriptionIncomplete, labels, components, criteria } of
-      [...issues].sort((a, b) => compareText(a.key, b.key))) {
+    for (const issue of [...issues].sort((a, b) => compareText(a.key, b.key))) {
+      const { id, key, summary, updated, description, descriptionIncomplete } = issue;
       if (ids.has(id) || this.keys.has(key)) {throw new Error("Duplicate issue in project search.");}
       ids.add(id);
       this.keys.add(key);
-      totalCriteria += criteria.length;
+      this.projects.add(projectFromKey(key));
+      totalCriteria += issue.criteria.length;
       if (totalCriteria > maxProjectCriteria) {
         throw new Error("Project search exceeds the criterion limit.");
       }
-      const ordered = [...criteria].sort((a, b) => a.start - b.start);
-      const context = contextSpans(description, ordered);
+      const { context, fields: texts, criteria } = terms.add(issue);
       const document = nextDocument++;
-      this.index.add({
-        id: document, summary: field(summary), labels: field(labels.join(" "), true), components: field(components.join(" "), true),
-        description: field(context.map(({ start, end }) => description.slice(start, end)).join(" ")),
-      });
-      const children = ordered.map(criterion => {
+      this.index.add({ id: document, ...texts });
+      const children = criteria.map(({ criterion, wording }) => {
         const document = nextDocument++;
-        this.index.add({ id: document, criterion: field(criterionWording(criterion.text)) });
-        return { criterion: { ...criterion }, document };
+        this.index.add({ id: document, criterion: wording });
+        return { criterion, document };
       });
       this.items.push({
         issue: { id, key, summary, updated, ...(descriptionIncomplete && { descriptionIncomplete }) },
@@ -172,7 +165,7 @@ export class ProjectSearch {
       throw new Error("Expected a size-limited project search query.");
     }
     if (!Number.isSafeInteger(page) || page < 1 || page > projectPageLimit) {throw new Error("Invalid project search page.");}
-    const { wording, issueKeys, issueIds, criteria, tags } = queryTerms(query, this.keys, this.occurrences);
+    const { wording, issueKeys, issueIds, criteria, tags } = queryTerms(query, this.keys, this.projects, this.occurrences);
     if (wording.length > 1 && wording.reduce((n, term) => n + (this.occurrences.get(term) ?? 0), 0) > 100_000) {
       throw new Error("Too many project matches. Narrow the search terms.");
     }
