@@ -1,6 +1,5 @@
 import * as vscode from "vscode";
 import { ExtensionConfig } from "../core/extension-config";
-import { scenarioGherkinSlice } from "../parsers/gherkin-slice";
 import {
   BoardDropResolution,
   resolveBoardDrop,
@@ -23,7 +22,7 @@ import {
 import {
   applyTagInsert as insertTag,
   applyTagRemove as removeTag,
-  tagTarget,
+  readCreateSource,
   TagWrite,
 } from "../traceability/tag-edit";
 import { Logger } from "../utils/logger";
@@ -33,6 +32,8 @@ import { providerWarnings } from "../traceability/provider-warnings";
 import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssociationConfirmation } from "./test-create-associations";
 
 const REJECTED_WRITE = "the feature file edit was not applied";
+const TAG_NOT_ON_SCENARIO =
+  "its tag is not directly above this scenario. A tag above Feature: applies to every scenario in the file, so remove it by hand";
 
 // Carries its own toast text out of the create flow. The remote test exists, so the generic create
 // failure wording would invite a duplicate-creating retry.
@@ -71,6 +72,29 @@ export function scenarioRefFromArg(arg: unknown): ScenarioRef | undefined {
   if (node?.kind === "untraced") {return node.item?.scenario;}
   if (node?.kind === "link") {return node.link?.scenario;}
   return undefined;
+}
+
+/** Holds only while `owner` stays the active adapter on the site it was captured with. Once lost, it stays lost. */
+export function captureConnection(
+  owner: TraceabilityAdapter | undefined,
+  activeAdapter: () => TraceabilityAdapter | undefined,
+  siteUrl: () => string
+): { site: string; current: () => boolean } {
+  const site = siteUrl();
+  let current = true;
+  return { site, current: () => {
+    current = current && activeAdapter() === owner && siteUrl() === site;
+    return current;
+  } };
+}
+
+// Runs one tag write and pairs its outcome with the reason to show should it be a refusal.
+async function withRefusal<Outcome>(
+  write: (onRefused: (reason: string) => void) => Promise<Outcome>
+): Promise<{ outcome: Outcome; refusal: string }> {
+  let refusal = REJECTED_WRITE;
+  const outcome = await write((reason) => {refusal = reason;});
+  return { outcome, refusal };
 }
 
 export class TraceabilityLinkCommands {
@@ -173,9 +197,7 @@ export class TraceabilityLinkCommands {
         });
       },
       unlink: async (key) => {
-        if ((await this.applyTagRemove(target, key, adapter.keyGrammar, (ref) => {target = ref;})) === "rejected") {
-          throw new Error(REJECTED_WRITE);
-        }
+        await this.applyTagRemove(target, key, adapter.keyGrammar, (ref) => {target = ref;});
       },
       logSearchError: (error) =>
         this.logger.warn("Xray remote search failed", { error: errMsg(error) }),
@@ -191,15 +213,16 @@ export class TraceabilityLinkCommands {
     key: string,
     synced: boolean,
     adapter: TraceabilityAdapter,
-    { site, current: connectionCurrent }: ReturnType<TraceabilityLinkCommands["captureConnection"]>
+    { site, current: connectionCurrent }: ReturnType<typeof captureConnection>
   ): Promise<void> {
-    const outcome = await this.applyTagInsert(scenario, key, adapter.keyGrammar, { ownsConnection: connectionCurrent });
+    const { outcome, refusal } = await withRefusal((onRefused) =>
+      this.applyTagInsert(scenario, key, adapter.keyGrammar, { ownsConnection: connectionCurrent, onRefused }));
     if (outcome === "unchanged") {
       vscode.window.showInformationMessage(`Scenario already linked to ${key}.`);
       return;
     }
     if (outcome === "rejected") {
-      const reason = connectionCurrent() ? `${REJECTED_WRITE}.`
+      const reason = connectionCurrent() ? refusal
         : `the tracker connection changed${site ? ` from ${site}` : ""}. Check the feature file before linking again.`;
       vscode.window.showErrorMessage(`Could not link ${key}: ${reason}`);
       return;
@@ -213,13 +236,8 @@ export class TraceabilityLinkCommands {
     }
   }
 
-  private captureConnection(owner = this.deps.activeAdapter()): { site: string; current: () => boolean } {
-    const site = this.deps.siteUrl();
-    let current = true;
-    return { site, current: () => {
-      current = current && this.deps.activeAdapter() === owner && this.deps.siteUrl() === site;
-      return current;
-    } };
+  private captureConnection(owner: TraceabilityAdapter | undefined): ReturnType<typeof captureConnection> {
+    return captureConnection(owner, () => this.deps.activeAdapter(), () => this.deps.siteUrl());
   }
 
   // These delegates are deliberate spy seams proving that every caller shares tag-edit.
@@ -233,20 +251,24 @@ export class TraceabilityLinkCommands {
     return insertTag(scenario, key, grammar, this.deps.workspaceTrust, guard);
   }
 
-  private applyTagRemove(
+  // Callers only unlink a key the snapshot links, so anything short of a removed tag is a failure to report.
+  private async applyTagRemove(
     scenario: ScenarioRef,
     key: string,
     grammar: KeyGrammar,
     onRemoved?: (ref: ScenarioRef) => void
-  ): Promise<TagWrite<"removed">> {
+  ): Promise<"removed"> {
     this.deps.workspaceTrust.require();
-    return removeTag(scenario, key, grammar, this.deps.workspaceTrust, onRemoved);
+    const { outcome, refusal } = await withRefusal((onRefused) =>
+      removeTag(scenario, key, grammar, this.deps.workspaceTrust, onRemoved, { onRefused }));
+    if (outcome === "removed") {return outcome;}
+    throw new Error(outcome === "unchanged" ? TAG_NOT_ON_SCENARIO : refusal);
   }
 
   private async createTestFromScenario(
     adapter: TraceabilityAdapter,
     scenario: ScenarioRef,
-    { site, current: connectionCurrent } = this.captureConnection()
+    { site, current: connectionCurrent }: ReturnType<typeof captureConnection>
   ): Promise<void> {
     const connectionChanged = "The tracker connection changed. Reopen the Link tab for the current connection.";
     if (!connectionCurrent()) {
@@ -256,6 +278,13 @@ export class TraceabilityLinkCommands {
     const authoring = adapter.testAuthoring;
     if (!authoring) {return;}
     const providerLabel = adapter.label;
+    // Asked before the prompts, whose answers can trigger remote lookups, and again for the text itself.
+    const refusal = await readCreateSource(scenario).then(() => undefined, errMsg);
+    if (refusal !== undefined) {
+      this.logger.error("Create test from scenario failed", { error: refusal });
+      vscode.window.showErrorMessage(`Could not create the ${providerLabel} test: ${refusal}`);
+      return;
+    }
     const project = await this.resolveProjectForCreate();
     if (project === undefined) {return;}
     const targets = await prepareTestCreateAssociations(adapter, project, this.logger);
@@ -281,16 +310,13 @@ export class TraceabilityLinkCommands {
     let authored: AuthoredTest | undefined;
     let failure: string | undefined;
     try {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
-      const target = tagTarget(doc, scenario);
-      if ("error" in target) {throw new Error(target.error);}
-      if (scenario.kind === "examplesBlock") {throw new Error("Create the test from the scenario outline.");}
+      const { doc, gherkin } = await readCreateSource(scenario);
       const version = doc.version;
       const sourceCurrent = (): boolean => !doc.isClosed && !doc.isDirty && doc.version === version;
       const spec: NewTestSpec = {
         project,
         summary: scenario.name,
-        gherkin: scenarioGherkinSlice(target.lines, scenario.line),
+        gherkin,
       };
       await authorScenarioTest(spec, providerLabel, ui, {
         createTest: async (input, signal) => {
@@ -400,7 +426,7 @@ export class TraceabilityLinkCommands {
     await this.applyBoardMutation(
       resolveBoardDrop(this.deps.snapshot(), dropId, key),
       adapter.keyGrammar,
-      (ref, resolvedKey, grammar) => this.applyTagInsert(ref, resolvedKey, grammar, { ownsConnection: current }),
+      (ref, resolvedKey, grammar, onRefused) => this.applyTagInsert(ref, resolvedKey, grammar, { ownsConnection: current, onRefused }),
       {
         stale: "That link is out of date because the board changed. Try the drag again.",
         failLog: "Board drag-to-link write failed",
@@ -433,7 +459,8 @@ export class TraceabilityLinkCommands {
     apply: (
       ref: ScenarioRef,
       key: string,
-      grammar: KeyGrammar
+      grammar: KeyGrammar,
+      onRefused: (reason: string) => void
     ) => Promise<TagWrite<"inserted" | "removed">>,
     messages: {
       stale: string;
@@ -446,9 +473,8 @@ export class TraceabilityLinkCommands {
       return;
     }
     try {
-      if ((await apply(resolved.ref, resolved.key, grammar)) === "rejected") {
-        throw new Error(REJECTED_WRITE);
-      }
+      const { outcome, refusal } = await withRefusal((onRefused) => apply(resolved.ref, resolved.key, grammar, onRefused));
+      if (outcome === "rejected") {throw new Error(refusal);}
     } catch (error) {
       this.logger.error(messages.failLog, { error: errMsg(error) });
       vscode.window.showErrorMessage(messages.failToast(resolved.key, errMsg(error)));

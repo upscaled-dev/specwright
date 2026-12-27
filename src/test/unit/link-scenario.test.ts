@@ -67,13 +67,13 @@ describe("linkScenarioPicks", () => {
     expect(linkScenarioPicks(adapter.metadata.snapshot())).toEqual([]);
   });
 
-  it("lists synced test cases sorted by key with their summaries", async () => {
+  it("lists synced test cases in numeric key order with their summaries", async () => {
     const adapter = new InMemoryTraceabilityAdapter();
     adapter.seedCatalogue([{ key: "12", summary: "twelve" }, { key: "3", summary: "three" }], []);
     await adapter.metadata.sync({ testKeys: ["12", "3"] });
     expect(linkScenarioPicks(adapter.metadata.snapshot())).toEqual([
-      { key: "12", summary: "twelve" },
       { key: "3", summary: "three" },
+      { key: "12", summary: "twelve" },
     ]);
   });
 });
@@ -164,6 +164,42 @@ describe("computeLinkEdit", () => {
     const feature = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario: A\n  Given x\n";
     const edit = computeLinkEdit(lines(feature), 4, "CALC-9", JIRA_GRAMMAR);
     expect(edit).toEqual({ kind: "replaceLine", line: 2, text: "@TEST_CALC-9 @TEST_CALC-2" });
+  });
+
+  it("re-maps the matched token when an earlier tag starts with the same text", () => {
+    const feature = "Feature: F\n@TEST_CALC-1_draft @TEST_CALC-1\nScenario: A\n  Given x\n";
+    expect(FeatureParser.create().parseFeatureContent(feature)?.scenarios[0]?.tags)
+      .toEqual(["@TEST_CALC-1_draft", "@TEST_CALC-1"]);
+    expect(applyLinkEditExact(feature, computeLinkEdit(lines(feature), 3, "CALC-2", JIRA_GRAMMAR)))
+      .toBe(feature.replace("@TEST_CALC-1\n", "@TEST_CALC-2\n"));
+  });
+
+  it.each(["\n", "# note\n", "\n  # note @TEST_CALC-7\n\n"])("treats a tag separated by %j as the scenario's own", (gap) => {
+    const feature = `Feature: F\n\n@TEST_CALC-1\n${gap}Scenario: A\n  Given x\n`;
+    const scenario = FeatureParser.create().parseFeatureContent(feature)!.scenarios[0]!;
+    expect(scenario.tags).toEqual(["@TEST_CALC-1"]);
+    const line = scenario.lineNumber;
+    expect(computeLinkEdit(lines(feature), line, "CALC-1", JIRA_GRAMMAR)).toEqual({ kind: "unchanged" });
+    expect(computeLinkEdit(lines(feature), line, "CALC-2", JIRA_GRAMMAR))
+      .toEqual({ kind: "replaceLine", line: 2, text: "@TEST_CALC-2" });
+    expect(computeUnlinkEdit(lines(feature), line, "CALC-1", JIRA_GRAMMAR)).toEqual({ kind: "deleteLine", line: 2 });
+    expect(appendTags(lines(feature), line, "@REQ_CALC-3"))
+      .toEqual({ kind: "replaceLine", line: 2, text: "@TEST_CALC-1 @REQ_CALC-3" });
+  });
+
+  it("never reaches a tag another block claimed or a doc string holds", () => {
+    for (const above of ["  Given x", "  | a |", '  """\n@TEST_CALC-1\n  """']) {
+      const feature = `Feature: F\n@TEST_CALC-1\nScenario: B\n${above}\n\nScenario: A\n  Given x\n`;
+      const line = lines(feature).indexOf("Scenario: A") + 1;
+      expect(FeatureParser.create().parseFeatureContent(feature)?.scenarios[1]?.tags).toEqual([]);
+      expect(computeUnlinkEdit(lines(feature), line, "CALC-1", JIRA_GRAMMAR)).toEqual({ kind: "unchanged" });
+      expect(computeLinkEdit(lines(feature), line, "CALC-1", JIRA_GRAMMAR)).toEqual({ kind: "insertLine", line: line - 1, text: "@TEST_CALC-1" });
+    }
+  });
+
+  it("does not repeat a key the scenario already inherits from its Feature", () => {
+    const feature = "@TEST_CALC-1\n\nFeature: F\n\nScenario: A\n  Given x\n";
+    expect(computeLinkEdit(lines(feature), 5, "calc-1", JIRA_GRAMMAR)).toEqual({ kind: "unchanged" });
   });
 
   it("appends after arbitrary existing tags, preserving their order", () => {

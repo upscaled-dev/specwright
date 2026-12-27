@@ -49,6 +49,11 @@ describe("traceability organization projection", () => {
     expect(rows[4]?.parentId).toBe(rows[3]?.id);
   });
 
+  it("orders a folder's tests by issue number", () => {
+    const rows = projectTraceabilityOrganization(repository([{ key: "SHOP-10" }, { key: "SHOP-2" }]), mapped).rows;
+    expect(rows.filter((row) => row.icon === "beaker").map((row) => row.label)).toEqual(["SHOP-2", "SHOP-10"]);
+  });
+
   it("keeps a folder named Unfiled apart from the tests that sit in no folder", () => {
     const snapshot = repository([
       { key: "SHOP-1", repositoryFolder: { name: "Unfiled", path: "/Unfiled" } },
@@ -200,19 +205,26 @@ describe("traceability organization projection bounds", () => {
       testSets: [{ key: "SHOP-301", issueId: "301", members, remoteMemberCount: members.length, membershipComplete: true, truncated: false, errors: [] }],
     }] }), mapped);
 
-    expect(result.rows.length).toBeLessThanOrEqual(ORGANIZATION_DISPLAY_LIMIT);
+    expect(result.rows.filter((row) => row.view === "test-sets")).toHaveLength(ORGANIZATION_DISPLAY_LIMIT);
     expect(result.rows.at(-1)?.label).toContain("Test Sets display reached");
   });
 
-  it("renders a Repository warning when repository rows reach the browser limit", () => {
+  it("keeps Test Sets whole and unblamed when the Repository tab reaches its limit", () => {
     const tests = Array.from({ length: ORGANIZATION_DISPLAY_LIMIT }, (_, index) => ({
       key: `SHOP-${index}`, repositoryFolder: { name: "Bulk", path: "/Bulk" },
     }));
     const result = projectTraceabilityOrganization(organization({ repositories: [{
       projectKey: "SHOP", tests, complete: true, truncated: false, errors: [],
+    }], testSetProjects: [{
+      projectKey: "SHOP", complete: true, truncated: false, errors: [],
+      testSets: ["SHOP-90010", "SHOP-90002"].map((key) => ({
+        key, issueId: key, members: [{ key: "SHOP-1" }], remoteMemberCount: 1, membershipComplete: true, truncated: false, errors: [],
+      })),
     }] }), mapped);
 
-    expect(result.rows.length).toBeLessThanOrEqual(ORGANIZATION_DISPLAY_LIMIT);
+    expect(result.rows.filter((row) => row.view === "test-sets").map((row) => row.label))
+      .toEqual(["SHOP", "SHOP-90002", "SHOP-1", "SHOP-90010", "SHOP-1"]);
+    expect(result.rows.filter((row) => row.view === "repository")).toHaveLength(ORGANIZATION_DISPLAY_LIMIT);
     expect(result.rows.find((row) => row.view === "repository" && row.label.includes("Repository display reached"))).toBeDefined();
   });
 });

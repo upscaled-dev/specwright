@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop retrying a sign-in or read when Xray or Jira asks for a pause of more than one minute. The request fails at once and the error says how long to wait.
 - Publish saves a recovery record before it sends results, and sends nothing if that record cannot be saved. If the window closes during an import, the run is shown as possibly succeeded when you return.
 - **Clear Local Run History…** asks you to wait while results are being imported or attachments are uploading.
+- Save a feature file before creating tests from several scenarios or pushing scenario text to Xray. Specwright refuses both while the file has unsaved changes, so it does not create a test it cannot tag or push text you have not saved.
 
 ### Fixed
 
@@ -34,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allow more upload time for large result imports. Cancelling a search no longer stops a sync that is waiting on the same Xray sign-in.
 - Show Xray's own reason when a publish is refused. Publish no longer offers to send results again when Xray's response names no execution key or cannot be read.
 - Show new feature files in traceability without a delay of up to five minutes.
+- Unlink a test tag that is separated from its scenario by blank, comment or description lines. If the tag is above `Feature:`, Specwright tells you to remove it by hand. Scenarios without a title can be linked and unlinked, and creating a test from one asks for a title first.
+- Find Matrix rows by feature file name in the board search. Each Matrix file header counts all of the file's matching rows, and issue keys sort by number, so CALC-2 comes before CALC-10.
+- Keep Test Sets visible when the Repository tab reaches its row limit. Each tab now has its own limit.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

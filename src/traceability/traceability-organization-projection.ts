@@ -1,4 +1,5 @@
 import type { BatchSelection, OrganizationSnapshot, RemoteTestSet, TestCaseMetadata } from "./contracts";
+import { compareIssueKeys } from "./link-scenario";
 import { refIdentity, type ScenarioRef } from "./scenario-ref";
 import type { TraceabilitySnapshot } from "./traceability-model";
 import {
@@ -20,7 +21,7 @@ const ORGANIZATION_TABS = TRACEABILITY_VIEW_TABS.filter(
   (tab): tab is OrganizationTab => tab.id === "repository" || tab.id === "test-sets"
 );
 
-// How many rows the Repository and Test Sets tabs will render. Separate from the cache's
+// How many rows the Repository and Test Sets tabs will each render. Separate from the cache's
 // ORGANIZATION_ITEM_LIMIT so what is fetched and what is shown can be set independently.
 export const ORGANIZATION_DISPLAY_LIMIT = 20_000;
 
@@ -222,10 +223,13 @@ export function projectTraceabilityOrganization(
   const rows: TraceabilityWireRow[] = [];
   const nodes = new Map<string, OrganizationNode>();
   const mapped = mappedByKey(catalogue?.repositories.length || catalogue?.testSetProjects.length ? snapshot : undefined);
+  const viewRows = new Map<TraceabilityWireRow["view"], number>();
   const truncatedViews = new Set<TraceabilityWireRow["view"]>();
   const add = (row: TraceabilityWireRow, node: OrganizationNode): void => {
-    // Each rendered tab can still owe an overflow notice, so the cap holds a row back for each.
-    if (rows.length >= ORGANIZATION_DISPLAY_LIMIT - ORGANIZATION_TABS.length) {truncatedViews.add(row.view); return;}
+    // A tab can still owe an overflow notice, so its cap holds one row back.
+    const shown = viewRows.get(row.view) ?? 0;
+    if (shown >= ORGANIZATION_DISPLAY_LIMIT - 1) {truncatedViews.add(row.view); return;}
+    viewRows.set(row.view, shown + 1);
     rows.push({
       ...row,
       label: boundedTraceabilityText(row.label),
@@ -261,7 +265,7 @@ export function projectTraceabilityOrganization(
       }, { kind: "repositoryFolder", projectKey: project.projectKey, folderPath: folder.path });
       // Depth-first: the client renders host order, so a folder's tests must follow their own folder
       // row rather than trail every sibling folder.
-      for (const test of [...folder.directTests].sort((a, b) => a.key.localeCompare(b.key))) {
+      for (const test of [...folder.directTests].sort((a, b) => compareIssueKeys(a.key, b.key))) {
         const mappedCount = mapped.get(test.key)?.length ?? 0;
         add({
           id: traceabilityRowId("repository-test", `${project.projectKey}:${test.key}`),
@@ -278,7 +282,7 @@ export function projectTraceabilityOrganization(
   for (const project of catalogue?.testSetProjects ?? []) {
     const projectId = traceabilityRowId("test-set-project", project.projectKey);
     add({ id: projectId, view: "test-sets", label: project.projectKey, description: [`${project.testSets.length} ${plural(project.testSets.length, "Test Set")}`, project.truncated ? "truncated" : "", freshness].filter(Boolean).join(" · "), tooltip: project.errors.join("\n") || undefined, icon: "project", tone: project.complete ? "info" : "warning", expandable: true, actions: [] }, { kind: "testSetProject", projectKey: project.projectKey });
-    for (const set of [...project.testSets].sort((a, b) => a.key.localeCompare(b.key))) {
+    for (const set of [...project.testSets].sort((a, b) => compareIssueKeys(a.key, b.key))) {
       const setId = traceabilityRowId("test-set", set.key);
       const generatedSummary = legacyTestSetSummary(project.projectKey, set.summary);
       add({

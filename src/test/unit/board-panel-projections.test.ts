@@ -19,7 +19,7 @@ describe("BoardPanel", () => {
     ]);
   });
 
-  it("pages matrix rows in displayed file order without exceeding the page size for a large file", async () => {
+  it("pages matrix rows in displayed file order, each header counting its whole file", async () => {
     const zetaRows = Array.from({ length: 52 }, (_, index) => ({
       requirement: `A-${index + 1}`,
       test: `ZETA-${index + 1}`,
@@ -37,13 +37,13 @@ describe("BoardPanel", () => {
 
     expect(lastRender(panel)!.matrix.map((group) => [group.file, group.count])).toEqual([
       ["features/alpha.feature", 1],
-      ["features/zeta.feature", 49],
+      ["features/zeta.feature", 52],
     ]);
     expect(matrixTests(lastRender(panel)!)).toEqual(["ALPHA-1", ...zetaRows.slice(0, 49).map((row) => row.test)]);
 
     await receive(panel, { surface: "board", type: "page", section: "matrix", step: "next" });
 
-    expect(lastRender(panel)!.matrix.map((group) => [group.file, group.count])).toEqual([["features/zeta.feature", 3]]);
+    expect(lastRender(panel)!.matrix.map((group) => [group.file, group.count])).toEqual([["features/zeta.feature", 52]]);
     expect(matrixTests(lastRender(panel)!)).toEqual(zetaRows.slice(49).map((row) => row.test));
     await receive(panel, { surface: "board", type: "page", section: "matrix", step: "prev" });
     expect(matrixTests(lastRender(panel)!)).toEqual(["ALPHA-1", ...zetaRows.slice(0, 49).map((row) => row.test)]);

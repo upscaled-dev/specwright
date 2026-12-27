@@ -265,6 +265,17 @@ describe("buildBoardViewModel: test cards", () => {
     expect(model.available.map((c) => c.key)).toEqual(["PAY-1", "PAY-9"]);
   });
 
+  it("orders issue keys by number in both groups and the matrix", () => {
+    const keys = ["CALC-10", "CALC-2", "CALC-1"];
+    const model = build(snapshot({
+      links: keys.map((testKey) => link({ testKey, reqKeys: [testKey.replace("CALC", "REQ")] })),
+      orphans: keys.map((key) => orphan({ testKey: key.replace("CALC", "PAY") })),
+    }));
+    expect(model.mapped.map((c) => c.key)).toEqual(["CALC-1", "CALC-2", "CALC-10"]);
+    expect(model.available.map((c) => c.key)).toEqual(["PAY-1", "PAY-2", "PAY-10"]);
+    expect(model.matrix.map((r) => r.test)).toEqual(["CALC-1", "CALC-2", "CALC-10", "PAY-1", "PAY-2", "PAY-10"]);
+  });
+
   it("points the empty available group at the project selector when the resolved sync scope is empty, snapshot or not", () => {
     // No sync can help here: no project's catalogue can land without a project scope, so the selector,
     // not the available-list copy, is the affordance.
@@ -502,11 +513,13 @@ describe("filterBoardViewModel", () => {
     expect(out.scenarios).toEqual([]);
   });
 
-  it("matches matrix rows across all five columns", () => {
+  it("matches matrix rows across every column and the feature file", () => {
     expect(filterBoardViewModel(model, "req-7").matrix.map((r) => r.test)).toEqual(["CALC-1"]);
     expect(filterBoardViewModel(model, "no coverage").matrix.map((r) => r.test)).toEqual(["PAY-9"]);
     expect(filterBoardViewModel(model, "@test_calc").matrix.map((r) => r.test)).toEqual(["CALC-1"]);
     expect(filterBoardViewModel(model, "log in").matrix.map((r) => r.test)).toEqual(["CALC-1"]);
+    expect(filterBoardViewModel(model, "login.feature").matrix.map((r) => r.test)).toContain("CALC-1");
+    expect(filterBoardViewModel(model, "login.feature").matrix.map((r) => r.test)).not.toContain("PAY-9");
   });
 
   it("matches a test by summary", () => {

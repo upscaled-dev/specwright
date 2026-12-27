@@ -263,17 +263,20 @@ describe("TraceabilityViewProvider", () => {
   it("coalesces hidden updates and focus until the retained view becomes visible", async () => {
     const changes = new vscode.EventEmitter<void>();
     let current = snapshot;
+    let reads = 0;
     const posts: unknown[] = [];
     const receive = { current: (_message: unknown) => undefined };
     const controlled = visibilityView(posts, receive);
     const provider = new TraceabilityViewProvider(vscode.Uri.file("/dist"), Logger.create());
-    provider.attach({ get snapshot(): TraceabilitySnapshot { return current; }, onDidChange: changes.event } as unknown as TraceabilityModel, "Xray", "test");
+    provider.attach({ get snapshot(): TraceabilitySnapshot { reads++; return current; }, onDidChange: changes.event } as unknown as TraceabilityModel, "Xray", "test");
     provider.setConnected(true);
+    expect(reads).toBe(0);
     provider.resolveWebviewView(controlled.view);
     const session = (provider as unknown as { session: string }).session;
     receive.current({ version: TRACEABILITY_VIEW_PROTOCOL_VERSION, session, revision: 0, surface: "traceability", body: { type: "ready" } });
     await settleTransfer(provider);
     const before = posts.length;
+    const readsPerBuild = reads;
 
     controlled.setVisible(false);
     current = { ...snapshot, links: [{ ...snapshot.links[0]!, scenario: { ...snapshot.links[0]!.scenario, name: "first hidden" } }] };
@@ -283,9 +286,12 @@ describe("TraceabilityViewProvider", () => {
     provider.focusFilter();
     await settleTransfer(provider);
     expect(posts).toHaveLength(before);
+    expect(reads).toBe(readsPerBuild);
 
     controlled.setVisible(true);
     await settleTransfer(provider);
+    expect(reads).toBe(readsPerBuild * 2);
+    expect(provider.currentProjection.labels).toContain("latest hidden");
     const replay = posts.slice(before).map((message) => (message as { body: { type: string; rows?: Array<{ label: string }> } }).body);
     expect(replay.map((body) => body.type)).toEqual(["begin", "chunk", "end", "focus-filter"]);
     expect(replay.find((body) => body.type === "chunk")?.rows?.some((row) => row.label === "latest hidden")).toBe(true);

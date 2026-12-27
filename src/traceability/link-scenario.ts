@@ -1,7 +1,7 @@
 import { AuthoredTest, KeyGrammar, NewTestSpec, RemoteMetadataSnapshot } from "./contracts";
 import { keyForPrefix, stateless } from "./tag-extraction";
-import { stripCr } from "../parsers/gherkin-slice";
-import { TAG_TOKEN_PATTERN, tagLineContent } from "../parsers/tag-regex";
+import { docStringMask, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS, stripCr } from "../parsers/gherkin-slice";
+import { tagLineContent, tagTokens } from "../parsers/tag-regex";
 import { providerWarnings } from "./provider-warnings";
 
 export interface LinkScenarioPick {
@@ -13,6 +13,9 @@ export function tagFor(prefix: string, key: string): string {
   return `@${prefix}${key}`;
 }
 
+// Issue keys read by number, so CALC-2 comes before CALC-10.
+export const compareIssueKeys = new Intl.Collator(undefined, { numeric: true }).compare;
+
 export function buildTestTag(grammar: KeyGrammar, key: string): string {
   return tagFor(grammar.testPrefix, key);
 }
@@ -22,7 +25,7 @@ export function buildTestTag(grammar: KeyGrammar, key: string): string {
 export function linkScenarioPicks(snapshot: RemoteMetadataSnapshot): LinkScenarioPick[] {
   return [...snapshot.tests.values()]
     .map((test) => ({ key: test.key, summary: test.summary }))
-    .sort((a, b) => a.key.localeCompare(b.key));
+    .sort((a, b) => compareIssueKeys(a.key, b.key));
 }
 
 export type LinkEdit =
@@ -30,20 +33,43 @@ export type LinkEdit =
   | { kind: "replaceLine"; line: number; text: string }
   | { kind: "insertLine"; line: number; text: string };
 
-function tagOnLine(
-  line: string,
-  prefix: string,
-  grammar: KeyGrammar
-): { token: string; key: string } | undefined {
-  const keyShape = stateless(grammar.keyShape);
-  for (const match of line.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
-    const token = match[0];
-    const key = keyForPrefix(token, prefix, keyShape, grammar.canonicalizeKey);
-    if (key !== undefined) {
-      return { token, key };
+const TAG_CLAIMING_KEYWORDS = ["Feature:", "Rule:", "Background:", ...SCENARIO_KEYWORDS, ...EXAMPLES_KEYWORDS];
+
+// The 0-based tag lines the parser gives to the block opening at `blockLine` (1-based), top to bottom.
+// It holds tags until a keyword line claims them, whatever sits between, so every tag edit looks as far.
+function tagLinesAbove(lines: readonly string[], blockLine: number): number[] {
+  const fenced = docStringMask(lines);
+  const found: number[] = [];
+  for (let i = blockLine - 2; i >= 0; i--) {
+    const line = (lines[i] ?? "").trim();
+    if (fenced[i]) {
+      continue;
+    }
+    if (TAG_CLAIMING_KEYWORDS.some((keyword) => line.startsWith(keyword))) {
+      break;
+    }
+    if (line.startsWith("@")) {
+      found.unshift(i);
     }
   }
-  return undefined;
+  return found;
+}
+
+interface PlacedTag {
+  readonly line: number;
+  readonly start: number;
+  readonly end: number;
+  readonly key: string;
+}
+
+function tagsAbove(lines: readonly string[], blockLine: number, prefix: string, grammar: KeyGrammar): PlacedTag[] {
+  const keyShape = stateless(grammar.keyShape);
+  return tagLinesAbove(lines, blockLine).flatMap((line) =>
+    [...tagTokens(lines[line] ?? "")].flatMap((match) => {
+      const key = keyForPrefix(match[0], prefix, keyShape, grammar.canonicalizeKey);
+      return key === undefined ? [] : [{ line, start: match.index, end: match.index + match[0].length, key }];
+    })
+  );
 }
 
 function leadingWhitespace(line: string): string {
@@ -64,28 +90,25 @@ export function computeLinkEdit(
   grammar: KeyGrammar,
   prefix: string = grammar.testPrefix
 ): LinkEdit {
-  const scenIdx = scenarioLine - 1;
   const newTag = tagFor(prefix, key);
   const newKey = grammar.canonicalizeKey(key);
 
-  const tagLineIndices: number[] = [];
-  for (let i = scenIdx - 1; i >= 0 && (lines[i] ?? "").trim().startsWith("@"); i--) {
-    tagLineIndices.unshift(i);
-  }
-
-  for (const idx of tagLineIndices) {
+  const existing = tagsAbove(lines, scenarioLine, prefix, grammar)[0];
+  if (existing) {
+    if (existing.key === newKey) {
+      return { kind: "unchanged" };
+    }
     // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip it here so replaceLine
     // text is EOL-free and the caller writes it in front of the document's own "\r\n".
-    const line = stripCr(lines[idx] ?? "");
-    const existing = tagOnLine(tagLineContent(line), prefix, grammar);
-    if (existing) {
-      if (grammar.canonicalizeKey(existing.key) === newKey) {
-        return { kind: "unchanged" };
-      }
-      const at = line.indexOf(existing.token);
-      const text = line.slice(0, at) + newTag + line.slice(at + existing.token.length);
-      return { kind: "replaceLine", line: idx, text };
-    }
+    const line = stripCr(lines[existing.line] ?? "");
+    const text = line.slice(0, existing.start) + newTag + line.slice(existing.end);
+    return { kind: "replaceLine", line: existing.line, text };
+  }
+
+  // Every scenario inherits the Feature's tags, so a key placed there is already linked.
+  const featureLine = lines.findIndex((line) => line.trim().startsWith("Feature:")) + 1;
+  if (tagsAbove(lines, featureLine, prefix, grammar).some((tag) => tag.key === newKey)) {
+    return { kind: "unchanged" };
   }
 
   return appendTags(lines, scenarioLine, newTag);
@@ -93,7 +116,7 @@ export function computeLinkEdit(
 
 export function appendTags(lines: readonly string[], scenarioLine: number, newTag: string): LinkEdit {
   const scenIdx = scenarioLine - 1;
-  const nearest = lines[scenIdx - 1]?.trim().startsWith("@") ? scenIdx - 1 : undefined;
+  const nearest = tagLinesAbove(lines, scenarioLine).at(-1);
   if (nearest !== undefined) {
     const line = stripCr(lines[nearest] ?? "");
     const content = tagLineContent(line);
@@ -110,23 +133,6 @@ export type UnlinkEdit =
   | { kind: "replaceLine"; line: number; text: string }
   | { kind: "deleteLine"; line: number };
 
-function tagForKey(
-  line: string,
-  key: string,
-  prefix: string,
-  grammar: KeyGrammar
-): { token: string; at: number } | undefined {
-  const keyShape = stateless(grammar.keyShape);
-  const target = grammar.canonicalizeKey(key);
-  for (const match of line.matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"))) {
-    const token = match[0];
-    if (keyForPrefix(token, prefix, keyShape, grammar.canonicalizeKey) === target && match.index !== undefined) {
-      return { token, at: match.index };
-    }
-  }
-  return undefined;
-}
-
 /**
  * The removal twin of `computeLinkEdit`: strips the `@TEST_<key>` tag from a scenario's tag lines
  * (`prefix` selects the tag family, defaulting to the grammar's test prefix). When the tag shares its
@@ -141,41 +147,29 @@ export function computeUnlinkEdit(
   grammar: KeyGrammar,
   prefix: string = grammar.testPrefix
 ): UnlinkEdit {
-  const scenIdx = scenarioLine - 1;
-
-  const tagLineIndices: number[] = [];
-  for (let i = scenIdx - 1; i >= 0 && (lines[i] ?? "").trim().startsWith("@"); i--) {
-    tagLineIndices.unshift(i);
+  const target = grammar.canonicalizeKey(key);
+  const found = tagsAbove(lines, scenarioLine, prefix, grammar).find((tag) => tag.key === target);
+  if (found === undefined) {
+    return { kind: "unchanged" };
   }
 
-  for (const idx of tagLineIndices) {
-    // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip it here so replaceLine
-    // text is EOL-free and the caller writes it in front of the document's own "\r\n".
-    const line = stripCr(lines[idx] ?? "");
-    const content = tagLineContent(line);
-    const found = tagForKey(content, key, prefix, grammar);
-    if (found === undefined) {
-      continue;
-    }
-    const after = found.at + found.token.length;
-    if ((content.slice(0, found.at) + content.slice(after)).trim() === "") {
-      if (content.length === line.length) {return { kind: "deleteLine", line: idx };}
-      const comment = line.slice(content.length).trimStart();
-      return { kind: "replaceLine", line: idx, text: leadingWhitespace(line) + comment };
-    }
-    // Take one adjoining space with the token: the following space when there is one (so a leading or
-    // interior tag closes up), otherwise the preceding space (a trailing tag).
-    let start = found.at;
-    let end = after;
-    if (end < content.length && line[end] === " ") {
-      end += 1;
-    } else if (found.at > 0 && line[found.at - 1] === " ") {
-      start -= 1;
-    }
-    return { kind: "replaceLine", line: idx, text: line.slice(0, start) + line.slice(end) };
+  // EOL-free for the same reason as in computeLinkEdit.
+  const line = stripCr(lines[found.line] ?? "");
+  const content = tagLineContent(line);
+  if ((content.slice(0, found.start) + content.slice(found.end)).trim() === "") {
+    if (content.length === line.length) {return { kind: "deleteLine", line: found.line };}
+    const comment = line.slice(content.length).trimStart();
+    return { kind: "replaceLine", line: found.line, text: leadingWhitespace(line) + comment };
   }
-
-  return { kind: "unchanged" };
+  // Take one adjoining space with the token: the following space when there is one (so a leading or
+  // interior tag closes up), otherwise the preceding space (a trailing tag).
+  let { start, end } = found;
+  if (end < content.length && line[end] === " ") {
+    end += 1;
+  } else if (start > 0 && line[start - 1] === " ") {
+    start -= 1;
+  }
+  return { kind: "replaceLine", line: found.line, text: line.slice(0, start) + line.slice(end) };
 }
 
 export interface AuthorScenarioTestUi {

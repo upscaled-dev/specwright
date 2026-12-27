@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { KeyGrammar } from "./contracts";
 import { extractKeys, stateless } from "./tag-extraction";
 import { tagTokens } from "../parsers/tag-regex";
-import { docStringFenceState } from "../parsers/gherkin-slice";
+import { docStringFenceState, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS } from "../parsers/gherkin-slice";
 
 export type TagDiagnosticSeverity = "warning" | "information";
 
@@ -30,8 +30,6 @@ interface ExecutableUnit {
   readonly kind: "scenario" | "outline" | "examplesBlock";
   readonly ownTestTags: TagRef[];
 }
-
-const SCENARIO_KEYWORDS = ["Scenario Outline:", "Scenario Template:", "Scenario:", "Example:"] as const;
 
 /** Equal or prefix-overlapping test/req prefixes make tag classification ambiguous, a config error. */
 export function prefixesOverlap(grammar: KeyGrammar): boolean {
@@ -165,7 +163,7 @@ function scanUnits(
       inOutline = isOutline;
       continue;
     }
-    if (trimmed.startsWith("Examples:") && inOutline) {
+    if (inOutline && EXAMPLES_KEYWORDS.some((keyword) => trimmed.startsWith(keyword))) {
       if (pending.length > 0) {
         units.push({ id: nextId++, kind: "examplesBlock", ownTestTags: pending });
       }

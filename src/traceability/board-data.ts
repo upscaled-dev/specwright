@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { ExecutionActivityRow, ExecutionRow, UnknownExecutionRow } from "../webview/protocol";
 import type { KeyGrammar, SyncProgressEvent } from "./contracts";
+import { compareIssueKeys } from "./link-scenario";
 import { isOutcomeUnknownEntry, type LedgerEntry } from "./publish-ledger";
 import { executionLabel, hasExecutionRef } from "./publish-core";
 import type { ScenarioRef } from "./scenario-ref";
@@ -233,7 +234,7 @@ function mappedTestCards(links: readonly TraceLink[], roots: readonly string[], 
       ...(summary !== undefined ? { summary } : {}),
     });
   }
-  return cards.sort((a, b) => a.key.localeCompare(b.key));
+  return cards.sort((a, b) => compareIssueKeys(a.key, b.key));
 }
 
 function linkResult(link: TraceLink): string {
@@ -245,7 +246,7 @@ function linkResult(link: TraceLink): string {
 
 // Empty cells sort last so a column's filled values group ahead of its holes. Rows read requirement,
 // then test, then scenario, so a requirement's tests and their scenarios stay together.
-function byCell(a: string, b: string): number {
+function byCell(a: string, b: string, compare = (x: string, y: string): number => x.localeCompare(y)): number {
   if (a === b) {
     return 0;
   }
@@ -255,11 +256,11 @@ function byCell(a: string, b: string): number {
   if (b === "") {
     return -1;
   }
-  return a.localeCompare(b);
+  return compare(a, b);
 }
 
 function compareMatrixRows(a: MatrixRow, b: MatrixRow): number {
-  return byCell(a.requirement, b.requirement) || byCell(a.test, b.test) || byCell(a.scenario, b.scenario);
+  return byCell(a.requirement, b.requirement, compareIssueKeys) || byCell(a.test, b.test, compareIssueKeys) || byCell(a.scenario, b.scenario);
 }
 
 function matrixRows(
@@ -361,7 +362,7 @@ export function buildBoardViewModel(
         ...(summary !== undefined ? { summary } : {}),
       };
     })
-    .sort((a, b) => a.key.localeCompare(b.key));
+    .sort((a, b) => compareIssueKeys(a.key, b.key));
   return {
     scenarios,
     available,
@@ -653,7 +654,7 @@ function matchesKeyOrSummary(card: BoardTestCard, needle: string): boolean {
 
 // The header search: case-insensitive substring over a test's key/summary and any of its linked
 // scenario rows (name or location), over a scenario card's name, its workspace-relative location (the
-// file path), and its requirement tags, plus a match across all five matrix columns. Both test groups
+// file path), and its requirement tags, plus a match across the matrix columns and file. Both test groups
 // take the same predicate, and a matched test card keeps all its rows. One function the panel calls on
 // every keystroke; an empty query returns the model untouched.
 export function filterBoardViewModel(model: BoardViewModel, query: string): BoardViewModel {
@@ -674,7 +675,7 @@ export function filterBoardViewModel(model: BoardViewModel, query: string): Boar
     available: model.available.filter(matchesTest),
     mapped: model.mapped.filter(matchesTest),
     matrix: model.matrix.filter((row) =>
-      [row.requirement, row.test, row.scenario, row.tag, row.result].some((cell) => cell.toLowerCase().includes(needle))
+      [row.requirement, row.test, row.scenario, row.tag, row.result, row.file].some((cell) => cell.toLowerCase().includes(needle))
     ),
     availableEmptyText: model.availableEmptyText,
     completeProjects: model.completeProjects,

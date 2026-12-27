@@ -28,6 +28,16 @@ describe("traceability tree projection", () => {
     expect(projection.rows.find((row) => row.label === "adds")?.actions.map((action) => action.icon)).toEqual(["go-to-file", "link", "play"]);
   });
 
+  it("orders mapped and available tests by issue number", () => {
+    const keys = ["CALC-10", "CALC-2"];
+    const labels = projection({
+      ...snapshot, untraced: [], completeProjects: ["CALC"],
+      links: keys.map((testKey) => ({ ...snapshot.links[0]!, testKey })),
+      orphans: keys.map((key) => ({ testKey: `${key}0`, meta: { key: `${key}0` } })),
+    }).rows.map((candidate) => candidate.label).filter((label) => label.startsWith("CALC-"));
+    expect(labels).toEqual(["CALC-2", "CALC-10", "CALC-20", "CALC-100"]);
+  });
+
   it("renders supported disconnected, untrusted, and empty state affordances", () => {
     const disconnected = projectTraceabilityTree(model, "Xray", "test", false, undefined, true);
     expect(disconnected.state).toBe("disconnected");

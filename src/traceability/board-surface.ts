@@ -578,8 +578,9 @@ export class BoardSurface {
     const untraced = paginate(columns.untraced, this.mapping.page.untraced, pageSize);
     const available = paginate(columns.available, this.mapping.page.available, pageSize);
     const mapped = paginate(columns.mapped, this.mapping.page.mapped, pageSize);
-    const orderedMatrix = groupMatrixRows(filtered.matrix).flatMap((group) => group.rows);
-    const matrix = paginate(orderedMatrix, this.matrixPage, pageSize);
+    const files = groupMatrixRows(filtered.matrix);
+    const fileCounts = new Map(files.map(({ file, count }) => [file, count]));
+    const matrix = paginate(files.flatMap((group) => group.rows), this.matrixPage, pageSize);
     // Adopt the clamped indexes. A clamp that lived only in the render would resurface the stale index the
     // moment a search cleared and the section grew back.
     this.mapping.page = {
@@ -602,7 +603,8 @@ export class BoardSurface {
         mapped: this.sectionMeta("mapped", mapped.meta, filtered.mapped.length, columns.mapped),
       },
       pageSize,
-      matrix: groupMatrixRows(matrix.items),
+      // A file can span pages, so its header counts the whole file rather than the rows on this page.
+      matrix: groupMatrixRows(matrix.items).map((group) => ({ ...group, count: fileCounts.get(group.file) ?? group.count })),
       matrixPage: matrix.meta,
       executions: filterExecutionRows(this.executions, this.query),
       availableEmptyText: filtered.availableEmptyText,

@@ -62,7 +62,8 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
   private connected = false;
   private indicator: ConnectionIndicator | undefined;
   private trusted = true;
-  private projection: ViewProjection = { state: "empty", rows: [], nodes: new Map() };
+  // Undefined once a change makes it stale. Only a reader rebuilds it, so a hidden view costs nothing.
+  private built: ViewProjection | undefined = { state: "empty", rows: [], nodes: new Map() };
   private advertisedActions = new Map<string, ReadonlySet<string>>();
   private transfer: Promise<void> | undefined;
   private queued = false;
@@ -88,7 +89,8 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
   public get clientReady(): boolean { return this.ready; }
   public get acknowledgedFocusCount(): number { return this.focusAcknowledgements; }
   public get currentProjection(): { readonly state: TraceabilityProjection["state"]; readonly total: number; readonly labels: readonly string[] } {
-    return { state: this.projection.state, total: this.projection.rows.length, labels: this.projection.rows.map((row) => row.label) };
+    const { state, rows } = this.projection();
+    return { state, total: rows.length, labels: rows.map((row) => row.label) };
   }
 
   public resolveWebviewView(view: vscode.WebviewView): void {
@@ -163,6 +165,12 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
     this.deliveryFailed = false;
     this.cancelPreviewOperation();
     this.generation += 1;
+    this.built = undefined;
+    this.scheduleTransfer();
+  }
+
+  private projection(): ViewProjection {
+    if (this.built) {return this.built;}
     const workspace = projectTraceabilityTree(this.model, this.providerLabel, this.grouping, this.connected, this.indicator, this.trusted);
     let organizationSnapshot: OrganizationSnapshot | undefined;
     try {
@@ -178,9 +186,9 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
     ];
     const nodes = new Map<string, TraceabilityNode | OrganizationNode>(workspace.nodes);
     for (const [id, node] of organization.nodes) {nodes.set(id, node);}
-    this.projection = { state: workspace.state, rows, nodes };
-    this.advertisedActions = new Map(this.projection.rows.map((row) => [row.id, new Set(row.actions.map((action) => action.id))]));
-    this.scheduleTransfer();
+    this.built = { state: workspace.state, rows, nodes };
+    this.advertisedActions = new Map(rows.map((row) => [row.id, new Set(row.actions.map((action) => action.id))]));
+    return this.built;
   }
 
   private scheduleTransfer(): void {
@@ -200,7 +208,7 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
         if (this.queued) {
           this.queued = false;
           const generation = this.generation;
-          const projection = this.projection;
+          const projection = this.projection();
           const epoch = this.viewEpoch;
           const visibility = this.visibilityEpoch;
           const delivery = await this.sendGeneration(generation, projection, epoch, visibility);
@@ -338,9 +346,10 @@ export class TraceabilityViewProvider implements vscode.WebviewViewProvider, vsc
       if (this.pendingPreview?.id === body.previewId) {this.cancelPreviewOperation();}
       return;
     }
-    const node = this.projection.nodes.get(body.id);
+    const { nodes } = this.projection();
+    const node = nodes.get(body.id);
     if (!node || !this.actionAllowed(body.id, body.action)) { return; }
-    const selection = [...new Set(body.selection)].map((id) => this.projection.nodes.get(id));
+    const selection = [...new Set(body.selection)].map((id) => nodes.get(id));
     if (selection.some((item) => item === undefined)) { return; }
     Promise.resolve(this.execute(body.action as TraceabilityActionId, node, selection as (TraceabilityNode | OrganizationNode)[])).catch((error: unknown) => this.logger.warn("Traceability view action failed", { error: String(error) }));
   }

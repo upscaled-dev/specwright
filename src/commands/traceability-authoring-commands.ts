@@ -4,7 +4,7 @@ import { errMsg, plural } from "../utils/text";
 import { resolveBoardLink, scenarioDropId } from "../traceability/board-data";
 import { BulkCreateResult, BulkCreateScenario, runBulkCreate } from "../traceability/bulk-create-flow";
 import { containerMemberIssueId, runContainerCreate } from "../traceability/container-create-flow";
-import { opensScenario, scenarioGherkinSlice } from "../parsers/gherkin-slice";
+import { scenarioGherkinSlice } from "../parsers/gherkin-slice";
 import {
   AuthoredTest,
   KeyGrammar,
@@ -25,8 +25,9 @@ import { PushGherkinOutcome, runPushGherkin } from "../traceability/push-gherkin
 import type { ScenarioRef } from "../traceability/scenario-ref";
 import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { providerWarnings } from "../traceability/provider-warnings";
-import { applyTagInsert } from "../traceability/tag-edit";
+import { applyTagInsert, readCreateSource, tagTarget, titleRefusal } from "../traceability/tag-edit";
 import type { TraceabilitySnapshot } from "../traceability/traceability-model";
+import { captureConnection } from "./traceability-link-commands";
 import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssociationConfirmation, testCreateAssociationTargets } from "./test-create-associations";
 
 // Everything here is read at call time: the subsystem is wired and the board opened long after the
@@ -121,12 +122,7 @@ export class TraceabilityAuthoringCommands {
       return;
     }
     const adapter = this.deps.adapter();
-    const site = this.deps.siteUrl();
-    let ownsConnection = true;
-    const connectionCurrent = (): boolean => {
-      ownsConnection = ownsConnection && this.deps.adapter() === adapter && this.deps.siteUrl() === site;
-      return ownsConnection;
-    };
+    const { site, current: connectionCurrent } = captureConnection(adapter, () => this.deps.adapter(), () => this.deps.siteUrl());
     const authoring = adapter?.testAuthoring;
     if (!adapter || !authoring || !(await this.deps.credentialsPresent())) {
       vscode.window.showInformationMessage("Connect to your test tracker before creating tests from scenarios.");
@@ -138,7 +134,9 @@ export class TraceabilityAuthoringCommands {
       vscode.window.showInformationMessage("Pick a project on the Coverage Board to create these tests in.");
       return;
     }
-    const scenarios = await this.resolveScenarios(ids);
+    const { scenarios, untitled } = await this.resolveScenarios(ids);
+    const titleReason = untitled[0]?.reason;
+    if (scenarios.length === 0 && titleReason) {vscode.window.showErrorMessage(`No test was created. ${titleReason}`); return;}
     if (scenarios.length === 0) {
       vscode.window.showWarningMessage("That selection is out of date because the board changed. Pick the scenarios again.");
       return;
@@ -151,7 +149,9 @@ export class TraceabilityAuthoringCommands {
     }
     if (!connectionCurrent()) {vscode.window.showWarningMessage(CONNECTION_CHANGED); return;}
     const controller = new AbortController();
-    const result = await this.runBatch(scenarios, project, adapter, authoring, connectionCurrent, controller);
+    const batch = await this.runBatch(scenarios, project, adapter, authoring, connectionCurrent, controller);
+    const result = { ...batch, failed: [...untitled, ...batch.failed] };
+    const untitledNote = titleReason ? ` ${untitled.length} ${plural(untitled.length, "has", "have")} no title. ${titleReason}` : "";
     const current = connectionCurrent();
     const last = result.authored.at(-1);
     const recovery = !current && last && !result.created.some(({ scenario }) => scenario === last.scenario)
@@ -161,7 +161,7 @@ export class TraceabilityAuthoringCommands {
       ? ` Association not attempted for ${testCreateAssociationTargets(targets)}.` : "";
     // Counted against the selection, not the resolved list, so the scenarios that dropped out above
     // are named in the summary instead of vanishing from it.
-    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length }, providerLabel, recovery + skipped);
+    this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length - untitled.length }, providerLabel, untitledNote + recovery + skipped);
     if (!current) {return;}
     if (!result.uncertain) {
       await associateCreatedTests(adapter, targets, result.authored.map(({ test }) => test), project, this.logger, this.deps.workspaceTrust, controller.signal);
@@ -505,13 +505,14 @@ export class TraceabilityAuthoringCommands {
     }
   }
 
-  // The scenario's verbatim source, read fresh from disk, and refused when the recorded line no longer
-  // opens that scenario: the snapshot can predate an edit, and text sliced from a neighbouring scenario
-  // would overwrite the remote test with someone else's steps.
+  // The scenario's verbatim saved source, or undefined when the recorded line no longer opens it: text
+  // sliced from a neighbouring scenario would overwrite the remote test with someone else's steps.
   private async localGherkin(ref: ScenarioRef): Promise<string | undefined> {
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(ref.filePath));
-    const lines = doc.getText().split("\n");
-    return opensScenario(lines[ref.line - 1], ref.name) ? scenarioGherkinSlice(lines, ref.line) : undefined;
+    const target = tagTarget(doc, ref);
+    if ("lines" in target) {return scenarioGherkinSlice(target.lines, ref.line);}
+    if (doc.isDirty) {throw new Error(target.error);}
+    return undefined;
   }
 
   // The fresh single-key read behind every push decision: the adapter's own key lookup, unmerged, so a
@@ -597,16 +598,18 @@ export class TraceabilityAuthoringCommands {
     return `Nothing was pushed: ${outcome.key} is ${testType} in ${providerLabel}, and only Gherkin tests can hold scenario text.`;
   }
 
-  // Resolve the board's drop ids against the CURRENT snapshot and read each scenario's verbatim Gherkin
-  // up front. A selection staged before a rebuild names a card that is gone, and a feature file can have
+  // Resolve the board's drop ids against the CURRENT snapshot and check that each feature file still
+  // opens. A selection staged before a rebuild names a card that is gone, and a feature file can have
   // been deleted since the board painted it; both drop out here with a logged reason and are counted as
-  // not attempted, rather than failing the whole batch.
+  // not attempted, rather than failing the whole batch. An untitled scenario comes back apart, already
+  // refused, so the confirm never counts it.
   //
   // Descending line order within a file is load-bearing: an inserted tag line shifts everything below
   // it, so the batch writes bottom-up and no later write sits on a line its own predecessor moved.
-  private async resolveScenarios(ids: readonly string[]): Promise<BulkCreateScenario[]> {
+  private async resolveScenarios(ids: readonly string[]): Promise<{ scenarios: BulkCreateScenario[]; untitled: BulkCreateResult["failed"] }> {
     const live = new Map((this.deps.snapshot()?.untraced ?? []).map((item) => [scenarioDropId(item.scenario), item.scenario]));
     const scenarios: BulkCreateScenario[] = [];
+    const untitled: Array<BulkCreateResult["failed"][number]> = [];
     for (const id of ids) {
       const ref = live.get(id);
       if (ref === undefined) {
@@ -614,8 +617,8 @@ export class TraceabilityAuthoringCommands {
         continue;
       }
       try {
-        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(ref.filePath));
-        scenarios.push({ ref, gherkin: scenarioGherkinSlice(doc.getText().split("\n"), ref.line) });
+        const reason = titleRefusal(await vscode.workspace.openTextDocument(vscode.Uri.file(ref.filePath)), ref);
+        if (reason) {untitled.push({ scenario: { ref }, reason });} else {scenarios.push({ ref });}
       } catch (error) {
         this.logger.warn("A selected scenario's feature file could not be read", {
           scenario: ref.name,
@@ -623,18 +626,21 @@ export class TraceabilityAuthoringCommands {
         });
       }
     }
-    return scenarios.sort((a, b) => a.ref.filePath.localeCompare(b.ref.filePath) || b.ref.line - a.ref.line);
+    scenarios.sort((a, b) => a.ref.filePath.localeCompare(b.ref.filePath) || b.ref.line - a.ref.line);
+    return { scenarios, untitled };
   }
 
-  // The batch wrote each scenario's location down before the confirm, and lines move: this batch's own
-  // inserts shift them, and so can an edit from outside. The same predicate the push path uses decides
-  // it: the captured position must still open this very scenario, or the tag is refused rather than
-  // written onto whatever moved there. Two scenarios sharing an identical heading swapped by an outside
-  // edit pass, which is fine: the tag still lands on a scenario whose heading is exactly the one the
-  // created test was authored from.
-  private async locationHolds(scenario: BulkCreateScenario): Promise<boolean> {
-    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.ref.filePath));
-    return opensScenario(doc.getText().split("\n")[scenario.ref.line - 1], scenario.ref.name);
+  // Read under the tag write's own guard just before the create, because lines move: nothing is created
+  // that could not be tagged. A refusal is shown once per file and reason, not per scenario.
+  private async readSource({ ref }: BulkCreateScenario, shown: Set<string>): Promise<string> {
+    try {
+      return (await readCreateSource(ref)).gherkin;
+    } catch (error) {
+      const message = `No test was created for some scenarios in ${vscode.workspace.asRelativePath(vscode.Uri.file(ref.filePath))}: ${errMsg(error)}`;
+      if (!shown.has(message)) {vscode.window.showErrorMessage(message);}
+      shown.add(message);
+      throw error;
+    }
   }
 
   private async confirm(project: string, count: number, providerLabel: string, site: string, targets: readonly TestContainerTarget[]): Promise<boolean> {
@@ -655,6 +661,7 @@ export class TraceabilityAuthoringCommands {
     connectionCurrent: () => boolean,
     controller: AbortController
   ): Thenable<BulkCreateResult> {
+    const refusals = new Set<string>();
     const requireConnection = (): true => {
       if (!connectionCurrent()) {
         controller.abort();
@@ -675,7 +682,7 @@ export class TraceabilityAuthoringCommands {
           scenarios,
           project,
           {
-            locationHolds: (scenario) => this.locationHolds(scenario),
+            readSource: (scenario) => this.readSource(scenario, refusals),
             createTest: (spec, signal) => {
               requireConnection();
               return authoring.createTest(spec, signal);

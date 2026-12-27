@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { applyTagInsert, applyTagRemove } from "../../traceability/tag-edit";
+import { addStoryTags, applyTagInsert, applyTagRemove } from "../../traceability/tag-edit";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import { stubEditableDocument, type EditEntry } from "./helpers/workspace-edit";
@@ -119,6 +119,16 @@ describe("tag-edit", () => {
     expect(doc.getText()).toBe(source.replace("    Examples:", "    @TC-5\n    Examples:"));
     await expect(applyTagRemove({ ...ref, line: 6 }, "5", GRAMMAR, trustedWorkspace())).resolves.toBe("removed");
     expect(doc.getText()).toBe(source);
+  });
+
+  it("adds story tags to a block declared with the Scenarios keyword", async () => {
+    const source = "Feature: F\n  Scenario Outline: A\n    Given <x>\n    Scenarios: Mobile\n      | x |\n      | y |\n";
+    const { doc } = stubEditableDocument(source);
+    const ref: ScenarioRef = {
+      ...scenarioAt(4), name: "A · Mobile", kind: "examplesBlock", outlineName: "A", examplesBlockName: "Mobile",
+    };
+    await expect(addStoryTags(ref, ["@REQ_1"], trustedWorkspace(), () => true)).resolves.toBe("inserted");
+    expect(doc.getText()).toBe(source.replace("    Scenarios:", "    @REQ_1\n    Scenarios:"));
   });
 
   it("refuses a matching Examples name under a different outline", async () => {

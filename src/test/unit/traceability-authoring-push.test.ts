@@ -259,6 +259,22 @@ describe("TraceabilityAuthoringCommands.pushScenarioText", () => {
     expect(logged.mock.calls[0]?.[1]).toMatchObject({ scenario: "Log in", key: "CALC-1" });
   });
 
+  it("refuses to push unsaved text and says to save it", async () => {
+    vi.spyOn(vscode.workspace, "openTextDocument")
+      .mockResolvedValue({ ...docFor(FEATURE, SOURCE), isDirty: true } as vscode.TextDocument);
+    acceptPush();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const { commands, pushes, searched } = pushRig();
+
+    await commands.pushScenarioText(scenarioDropId(LOGIN), "CALC-1");
+
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "Could not push this scenario's text to CALC-1: Save and reopen the feature before trying again."
+    );
+    expect(searched).toEqual([]);
+    expect(pushes).toEqual([]);
+  });
+
   it("names the test and the site in one modal, and writes nothing when it is dismissed", async () => {
     fakeWorkspace();
     const warn = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined as never);

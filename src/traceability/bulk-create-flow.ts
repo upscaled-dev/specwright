@@ -5,18 +5,15 @@ import { createAndTagTest } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { TagWrite } from "./tag-edit";
 
-// One selected scenario to author a test from: the ref the tag write lands on, and the verbatim source
-// slice the create posts. The slice is read by the caller before the loop starts, so no document read
-// ever sits between a create and its tag write.
+// One selected scenario to author a test from: the ref the tag write lands on.
 export interface BulkCreateScenario {
   readonly ref: ScenarioRef;
-  readonly gherkin: string;
 }
 
 export interface BulkCreateDeps {
-  // Is the scenario still exactly where the batch wrote it down? Checked immediately before its create,
-  // because lines move: this batch's own inserts shift them, and so does any edit from outside.
-  locationHolds(scenario: BulkCreateScenario): Promise<boolean>;
+  // The scenario's text, read immediately before its create, because lines move: this batch's own
+  // inserts shift them, and so does any edit from outside. Rejects when it could not be tagged there.
+  readSource(scenario: BulkCreateScenario): Promise<string>;
   createTest(spec: NewTestSpec, signal?: AbortSignal): Promise<AuthoredTest>;
   // The truthful tag write (tag-edit's spine): "rejected" means the edit never reached disk, so the
   // summary can never claim a tag that isn't in the file.
@@ -33,14 +30,12 @@ export interface BulkCreateResult {
   readonly uncertain?: { readonly scenario: BulkCreateScenario; readonly error: RemoteOutcomeUnknownError };
 }
 
-const FILE_CHANGED = "the feature file changed during the batch";
-
 /**
  * Create one remote test per selected scenario, tagging each scenario as its test lands. The loop is
  * SEQUENTIAL by design: every create and its tag write settle before the next item starts, so an abort
  * stops between items and never mid-write, and whatever already happened is still reported.
  *
- * A scenario whose location no longer holds is failed WITHOUT a remote call: the batch wrote those
+ * A scenario whose source is refused is failed WITHOUT a remote call: the batch wrote those
  * locations down before the confirm, and tagging a line that now belongs to another scenario would
  * corrupt the file. Both dishonest outcomes after a create count as failures with the created key
  * named, because the remote test exists while nothing local points at it: a create that answers no
@@ -64,12 +59,9 @@ export async function runBulkCreate(
     let refusal = "the feature file edit was not applied";
     try {
       deps.report(scenario, index);
-      if (!(await deps.locationHolds(scenario))) {
-        failed.push({ scenario, reason: FILE_CHANGED });
-        continue;
-      }
+      const gherkin = await deps.readSource(scenario);
       const test = await createAndTagTest(
-        { project, summary: scenario.ref.name, gherkin: scenario.gherkin },
+        { project, summary: scenario.ref.name, gherkin },
         {
           createTest: async (input, abort) => {
             const test = await deps.createTest(input, abort);

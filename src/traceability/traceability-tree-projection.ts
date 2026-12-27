@@ -2,6 +2,7 @@ import { toWorkspaceRelative } from "../utils/workspace-path";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { NormalizedStatus } from "./contracts";
+import { compareIssueKeys } from "./link-scenario";
 import { TRACEABILITY_DISPLAY_TEXT_LIMIT, boundedTraceabilityText, type TraceabilityWireRow } from "../webview/traceability-view-protocol";
 import {
   RunOutcome,
@@ -206,7 +207,7 @@ export function projectTraceabilityTree(
     const projects = displayJoin(snapshot.completeProjects, ", ");
     if (!parentId) { add({ id: section, label: displayJoin(["Available", label, "tests"], " "), description: displayJoin([String(snapshot.orphans.length), `in ${projects}`], " "), icon: "folder", expandable: true, actions: [] }, { kind: "section", section: "orphan" }); }
     if (!snapshot.orphans.length) { const id = traceabilityRowId("info", "orphan"); const message = displayJoin(["No available", label, "tests in", `${projects}.`], " "); add({ id, parentId: section, label: message, icon: "info", expandable: false, actions: [] }, { kind: "info", label: message }); return; }
-    for (const orphan of [...snapshot.orphans].sort((a, b) => a.testKey.localeCompare(b.testKey))) {
+    for (const orphan of [...snapshot.orphans].sort((a, b) => compareIssueKeys(a.testKey, b.testKey))) {
       const id = traceabilityRowId("orphan", orphan.testKey);
       const key = boundedTraceabilityText(orphan.testKey);
       const summary = orphan.meta.summary ? boundedTraceabilityText(orphan.meta.summary) : undefined;
@@ -235,7 +236,7 @@ export function projectTraceabilityTree(
     for (const link of snapshot.links) { const items = byKey.get(link.testKey) ?? []; items.push(link); byKey.set(link.testKey, items); }
     add({ id: coveredId, label: "Mapped tests", description: String(byKey.size), icon: "folder", expandable: true, actions: [] }, { kind: "section", section: "covered" });
     if (!byKey.size) { const message = displayJoin(["No scenarios are mapped to a", label, "test yet."], " "); add({ id: traceabilityRowId("info", "covered"), parentId: coveredId, label: message, icon: "info", expandable: false, actions: [] }, { kind: "info", label: message }); }
-    for (const [key, links] of [...byKey].sort((a, b) => a[0].localeCompare(b[0]))) {
+    for (const [key, links] of [...byKey].sort((a, b) => compareIssueKeys(a[0], b[0]))) {
       const first = links[0]; const id = traceabilityRowId("test", key);
       const outcome = worstStatus(links.map((link) => link.lastResult));
       const icon = first?.remoteMissing ? "warning" : "beaker";

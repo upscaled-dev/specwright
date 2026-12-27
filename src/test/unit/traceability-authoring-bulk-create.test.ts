@@ -10,7 +10,9 @@ import {
   TraceabilityAdapter,
 } from "../../traceability/contracts";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import type { TraceabilitySnapshot } from "../../traceability/traceability-model";
+import { buildTraceabilitySnapshot, type TraceabilitySnapshot } from "../../traceability/traceability-model";
+import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
+import { FeatureParser } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
 import { editableDocument, EditEntry } from "./helpers/workspace-edit";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
@@ -71,6 +73,7 @@ type Recorded = EditEntry & { uri: { fsPath: string } };
 interface FakeWorkspace {
   applied: Recorded[][];
   text(filePath?: string): string;
+  edit(text: string, filePath?: string, dirty?: boolean): void;
 }
 
 // A workspace whose documents actually change: every applied edit is replayed into the file's text, so
@@ -92,7 +95,15 @@ function fakeWorkspace(files: Record<string, string> = { [FEATURE]: SOURCE }): F
     const filePath = entries[0]!.uri.fsPath;
     return Promise.resolve(documents.get(filePath)!.applyEdit(edit));
   });
-  return { applied, text: (filePath = FEATURE) => documents.get(filePath)?.doc.getText() ?? "" };
+  return {
+    applied,
+    text: (filePath = FEATURE) => documents.get(filePath)?.doc.getText() ?? "",
+    edit: (text, filePath = FEATURE, dirty = true) => {
+      const { doc, setText } = documents.get(filePath)!;
+      setText(text);
+      doc.isDirty = dirty;
+    },
+  };
 }
 
 interface Rig {
@@ -366,6 +377,93 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     ]);
   });
 
+  it.each([true, false])("creates nothing it could not tag, and tags everything it creates (unsaved edits: %s)", async (dirty) => {
+    const workspace = fakeWorkspace({ [FEATURE]: SOURCE, [SECOND]: SECOND_SOURCE });
+    const draft = `${SOURCE}  And an unsaved step\n`;
+    if (dirty) {workspace.edit(draft);}
+    acceptConfirm();
+    const warn = vi.spyOn(vscode.window, "showWarningMessage");
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const { commands, specs, merged, logger } = rig({
+      snapshot: snapshot([LOGIN, CHECKOUT, BROWSE]),
+      selected: [LOGIN, CHECKOUT, BROWSE].map(scenarioDropId),
+    });
+    const logged = vi.spyOn(logger, "warn");
+
+    await commands.bulkCreateTests();
+
+    expect(workspace.text(SECOND)).toContain("@TEST_CALC-");
+    if (dirty) {
+      expect(specs.map((spec) => spec.summary)).toEqual(["Browse"]);
+      expect(merged).toEqual(["CALC-1"]);
+      expect(workspace.text()).toBe(draft);
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        `No test was created for some scenarios in ${FEATURE}: Save and reopen the feature before trying again.`
+      );
+      expect(String(warn.mock.calls.at(-1)?.[0])).toBe("Created 1 Xray test, 2 scenarios failed.");
+      expect(logged.mock.calls.map(([, data]) => (data as { reason?: string }).reason))
+        .toEqual(Array(2).fill("Save and reopen the feature before trying again."));
+    } else {
+      expect(specs).toHaveLength(3);
+      expect(workspace.text()).toContain("@TEST_CALC-2\nScenario: Log in");
+      expect(workspace.text()).toContain("@TEST_CALC-1\nScenario: Checkout");
+      expect(error).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledWith("Created 3 Xray tests.");
+    }
+  });
+
+  it("sends the saved text when unsaved edits at the start are reverted during the confirm", async () => {
+    const workspace = fakeWorkspace();
+    workspace.edit(SOURCE.replace("Scenario: Log in", "  more text\n  more text\nScenario: Log in"));
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async () => {
+      workspace.edit(SOURCE, FEATURE, false);
+      return "Create tests" as never;
+    });
+    const { commands, specs } = rig({ selected: [scenarioDropId(LOGIN)] });
+
+    await commands.bulkCreateTests();
+
+    expect(specs).toEqual([{ project: "CALC", summary: "Log in", gherkin: "Scenario: Log in\n  Given a user" }]);
+    expect(workspace.text()).toContain("@TEST_CALC-1\nScenario: Log in");
+  });
+
+  it("creates nothing for a file that turns dirty during the confirm, and still tags the clean one", async () => {
+    const workspace = fakeWorkspace({ [FEATURE]: SOURCE, [SECOND]: SECOND_SOURCE });
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async () => {
+      workspace.edit(`${SECOND_SOURCE}# draft\n`, SECOND);
+      return "Create tests" as never;
+    });
+    const { commands, specs } = rig({
+      snapshot: snapshot([LOGIN, CHECKOUT, BROWSE, SORT]),
+      selected: [LOGIN, CHECKOUT, BROWSE, SORT].map(scenarioDropId),
+    });
+
+    await commands.bulkCreateTests();
+
+    expect(specs.map((spec) => spec.summary)).toEqual(["Checkout", "Log in"]);
+    expect(workspace.text().match(/@TEST_/g)).toHaveLength(2);
+    expect(workspace.text(SECOND)).toBe(`${SECOND_SOURCE}# draft\n`);
+  });
+
+  it("stops creating for a file that turns dirty while its first create is in flight", async () => {
+    const workspace = fakeWorkspace();
+    acceptConfirm();
+    let finish!: (test: AuthoredTest) => void;
+    const { commands, specs, merged } = rig({ create: () => new Promise((resolve) => {finish = resolve;}) });
+
+    const running = commands.bulkCreateTests();
+    await vi.waitFor(() => expect(specs).toHaveLength(1));
+    workspace.edit(`${SOURCE}# draft\n`);
+    finish({ key: "CALC-1", warnings: [] });
+    await running;
+
+    expect(specs.map((spec) => spec.summary)).toEqual(["Checkout"]);
+    expect(merged).toEqual(["CALC-1"]);
+    expect(workspace.text()).toBe(`${SOURCE}# draft\n`);
+    expect(workspace.applied).toEqual([]);
+  });
+
   it("refuses to tag a scenario whose line no longer holds it, and creates no test for it", async () => {
     const MOVED: ScenarioRef = { filePath: "/ws/b.feature", line: 9, name: "Moved", kind: "scenario" };
     const workspace = fakeWorkspace({
@@ -386,7 +484,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(workspace.text("/ws/b.feature")).toBe("Feature: B\n\nScenario: Moved\n  Given x\n");
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe("Created 1 Xray test, 1 scenario failed.");
     expect(String((logged.mock.calls.at(-1)?.[1] as { reason: string }).reason)).toBe(
-      "the feature file changed during the batch"
+      "Feature declaration changed"
     );
   });
 
@@ -714,6 +812,47 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
       expect(associations.addTestsToContainer).not.toHaveBeenCalled();
     }
   );
+
+  it.each([0, 2])("takes untitled scenarios out before it asks or reads anything (%s titled beside them)", async (titled) => {
+    const untitled = ["Scenario:", "Example:", "Scenario Outline:"]
+      .map((keyword) => `${keyword}\n  Given <x>\n${keyword.includes("Outline") ? "  Examples:\n    | x |\n    | 1 |\n" : ""}`);
+    const source = ["Feature: F\n", ...untitled, ...["Scenario: One\n  Given a\n", "Scenario: Two\n  Given b\n"].slice(0, titled)].join("\n");
+    const workspace = fakeWorkspace({ [FEATURE]: source });
+    const parsed = buildTraceabilitySnapshot(
+      [{ filePath: FEATURE, scenarios: FeatureParser.create().parseFeatureContent(source)!.scenarios }],
+      {}, new InMemoryTraceabilityAdapter().keyGrammar
+    );
+    acceptConfirm();
+    const warn = vi.mocked(vscode.window.showWarningMessage);
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const associations = associationSetup();
+    const { commands, specs, logger } = rig({
+      associations, snapshot: parsed, selected: parsed.untraced.map((item) => scenarioDropId(item.scenario)),
+    });
+    const logged = vi.spyOn(logger, "warn");
+    const reason = "Give the scenario a title before creating a test from it.";
+
+    await commands.bulkCreateTests();
+
+    expect(parsed.untraced).toHaveLength(3 + titled);
+    if (titled === 0) {
+      expect(error).toHaveBeenCalledExactlyOnceWith(`No test was created. ${reason}`);
+      expect(vscode.window.showQuickPick).not.toHaveBeenCalled();
+      expect(vscode.window.showInputBox).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+      expect(associations.resolveTestContainer).not.toHaveBeenCalled();
+      expect(specs).toEqual([]);
+      expect(workspace.text()).toBe(source);
+      return;
+    }
+    expect(String(warn.mock.calls[0]?.[0])).toContain("Create 2 new Xray tests");
+    expect(specs.map((spec) => spec.summary)).toEqual(["Two", "One"]);
+    expect(workspace.text()).toBe(source
+      .replace("Scenario: One", "@TEST_CALC-2\nScenario: One").replace("Scenario: Two", "@TEST_CALC-1\nScenario: Two"));
+    expect(warn.mock.calls.map(([message]) => message)).toContain(`Created 2 Xray tests, 3 scenarios failed. 3 have no title. ${reason}`);
+    expect(error).not.toHaveBeenCalled();
+    expect(logged.mock.calls.map(([, data]) => (data as { reason?: string }).reason)).toEqual([reason, reason, reason]);
+  });
 
   it("names the created key missing its returned id and associates only the other created test", async () => {
     const workspace = fakeWorkspace();

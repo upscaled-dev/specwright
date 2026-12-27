@@ -1,45 +1,63 @@
 import * as vscode from "vscode";
-import { docStringMask, EXAMPLES_KEYWORDS, opensScenario, SCENARIO_KEYWORDS } from "../parsers/gherkin-slice";
+import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
+import { opensScenario, scenarioGherkinSlice } from "../parsers/gherkin-slice";
 import { KeyGrammar } from "./contracts";
 import { appendTags, computeLinkEdit, computeUnlinkEdit, type LinkEdit } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
+import type { Logger } from "../utils/logger";
 
 // What a tag write can answer: the caller's success label, the file already saying it, or a refusal.
 export type TagWrite<Written extends string> = Written | "unchanged" | "rejected";
 
-function isOutline(line: string): boolean {
-  return line.startsWith("Scenario Outline:") || line.startsWith("Scenario Template:");
-}
+// Quiet, because the board's own parse already logged this file and a real Logger opens an output channel.
+const parser = FeatureParser.create({ warn: () => undefined, error: () => undefined } as unknown as Logger);
 
-function declarationHolds(lines: readonly string[], scenario: ScenarioRef): boolean {
-  const index = scenario.line - 1;
-  const line = lines[index]?.trim();
-  if (!line) {return false;}
-  if (scenario.kind !== "examplesBlock" &&
-    (!opensScenario(line, scenario.name) || isOutline(line) !== (scenario.kind === "outline"))) {return false;}
-  const fenced = docStringMask(lines.slice(0, scenario.line));
-  if (fenced[index]) {return false;}
-  if (scenario.kind !== "examplesBlock") {return true;}
-
-  const keyword = EXAMPLES_KEYWORDS.find((candidate) => line.startsWith(candidate));
-  if (!keyword || line.slice(keyword.length).trim() !== (scenario.examplesBlockName ?? "")) {return false;}
-  if (scenario.outlineName === undefined) {return true;}
-  for (let i = index - 1; i >= 0; i--) {
-    if (fenced[i]) {continue;}
-    const preceding = (lines[i] ?? "").trim();
-    if (/^(?:Feature|Rule|Background):/.test(preceding)) {return false;}
-    if (SCENARIO_KEYWORDS.some((candidate) => preceding.startsWith(candidate))) {
-      return isOutline(preceding) && opensScenario(preceding, scenario.outlineName);
+// The parser built the ref, untitled scenarios included, so the parser says whether the line still declares it.
+function declarationHolds(text: string, ref: ScenarioRef): boolean {
+  return parser.parseFeatureContent(text)?.scenarios.some((scenario) => {
+    if (ref.kind === "examplesBlock") {
+      return isOutlineExampleRow(scenario) && scenario.examplesBlockLineNumber === ref.line &&
+        (scenario.examplesBlockName ?? "") === (ref.examplesBlockName ?? "") &&
+        (ref.outlineName === undefined || scenario.outlineName === ref.outlineName);
     }
-  }
-  return false;
+    return scenario.isScenarioOutline
+      ? ref.kind === "outline" && scenario.outlineLineNumber === ref.line && scenario.outlineName === ref.name
+      : ref.kind === "scenario" && scenario.lineNumber === ref.line && scenario.name === ref.name;
+  }) ?? false;
 }
 
+// The one guard on a recorded scenario. A remote create asks it first, so no test is made that the tag
+// write would then refuse.
 export function tagTarget(doc: vscode.TextDocument, scenario: ScenarioRef): { lines: string[] } | { error: string } {
   if (doc.isDirty || doc.isClosed) {return { error: "Save and reopen the feature before trying again." };}
-  const lines = doc.getText().split("\n");
-  return declarationHolds(lines, scenario) ? { lines } : { error: "Feature declaration changed" };
+  const text = doc.getText();
+  return declarationHolds(text, scenario) ? { lines: text.split("\n") } : { error: "Feature declaration changed" };
+}
+
+/** Why no test can be named after this scenario: the parser's stand-in name must not become a remote title. */
+export function titleRefusal(doc: vscode.TextDocument, scenario: ScenarioRef): string | undefined {
+  const text = doc.getText();
+  return opensScenario(text.split("\n")[scenario.line - 1], "") && declarationHolds(text, scenario)
+    ? "Give the scenario a title before creating a test from it." : undefined;
+}
+
+/** What a remote create may send: text from a read the guard has checked. Throws the reason when there is none. */
+export async function readCreateSource(scenario: ScenarioRef): Promise<{ doc: vscode.TextDocument; gherkin: string }> {
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
+  const target = tagTarget(doc, scenario);
+  if ("error" in target) {throw new Error(target.error);}
+  if (scenario.kind === "examplesBlock") {throw new Error("Create the test from the scenario outline.");}
+  const untitled = titleRefusal(doc, scenario);
+  if (untitled) {throw new Error(untitled);}
+  return { doc, gherkin: scenarioGherkinSlice(target.lines, scenario.line) };
+}
+
+interface TagWriteOptions {
+  readonly reviewCurrent?: () => boolean;
+  readonly ownsConnection?: () => boolean;
+  // Hears why the guard turned the scenario down, before anything was written.
+  readonly onRefused?: (reason: string) => void;
 }
 
 interface PreparedTagEdit {
@@ -70,14 +88,14 @@ async function writeTagEdit<Written extends string>(
   written: Written,
   build: (doc: vscode.TextDocument, uri: vscode.Uri, lines: readonly string[]) => PreparedTagEdit | "rejected" | undefined,
   workspaceTrust: WorkspaceTrust,
-  reviewCurrent?: () => boolean,
-  ownsConnection?: () => boolean
+  { reviewCurrent, ownsConnection, onRefused }: TagWriteOptions
 ): Promise<TagWrite<Written>> {
   const uri = vscode.Uri.file(scenario.filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
   const target = tagTarget(doc, scenario);
   if ("error" in target) {
     if (reviewCurrent) {throw new Error(target.error);}
+    onRefused?.(target.error);
     return "rejected";
   }
   if (reviewCurrent && !reviewCurrent()) {throw new Error("Stale scenario");}
@@ -118,25 +136,24 @@ export function applyTagInsert(
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  { sourceCurrent, ownsConnection }: { readonly sourceCurrent?: () => boolean; readonly ownsConnection?: () => boolean } = {}
+  { sourceCurrent, ...options }: { readonly sourceCurrent?: () => boolean } & Omit<TagWriteOptions, "reviewCurrent"> = {}
 ): Promise<TagWrite<"inserted">> {
   return insertTags(scenario, workspaceTrust, (lines) => {
     if (sourceCurrent && !sourceCurrent()) {return "rejected";}
     return computeLinkEdit(lines, scenario.line, key, grammar);
-  }, undefined, ownsConnection);
+  }, options);
 }
 
 // A story may cover several requirements. Add the reviewed tags together without remapping any.
 export function addStoryTags(
   scenario: ScenarioRef, tags: readonly string[], workspaceTrust: WorkspaceTrust, current: () => boolean
 ): Promise<TagWrite<"inserted">> {
-  return insertTags(scenario, workspaceTrust, (lines) => appendTags(lines, scenario.line, tags.join(" ")), current);
+  return insertTags(scenario, workspaceTrust, (lines) => appendTags(lines, scenario.line, tags.join(" ")), { reviewCurrent: current });
 }
 
 function insertTags(
   scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (lines: readonly string[]) => LinkEdit | "rejected",
-  reviewCurrent?: () => boolean,
-  ownsConnection?: () => boolean
+  options: TagWriteOptions
 ): Promise<TagWrite<"inserted">> {
   return writeTagEdit(scenario, "inserted", (doc, uri, lines) => {
     const edit = plan(lines);
@@ -154,14 +171,14 @@ function insertTags(
       // CRLF line's trailing "\r" is never dragged into the replacement.
       wsEdit.replace(uri, new vscode.Range(edit.line, 0, edit.line, line.text.length), edit.text);
     }
-    const restore = ownsConnection ? prepareTagRestore(uri, lines, edit, line.text, doc.eol) : undefined;
+    const restore = options.ownsConnection ? prepareTagRestore(uri, lines, edit, line.text, doc.eol) : undefined;
     return {
       edit: wsEdit,
       next: edit.kind === "insertLine" ? { ...scenario, line: scenario.line + 1 } : scenario,
       stillApplied: (saved) => saved[edit.line]?.trim() === edit.text.trim(),
       ...(restore ? { restore } : {}),
     };
-  }, workspaceTrust, reviewCurrent, ownsConnection);
+  }, workspaceTrust, options);
 }
 
 function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Exclude<LinkEdit, { kind: "unchanged" }>, originalLine: string, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
@@ -184,7 +201,8 @@ export async function applyTagRemove(
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  onRemoved?: (ref: ScenarioRef) => void
+  onRemoved?: (ref: ScenarioRef) => void,
+  options: Pick<TagWriteOptions, "onRefused"> = {}
 ): Promise<TagWrite<"removed">> {
   let next = scenario;
   const result = await writeTagEdit(scenario, "removed", (doc, uri, lines) => {
@@ -205,7 +223,7 @@ export async function applyTagRemove(
       next,
       stillApplied: (saved) => computeUnlinkEdit(saved, next.line, key, grammar).kind === "unchanged",
     };
-  }, workspaceTrust);
+  }, workspaceTrust, options);
   if (result === "removed") {onRemoved?.(next);}
   return result;
 }

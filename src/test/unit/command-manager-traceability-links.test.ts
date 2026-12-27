@@ -322,7 +322,7 @@ describe("traceability linkScenario command", () => {
     const handlers = captureHandlers(makeContext({ traceabilityAdapter: adapter }));
     await confirmLink(handlers.get("playwrightBddRunner.traceability.linkScenario")!(untracedNode), "5");
 
-    expect(error.mock.calls[0]?.[0]).toBe("Could not link 5: the feature file edit was not applied.");
+    expect(error.mock.calls[0]?.[0]).toBe("Could not link 5: the feature file edit was not applied");
   });
 
   it.each(["open", "apply"] as const)("does not retain a picked existing key after changing sites during %s", async (when) => {
@@ -1930,6 +1930,180 @@ describe("Coverage Board story links", () => {
       manager.dispose();
       changes.dispose();
     }
+  });
+});
+
+describe("traceability tag edits from a parsed feature", () => {
+  afterEach(() => { win.__resetWebviewPanels(); vi.restoreAllMocks(); });
+
+  // Parses the source the way the workspace does, then edits it through the board or the picker.
+  async function parsedHarness(source: string) {
+    const base = new InMemoryTraceabilityAdapter();
+    base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "9", summary: "Nine" }], []);
+    await base.metadata.sync({ testKeys: ["5", "9"] });
+    const createTest = vi.fn();
+    const adapter: TraceabilityAdapter = {
+      id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
+      browseUrl: () => undefined, testAuthoring: { createTest },
+    };
+    const editor = stubEditableDocument(source);
+    const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
+    const manager = CommandManager.create(ctx);
+    const changed = new vscode.EventEmitter<void>();
+    const parse = () => buildTraceabilitySnapshot(
+      [{ filePath: editor.doc.uri.fsPath, scenarios: ctx.featureParser.parseFeatureContent(editor.doc.getText())!.scenarios }],
+      {}, adapter.keyGrammar, base.metadata.snapshot()
+    );
+    let snapshot = parse();
+    manager.setTraceabilitySubsystem({
+      traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => snapshot,
+      knownTestKeys: () => ["5", "9"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+      mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
+    } as unknown as TraceabilitySubsystem);
+    const pick = async (node: unknown, message: { type: string; id?: string; key?: string }): Promise<void> => {
+      const pending = traceabilityCommands(manager).linkScenario(node);
+      const panel = win.__webviewPanels.at(-1)!;
+      if (panel.webview.__posted.length === 0) {await receiveBoard(panel, "shell", { type: "ready" });}
+      if (message.id !== undefined) {await receiveBoard(panel, "link", { type: "search", value: message.id });}
+      const settled = (): number => vi.mocked(vscode.window.showErrorMessage).mock.calls.length
+        + boardPosts(panel).filter((post) => post.type === "linked").length;
+      const before = settled();
+      await receiveBoard(panel, "link", message);
+      if (message.type === "unlink") {
+        await vi.waitFor(() => expect(settled()).toBeGreaterThan(before));
+        await receiveBoard(panel, "link", { type: "cancel" });
+      }
+      await pending;
+    };
+    return {
+      ...editor, createTest, pick, board: traceabilityBoardDeps(manager),
+      snapshot: () => snapshot, rebuild: () => { snapshot = parse(); return snapshot; },
+      dispose: () => { manager.dispose(); changed.dispose(); base.dispose(); },
+    };
+  }
+
+  it.each([
+    ["the board", "a blank line"], ["the board", "the Feature"],
+    ["the picker", "a comment"], ["the picker", "the Feature"],
+  ] as const)("reports the true outcome when %s unlinks a tag above %s", async (surface, above) => {
+    const body = "Scenario: A\n  Given x\n";
+    const source = above === "the Feature" ? `@TC-5\nFeature: F\n\n${body}`
+      : `Feature: F\n\n@TC-5\n${above === "a comment" ? "# note" : ""}\n${body}`;
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const link = h.snapshot().links[0]!;
+    try {
+      if (surface === "the board") {
+        await h.board.applyUnlink!(scenarioDropId(link.scenario), "5");
+      } else {
+        await h.pick({ kind: "link", link }, { type: "unlink", key: "5" });
+        expect(boardPosts(win.__webviewPanels.at(-1)!).filter((post) => post.type === "linked").at(-1))
+          .toMatchObject({ rows: above === "the Feature" ? [{ key: "5" }] : [] });
+      }
+      if (above === "the Feature") {
+        expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Could not unlink.*Feature:.*by hand/));
+        expect(h.doc.getText()).toBe(source);
+      } else {
+        expect(errors).not.toHaveBeenCalled();
+        expect(h.doc.getText()).toBe(source.replace("@TC-5\n", ""));
+        expect(h.rebuild().links).toEqual([]);
+      }
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["unsaved edits", "Save and reopen the feature before trying again."],
+    ["a moved declaration", "Feature declaration changed"],
+  ] as const)("gives the reason single create gives when the feature has %s", async (state, reason) => {
+    const h = await parsedHarness("Feature: F\n\n@TC-5\nScenario: A\n  Given x\n\nScenario: B\n  Given y\n");
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const link = h.snapshot().links[0]!;
+    const item = h.snapshot().untraced[0]!;
+    h.setText(state === "unsaved edits" ? `${h.doc.getText()}  And z\n` : `# note\n${h.doc.getText()}`);
+    if (state === "a moved declaration") {await h.doc.save();}
+    const before = h.doc.getText();
+    h.doc.save.mockClear();
+    try {
+      await h.pick({ kind: "untraced", item }, { type: "confirm", id: " create" });
+      await h.pick({ kind: "untraced", item }, { type: "confirm", id: "9" });
+      await h.pick({ kind: "link", link }, { type: "unlink", key: "5" });
+      await h.board.applyDrop!(scenarioDropId(item.scenario), "5");
+      await h.board.applyUnlink!(scenarioDropId(link.scenario), "5");
+      expect(errors.mock.calls.map(([message]) => message)).toEqual([
+        `Could not create the In-Memory test: ${reason}`,
+        `Could not link 9: ${reason}`,
+        `Could not unlink the test tag: ${reason}`,
+        `Could not link 5: ${reason}`,
+        `Could not unlink 5: ${reason}`,
+      ]);
+      expect(h.createTest).not.toHaveBeenCalled();
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.save).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(before);
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["Scenario:", ""], ["Scenario Outline:", "\n  Examples:\n    | x |\n    | 1 |\n"],
+  ])("links and unlinks an untitled %s", async (declaration, examples) => {
+    const source = `Feature: F\n\n@TC-5\nScenario: Named\n  Given x\n\n${declaration}\n  Given <x>\n${examples}`;
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      const untitled = h.snapshot().untraced[0]!.scenario;
+      await h.board.applyDrop!(scenarioDropId(untitled), "5");
+      expect(errors.mock.calls).toEqual([]);
+      expect(h.doc.getText()).toBe(source.replace(`\n${declaration}\n`, `\n@TC-5\n${declaration}\n`));
+
+      const linked = h.rebuild().links.find((link) => link.scenario.name === untitled.name)!;
+      await h.board.applyUnlink!(scenarioDropId(linked.scenario), "5");
+      expect(errors.mock.calls).toEqual([]);
+      expect(h.doc.getText()).toBe(source);
+    } finally { h.dispose(); }
+  });
+
+  it.each(["Scenario:", "Example:", "Scenario Outline:", "Scenario Template:"])("refuses to create a test from an untitled %s before asking anything", async (declaration) => {
+    const h = await parsedHarness(`Feature: F\n\n${declaration}\n  Given x\n`);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const asked = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+    try {
+      await h.pick({ kind: "untraced", item: h.snapshot().untraced[0] }, { type: "confirm", id: " create" });
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        "Could not create the In-Memory test: Give the scenario a title before creating a test from it."
+      );
+      expect(asked).not.toHaveBeenCalled();
+      expect(h.createTest).not.toHaveBeenCalled();
+      expect(h.apply).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it("unlinks and re-maps a tag separated from its scenario by a description line", async () => {
+    const source = "Feature: F\n\n@TC-5\nA description line\nScenario: A\n  Given x\n";
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      const link = h.snapshot().links[0]!;
+      await h.pick({ kind: "link", link }, { type: "confirm", id: "9" });
+      expect(h.doc.getText()).toBe(source.replace("@TC-5", "@TC-9"));
+      await h.board.applyUnlink!(scenarioDropId(h.rebuild().links[0]!.scenario), "9");
+      expect(h.doc.getText()).toBe(source.replace("@TC-5\n", ""));
+      expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it.each(["Scenario: Other", "Scenario:", "Scenario Outline: A"])("refuses to tag a titled scenario whose line now reads %s", async (line) => {
+    const h = await parsedHarness("Feature: F\n\nScenario: A\n  Given x\n\n@TC-5\nScenario: B\n  Given y\n");
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const titled = h.snapshot().untraced.find((item) => item.scenario.name === "A")!.scenario;
+    h.setText(h.doc.getText().replace("Scenario: A", line));
+    await h.doc.save();
+    const before = h.doc.getText();
+    try {
+      await h.board.applyDrop!(scenarioDropId(titled), "5");
+      expect(errors).toHaveBeenCalledExactlyOnceWith("Could not link 5: Feature declaration changed");
+      expect(h.doc.getText()).toBe(before);
+      expect(h.apply).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
   });
 });
 

@@ -20,6 +20,12 @@ describe("computeTagDiagnostics rule 1: one test tag per unit", () => {
     expect(messages("Feature: F\n@TEST_CALC-1  # @TEST_CALC-2 @CALC-3\nScenario: A\n Given x")).toEqual([]);
   });
 
+  it.each(["Examples", "Scenarios"])("keeps each tagged %s block its own unit", (keyword) => {
+    const block = (key: string): string => `\n  @TEST_${key}\n  ${keyword}:\n    | a |\n    | 1 |\n`;
+    const outline = `Feature: F\nScenario Outline: O\n  Given <a>\n${block("CALC-1")}${block("CALC-2")}`;
+    expect(messages(`${outline}\n@TEST_CALC-3\nScenario: A\n  Given x\n`)).toEqual([]);
+  });
+
   it("flags each test tag when a scenario carries more than one", () => {
     const feature = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario: A\n  Given x\n";
     const diags = computeTagDiagnostics(feature, GRAMMAR);

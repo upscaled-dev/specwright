@@ -6,9 +6,10 @@ import { TagWrite } from "../../traceability/tag-edit";
 function scenario(name: string, line: number): BulkCreateScenario {
   return {
     ref: { filePath: "/ws/a.feature", line, name, kind: "scenario" },
-    gherkin: `Scenario: ${name}\n  Given x`,
   };
 }
+
+const readSource = ({ ref }: BulkCreateScenario): Promise<string> => Promise.resolve(`Scenario: ${ref.name}\n  Given x`);
 
 const A = scenario("Log in", 3);
 const B = scenario("Checkout", 8);
@@ -33,7 +34,7 @@ function rig(
   const merged: string[] = [];
   const reported: string[] = [];
   const deps: BulkCreateDeps = {
-    locationHolds: () => Promise.resolve(true),
+    readSource,
     createTest: (spec) => {
       const outcome = outcomes[specs.length];
       specs.push(spec);
@@ -58,8 +59,8 @@ describe("runBulkCreate", () => {
     const result = await runBulkCreate([A, B], "CALC", deps, new AbortController().signal);
 
     expect(specs).toEqual([
-      { project: "CALC", summary: "Log in", gherkin: A.gherkin },
-      { project: "CALC", summary: "Checkout", gherkin: B.gherkin },
+      { project: "CALC", summary: "Log in", gherkin: await readSource(A) },
+      { project: "CALC", summary: "Checkout", gherkin: await readSource(B) },
     ]);
     expect(tagged).toEqual([
       { name: "Log in", key: "CALC-1" },
@@ -104,7 +105,7 @@ describe("runBulkCreate", () => {
     const order: string[] = [];
     let releaseTag!: () => void;
     const deps: BulkCreateDeps = {
-      locationHolds: () => Promise.resolve(true),
+      readSource,
       createTest: (spec) => {
         order.push(`create ${spec.summary}`);
         return Promise.resolve(created(spec.summary === "Log in" ? "CALC-1" : "CALC-2"));
@@ -131,14 +132,14 @@ describe("runBulkCreate", () => {
     expect(order).toEqual(["create Log in", "tag Log in", "create Checkout", "tag Checkout"]);
   });
 
-  it("creates nothing for a scenario whose location no longer holds, and keeps going", async () => {
+  it("creates nothing for a scenario whose source is refused, and keeps going", async () => {
     const { deps, specs } = rig([created("CALC-1"), created("CALC-2")]);
-    const moved: BulkCreateDeps = { ...deps, locationHolds: (item) => Promise.resolve(item !== B) };
+    const moved: BulkCreateDeps = { ...deps, readSource: (item) => item === B ? Promise.reject(new Error("Feature declaration changed")) : readSource(item) };
 
     const result = await runBulkCreate([A, B, C], "CALC", moved, new AbortController().signal);
 
     expect(specs.map((spec) => spec.summary)).toEqual(["Log in", "Refund"]);
-    expect(result.failed).toEqual([{ scenario: B, reason: "the feature file changed during the batch" }]);
+    expect(result.failed).toEqual([{ scenario: B, reason: "Feature declaration changed" }]);
     expect(result.created.map((entry) => entry.scenario)).toEqual([A, C]);
   });
 
@@ -236,7 +237,7 @@ describe("runBulkCreate", () => {
     const controller = new AbortController();
     const createTest = vi.fn((_spec: NewTestSpec, _signal?: AbortSignal) => Promise.resolve(created("CALC-1")));
     const deps: BulkCreateDeps = {
-      locationHolds: () => Promise.resolve(true),
+      readSource,
       createTest,
       insertTag: () => Promise.resolve("inserted"),
       merge: () => undefined,

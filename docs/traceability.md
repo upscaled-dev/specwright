@@ -139,7 +139,7 @@ Use the **View project** selector at the top of the board to choose the project 
 
 If **View project** reports more projects than it can list, choose **All projects** and filter synced coverage by project or issue key. In **Publish**, you can enter a project key directly when it is missing from the suggestions.
 
-The Matrix shows one page of rows at a time. Use its **Prev** and **Next** controls to reach later rows, or use the board search to filter all synced results before paging. A feature file can appear on more than one page; its Matrix group count shows rows on the current page.
+The Matrix shows one page of rows at a time. Use its **Prev** and **Next** controls to reach later rows, or use the board search to filter all synced results before paging. A feature file can appear on more than one page; its Matrix group count shows all of the file's matching rows, not only those on the current page.
 
 In Mapping, select **Open story** on a scenario or test card to open that story in the tracker. Scenario tags and synced test coverage provide the keys.
 
@@ -164,9 +164,9 @@ There are two local-linking workflows:
 
 The picker shows a limited set of suggestions when many tests match. Search by test key or summary to find a specific test, including synced tests outside the initial list. Entering the full issue key puts that match first among the tests, whether it comes from the last sync or a live search.
 
-Confirming an existing test inserts its `@TEST_…` tag into the local feature file. **Unlink** removes only that local test tag. Neither action edits the remote Xray test.
+Confirming an existing test inserts its `@TEST_…` tag into the local feature file. **Unlink** removes only that local test tag, including one separated from the scenario by blank or comment lines. It never removes a tag above `Feature:`, because every scenario in the file inherits it; Specwright reports that and you remove the tag by hand. Neither action edits the remote Xray test.
 
-Save pending feature edits before linking or unlinking. If the declaration moved, reopen the picker or repeat the drag from the current scenario row. To create a test for a scenario with Examples, start from the outline. The Examples row supports links to existing tests. If Xray created a test and the local link failed, use the reported key to link that test.
+Save pending feature edits before linking, unlinking, creating tests or pushing text; Specwright refuses each of these while the file has unsaved changes. If the declaration moved, reopen the picker or repeat the drag from the current scenario row. Creating a test needs a scenario title, because the title names the test. To create a test for a scenario with Examples, start from the outline. The Examples row supports links to existing tests. If Xray created a test and the local link failed, use the reported key to link that test.
 
 For an unlinked scenario, the same picker can offer **Create new Xray test from this scenario**. Choose **Create only**, or optionally add the new test to an existing Test Set, Test Plan, or both. Enter exact keys in the same project; Specwright resolves every chosen target before the final confirmation names the project, site, scenario, and targets. Confirmation creates one Cucumber test with the scenario name and current Gherkin, then Specwright inserts the returned `@TEST_…` tag and refreshes its metadata. Cancelling setup or confirmation creates nothing. If Xray creates the test but does not return a key, or the local tag cannot be written, Specwright reports the remote test without claiming it linked the scenario.
 
