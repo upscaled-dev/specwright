@@ -187,7 +187,9 @@ export interface BoardRenderMessage {
   readonly executionVerb: BoardVerb;
 }
 
-export type BoardHostMessage = BoardRenderMessage | { type: "syncProgress"; text: string };
+// `stale` stands in for a render the webview would refuse: the rows on screen are no longer the host's.
+// The host sends Sync's state with it, since a sync is the way back; the webview's own refusal knows none.
+export type BoardHostMessage = BoardRenderMessage | { type: "stale"; syncVerb?: BoardVerb } | { type: "syncProgress"; text: string };
 export type LinkHostMessage =
   | { type: "reset"; title: string; searchPlaceholder: string }
   | { type: "rows"; rows: readonly LinkPickerRow[] }
@@ -246,17 +248,26 @@ export interface ClientMessageBySurface {
 }
 export type HostMessage = HostMessageBySurface[keyof HostMessageBySurface];
 
-const STRING_LIMIT = 512;
-const PATH_LIMIT = 2_048;
+export const WEBVIEW_TEXT_LIMIT = 512;
+export const WEBVIEW_PATH_LIMIT = 2_048;
 export const WEBVIEW_ATTACHMENT_LIMIT = 64;
 export const WEBVIEW_LINK_ROW_LIMIT = 256;
 export const WEBVIEW_PROJECT_LIMIT = 256;
+export const WEBVIEW_ROW_PROJECT_LIMIT = 64;
+const ENVIRONMENT_LIMIT = 32;
+// Every environment at full length, with the ", " between them.
+export const WEBVIEW_ENVIRONMENTS_TEXT_LIMIT = ENVIRONMENT_LIMIT * (WEBVIEW_TEXT_LIMIT + 2) - 2;
 const ATTACHMENT_TRANSPORT_LIMIT = 128;
 const SESSION_LIMIT = 128;
 const HOST_PROJECTION_LIMIT = 50_000;
 
-function text(value: unknown, limit = STRING_LIMIT): value is string {
+function text(value: unknown, limit = WEBVIEW_TEXT_LIMIT): value is string {
   return typeof value === "string" && value.length <= limit;
+}
+
+// A scenario's identity is its path, line and name together, so it is as long as a path, not a label.
+function handle(value: unknown): value is string {
+  return text(value, WEBVIEW_PATH_LIMIT) && value !== "";
 }
 
 function oneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
@@ -277,7 +288,7 @@ function validPublishRequest(value: unknown): value is PublishRequest {
     text(value["summary"]) && text(value["project"]) &&
     (value["testPlanKey"] === undefined || text(value["testPlanKey"])) &&
     (value["environments"] === undefined || (Array.isArray(value["environments"]) &&
-      value["environments"].length <= 32 && value["environments"].every((item) => text(item))));
+      value["environments"].length <= ENVIRONMENT_LIMIT && value["environments"].every((item) => text(item))));
 }
 
 export function parseClientEnvelope(value: unknown): WebviewEnvelope<ClientMessage> | undefined {
@@ -307,12 +318,12 @@ function validBoard(body: Record<string, unknown>): boolean {
   if (body["type"] === "columnSearch") {return exact(body, ["type", "section", "value"]) && oneOf(body["section"], section) && text(body["value"]);}
   if (body["type"] === "page") {return exact(body, ["type", "section", "step"]) && oneOf(body["section"], [...section, "matrix"] as const) && oneOf(body["step"], ["prev", "next"] as const);}
   if (body["type"] === "pageSize") {return exact(body, ["type", "size"]) && Number.isSafeInteger(body["size"]) && (body["size"] as number) >= 1 && (body["size"] as number) <= 100;}
-  if (oneOf(body["type"], ["drop", "unlink", "pushText"] as const)) {return exact(body, ["type", "scenario", "key"]) && text(body["scenario"]) && text(body["key"]);}
+  if (oneOf(body["type"], ["drop", "unlink", "pushText"] as const)) {return exact(body, ["type", "scenario", "key"]) && handle(body["scenario"]) && text(body["key"]);}
   if (body["type"] === "linkStory") {
     const required = ["type", "scenario", "mode"];
     const key = body["key"];
     return exact(body, key === undefined ? required : [...required, "key"]) &&
-      text(body["scenario"], PATH_LIMIT) && body["scenario"] !== "" &&
+      handle(body["scenario"]) &&
       oneOf(body["mode"], ["story", "criterion"] as const) &&
       (key === undefined || (text(key) && key !== ""));
   }
@@ -322,7 +333,7 @@ function validBoard(body: Record<string, unknown>): boolean {
   if (body["type"] === "scope") {return exact(body, ["type", "project"]) && text(body["project"]);}
   if (body["type"] === "select") {
     return exact(body, ["type", "target", "id", "on"]) && oneOf(body["target"], ["scenario", "test"] as const) &&
-      text(body["id"]) && typeof body["on"] === "boolean";
+      (body["target"] === "scenario" ? handle(body["id"]) : text(body["id"])) && typeof body["on"] === "boolean";
   }
   return body["type"] === "select-scope" && exact(body, ["type", "section", "on"]) &&
     oneOf(body["section"], ["available", "mapped"] as const) && typeof body["on"] === "boolean";
@@ -345,7 +356,7 @@ function validPublish(body: Record<string, unknown>): boolean {
   }
   return body["type"] === "confirm" && exact(body, ["type", "runId", "request", "attachments"]) &&
     text(body["runId"]) && validPublishRequest(body["request"]) && Array.isArray(body["attachments"]) &&
-    body["attachments"].length <= ATTACHMENT_TRANSPORT_LIMIT && body["attachments"].every((item) => text(item, PATH_LIMIT));
+    body["attachments"].length <= ATTACHMENT_TRANSPORT_LIMIT && body["attachments"].every((item) => text(item, WEBVIEW_PATH_LIMIT));
 }
 
 function number(value: unknown, minimum = 0): value is number {
@@ -353,11 +364,11 @@ function number(value: unknown, minimum = 0): value is number {
 }
 
 function stringArray(value: unknown, limit = 256): value is readonly string[] {
-  return Array.isArray(value) && value.length <= limit && value.every((item) => text(item, PATH_LIMIT));
+  return Array.isArray(value) && value.length <= limit && value.every((item) => text(item, WEBVIEW_PATH_LIMIT));
 }
 
 function optionalText(value: Record<string, unknown>, key: string): boolean {
-  return value[key] === undefined || text(value[key], PATH_LIMIT);
+  return value[key] === undefined || text(value[key], WEBVIEW_PATH_LIMIT);
 }
 
 function exactOrOptional(value: Record<string, unknown>, required: readonly string[], optional: readonly string[]): boolean {
@@ -388,7 +399,7 @@ function projectedArray(
 
 function projectedStrings(value: unknown, limit: number, budget: ProjectionBudget): boolean {
   return Array.isArray(value) && value.length <= limit && consumeProjection(budget, value.length) &&
-    value.every((item) => text(item, PATH_LIMIT));
+    value.every((item) => text(item, WEBVIEW_PATH_LIMIT));
 }
 
 function validLinkPickerRow(value: Record<string, unknown>): boolean {
@@ -403,14 +414,14 @@ function validLinkedRow(value: Record<string, unknown>): boolean {
 
 function validScenarioCard(value: Record<string, unknown>, budget: ProjectionBudget): boolean {
   return exact(value, ["name", "location", "dropId", "pills", "reqKeys", "selected"]) &&
-    text(value["name"]) && text(value["location"], PATH_LIMIT) && text(value["dropId"], PATH_LIMIT) &&
-    projectedStrings(value["pills"], 64, budget) && projectedStrings(value["reqKeys"], 64, budget) &&
+    text(value["name"]) && text(value["location"], WEBVIEW_PATH_LIMIT) && handle(value["dropId"]) &&
+    projectedStrings(value["pills"], 64, budget) && projectedStrings(value["reqKeys"], HOST_PROJECTION_LIMIT, budget) &&
     typeof value["selected"] === "boolean";
 }
 
 function validBoardLink(value: Record<string, unknown>): boolean {
   return exact(value, ["name", "location", "unlinkId"]) && text(value["name"]) &&
-    text(value["location"], PATH_LIMIT) && text(value["unlinkId"], PATH_LIMIT);
+    text(value["location"], WEBVIEW_PATH_LIMIT) && handle(value["unlinkId"]);
 }
 
 function validTestCard(value: Record<string, unknown>, budget: ProjectionBudget): boolean {
@@ -436,11 +447,11 @@ function validPage(value: unknown): boolean {
 function validMatrixRow(value: Record<string, unknown>, budget: ProjectionBudget): boolean {
   return exact(value, ["requirement", "test", "scenario", "tag", "result", "file", "projects"]) &&
     ["requirement", "test", "scenario", "tag", "result"].every((key) => text(value[key])) &&
-    text(value["file"], PATH_LIMIT) && projectedStrings(value["projects"], 64, budget);
+    text(value["file"], WEBVIEW_PATH_LIMIT) && projectedStrings(value["projects"], WEBVIEW_ROW_PROJECT_LIMIT, budget);
 }
 
 function validMatrixGroup(value: Record<string, unknown>, budget: ProjectionBudget): boolean {
-  return exact(value, ["file", "count", "rows"]) && text(value["file"], PATH_LIMIT) && number(value["count"]) &&
+  return exact(value, ["file", "count", "rows"]) && text(value["file"], WEBVIEW_PATH_LIMIT) && number(value["count"]) &&
     projectedArray(value["rows"], validMatrixRow, budget);
 }
 
@@ -465,7 +476,7 @@ function validVerb(value: unknown): boolean {
 }
 
 function validAttachment(value: Record<string, unknown>): boolean {
-  return exact(value, ["path", "name", "size"]) && text(value["path"], PATH_LIMIT) && text(value["name"]) && number(value["size"]);
+  return exact(value, ["path", "name", "size"]) && text(value["path"], WEBVIEW_PATH_LIMIT) && text(value["name"]) && number(value["size"]);
 }
 
 function validTarget(value: Record<string, unknown>): boolean {
@@ -519,6 +530,7 @@ function validHostBody(surface: SurfaceName | "shell", body: Record<string, unkn
     return body["type"] === "linked" && exact(body, ["type", "rows"]) && objectArray(body["rows"], validLinkedRow);
   }
   if (surface === "board") {
+    if (body["type"] === "stale") {return exactOrOptional(body, ["type"], ["syncVerb"]) && (body["syncVerb"] === undefined || validVerb(body["syncVerb"]));}
     if (body["type"] === "syncProgress") {return exact(body, ["type", "text"]) && text(body["text"]);}
     const keys = ["type", "scenarios", "available", "mapped", "sections", "pageSize", "matrix", "matrixPage", "executions", "availableEmptyText", "filtering", "projects", "project", "scoped", "createVerb", "syncVerb", "syncScopeVerb", "untracedHelper", "testSetVerb", "addToTestSetVerb", "testPlanVerb", "addToTestPlanVerb", "mappingHelper", "executionVerb"];
     const budget: ProjectionBudget = { remaining: HOST_PROJECTION_LIMIT };
@@ -564,8 +576,4 @@ export function isHostEnvelopeHeader(value: unknown, session: string, revision: 
 
 export function hasValidHostBody(envelope: WebviewEnvelope<unknown>): envelope is WebviewEnvelope<HostMessage> {
   return record(envelope.body) && validHostBody(envelope.surface, envelope.body);
-}
-
-export function isHostEnvelope(value: unknown, session: string, revision: number): value is WebviewEnvelope<HostMessage> {
-  return isHostEnvelopeHeader(value, session, revision) && hasValidHostBody(value);
 }

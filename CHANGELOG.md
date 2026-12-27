@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Name the feature file or limit that prevents Defects from checking case IDs in the current checkout. Jira issues with more than 30 case labels keep their associations after a refresh.
 - Read acceptance criteria from Jira task and decision lists, and list criterion IDs skipped because they have no text. Tests you already tagged stay listed under **Local mapping, no unique match found in Jira** when the loaded Jira text has no unique match.
 - Keep the Test Insights period, filters, run and page when its tab is hidden. Keyboard focus stays on the run or failure you select in Defects.
+- Keep the coverage board updating when a scenario has a very long name or path, or appears in more than 64 projects. If the latest data still cannot be shown, the board says its lists are out of date and turns off row actions until it can.
+- Allow scenarios with long paths and names to be selected, unlinked, pushed and dropped onto a test. These actions previously did nothing.
+- Apply board searches typed while the lists are still updating, and keep keyboard focus on the Matrix page controls after changing page.
+- Show that a search did not complete in the link picker even when its list is also cut short.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

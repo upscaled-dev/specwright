@@ -6,7 +6,7 @@ import { jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import { AttachmentSuggestion, PublishDialogModel, PublishDialogResult, PublishRunOption } from "./publish-flow";
 import { projectOptions } from "./project-scope";
 import { SurfaceFragment, SurfaceHost } from "./webview-host";
-import { WEBVIEW_ATTACHMENT_LIMIT, type PublishClientMessage } from "../webview/protocol";
+import { WEBVIEW_ATTACHMENT_LIMIT, WEBVIEW_ENVIRONMENTS_TEXT_LIMIT, WEBVIEW_TEXT_LIMIT, type PublishClientMessage } from "../webview/protocol";
 
 const IMPORT_HINT = "Create → POST /import/execution/cucumber/multipart · Append → POST /import/execution";
 const IDLE_HINT = "Choose a run to prepare its results for publishing.";
@@ -580,26 +580,26 @@ const PUBLISH_PANE = `<div id="publish-form">
 
         <div id="create-fields">
           <label for="project">Project key</label>
-          <input id="project" type="text" spellcheck="false" autocapitalize="characters" aria-invalid="false" aria-describedby="project-hint err-project">
+          <input id="project" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" spellcheck="false" autocapitalize="characters" aria-invalid="false" aria-describedby="project-hint err-project">
           <ul id="project-results" class="results"></ul>
           <div class="hint" id="project-hint" hidden>from this run's test keys</div>
           <div id="err-project" class="field-error" aria-live="polite"></div>
 
           <label for="summary">Summary</label>
-          <input id="summary" type="text" aria-invalid="false" aria-describedby="err-summary">
+          <input id="summary" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" aria-invalid="false" aria-describedby="err-summary">
           <div id="err-summary" class="field-error" aria-live="polite"></div>
 
           <label for="plan">Test Plan key (optional)</label>
-          <input id="plan" type="text" spellcheck="false" autocapitalize="characters">
+          <input id="plan" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" spellcheck="false" autocapitalize="characters">
           <ul id="plan-results" class="results"></ul>
 
           <label for="environments">Environments (optional, comma-separated)</label>
-          <input id="environments" type="text" spellcheck="false">
+          <input id="environments" type="text" maxlength="${WEBVIEW_ENVIRONMENTS_TEXT_LIMIT}" spellcheck="false">
         </div>
 
         <div id="append-fields" hidden>
           <label for="execution">Execution key</label>
-          <input id="execution" type="text" spellcheck="false" autocapitalize="characters" aria-invalid="false" aria-describedby="exec-hint err-execution">
+          <input id="execution" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" spellcheck="false" autocapitalize="characters" aria-invalid="false" aria-describedby="exec-hint err-execution">
           <p class="hint" id="exec-hint"></p>
           <ul id="exec-results" class="results"></ul>
           <div id="err-execution" class="field-error" aria-live="polite"></div>

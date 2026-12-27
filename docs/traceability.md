@@ -137,7 +137,7 @@ Run **Specwright: Open Coverage Board** from the Command Palette or the Traceabi
 
 Use the **View project** selector at the top of the board to choose the project the board works in. It narrows what the board shows, loads that project, and is the target for create and publish actions. Later ordinary syncs follow the checked project list. Use **Select projects...** next to **Sync** in the Mapping toolbar to change that list.
 
-If **View project** reports more projects than it can list, choose **All projects** and filter synced coverage by project or issue key. In **Publish**, you can enter a project key directly when it is missing from the suggestions.
+If **View project** reports more projects than it can list, choose **All projects** and filter synced coverage by project or issue key. In **Publish**, you can enter a project key directly when it is missing from the suggestions. If the board says its coverage lists are out of date, the latest data could not be shown and row actions stay off until it can. Select **Sync** or change the filter to try again.
 
 The Matrix shows one page of rows at a time. Use its **Prev** and **Next** controls to reach later rows, or use the board search to filter all synced results before paging. A feature file can appear on more than one page; its Matrix group count shows all of the file's matching rows, not only those on the current page.
 

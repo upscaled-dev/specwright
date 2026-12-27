@@ -123,7 +123,7 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
       }
       const slots = WEBVIEW_LINK_ROW_LIMIT - rows.length;
       if (picks.length > slots - (hint === undefined ? 0 : 1)) {
-        hint = `Showing ${slots - 1} of ${picks.length} tests. Narrow your search for more.`;
+        hint = `${hint === undefined ? "" : `${hint}. `}Showing ${slots - 1} of ${picks.length} tests. Narrow your search for more.`;
       }
       const limit = slots - (hint === undefined ? 0 : 1);
       const needle = query.toLowerCase();
@@ -150,10 +150,11 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
             return;
           }
           const remotePicks = result.tests.filter((test) => !deps.syncedKeys.has(test.key));
-          // No remote matches → the QuickPick's honest feedback: a "no matches" note on a complete
-          // fetch, a "did not complete" note when the fetch paged short. Rendered non-interactively.
-          const hint = remotePicks.length === 0 ? (result.complete ? NO_MATCHES_HINT : INCOMPLETE_HINT) : undefined;
-          showRows([...localPicks(query), ...remotePicks], hint);
+          const picks = [...localPicks(query), ...remotePicks];
+          // A fetch that added nothing says so: "did not complete" when it paged short, and "no matches"
+          // only over an empty list, since local matches would contradict it. Rendered non-interactively.
+          const empty = picks.length === 0 ? NO_MATCHES_HINT : undefined;
+          showRows(picks, remotePicks.length === 0 && !result.complete ? INCOMPLETE_HINT : empty);
         })
         .catch((error: unknown) => {
           if (done || token !== searchToken) {

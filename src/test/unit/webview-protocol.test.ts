@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  isHostEnvelope,
+  hasValidHostBody,
+  isHostEnvelopeHeader,
   parseClientEnvelope,
   WEBVIEW_LINK_ROW_LIMIT,
   WEBVIEW_PROJECT_LIMIT,
@@ -17,8 +18,13 @@ function host(surface: SurfaceName | "shell", body: object): object {
   return { version: WEBVIEW_PROTOCOL_VERSION, session: "session", revision: 2, surface, body };
 }
 
+// The two checks the client router runs on every host message, in its order.
+function accepted(value: unknown, session: string, revision: number): boolean {
+  return isHostEnvelopeHeader(value, session, revision) && hasValidHostBody(value);
+}
+
 function acceptedHost(surface: SurfaceName | "shell", body: object): boolean {
-  return isHostEnvelope(host(surface, body), "session", 1);
+  return accepted(host(surface, body), "session", 1);
 }
 
 function boardRender(matrixRows = 1): Extract<BoardHostMessage, { type: "render" }> {
@@ -147,6 +153,26 @@ describe("webview protocol", () => {
     expect(parseClientEnvelope(client("link", body))).toBeUndefined();
   });
 
+  it("bounds every scenario handle by the path limit and refuses an empty one", () => {
+    const longest = "x".repeat(2_048);
+    const messages = (scenario: string): object[] => [
+      { type: "drop", scenario, key: "CALC-1" }, { type: "unlink", scenario, key: "CALC-1" }, { type: "pushText", scenario, key: "CALC-1" },
+      { type: "linkStory", scenario, mode: "story" }, { type: "select", target: "scenario", id: scenario, on: true },
+    ];
+    const admitted = (scenario: string): boolean[] => messages(scenario).map((body) => parseClientEnvelope(client("board", body)) !== undefined);
+    expect(admitted(longest)).toEqual(Array(5).fill(true));
+    expect(admitted(`${longest}x`)).toEqual(Array(5).fill(false));
+    expect(admitted("")).toEqual(Array(5).fill(false));
+  });
+
+  it("accepts a stale notice with or without the Sync state and nothing else", () => {
+    const syncVerb = { label: "Syncing", enabled: false, hint: "" };
+    expect(acceptedHost("board", { type: "stale" })).toBe(true);
+    expect(acceptedHost("board", { type: "stale", syncVerb })).toBe(true);
+    expect(acceptedHost("board", { type: "stale", syncVerb: "Syncing" })).toBe(false);
+    expect(acceptedHost("board", { type: "stale", syncVerb, extra: true })).toBe(false);
+  });
+
   // The Executions rows and the test card keys share this message, and the key is the whole request.
   it("accepts an open request only for a non-empty issue key", () => {
     expect(parseClientEnvelope(client("board", { type: "open", key: "CALC-1" }))).toBeDefined();
@@ -171,37 +197,37 @@ describe("webview protocol", () => {
   it("rejects a section meta with an unknown select-all state", () => {
     const base = boardRender();
     const body = { ...base, sections: { ...base.sections, available: { ...base.sections.available, selection: "most" } } };
-    expect(isHostEnvelope({ version: 1, session: "session", revision: 2, surface: "board", body }, "session", 1)).toBe(false);
+    expect(accepted({ version: 1, session: "session", revision: 2, surface: "board", body }, "session", 1)).toBe(false);
   });
 
   it("accepts Matrix page requests and rejects malformed Matrix page metadata", () => {
     expect(parseClientEnvelope(client("board", { type: "page", section: "matrix", step: "next" }))).toBeDefined();
     const base = boardRender();
     const envelope = { version: 1, session: "session", revision: 2, surface: "board" };
-    expect(isHostEnvelope({ ...envelope, body: { ...base, matrixPage: { ...base.matrixPage, pageSize: 0 } } }, "session", 1)).toBe(false);
-    expect(isHostEnvelope({ ...envelope, body: { ...base, matrixPage: { ...base.matrixPage, extra: true } } }, "session", 1)).toBe(false);
+    expect(accepted({ ...envelope, body: { ...base, matrixPage: { ...base.matrixPage, pageSize: 0 } } }, "session", 1)).toBe(false);
+    expect(accepted({ ...envelope, body: { ...base, matrixPage: { ...base.matrixPage, extra: true } } }, "session", 1)).toBe(false);
   });
 
   it("rejects malformed, wrong-version, wrong-session and unknown-surface envelopes", () => {
     expect(parseClientEnvelope(client("board", { type: "drop", scenario: "s", key: "CALC-1" }, { version: 2 }))).toBeUndefined();
     expect(parseClientEnvelope(client("board", { type: "drop", scenario: "s", key: "CALC-1" }, { surface: "unknown" }))).toBeUndefined();
-    expect(isHostEnvelope({ version: 1, session: "other", revision: 2, surface: "board", body: boardRender() }, "session", 1)).toBe(false);
+    expect(accepted({ version: 1, session: "other", revision: 2, surface: "board", body: boardRender() }, "session", 1)).toBe(false);
   });
 
   it("rejects stale and malformed host messages without rejecting a valid current render", () => {
     const valid = { version: 1, session: "session", revision: 2, surface: "board", body: boardRender() };
-    expect(isHostEnvelope(valid, "session", 1)).toBe(true);
-    expect(isHostEnvelope(valid, "session", 2)).toBe(false);
-    expect(isHostEnvelope({ ...valid, revision: 3, body: { type: "render" } }, "session", 2)).toBe(false);
-    expect(isHostEnvelope({ ...valid, surface: "publish", body: { type: "publish-busy", busy: true } }, "session", 1)).toBe(true);
-    expect(isHostEnvelope({ ...valid, surface: "publish", body: { type: "publish-busy", busy: true, extra: true } }, "session", 1)).toBe(false);
+    expect(accepted(valid, "session", 1)).toBe(true);
+    expect(accepted(valid, "session", 2)).toBe(false);
+    expect(accepted({ ...valid, revision: 3, body: { type: "render" } }, "session", 2)).toBe(false);
+    expect(accepted({ ...valid, surface: "publish", body: { type: "publish-busy", busy: true } }, "session", 1)).toBe(true);
+    expect(accepted({ ...valid, surface: "publish", body: { type: "publish-busy", busy: true, extra: true } }, "session", 1)).toBe(false);
     expect(acceptedHost("board", { type: "syncProgress", text: "Refreshing CALC" })).toBe(true);
     expect(acceptedHost("board", { type: "syncProgress", text: 5 })).toBe(false);
   });
 
   it("preserves unpaginated large-board projections", () => {
     const matrix = { version: 1, session: "session", revision: 2, surface: "board", body: boardRender(300) };
-    expect(isHostEnvelope(matrix, "session", 1)).toBe(true);
+    expect(accepted(matrix, "session", 1)).toBe(true);
 
     const base = boardRender(0);
     const links = Array.from({ length: 300 }, (_, index) => ({
@@ -211,7 +237,7 @@ describe("webview protocol", () => {
       version: 1, session: "session", revision: 2, surface: "board",
       body: { ...base, mapped: [{ key: "CALC-1", pills: [], links, reqKeys: Array.from({ length: 300 }, (_, index) => `CALC-${index}`), selected: false }] },
     };
-    expect(isHostEnvelope(mapped, "session", 1)).toBe(true);
+    expect(accepted(mapped, "session", 1)).toBe(true);
 
     const activities = Array.from({ length: 300 }, (_, index) => ({
       action: `Publish ${index}`, resultsImported: "1", passRate: "100%", publishedAt: "now",
@@ -220,7 +246,7 @@ describe("webview protocol", () => {
       version: 1, session: "session", revision: 2, surface: "board",
       body: { ...base, executions: [{ kind: "group", key: "CALC-1", keyLabel: "CALC-1", summary: "Run", latestPublishedAt: "now", activityCount: 300, activities }] },
     };
-    expect(isHostEnvelope(executions, "session", 1)).toBe(true);
+    expect(accepted(executions, "session", 1)).toBe(true);
 
     const unknown = {
       kind: "unknown", key: "", keyLabel: "Unknown execution", summary: "Unmatched run",
@@ -244,8 +270,8 @@ describe("webview protocol", () => {
       version: 1, session: "session", revision: 2, surface: "board", body: { ...base, scenarios, mapped },
     };
 
-    expect(isHostEnvelope({ ...envelope, body: { ...envelope.body, mapped: mapped.slice(0, 1) } }, "session", 1)).toBe(true);
-    expect(isHostEnvelope(envelope, "session", 1)).toBe(false);
+    expect(accepted({ ...envelope, body: { ...envelope.body, mapped: mapped.slice(0, 1) } }, "session", 1)).toBe(true);
+    expect(accepted(envelope, "session", 1)).toBe(false);
   });
 
   it("rejects matrix projects and execution activities that collectively exceed the aggregate budget", () => {
@@ -268,6 +294,6 @@ describe("webview protocol", () => {
       version: 1, session: "session", revision: 2, surface: "board", body: { ...base, scenarios, matrix, executions },
     };
 
-    expect(isHostEnvelope(envelope, "session", 1)).toBe(false);
+    expect(accepted(envelope, "session", 1)).toBe(false);
   });
 });

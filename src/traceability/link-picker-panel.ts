@@ -1,6 +1,6 @@
 import { LinkedRow, LinkPickerRow, LinkPickerUi } from "./link-picker-flow";
 import { SurfaceFragment, SurfaceHost } from "./webview-host";
-import type { LinkClientMessage, LinkHostMessage } from "../webview/protocol";
+import { WEBVIEW_TEXT_LIMIT, type LinkClientMessage, type LinkHostMessage } from "../webview/protocol";
 
 export interface LinkPickerPanelOptions {
   readonly title: string;
@@ -221,7 +221,7 @@ const LINK_PANE = `<h1 id="link-title"></h1>
         <ul id="link-linked" class="linked-list"></ul>
         <h2 class="section-title spaced">Link another test</h2>
       </div>
-      <input id="link-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="link-results" spellcheck="false" autocomplete="off" placeholder="">
+      <input id="link-search" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="link-results" spellcheck="false" autocomplete="off" placeholder="">
       <ul id="link-results" class="results" role="listbox"></ul>
       <p class="footer">Enter to confirm · Esc to cancel <span id="link-busy" class="busy" role="status" aria-live="polite" hidden>· Searching…</span></p>`;
 

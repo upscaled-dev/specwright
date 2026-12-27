@@ -3,6 +3,7 @@ import {
   isHostEnvelopeHeader,
   WEBVIEW_PROTOCOL_VERSION,
   type BoardClientMessage,
+  type BoardHostMessage,
   type HostMessage,
   type HostMessageBySurface,
   type SurfaceName,
@@ -26,6 +27,13 @@ export function installRouter(): void {
     vscode.postMessage({ version: WEBVIEW_PROTOCOL_VERSION, session, revision, surface, body });
   };
 
+  // Row actions name what is on screen, so they are open only while the last board body was painted.
+  const paintBoard = (body: BoardHostMessage): void => {
+    if (body.type !== "syncProgress") {boardPainted = false;}
+    handlers.get("board")?.(body);
+    if (body.type === "render") {boardPainted = true;}
+  };
+
   window.__spec = {
     post: (surface, message) => post(surface, message),
     postShell: (message) => post("shell", message),
@@ -41,17 +49,15 @@ export function installRouter(): void {
     revision = event.data.revision;
     if (!hasValidHostBody(event.data)) {
       const body = event.data.body as { type?: unknown } | null | undefined;
-      if (event.data.surface === "board" && body?.type !== "syncProgress") {boardPainted = false;}
       if (!warned) {
         warned = true;
         window.console.warn("Coverage Board rejected a host message body.", { surface: event.data.surface, revision });
       }
+      if (event.data.surface === "board" && body?.type !== "syncProgress") {paintBoard({ type: "stale" });}
       return;
     }
     if (event.data.surface === "shell") {shellHandler?.(event.data.body as HostMessageBySurface["shell"]);}
-    else {
-      handlers.get(event.data.surface)?.(event.data.body);
-      if (event.data.surface === "board" && event.data.body.type === "render") {boardPainted = true;}
-    }
+    else if (event.data.surface === "board") {paintBoard(event.data.body as BoardHostMessage);}
+    else {handlers.get(event.data.surface)?.(event.data.body);}
   });
 }

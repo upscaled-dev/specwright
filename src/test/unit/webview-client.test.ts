@@ -18,7 +18,7 @@ import { linkScenarioPicks } from "../../traceability/link-scenario";
 import { resolveProjectUniverse } from "../../traceability/project-scope";
 import { searchJiraProjects } from "../../xray/jira-project-search";
 import type { ExtensionConfig } from "../../core/extension-config";
-import { Logger } from "../../utils/logger";
+import { Logger, LogLevel } from "../../utils/logger";
 import { XrayMetadataCapability } from "../../xray/xray-metadata";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { CommandManager } from "../../commands/command-manager";
@@ -55,7 +55,7 @@ function documentHtml(): string {
   const tabHtml = tabs.map((tab) => `<button role="tab" id="tab-${tab}" data-tab="${tab}" aria-controls="pane-${tab}" aria-selected="false" tabindex="-1"${tab === "link" ? " hidden" : ""}>${tab}</button>`).join("");
   return `<!doctype html><html lang="en"><head><title>Coverage Board</title></head><body data-session="local">
     <header><h1>Coverage Board</h1><div class="tabs" role="tablist" aria-label="Coverage views">${tabHtml}</div><div class="scope"><select id="scope-select" aria-label="View project"></select></div><div class="search"><input id="search" aria-label="Filter coverage board"></div></header>
-    <div id="sync-strip" role="status" aria-live="polite" hidden><span id="sync-strip-text"></span></div>
+    <div id="sync-strip" role="status" aria-live="polite" hidden><span id="sync-strip-text"></span></div><div id="board-stale" role="status" hidden></div>
     <main>${boardFragment("Xray").paneHtml}<section id="pane-publish" class="pane" data-tab="publish" role="tabpanel" aria-labelledby="tab-publish" hidden>${PUBLISH_FRAGMENT.paneHtml}</section><section id="pane-link" class="pane" data-tab="link" role="tabpanel" aria-labelledby="tab-link" hidden>${LINK_FRAGMENT.paneHtml}</section></main>
   </body></html>`;
 }
@@ -231,7 +231,441 @@ async function expectNoSeriousViolations(dom: JSDOM): Promise<void> {
   expect(result.violations.filter((violation) => violation.impact === "serious" || violation.impact === "critical")).toEqual([]);
 }
 
+function featureModel(content: string, remote?: RemoteMetadataSnapshot): BoardViewModel {
+  const grammar = {
+    testPrefix: "TEST_", reqPrefix: "REQ_", keyShape: /^[A-Z0-9]+-\d+$/u,
+    canonicalizeKey: (key: string) => key.toUpperCase(), projectOf: projectFromKey,
+  };
+  const { scenarios } = FeatureParser.create().parseFeatureContent(content)!;
+  const snapshot = buildTraceabilitySnapshot([{ filePath: "/ws/pay.feature", scenarios }], {}, grammar, remote);
+  return buildBoardViewModel(snapshot, ["/ws"], "TEST_", true, projectFromKey);
+}
+
+function remoteTests(count: number): RemoteMetadataSnapshot {
+  return {
+    tests: new Map(Array.from({ length: count }, (_, index) => {
+      const key = `PAY-${index + 1000}`;
+      return [key, { key, summary: `Payment case ${index + 1000}` }];
+    })),
+    fetchedScopes: ["PAY"], catalogueProjects: ["PAY"], completeProjects: ["PAY"],
+    verifiedAbsentKeys: [], stale: false, errors: [],
+  };
+}
+
+const PAYMENTS = `Feature: Payments
+Scenario: Pay by card
+  Given a basket
+Scenario: Refund a card
+  Given a payment
+@TEST_CALC-1
+Scenario: Mapped payment
+  Given a basket
+`;
+
+// A test key past the text limit. A cut key would name another issue, so the validator refuses that render.
+const REJECTED = `${PAYMENTS}@TEST_CALC-${"9".repeat(600)}
+Scenario: Tagged with an endless key
+  Given a basket
+`;
+
+function typeInto(dom: JSDOM, id: string, value: string): void {
+  const input = dom.window.document.getElementById(id) as HTMLInputElement;
+  input.focus();
+  input.value = value;
+  input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+}
+
 describe("coverage board browser client", () => {
+  it("keeps a board with over-length names painted, and its long rows selectable, linkable and pushable", async () => {
+    const long = "Pay by saved card ".repeat(40).trim();
+    const stories = Array.from({ length: 70 }, (_, index) => `@REQ_CALC-${index + 100}`).join(" ");
+    const model = featureModel(`Feature: Payments
+${stories}
+Scenario: ${long}
+  Given a basket
+@TEST_CALC-1 ${stories}
+Scenario: Mapped ${long}
+  Given a basket
+`);
+    const dropId = model.scenarios[0]!.dropId;
+    const unlinkId = model.mapped[0]!.links[0]!.unlinkId;
+    expect(dropId.length).toBeGreaterThan(512);
+    const applyDrop = vi.fn(() => Promise.resolve());
+    const applyUnlink = vi.fn(() => Promise.resolve());
+    const pushText = vi.fn();
+    BoardPanel.open(boardDeps({ buildModel: () => model, applyDrop, applyUnlink, pushText }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const press = async (selector: string, label: string): Promise<void> => {
+        [...doc.querySelectorAll<HTMLButtonElement>(`${selector} button`)].find((button) => button.textContent === label)!.click();
+        await pumpHost();
+      };
+      const title = doc.querySelector("#scenario-cards .title")?.textContent;
+      expect(title).toHaveLength(512);
+      expect(title?.startsWith("Pay by saved card Pay by")).toBe(true);
+      expect(title?.endsWith("…")).toBe(true);
+      expect(doc.getElementById("scenario-cards")?.textContent).toContain("Open story CALC-169");
+      doc.querySelector<HTMLButtonElement>("#matrix-rows .group-toggle")!.click();
+      expect(doc.querySelector("#matrix-rows .wrap")?.textContent).toMatch(/^CALC-100, CALC-101, .*…$/u);
+
+      doc.querySelector<HTMLInputElement>("#scenario-cards input")!.click();
+      await pumpHost();
+      expect(BoardPanel.selectedScenarios()).toEqual([dropId]);
+      expect(doc.querySelector<HTMLInputElement>("#scenario-cards input")?.checked).toBe(true);
+      await press("#mapped-cards", "Link selected scenario");
+      expect(applyDrop).toHaveBeenCalledExactlyOnceWith(dropId, "CALC-1");
+      await press("#mapped-cards", "Push");
+      expect(pushText).toHaveBeenCalledExactlyOnceWith(unlinkId, "CALC-1");
+      await press("#mapped-cards", "Unlink");
+      expect(applyUnlink).toHaveBeenCalledExactlyOnceWith(unlinkId, "CALC-1");
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("paints a scenario whose handle is over the limit without letting its shortened handle resolve", async () => {
+    const content = `${PAYMENTS}Scenario: ${"Very long payment ".repeat(150).trim()}
+  Given a basket
+`;
+    const model = featureModel(content);
+    const applyDrop = vi.fn((_scenario: string, _key: string) => Promise.resolve());
+    BoardPanel.open(boardDeps({ buildModel: () => model, applyDrop }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const cards = [...doc.querySelectorAll<HTMLElement>("#scenario-cards .card")];
+      expect(cards).toHaveLength(3);
+      const card = cards.find((item) => item.textContent?.includes("Very long payment"))!;
+      card.dispatchEvent(new dom.window.Event("dragstart", { bubbles: true }));
+      doc.querySelector("#mapped-cards .card")!.dispatchEvent(new dom.window.Event("drop", { bubbles: true, cancelable: true }));
+      await pumpHost();
+      const posted = applyDrop.mock.calls[0]![0];
+      expect(posted).toHaveLength(2_048);
+      expect(model.scenarios.map(({ dropId }) => dropId)).not.toContain(posted);
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it.each(["refused by the host", "refused by the webview"] as const)(
+    "says the board is out of date and turns its row actions off when a render is %s", async (origin) => {
+      const remote = remoteTests(2);
+      let content = PAYMENTS;
+      const change = new vscode.EventEmitter<void>();
+      const logger = Logger.create(undefined, LogLevel.ERROR);
+      const log = vi.spyOn(logger, "warn");
+      const writes = vi.fn();
+      const write = (...args: unknown[]): Promise<void> => {writes(...args); return Promise.resolve();};
+      const runSync = vi.fn(() => Promise.resolve());
+      BoardPanel.open(boardDeps({
+        logger, buildModel: () => featureModel(content, remote), onDidChange: change.event, runSync,
+        applyDrop: write, applyUnlink: write, pushText: writes, linkStory: writes, openIssue: writes, bulkCreate: writes,
+        createTestSet: writes, createTestExecution: writes, projectScope: fakeScope("CALC"), knownProjects: () => ["CALC", "PAY"],
+      }));
+      const panel = win.__webviewPanels.at(-1)!;
+      const { dom, pumpHost } = await connectBrowserClient(panel);
+      try {
+        const doc = dom.window.document;
+        const notice = doc.getElementById("board-stale")!;
+        vi.spyOn(dom.window["console"], "warn").mockImplementation(() => undefined);
+        const controls = (): (HTMLButtonElement | HTMLInputElement)[] => [
+          ...doc.querySelectorAll<HTMLButtonElement | HTMLInputElement>(".card button, .card input, .select-all, .icon-verb, #create-execution"),
+        ];
+        doc.querySelector<HTMLInputElement>("#scenario-cards input")!.click();
+        await pumpHost();
+        expect(notice.hidden).toBe(true);
+        expect(controls().filter((control) => !control.disabled).length).toBeGreaterThan(8);
+        const selected = BoardPanel.selectedScenarios();
+        expect(selected).toHaveLength(1);
+
+        const refuse = async (): Promise<void> => {
+          if (origin === "refused by the host") {content = REJECTED;}
+          change.fire();
+          if (origin === "refused by the webview") {
+            Object.assign(panel.webview.__posted.at(-1)!, { body: { type: "render", scenarios: "unreadable" } });
+          }
+          await pumpHost();
+        };
+        doc.querySelector<HTMLInputElement>("#scenario-cards input")!.focus();
+        await refuse();
+        await refuse();
+        expect(notice.hidden).toBe(false);
+        expect(notice.textContent).toContain("out of date");
+        expect(notice.textContent).toContain("Row actions are off");
+        expect(doc.getElementById("scenario-cards")?.textContent).toContain("Pay by card");
+        expect(controls().every((control) => control.disabled)).toBe(true);
+        expect(doc.querySelector('.card[draggable="true"]')).toBeNull();
+        expect([...doc.querySelectorAll("#executions-rows .link")].every((link) => !link.hasAttribute("href"))).toBe(true);
+        expect(doc.activeElement?.id).toBe("scenario-search");
+        expect(log.mock.calls.length).toBe(origin === "refused by the host" ? 1 : 0);
+
+        // A control that is off cannot be clicked, so re-enable each one: the write gate has to hold by itself.
+        for (const control of controls()) {control.disabled = false; control.click();}
+        doc.querySelector<HTMLElement>("#executions-rows .link")!.click();
+        doc.querySelector("#scenario-cards .card")!.dispatchEvent(new dom.window.Event("dragstart", { bubbles: true }));
+        doc.querySelector("#mapped-cards .card")!.dispatchEvent(new dom.window.Event("drop", { bubbles: true, cancelable: true }));
+        await pumpHost();
+        expect(writes).not.toHaveBeenCalled();
+        expect(BoardPanel.selectedScenarios()).toEqual(selected);
+
+        const sync = doc.getElementById("sync-now") as HTMLButtonElement;
+        expect(sync.disabled).toBe(false);
+        content = PAYMENTS;
+        sync.click();
+        await pumpHost();
+        expect(runSync).toHaveBeenCalledOnce();
+        change.fire();
+        await pumpHost();
+        expect(notice.hidden).toBe(true);
+        const unlink = [...doc.querySelectorAll<HTMLButtonElement>("#mapped-cards button")].find((button) => button.textContent === "Unlink")!;
+        expect(unlink.disabled).toBe(false);
+        unlink.click();
+        await pumpHost();
+        expect(writes).toHaveBeenCalledExactlyOnceWith("/ws/pay.feature\n7\nMapped payment", "CALC-1");
+      } finally {
+        change.dispose();
+        panel.dispose();
+        dom.window.close();
+      }
+    }
+  );
+
+  it("paints a scenario shared by 65 projects and keeps its row actions working", async () => {
+    const stories = Array.from({ length: 65 }, (_, index) => `@REQ_P${index + 100}-1`).join(" ");
+    const model = featureModel(`${PAYMENTS}${stories}
+Scenario: Shared by every project
+  Given a basket
+`);
+    expect(model.matrix.some((row) => row.projects.length === 65)).toBe(true);
+    const applyDrop = vi.fn(() => Promise.resolve());
+    BoardPanel.open(boardDeps({ buildModel: () => model, applyDrop }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      expect(doc.getElementById("board-stale")?.hidden).toBe(true);
+      const card = [...doc.querySelectorAll<HTMLElement>("#scenario-cards .card")].find((item) => item.textContent?.includes("Shared by every project"))!;
+      card.querySelector("input")!.click();
+      await pumpHost();
+      [...doc.querySelectorAll<HTMLButtonElement>("#mapped-cards button")].find((button) => button.textContent === "Link selected scenario")!.click();
+      await pumpHost();
+      expect(applyDrop).toHaveBeenCalledExactlyOnceWith("/ws/pay.feature\n10\nShared by every project", "CALC-1");
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it.each([
+    ["a sync", { syncActive: () => true }, "Syncing"],
+    ["a board write", { mutationActive: () => true }, "Sync"],
+  ] as const)("keeps Sync off while %s is running over a refused render", async (_, active, label) => {
+    let content = PAYMENTS;
+    let busy = false;
+    const change = new vscode.EventEmitter<void>();
+    const [name, isActive] = Object.entries(active)[0]!;
+    BoardPanel.open(boardDeps({ buildModel: () => featureModel(content), onDidChange: change.event, [name]: () => busy && isActive() }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const sync = doc.getElementById("sync-now") as HTMLButtonElement;
+      expect(sync.disabled).toBe(false);
+      busy = true;
+      content = REJECTED;
+      change.fire();
+      await pumpHost();
+      expect(doc.getElementById("board-stale")?.hidden).toBe(false);
+      expect([sync.textContent, sync.disabled]).toEqual([label, true]);
+      busy = false;
+      change.fire();
+      await pumpHost();
+      expect([sync.textContent, sync.disabled]).toEqual(["Sync", false]);
+    } finally {
+      change.dispose();
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("takes as many full-length environments as the host accepts", async () => {
+    const instance = BoardPanel.open(boardDeps());
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const confirmation = instance.publish.beginFlow().present({
+        ...publishModel, runs: [{ ...publishModel.runs[0]!, project: { value: "CALC", fromDerivation: true }, defaultSummary: "Nightly" }],
+      });
+      await pumpHost();
+      const environments = Array.from({ length: 32 }, (_, index) => `env-${index}-`.padEnd(512, "x"));
+      const pasted = environments.join(", ");
+      const input = dom.window.document.getElementById("environments") as HTMLInputElement;
+      expect(input.maxLength).toBe(pasted.length);
+      typeInto(dom, "environments", pasted);
+      dom.window.document.getElementById("publish")!.click();
+      await pumpHost();
+      expect(await confirmation).toMatchObject({ request: { environments } });
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("offers Sync again when the render that ends a sync is refused", async () => {
+    let content = PAYMENTS;
+    let syncing = true;
+    const change = new vscode.EventEmitter<void>();
+    const instance = BoardPanel.open(boardDeps({ buildModel: () => featureModel(content), onDidChange: change.event, syncActive: () => syncing }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const sync = dom.window.document.getElementById("sync-now") as HTMLButtonElement;
+      expect([sync.textContent, sync.disabled]).toEqual(["Syncing", true]);
+      instance.board.syncProgress("Syncing PAY: 2 tests");
+      await pumpHost();
+      expect(dom.window.document.getElementById("sync-strip")?.hidden).toBe(false);
+      syncing = false;
+      content = REJECTED;
+      change.fire();
+      await pumpHost();
+      expect([sync.textContent, sync.disabled]).toEqual(["Sync", false]);
+      expect(dom.window.document.getElementById("sync-strip")?.hidden).toBe(true);
+    } finally {
+      change.dispose();
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it.each(["search", "scenario-search"])("applies a keystroke typed into %s while a render is on its way", async (id) => {
+    const change = new vscode.EventEmitter<void>();
+    const applyUnlink = vi.fn(() => Promise.resolve());
+    BoardPanel.open(boardDeps({ buildModel: () => featureModel(PAYMENTS), onDidChange: change.event, applyUnlink }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const titles = (): (string | null)[] => [...doc.querySelectorAll("#scenario-cards .title")].map((title) => title.textContent);
+      expect(titles()).toEqual(["Pay by card", "Refund a card"]);
+      change.fire();
+      typeInto(dom, id, "refund");
+      await pumpHost();
+      expect((doc.getElementById(id) as HTMLInputElement).value).toBe("refund");
+      expect(titles()).toEqual(["Refund a card"]);
+
+      typeInto(dom, id, "");
+      await pumpHost();
+      const unlink = [...doc.querySelectorAll<HTMLButtonElement>("#mapped-cards button")].find((button) => button.textContent === "Unlink")!;
+      change.fire();
+      unlink.click();
+      await pumpHost();
+      expect(applyUnlink).not.toHaveBeenCalled();
+    } finally {
+      change.dispose();
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("stops every board, publish and link text box at the length the host accepts", async () => {
+    BoardPanel.open(boardDeps());
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      const boxes = [...doc.querySelectorAll<HTMLInputElement>('input[type="text"]')];
+      expect(boxes.map((box) => box.id).sort((a, b) => a.localeCompare(b))).toEqual([
+        "available-search", "environments", "execution", "link-search", "mapped-search", "plan", "project", "scenario-search", "search", "summary",
+      ]);
+      expect(boxes.filter((box) => box.maxLength !== 512).map((box) => box.id)).toEqual(["environments"]);
+      const rows = (): number => doc.querySelectorAll("#scenario-cards .card").length;
+      expect(rows()).toBe(2);
+      typeInto(dom, "scenario-search", "x".repeat(doc.querySelector<HTMLInputElement>("#scenario-search")!.maxLength));
+      await pumpHost();
+      expect(rows()).toBe(0);
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it("keeps keyboard focus on the Matrix pager through each page step", async () => {
+    BoardPanel.open(boardDeps({ buildModel: () => featureModel(PAYMENTS, remoteTests(120)) }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      const doc = dom.window.document;
+      doc.getElementById("tab-matrix")!.click();
+      await pumpHost();
+      const pager = doc.getElementById("matrix-paginator")!;
+      const step = async (label: string): Promise<void> => {
+        const button = [...pager.querySelectorAll("button")].find((item) => item.textContent === label)!;
+        button.focus();
+        button.click();
+        await pumpHost();
+      };
+      const pages = Math.ceil(123 / Number((doc.getElementById("page-size-select") as HTMLSelectElement).value));
+      expect(pages).toBeGreaterThan(2);
+      await step("Next");
+      expect(doc.activeElement?.textContent).toBe("Next");
+      await step("Prev");
+      expect(doc.activeElement?.id).toBe("search");
+      for (let page = 1; page < pages; page++) {await step("Next");}
+      expect(pager.textContent).toContain("-123 of 123");
+      expect(doc.activeElement?.id).toBe("search");
+    } finally {
+      panel.dispose();
+      dom.window.close();
+    }
+  });
+
+  it.each([
+    ["keeps a failed remote search visible when the local matches overflow the list", false, "Search did not complete, try again. "],
+    ["does not claim no matches when a complete remote search adds nothing to a full list", true, ""],
+  ] as const)("%s", async (_, complete, prefix) => {
+    const remote = remoteTests(300);
+    const instance = BoardPanel.open(boardDeps());
+    const panel = win.__webviewPanels.at(-1)!;
+    const search = vi.fn(() => Promise.resolve({ tests: [], complete }));
+    const completion = runLinkPickerFlow({
+      ui: instance.link.begin({ title: "Link scenario to Xray test", searchPlaceholder: "Search Xray tests" }),
+      linkedTests: [], orphanSuggestions: [], localCandidates: linkScenarioPicks(remote), syncedKeys: new Set(remote.tests.keys()),
+      remoteSearch: { search, mergeKeys: () => Promise.resolve() },
+      linkExisting: () => Promise.resolve(), createNew: () => Promise.resolve(), openLinked: () => undefined,
+      unlink: () => Promise.resolve(), logSearchError: () => undefined, logUnlinkError: () => undefined,
+    });
+    const { dom, pumpHost } = await connectBrowserClient(panel);
+    try {
+      typeInto(dom, "link-search", "payment");
+      await pumpHost();
+      const hint = (): string | null | undefined => dom.window.document.querySelector("#link-results .hint-row")?.textContent;
+      expect(hint()).toBe("Showing 255 of 300 tests. Narrow your search for more.");
+      await vi.waitFor(() => expect(search).toHaveBeenCalled());
+      await pumpHost();
+      expect(hint()).toBe(`${prefix}Showing 255 of 300 tests. Narrow your search for more.`);
+    } finally {
+      panel.dispose();
+      dom.window.close();
+      await completion;
+    }
+  });
+
+  it("counts a single project past the selector's limit in the singular", async () => {
+    const projects = Array.from({ length: WEBVIEW_PROJECT_LIMIT + 1 }, (_, index) => `LOCAL${index + 100}`);
+    BoardPanel.open(boardDeps({ knownProjects: () => projects }));
+    const panel = win.__webviewPanels.at(-1)!;
+    const { dom } = await connectBrowserClient(panel);
+    expect(dom.window.document.querySelector("#scope-select option:disabled")?.textContent)
+      .toBe("1 more project. Use All projects to filter by key.");
+    panel.dispose();
+    dom.window.close();
+  });
+
   it.each(["synced", "remote"] as const)("puts an exact %s issue key above similarly named links before limiting the list", async (source) => {
     const tests = new Map(Array.from({ length: 300 }, (_, index) => {
       const key = `APAY-${index + 7000}`;
@@ -310,8 +744,9 @@ describe("coverage board browser client", () => {
     let model = { ...MODEL, available: available(["PAY-1", "PAY-2"]) };
     const change = new vscode.EventEmitter<void>();
     const createTestSet = vi.fn(() => [...BoardPanel.selectedTests()]);
+    const logger = Logger.create(undefined, LogLevel.ERROR);
     const instance = BoardPanel.open(boardDeps({
-      buildModel: () => model, onDidChange: change.event, projectScope: fakeScope("PAY"), createTestSet,
+      logger, buildModel: () => model, onDidChange: change.event, projectScope: fakeScope("PAY"), createTestSet,
     }));
     const panel = win.__webviewPanels.at(-1)!;
     const { dom, pumpHost } = await connectBrowserClient(panel);
@@ -333,10 +768,12 @@ describe("coverage board browser client", () => {
       createTestSet.mockClear();
 
       const row = { ...MODEL.mapped[0]!, key: "PAY-2", project: "PAY" };
-      model = { ...model, available: available(["PAY-1", "PAY-3"]), mapped: [{
-        ...row, links: [{ ...row.links[0]!, name: "Long scenario ".repeat(40) }],
-      }] };
-      const warn = vi.spyOn(dom.window["console"], "warn").mockImplementation(() => undefined);
+      const { matrix } = model;
+      model = {
+        ...model, available: available(["PAY-1", "PAY-3"]), mapped: [row],
+        matrix: [{ ...matrix[1]!, test: `PAY-${"9".repeat(600)}` }],
+      };
+      const warn = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
       change.fire();
       await pumpHost();
       expect(warn).toHaveBeenCalledOnce();
@@ -356,7 +793,7 @@ describe("coverage board browser client", () => {
       expect(createTestSet).not.toHaveBeenCalled();
       expect(BoardPanel.selectedTests()).toEqual(["PAY-1"]);
 
-      model = { ...model, mapped: [row] };
+      model = { ...model, matrix };
       change.fire();
       await pumpHost();
       expect(keys()).toEqual(["PAY-1", "PAY-3"]);

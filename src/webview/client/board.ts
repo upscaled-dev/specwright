@@ -1,13 +1,14 @@
-import type {
-  BoardClientMessage,
-  BoardHostMessage,
-  BoardPageMeta,
-  BoardRenderMessage,
-  BoardSectionMeta,
-  BoardTestLink,
-  BoardVerb,
-  SelectableScenarioCard,
-  SelectableTestCard,
+import {
+  WEBVIEW_TEXT_LIMIT,
+  type BoardClientMessage,
+  type BoardHostMessage,
+  type BoardPageMeta,
+  type BoardRenderMessage,
+  type BoardSectionMeta,
+  type BoardTestLink,
+  type BoardVerb,
+  type SelectableScenarioCard,
+  type SelectableTestCard,
 } from "../protocol";
 import { installBoardTables } from "./board-tables";
 
@@ -55,7 +56,9 @@ export function installBoard(): void {
   const syncScopeTooltip = element<HTMLElement>('sync-scope-tooltip');
   const syncStrip = element<HTMLElement>('sync-strip');
   const syncStripText = element<HTMLElement>('sync-strip-text');
+  const staleNotice = element<HTMLElement>('board-stale');
   const tables = installBoardTables();
+  for (const box of [search, scenarioSearch, availableSearch, mappedSearch]) {box.maxLength = WEBVIEW_TEXT_LIMIT;}
   search.dataset["focusKey"] = "board-search";
   scenarioSearch.dataset["focusKey"] = "untraced-search";
   availableSearch.dataset["focusKey"] = "available-search";
@@ -212,7 +215,7 @@ export function installBoard(): void {
     if (overflow > 0) {
       const notice = document.createElement('option');
       notice.disabled = true;
-      notice.textContent = `${overflow} more projects. Use All projects to filter by key.`;
+      notice.textContent = `${overflow} more ${overflow === 1 ? "project" : "projects"}. Use All projects to filter by key.`;
       scopeSelect.appendChild(notice);
     }
     scopeSelect.value = project;
@@ -478,9 +481,20 @@ export function installBoard(): void {
     return !(item instanceof HTMLButtonElement || item instanceof HTMLInputElement || item instanceof HTMLSelectElement) || !item.disabled;
   }
 
-  function renderMapping(msg: BoardRenderMessage): void {
+  // A repaint replaces or disables the control the keyboard is on, so focus is read before it and put back after.
+  function keepingFocus(paint: () => void): void {
     const focusKey = document.activeElement instanceof HTMLElement ? document.activeElement.dataset["focusKey"] : undefined;
     const focusFallback = document.activeElement instanceof HTMLElement ? document.activeElement.dataset["focusFallback"] : undefined;
+    paint();
+    if (focusKey) {
+      const candidates = [...document.querySelectorAll<HTMLElement>("[data-focus-key]")];
+      const target = candidates.find((item) => item.dataset["focusKey"] === focusKey && canRestoreFocus(item)) ??
+        candidates.find((item) => item.dataset["focusKey"] === focusFallback && canRestoreFocus(item)) ?? scenarioSearch;
+      target.focus();
+    }
+  }
+
+  function renderMapping(msg: BoardRenderMessage): void {
     keyboardScenarios = msg.scenarios.filter((card) => card.selected).map((card) => card.dropId);
     keyboardTests = [...msg.available, ...msg.mapped].filter((card) => card.selected).map((card) => card.key);
     const sections = msg.sections;
@@ -491,12 +505,6 @@ export function installBoard(): void {
     renderSelectAll('available', sections.available);
     renderSelectAll('mapped', sections.mapped);
     pageSizeSelect.value = String(msg.pageSize);
-    if (focusKey) {
-      const candidates = [...document.querySelectorAll<HTMLElement>("[data-focus-key]")];
-      const target = candidates.find((item) => item.dataset["focusKey"] === focusKey && canRestoreFocus(item)) ??
-        candidates.find((item) => item.dataset["focusKey"] === focusFallback && canRestoreFocus(item)) ?? scenarioSearch;
-      target.focus();
-    }
   }
 
   // The strip sits above the panes, so a sync reads the same on every tab. The host owns its words: an
@@ -521,25 +529,46 @@ export function installBoard(): void {
   }
   createExecution.addEventListener('click', () => { window.__spec.post('board', { type: 'createTestExecution' }); });
 
+  function renderBoard(msg: BoardRenderMessage): void {
+    staleNotice.hidden = true;
+    filtering = msg.filtering;
+    renderScope(msg.projects, msg.project, msg.projectOverflow);
+    renderIconVerb(createTests, msg.createVerb, 'Create tests');
+    for (const button of mappingActionButtons) {
+      const action = mappingAction(button.dataset['mappingAction']);
+      if (action) {renderIconVerb(button, mappingVerb(action, msg), button.getAttribute('aria-label') ?? '');}
+    }
+    renderVerb(createExecution, msg.executionVerb, 'Create Execution');
+    renderStripVerb(syncNow, syncNowTooltip, msg.syncVerb, 'Sync');
+    renderStripVerb(syncScope, syncScopeTooltip, msg.syncScopeVerb, 'Select projects...');
+    scenarioActionHelper.textContent = msg.untracedHelper;
+    for (const helper of mappingActionHelpers) {helper.textContent = msg.mappingHelper;}
+    renderMapping(msg);
+    tables.renderMatrix(msg.matrix, filtering);
+    renderPaginator(matrixPaginator, "matrix", msg.matrixPage);
+    tables.renderExecutions(msg.executions, filtering);
+    renderSyncProgress('');
+  }
+
+  // The rows on screen are no longer the host's, so everything that acts on them goes dead until the next
+  // render rebuilds it. Sync is the way out, so it follows the host even here.
+  function renderStale(syncVerb: BoardVerb | undefined): void {
+    staleNotice.hidden = false;
+    const rowControls = '.card button, .card input, .select-all, .icon-verb, #create-execution, .older-cell button';
+    for (const control of document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(rowControls)) {control.disabled = true;}
+    for (const card of document.querySelectorAll<HTMLElement>('.card')) {card.draggable = false;}
+    for (const link of document.querySelectorAll('#executions-rows .link')) {link.removeAttribute('href');}
+    dragged = undefined;
+    clearDropTargets();
+    if (syncVerb) {renderStripVerb(syncNow, syncNowTooltip, syncVerb, 'Sync');}
+    renderSyncProgress('');
+  }
+
   window.__spec.register('board', (msg: BoardHostMessage) => {
     if (msg.type === 'render') {
-      filtering = msg.filtering;
-      renderScope(msg.projects, msg.project, msg.projectOverflow);
-      renderIconVerb(createTests, msg.createVerb, 'Create tests');
-      for (const button of mappingActionButtons) {
-        const action = mappingAction(button.dataset['mappingAction']);
-        if (action) {renderIconVerb(button, mappingVerb(action, msg), button.getAttribute('aria-label') ?? '');}
-      }
-      renderVerb(createExecution, msg.executionVerb, 'Create Execution');
-      renderStripVerb(syncNow, syncNowTooltip, msg.syncVerb, 'Sync');
-      renderStripVerb(syncScope, syncScopeTooltip, msg.syncScopeVerb, 'Select projects...');
-      scenarioActionHelper.textContent = msg.untracedHelper;
-      for (const helper of mappingActionHelpers) {helper.textContent = msg.mappingHelper;}
-      renderMapping(msg);
-      tables.renderMatrix(msg.matrix, filtering);
-      renderPaginator(matrixPaginator, "matrix", msg.matrixPage);
-      tables.renderExecutions(msg.executions, filtering);
-      renderSyncProgress('');
+      keepingFocus(() => renderBoard(msg));
+    } else if (msg.type === 'stale') {
+      keepingFocus(() => renderStale(msg.syncVerb));
     } else if (msg.type === 'syncProgress') {
       renderSyncProgress(msg.text);
     }

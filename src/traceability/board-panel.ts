@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { errMsg } from "../utils/text";
+import { errMsg, truncate } from "../utils/text";
 import { Logger } from "../utils/logger";
 import { contentSecurityPolicy, createNonce } from "../utils/webview";
 import { boardFragment } from "./board-fragment";
@@ -8,12 +8,20 @@ import { LINK_FRAGMENT, LinkSurface } from "./link-picker-panel";
 import { PUBLISH_FRAGMENT, PublishDialogDelegate, PublishSurface } from "./publish-dialog-panel";
 import { SurfaceHost, SurfaceName } from "./webview-host";
 import {
+  hasValidHostBody,
   parseClientEnvelope,
+  WEBVIEW_PATH_LIMIT,
   WEBVIEW_PROTOCOL_VERSION,
+  WEBVIEW_ROW_PROJECT_LIMIT,
+  WEBVIEW_TEXT_LIMIT,
+  type BoardRenderMessage,
   type ClientMessage,
   type ClientMessageBySurface,
+  type HostMessage,
   type HostMessageBySurface,
+  type SelectableTestCard,
   type ShellTab,
+  type WebviewEnvelope,
 } from "../webview/protocol";
 
 const VIEW_TYPE = "playwrightBddRunner.coverageBoard";
@@ -61,6 +69,8 @@ export class BoardPanel {
   private readonly disposeHandlers: Array<() => void> = [];
   private readonly surfaceHandlers = new Map<SurfaceName, (message: ClientMessage) => void>();
   private readonly queue: object[] = [];
+  // The kinds of message the webview is refusing right now, so each run of refusals is logged once.
+  private readonly refused = new Set<string>();
   private readonly session = createNonce();
   private revision = 0;
   private ready = false;
@@ -206,7 +216,10 @@ export class BoardPanel {
     const envelope = parseClientEnvelope(message);
     if (envelope?.session !== this.session) {return;}
     const body = envelope.body;
-    if (body.type !== "ready" && envelope.revision !== this.revision) {return;}
+    // A write must name the rows on screen. A board search writes nothing and carries its whole value, so
+    // one typed while a render was on its way still applies.
+    const search = envelope.surface === "board" && (body.type === "search" || body.type === "columnSearch");
+    if (body.type !== "ready" && !search && envelope.revision !== this.revision) {return;}
     if (envelope.surface !== "shell") {
       this.surfaceHandlers.get(envelope.surface)?.(body);
       return;
@@ -239,18 +252,36 @@ export class BoardPanel {
     if (this.disposed) {
       return;
     }
-    const message = {
+    let message: WebviewEnvelope<HostMessage> = {
       version: WEBVIEW_PROTOCOL_VERSION,
       session: this.session,
       revision: ++this.revision,
       surface,
-      body,
+      body: body.type === "render" ? clampBoardRender(body) : body,
     };
+    if (this.isRefused(message) && body.type === "render") {
+      message = { ...message, body: { type: "stale", syncVerb: body.syncVerb } };
+    }
     if (!this.ready) {
       this.queue.push(message);
       return;
     }
     Promise.resolve(this.panel.webview.postMessage(message)).catch(() => undefined);
+  }
+
+  // Asks the validator the webview runs, since a body refused there leaves no trace on this side.
+  private isRefused(message: WebviewEnvelope<HostMessage>): boolean {
+    const { surface, revision, body: { type } } = message;
+    const kind = `${surface} ${type}`;
+    if (hasValidHostBody(message)) {
+      this.refused.delete(kind);
+      return false;
+    }
+    if (!this.refused.has(kind)) {
+      this.refused.add(kind);
+      this.logger.warn("The Coverage Board cannot show a message", { surface, type, revision });
+    }
+    return true;
   }
 
   // `ready` arrives again whenever VS Code rebuilds the webview's DOM (a window reload, a move between
@@ -297,6 +328,36 @@ export class BoardPanel {
     }
     this.panel.dispose();
   }
+}
+
+/**
+ * A render with its unbounded workspace text cut to what `hasValidHostBody` accepts, so one long name
+ * costs an ellipsis and not the board. A cut handle matches no scenario, so the host refuses its actions.
+ */
+function clampBoardRender(render: BoardRenderMessage): BoardRenderMessage {
+  const label = (value: string): string => truncate(value, WEBVIEW_TEXT_LIMIT);
+  const path = (value: string): string => truncate(value, WEBVIEW_PATH_LIMIT);
+  const tests = (cards: readonly SelectableTestCard[]): SelectableTestCard[] => cards.map((card) => ({
+    ...card,
+    links: card.links.map((link) => ({ name: label(link.name), location: path(link.location), unlinkId: path(link.unlinkId) })),
+  }));
+  return {
+    ...render,
+    scenarios: render.scenarios.map((card) => ({
+      ...card, name: label(card.name), location: path(card.location), dropId: path(card.dropId),
+    })),
+    available: tests(render.available),
+    mapped: tests(render.mapped),
+    matrix: render.matrix.map((group) => ({
+      ...group,
+      file: path(group.file),
+      rows: group.rows.map((row) => ({
+        ...row, requirement: label(row.requirement), scenario: label(row.scenario), file: path(row.file),
+        projects: row.projects.slice(0, WEBVIEW_ROW_PROJECT_LIMIT),
+      })),
+    })),
+    executions: render.executions.map((row) => ({ ...row, summary: label(row.summary) })),
+  };
 }
 
 function tabFor(surface: SurfaceName): ShellTab {
@@ -351,7 +412,10 @@ const SHELL_CSS = `
   .sync-strip { flex: none; display: flex; align-items: center; gap: 0.7rem; padding: 0.3rem 1.1rem 0.4rem; border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, transparent)); color: var(--vscode-descriptionForeground); font-size: 0.82em; }
   .sync-strip .bar { position: relative; flex: 1; height: 2px; overflow: hidden; background: var(--vscode-widget-border, var(--vscode-panel-border, transparent)); }
   .sync-strip .bar::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 25%; background: var(--vscode-progressBar-background, var(--vscode-textLink-foreground)); animation: sync-strip-slide 1.6s linear infinite; }
-  @keyframes sync-strip-slide { from { transform: translateX(-100%); } to { transform: translateX(400%); } }`;
+  @keyframes sync-strip-slide { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
+  #board-stale { color: var(--vscode-editorWarning-foreground, var(--vscode-foreground)); }
+  #board-stale:not([hidden]) ~ main .card, #board-stale:not([hidden]) ~ main #executions-rows .link { opacity: 0.55; }
+  #board-stale:not([hidden]) ~ main #executions-rows .link { pointer-events: none; }`;
 
 function renderDocument(
   webview: vscode.Webview,
@@ -393,6 +457,7 @@ function renderDocument(
     <div class="search"><input id="search" type="text" spellcheck="false" autocomplete="off" aria-label="Filter coverage board" placeholder="Filter by key, tag, file…"></div>
   </header>
   <div id="sync-strip" class="sync-strip" role="status" hidden><span id="sync-strip-text"></span><span class="bar"></span></div>
+  <div id="board-stale" class="sync-strip" role="status" hidden>The coverage lists are out of date because the latest data could not be shown. Row actions are off. Sync or change the filter to try again.</div>
   <main>
 ${panes}
   </main>
