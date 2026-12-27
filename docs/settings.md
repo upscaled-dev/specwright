@@ -134,6 +134,8 @@ The expression is passed to `bddgen`; only matching specs are generated for the 
 
 Specwright passes ordinary Playwright and bddgen settings directly as executable arguments on Windows, macOS, and Linux. It does not expand environment variables, redirections, pipes, or command chains, and `npx` runs with `--no-install` so a missing package is never downloaded implicitly. Put a necessary legacy shell chain in `preRunCommand`; that escape hatch runs only after Workspace Trust admission.
 
+Do not start a mock server or other long-lived process in `preRunCommand`. On macOS and Linux, when the hook exits, Specwright stops the processes it started that are still running in the background, for example with `npm run mock-server &`. A process that left the hook's process group, for example with `setsid` or shell job control (`set -m`), is not stopped. When a successful hook leaves something to stop, Specwright writes a line to its log. On Windows, Specwright does not stop processes left behind by a hook that exits normally. If the tests need a server, start it outside the hook, usually with [`webServer`](https://playwright.dev/docs/test-webserver) in your Playwright config.
+
 For phase timings, set VS Code's log level to Debug with **Developer: Set Log Level**, then open **Specwright: Show Test Output**. The debug entries report pre-run, generation, cache-check, and Playwright durations without command arguments or file paths.
 
 ## Related guides

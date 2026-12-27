@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove the five separate grouping commands, such as "Specwright: None", from the Command Palette. They stay in the **Group tests by** menu.
 - Name the limit when a feature or folder run stops because the generated spec directory has more than 12,000 entries or is nested more than 32 levels deep.
 - The release script stops before changing any file when `CHANGELOG.md` has no entries under Unreleased. It also refuses unknown or repeated flags, and its own flags when npm kept them because they came before `--`, and says which flags to add after `--`. Use `npm run release:minor -- --dry-run`.
+- Write a line to the Specwright log when a background process left by `playwrightBddRunner.preRunCommand` is stopped on macOS or Linux. If your tests need that process, start it outside the hook, for example with Playwright's `webServer`.
 
 ### Fixed
 

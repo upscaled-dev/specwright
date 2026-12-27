@@ -196,6 +196,20 @@ exit stops the test run by design.
 - Check that the command is valid from the same working directory as Playwright.
 - Clear `preRunCommand` if that setup step is no longer required.
 
+## A server started in the pre-run command is gone when tests run
+
+If tests fail with a refused connection (`ECONNREFUSED` or
+`ERR_CONNECTION_REFUSED`) on macOS or Linux, check whether
+`playwrightBddRunner.preRunCommand` starts the server in the background, for
+example with `npm run mock-server &`. Specwright stops background processes the
+hook leaves running when the hook exits.
+
+- Open **Specwright: Show Test Output** and look for "Stopped a background
+  process".
+- Start the server with
+  [`webServer`](https://playwright.dev/docs/test-webserver) in your Playwright
+  config, or start it yourself before the run.
+
 ## Test execution remains blocked after stopping a run
 
 Specwright keeps an `execution-admission` directory in its extension

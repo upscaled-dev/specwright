@@ -806,6 +806,60 @@ describe("TestExecutor spawn settles when a grandchild holds the stdio pipes", (
     expect(result.error).toContain("preRunCommand");
     expect(elapsed).toBeLessThan(4500);
   }, 10_000);
+
+  it.skipIf(process.platform === "win32").each([
+    { hook: "exits 0 with a process still in the background", ending: "", lifetime: 30, notices: 1 },
+    { hook: "waits for its background process", ending: "; wait", lifetime: 0, notices: 0 },
+    { hook: "fails with a process still in the background", ending: "; exit 1", lifetime: 30, notices: 0 },
+  ])("logs $notices stopped-process notices when the pre-run command $hook", async ({ ending, lifetime, notices }) => {
+    const tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "pre-run-leftover-"));
+    const warn = vi.spyOn(Logger.prototype, "warn");
+    try {
+      const pidFile = nodePath.join(tmpDir, "background.pid");
+      const config = makeConfig({
+        preRunCommand: `sleep ${lifetime} & echo $! > "${pidFile}"${ending}`,
+        bddgenCommand: "",
+        playwrightCommand: "node --version",
+      });
+      const { executor } = makeExecutor(config, undefined as unknown as ShellRunner);
+
+      await executor.runScenarioWithOutput({ filePath: "/tmp/x.feature" });
+
+      const background = Number(fs.readFileSync(pidFile, "utf8"));
+      expect(background).toBeGreaterThan(0);
+      expect(() => process.kill(background, 0)).toThrow("ESRCH");
+      expect(warn.mock.calls.filter(([message]) => message.includes("playwrightBddRunner.preRunCommand left running")))
+        .toHaveLength(notices);
+    } finally {
+      warn.mockRestore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it.skipIf(process.platform === "win32")("logs no stopped-process notice when a command other than the hook exits 0 and leaves one", async () => {
+    const tmpDir = fs.mkdtempSync(nodePath.join(os.tmpdir(), "command-leftover-"));
+    const warn = vi.spyOn(Logger.prototype, "warn");
+    try {
+      const pidFile = nodePath.join(tmpDir, "background.pid");
+      const script = nodePath.join(tmpDir, "leave-one.js");
+      fs.writeFileSync(script,
+        "const child = require('node:child_process').spawn('sleep', ['30'], { stdio: 'ignore' });" +
+        `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));process.exit(0);`);
+      const config = makeConfig({ bddgenCommand: "", playwrightCommand: `node "${script}"` });
+      const { executor } = makeExecutor(config, undefined as unknown as ShellRunner);
+
+      await executor.runScenarioWithOutput({ filePath: "/tmp/x.feature" });
+
+      const background = Number(fs.readFileSync(pidFile, "utf8"));
+      expect(background).toBeGreaterThan(0);
+      expect(() => process.kill(background, 0)).toThrow("ESRCH");
+      expect(warn.mock.calls.filter(([message]) => message.includes("playwrightBddRunner.preRunCommand left running")))
+        .toEqual([]);
+    } finally {
+      warn.mockRestore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
 
 describe("TestExecutor debugScenarioWithOutput cancellation", () => {

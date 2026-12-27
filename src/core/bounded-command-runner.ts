@@ -376,6 +376,10 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       };
       const finishAfterTermination = (): void => {
         if (termination !== undefined) {return;}
+        // Node has reaped the hook by the time it reports an exit code, so a group that still exists
+        // holds something the hook left behind, on Linux possibly an exited process not yet reaped.
+        const hookLeftovers = shell && exitCode === 0 && process.platform !== "win32" &&
+          child.pid !== undefined && processGroupExists(child.pid);
         termination = (cancelled && cooperative !== undefined
           // A clean stop proves only the CLI's own exit; on POSIX its group is still checked, as it
           // is after a normal exit.
@@ -392,6 +396,9 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
           .then((outcome) => {
             if (outcome !== undefined) {
               logger.error(outcome.failure, { command, workingDir });
+            } else if (hookLeftovers) {
+              logger.warn("Stopped a background process that playwrightBddRunner.preRunCommand left running when " +
+                "it exited. If the tests need it, start it outside the hook, for example with webServer in your Playwright config.");
             }
             settle(exitCode, outcome);
           });

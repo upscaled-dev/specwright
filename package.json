@@ -167,7 +167,7 @@
             "order": 30,
             "type": "string",
             "default": "",
-            "description": "Trusted compatibility shell command to run before each test execution (e.g., 'npm run build:fixtures'). Empty disables the hook. If the command exits non-zero, the test run is aborted."
+            "description": "Trusted compatibility shell command to run before each test execution (e.g., 'npm run build:fixtures'). Empty disables the hook. If the command exits non-zero, the test run is aborted. On macOS and Linux, background processes it leaves running are stopped when it exits."
           },
           "playwrightBddRunner.featuresGenDir": {
             "order": 40,
