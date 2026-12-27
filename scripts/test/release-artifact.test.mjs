@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, posix, resolve } from "node:path";
+import { basename, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CORE_SCHEMA, load, mergeTag } from "js-yaml";
 import test from "node:test";
+import { bumpAndName } from "../package-vsix.mjs";
+import { changelogProblem, parseReleaseArgs, rollbackVersionBump } from "../release.mjs";
 import {
   artifactSet,
   assertRequiredSbomComponents,
   assertReleaseSource,
   assertPackageContents,
   listedPackageFiles,
+  parseFlags,
   pathsFor,
   productionSbom,
   sha256,
@@ -486,17 +489,94 @@ test("verifyReleaseArtifact binds the candidate commit, version, and SBOM", () =
   }
 });
 
-test("spawnPlan shells only npm and npx on Windows and quotes whitespace", () => {
+test("the verify command binds commit and version in both flag forms and rejects misspelt flags", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "specwright-artifact-test-"));
+  const artifact = resolve(directory, "specwright.vsix");
+  const sbom = resolve(directory, "specwright.sbom.cdx.json");
+  // --verify is always passed: without it this command packages.
+  const verify = (...args) => spawnSync(
+    process.execPath,
+    [resolve(REPO_ROOT, "scripts", "release-artifact.mjs"), "--verify", ...args],
+    { cwd: REPO_ROOT, encoding: "utf8" }
+  );
+  try {
+    writeFileSync(artifact, "tested");
+    writeReleaseSbom(sbom);
+    const digest = sha256(artifact);
+    writeFileSync(`${artifact}.sha256`, `${digest}  specwright.vsix\n`);
+    writeFileSync(resolve(directory, "specwright.artifact-set.json"), JSON.stringify({
+      schemaVersion: 2,
+      source: { commit: "abc123" },
+      components: [{
+        kind: "vscode-extension",
+        version: "1.2.3",
+        artifact: { file: "specwright.vsix", sha256: digest },
+        sbom: { file: "specwright.sbom.cdx.json", sha256: sha256(sbom) },
+      }],
+    }));
+
+    for (const args of [
+      ["--out", artifact, "--commit", "abc123", "--version", "1.2.3"],
+      [`--out=${artifact}`, "--commit=abc123", "--version=1.2.3"],
+    ]) {
+      const accepted = verify(...args);
+      assert.equal(accepted.status, 0, accepted.stderr);
+      assert.equal(accepted.stdout.trim(), `verified sha256: ${digest} (commit abc123, version 1.2.3)`);
+    }
+    for (const [args, checked] of [
+      [[], "commit not checked, version not checked"],
+      [["--commit=abc123"], "commit abc123, version not checked"],
+      [["--version=1.2.3"], "commit not checked, version 1.2.3"],
+    ]) {
+      assert.equal(verify("--out", artifact, ...args).stdout.trim(), `verified sha256: ${digest} (${checked})`);
+    }
+    for (const [args, message] of [
+      [["--commit=other"], /commit mismatch/u],
+      [["--version=2.0.0"], /version mismatch/u],
+      [["--comit", "other"], /Unknown option '--comit'/u],
+      [["--commit="], /--commit needs a value/u],
+      [["--commit", ""], /--commit needs a value/u],
+      [["other"], /Unexpected argument 'other'\. With npm, add after --: --<flag> other$/mu],
+      [["--commit", "other", "--commit", "abc123"], /--commit was given more than once/u],
+    ]) {
+      const rejected = verify("--out", artifact, ...args);
+      assert.equal(rejected.status, 1, `accepted ${args.join(" ")}`);
+      assert.match(rejected.stderr, message);
+      assert.doesNotMatch(rejected.stdout, /verified/u);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the release scripts run when invoked through a symlinked path", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "specwright-link-test-"));
+  const link = resolve(directory, "scripts");
+  const invoke = (script, ...args) => spawnSync(process.execPath, [resolve(link, script), ...args], { encoding: "utf8" });
+  try {
+    symlinkSync(resolve(REPO_ROOT, "scripts"), link, "junction");
+    const release = invoke("release.mjs", "--version", "9999.0.0", "--dry-run");
+    assert.equal(release.status, 0, release.stderr);
+    assert.match(release.stdout, /release\.mjs \(dry-run\)/u);
+    assert.equal(invoke("release-artifact.mjs", "--verify", "--commit", "WRONG").status, 1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("spawnPlan shells only npm on Windows and keeps vsce paths away from the shell", () => {
   assert.deepEqual(spawnPlan("git", ["rev-parse", "HEAD"], "win32"), {
     file: "git",
     args: ["rev-parse", "HEAD"],
     shell: false,
   });
-  assert.deepEqual(spawnPlan("npx", ["vsce", "package", "--out", "C:\\a dir\\x.vsix"], "win32"), {
-    file: "npx",
-    args: ["vsce", "package", "--out", "\"C:\\a dir\\x.vsix\""],
-    shell: true,
-  });
+  const out = "C:\\a & b\\%TEMP%^\\x.vsix";
+  const vsce = spawnPlan("vsce", ["package", "--out", out], "win32");
+  assert.equal(vsce.file, process.execPath);
+  assert.equal(vsce.shell, false);
+  assert.deepEqual(vsce.args.slice(1), ["package", "--out", out]);
+  assert.ok(existsSync(vsce.args[0]), `missing ${vsce.args[0]}`);
+  assert.deepEqual(spawnPlan("npm", ["sbom"], "win32"), { file: "npm", args: ["sbom"], shell: true });
   assert.deepEqual(spawnPlan("npm", ["sbom"], "linux"), {
     file: "npm",
     args: ["sbom"],
@@ -515,6 +595,143 @@ test("pathsFor anchors a relative --out to the repo root and derives the set fro
   assert.equal(defaulted.vsixPath, resolve(REPO_ROOT, "dist", "specwright-1.2.3.vsix"));
 });
 
+test("release arguments keep dry-run after an equals form and reject anything unknown", () => {
+  assert.deepEqual({ ...parseReleaseArgs(["--type=minor", "--dry-run"]) }, { type: "minor", "dry-run": true });
+  assert.deepEqual({ ...parseReleaseArgs(["--version", "1.2.3", "--date=2026-10-11"]) }, { version: "1.2.3", date: "2026-10-11" });
+  for (const argv of [["--dryrun"], ["--type=minor", "--dry_run"], ["--type", "--dry-run"], ["minor"], ["--dry-run=yes"], ["--date"]]) {
+    assert.throws(
+      () => parseReleaseArgs(argv),
+      (error) => error.name === "TypeError" && !/To specify|Did you forget/u.test(error.message),
+      argv.join(" ")
+    );
+  }
+  for (const version of ["", "1.2", "v1.2.3"]) {
+    assert.throws(() => parseReleaseArgs([`--version=${version}`]), /--version must be X\.Y\.Z/u);
+  }
+  assert.throws(() => parseReleaseArgs(["--type=patch", "--type", "minor"]), /--type was given more than once/u);
+});
+
+test("release arguments refuse every known flag that npm kept for itself", () => {
+  for (const [argv, kept, flag] of [
+    [["--type", "minor"], { npm_config_dry_run: "true" }, "--dry-run"],
+    [[], { npm_config_type: "minor" }, "--type=minor"],
+    [[], { NPM_CONFIG_DRY_RUN: "true" }, "--dry-run"],
+    [[], { npm_config_dryrun: "true" }, "--dry-run"],
+    [[], { "npm_config_Dry-Run": "" }, "--dry-run"],
+    [["2026-10-11"], { npm_config_date: "true" }, "--date=<value>"],
+    [[], { npm_config_version: "1.2.3", npm_config_dry_run: "true" }, "--version=1.2.3 --dry-run"],
+    [[], { npm_config_dry_run: "true", NPM_CONFIG_DRYRUN: "true" }, "--dry-run"],
+    [["--type", "minor", "minor"], { npm_config_dry_run: "true", npm_config_type: "true" }, "--dry-run"],
+  ]) {
+    assert.throws(
+      () => parseReleaseArgs(argv, kept),
+      (error) => error.message.endsWith(`, and add after --: ${flag}`) && !error.message.includes("npm run")
+    );
+  }
+  for (const [argv, setting, value] of [
+    [["--type", "minor"], "npm_config_type", "major"],
+    [["--type=minor"], "npm_config_type", "major"],
+    [["--type", "patch", "--dry-run"], "NPM_CONFIG_DRY_RUN", "true"],
+  ]) {
+    assert.throws(() => parseReleaseArgs(argv, { [setting]: value }), (error) => {
+      assert.ok(error.message.includes(setting));
+      assert.match(error.message, /already receives its own --/u);
+      assert.doesNotMatch(error.message, /npm run/u);
+      return true;
+    });
+  }
+  assert.deepEqual({ ...parseReleaseArgs([], { npm_config_comit: "x", npm_config_user_agent: "npm" }) }, {});
+  const longer = { npm_config_commit_hooks: "false", npm_config_git_tag_version: "false", npm_config_save_exact: "true", npm_config_dry_run_all: "true" };
+  assert.deepEqual({ ...parseFlags([], { commit: { type: "string" }, "dry-run": { type: "boolean" }, version: { type: "string" } }, longer) }, {});
+  assert.deepEqual({ ...parseReleaseArgs(["--dry-run"], {}) }, { "dry-run": true });
+});
+
+test("a failed release restores the version bump only in an unchanged checkout", () => {
+  const before = Object.fromEntries(["package.json", "package-lock.json", "CHANGELOG.md"]
+    .map((file) => [file, readFileSync(resolve(REPO_ROOT, file), "utf8")]));
+  const unchanged = {
+    "git rev-parse HEAD": "parent-sha",
+    "git symbolic-ref HEAD": "refs/heads/main",
+    "git write-tree": "staged-tree",
+    "git diff --name-only": "",
+    "git diff --cached --name-only": Object.keys(before).join("\n"),
+  };
+  const rollback = (changes, { tree } = { tree: "staged-tree" }) => {
+    const prepared = { parent: "parent-sha", branch: "refs/heads/main", tree, before, bumped: before };
+    const commands = [];
+    const state = { ...unchanged, ...changes };
+    rollbackVersionBump(prepared, { read: (command) => state[command], run: (command) => commands.push(command) });
+    return commands;
+  };
+  assert.deepEqual(rollback({}), [
+    "git restore --source=HEAD --staged --worktree package.json package-lock.json CHANGELOG.md",
+  ]);
+  for (const change of [
+    { "git rev-parse HEAD": "other-sha" },
+    { "git symbolic-ref HEAD": "refs/heads/other" },
+    { "git write-tree": "other-tree" },
+    { "git diff --name-only": "CHANGELOG.md" },
+    { "git diff --name-only": undefined },
+  ]) {
+    assert.deepEqual(rollback(change), [], JSON.stringify(change));
+  }
+  const beforeStaging = (changes) => rollback({ "git diff --cached --name-only": "", ...changes }, {});
+  assert.equal(beforeStaging({}).length, 1);
+  for (const change of [
+    { "git rev-parse HEAD": "other-sha" },
+    { "git symbolic-ref HEAD": "refs/heads/other" },
+    { "git diff --name-only": undefined },
+    { "git diff --cached --name-only": undefined },
+  ]) {
+    assert.deepEqual(beforeStaging(change), [], `before staging: ${JSON.stringify(change)}`);
+  }
+});
+
+test("a release needs at least one entry under Unreleased", () => {
+  const older = "\n## [1.0.0] - 2026-01-01\n### Added\n\n- Old entry.\n";
+  assert.equal(changelogProblem(`# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- New entry.\n${older}`), undefined);
+  assert.equal(changelogProblem("## Unreleased\r\n- New entry.\r\n"), undefined);
+  assert.match(changelogProblem(`# Changelog\n${older}`), /no '## Unreleased'/u);
+  for (const empty of ["## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n", "## [Unreleased]\r\n\r\n"]) {
+    assert.match(changelogProblem(`${empty}${older}`), /no entries under Unreleased/u);
+    assert.match(changelogProblem(empty), /no entries under Unreleased/u);
+  }
+});
+
+test("dev packaging names the source state from before its own version bump", () => {
+  const { version } = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
+  const nameFor = (initialStatus) => {
+    let status = initialStatus;
+    return basename(bumpAndName({
+      capture: (_name, args) => (args[0] === "status" ? status : "abc1234"),
+      run: () => { status = "M package.json"; },
+    }));
+  };
+  assert.equal(nameFor(""), `specwright-${version}-gabc1234.vsix`);
+  assert.equal(nameFor("M src/extension.ts"), `specwright-${version}-gabc1234-dirty.vsix`);
+  assert.equal(
+    basename(bumpAndName({ capture: () => { throw new Error("no git"); }, run: () => {} })),
+    `specwright-${version}-gnogit.vsix`
+  );
+});
+
+test("the dev packaging script starts when it is invoked", () => {
+  const cwd = mkdtempSync(resolve(tmpdir(), "specwright-package-test-"));
+  try {
+    mkdirSync(resolve(cwd, "scripts"));
+    for (const script of ["package-vsix.mjs", "release-artifact.mjs"]) {
+      copyFileSync(resolve(REPO_ROOT, "scripts", script), resolve(cwd, "scripts", script));
+    }
+    // An unreadable package.json stops npm version, so nothing is ever packaged.
+    writeFileSync(resolve(cwd, "package.json"), "{");
+    const result = spawnSync(process.execPath, ["scripts/package-vsix.mjs"], { cwd, encoding: "utf8" });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /bumping patch version/u);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 test("release orchestration keeps artifact gates mandatory and ordered", () => {
   // Strip line comments so a commented-out gate cannot satisfy the assertions.
   const release = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8")
@@ -523,11 +740,13 @@ test("release orchestration keeps artifact gates mandatory and ordered", () => {
   const ordered = [
     "runPipeline();",
     "commitRelease(next);",
-    "packageAndTest();",
+    "rollbackVersionBump(prepared);",
+    "packageAndTest(next, release);",
     "rollbackReleaseCommit(release);",
     "tagRelease(next, release);",
   ].map((needle) => release.indexOf(needle));
   assert.ok(ordered.every((index) => index >= 0));
+  assert.match(release, /npm run verify:release -- --commit \$\{release\.sha\} --version \$\{newVersion\}/u);
   assert.deepEqual(ordered, [...ordered].sort((left, right) => left - right));
   assert.ok(release.indexOf('log("  git push origin main")') < release.indexOf("git push origin v${next}"));
   assert.doesNotMatch(release, /reset --hard/u);
@@ -537,9 +756,60 @@ test("release orchestration keeps artifact gates mandatory and ordered", () => {
   );
 });
 
-test("release gates preserve concurrent edits and commits and tag only the tested commit", () => {
+test("release gates preserve concurrent edits and commits and tag only the tested commit", async (t) => {
   const script = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8");
-  for (const change of ["clean", "fail", "unstaged", "staged", "commit", "switch", "before", "before-staged", "success-commit"]) {
+  // npm version rewrites a whole JSON file, so a release must not depend on how the file was formatted.
+  const reformatted = {
+    "releases a package.json with an object on one line": { "package.json": (text) => text.replace('"scripts"', '"items": { "type": "string" },\n  "scripts"') },
+    "releases JSON files without a trailing newline": { "package.json": (text) => text.trimEnd(), "package-lock.json": (text) => text.trimEnd() },
+    "releases a package.json with an escaped letter": { "package.json": (text) => text.replace('"scripts"', '"author": "Ren\\u00e9",\n  "scripts"') },
+    "releases a lock whose root version is behind": { "package-lock.json": (text) => text.replaceAll(/("name": "fixture",\s+"version": )"1\.0\.0"/gu, '$1"0.9.0"') },
+  };
+  const released = { clean: "v1.0.1", "npm-clean": "v1.1.0", ...Object.fromEntries(Object.keys(reformatted).map((name) => [name, "v1.0.1"])) };
+  const npmArgs = {
+    "npm-clean": ["release:minor"],
+    "npm-dry-run": ["release:minor", "--", "--dry-run"],
+    "npm-kept-flag": ["release", "--dry-run"],
+    "npm-kept-joined": ["release", "--dryrun"],
+    "npm-kept-upper": ["release"],
+    "npm-kept-type": ["release", "--type", "minor", "--", "--dry-run"],
+    "npm-kept-type-moved": ["release", "--", "--type=minor", "--dry-run"],
+    "npm-kept-override": ["release:minor", "--type", "major"],
+    "npm-kept-two": ["release:minor", "--dry-run", "--type", "minor"],
+  };
+  const untouched = {
+    "equals-dry-run": { status: 0, output: /\(dry-run\)/u },
+    "npm-dry-run": { status: 0, output: /\(dry-run\)[\s\S]*bumping 1\.0\.0 → 1\.1\.0/u },
+    "npm-kept-flag": { status: 3, output: /^✗ npm kept npm_config_dry_run=true\. Remove it from before --, npm config and the environment, and add after --: --dry-run$/mu },
+    "npm-kept-joined": { status: 3, output: /and add after --: --dry-run$/mu },
+    "npm-kept-upper": { status: 3, output: /and add after --: --dry-run$/mu },
+    "npm-kept-type": { status: 3, output: /and add after --: --type=(?:minor|<value>)$/mu },
+    "npm-kept-type-moved": { status: 0, output: /\(dry-run\)[\s\S]*bumping 1\.0\.0 → 1\.1\.0/u },
+    "npm-kept-override": { status: 3, output: /its own --type\. Remove it from before --, npm config and the environment\.$/mu },
+    "npm-kept-two": { status: 3, output: /its own --type\. Remove them from .*, and add after --: --dry-run$/mu },
+    "dry run without an Unreleased section promises no insert": { status: 0, output: /^(?![\s\S]*would insert)[\s\S]*no '## Unreleased'/u },
+  };
+  // Each edit is saved at the named moment, before the named step fails.
+  const files = ["package.json", "package-lock.json", "CHANGELOG.md"];
+  const edits = {};
+  for (const file of files) {
+    for (const step of ["bump", "add", "tree"]) edits[`unstaged ${file} edit, then ${step} fails`] = { file, mode: "unstaged", step, when: "npm version" };
+    for (const mode of ["staged", "index only"]) edits[`${mode} ${file} edit, then bump fails`] = { file, mode, step: "bump", when: "npm version" };
+    for (const mode of ["unstaged", "staged", "index only"]) edits[`${mode} ${file} edit during npm version is not released`] = { file, mode, step: "none", when: "npm version" };
+    edits[`${file} edit during git add is not released`] = { file, mode: "unstaged", step: "none", when: "git add" };
+    edits[`${file} put back before git add is not released`] = { file, mode: "put back", step: "none", when: "git add" };
+    edits[`${file} deleted during npm version is named`] = { file, mode: "deleted", step: "none", when: "npm version" };
+  }
+  edits["package.json edit staged right after git add is not released"] = { file: "package.json", mode: "index only", step: "none", when: "git write-tree" };
+  edits["package-lock.json cut short during git add is named"] = { file: "package-lock.json", mode: "cut short", step: "none", when: "git add" };
+  edits["another file staged during npm version is not released"] = { file: "notes", mode: "staged", step: "none", when: "npm version" };
+  edits["another file staged during git add is not released"] = { file: "notes", mode: "staged", step: "none", when: "git add" };
+  edits["CHANGELOG.md edit right after the clean-tree check is not released"] = { file: "CHANGELOG.md", mode: "unstaged", step: "none", when: "git rev-parse --abbrev-ref HEAD" };
+  const restore = "git restore --source=HEAD --staged --worktree package.json package-lock.json CHANGELOG.md";
+  for (const change of [...Object.keys(released), ...Object.keys(untouched), ...Object.keys(edits), "empty-changelog", "bump", "bump-other-staged", "add", "tree", "locked", "lint", "hook", "fail", "unstaged", "staged", "commit", "switch", "before", "before-staged", "success-commit"]) await t.test(change, () => {
+    const edit = edits[change] ?? (change === "bump-other-staged" ? { file: "notes", mode: "staged", when: "npm version" } : undefined);
+    const dryRunWithoutSection = change.startsWith("dry run without");
+    const step = edit?.step ?? (reformatted[change] || dryRunWithoutSection ? "none" : change.replace("-other-staged", ""));
     const cwd = mkdtempSync(resolve(tmpdir(), "specwright-release-"));
     const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     try {
@@ -550,11 +820,21 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       git("config", "tag.gpgSign", "false");
       mkdirSync(resolve(cwd, "scripts"));
       const fixture = script.replace('  log(`$ ${cmd}`);', `
+        if (cmd.startsWith("npm version")) {
+          saveEdit(cmd);
+          execSync(cmd, { cwd: REPO_ROOT, stdio: "ignore" });
+          if ("${step}" === "bump") throw new Error("npm version failed");
+        }
+        if (cmd.startsWith("git add package.json")) saveEdit(cmd);
+        if (cmd.startsWith("git add package.json") && "${step}" === "add") throw new Error("git add failed");
+        if (cmd.startsWith("git add package.json") && "${step}" === "locked") writeFileSync(resolve(REPO_ROOT, ".git", "index.lock"), "");
+        if (cmd === "npm run lint" && "${step}" === "lint") throw new Error("lint failed");
+        if (cmd.startsWith("git commit") && "${change}" === "hook") throw new Error("commit hook failed");
         if (cmd === "npm run test:coverage" && "${change}".startsWith("before")) {
           writeFileSync(CHANGELOG_PATH, "manual edit");
           if ("${change}" === "before-staged") run("git add CHANGELOG.md");
         }
-        if (cmd === "npm run verify:release") {
+        if (cmd.startsWith("npm run verify:release")) {
           if (["unstaged", "staged", "commit", "success-commit"].includes("${change}")) {
             writeFileSync(resolve(REPO_ROOT, "notes"), "keep me");
             if ("${change}" !== "unstaged") run("git add notes");
@@ -564,30 +844,127 @@ test("release gates preserve concurrent edits and commits and tag only the teste
             }
           }
           if ("${change}" === "switch") run("git switch -c other");
-          if (!["clean", "switch", "success-commit"].includes("${change}")) throw new Error("gate failed");
+          if (!["clean", "npm-clean", "equals-dry-run", "npm-dry-run", "npm-kept-type-moved", "empty-changelog", "switch", "success-commit"].includes("${change}") && ${step !== "none"}) throw new Error("gate failed");
         }
         if (cmd.startsWith("npm ")) return;
-      `);
+      `).replace("function runCapture(cmd) {", `function runCapture(cmd) {
+        if (cmd === "git write-tree") saveEdit(cmd);
+        if (cmd === "git write-tree" && "${step}" === "tree") throw new Error("git write-tree failed");
+      `).replace(/(function tryCapture\(cmd\) \{\n\s*try \{\n)(.*)return (.*);\n/u, `$1$2const answer = $3;
+        saveEdit(cmd);
+        return answer;
+      `) + `
+        import { unlinkSync } from "node:fs";
+        function saveEdit(cmd) {
+          const edit = ${JSON.stringify(edit ?? null)};
+          if (!edit || process.env.FIXTURE_RETRY || !cmd.startsWith(edit.when)) return;
+          const path = resolve(REPO_ROOT, edit.file);
+          const before = readFileSync(path, "utf8");
+          if (edit.mode === "deleted") return unlinkSync(path);
+          if (edit.mode === "put back") return writeFileSync(path, execSync("git show HEAD:" + edit.file));
+          if (edit.mode === "cut short") return writeFileSync(path, before.slice(0, 40));
+          writeFileSync(path, edit.file.endsWith(".json") ? before.replace("{", '{ "mine": true,') : before + "- Mine.\\n");
+          if (edit.mode !== "unstaged") execSync("git add " + edit.file, { cwd: REPO_ROOT });
+          if (edit.mode === "index only") writeFileSync(path, before);
+        }
+      `;
+      assert.equal(fixture.match(/saveEdit\(cmd\);/gu).length, 4);
       writeFileSync(resolve(cwd, "scripts/release.mjs"), fixture);
-      writeFileSync(resolve(cwd, "package.json"), '{"version":"1.0.0"}');
-      writeFileSync(resolve(cwd, "package-lock.json"), "{}");
-      writeFileSync(resolve(cwd, "CHANGELOG.md"), "## [Unreleased]\n");
+      copyFileSync(resolve(REPO_ROOT, "scripts", "release-artifact.mjs"), resolve(cwd, "scripts/release-artifact.mjs"));
+      const scripts = { release: "node scripts/release.mjs", "release:minor": "node scripts/release.mjs --type minor" };
+      writeFileSync(resolve(cwd, "package.json"), `${JSON.stringify({ name: "fixture", version: "1.0.0", scripts }, null, 2)}\n`);
+      writeFileSync(resolve(cwd, "package-lock.json"), `${JSON.stringify({
+        name: "fixture", version: "1.0.0", lockfileVersion: 3, requires: true, packages: { "": { name: "fixture", version: "1.0.0" }, "node_modules/same-version": { version: "1.0.0" } },
+      }, null, 2)}\n`);
+      writeFileSync(resolve(cwd, "CHANGELOG.md"), change === "empty-changelog" ? "## [Unreleased]\n" : dryRunWithoutSection ? "# Changelog\n" : "## [Unreleased]\n\n- Entry.\n");
+      for (const [file, reformat] of Object.entries(reformatted[change] ?? {})) {
+        const text = readFileSync(resolve(cwd, file), "utf8");
+        assert.notEqual(reformat(text), text);
+        writeFileSync(resolve(cwd, file), reformat(text));
+      }
+      const [manifest, lock] = files.slice(0, 2).map((file) => JSON.parse(readFileSync(resolve(cwd, file), "utf8")));
       writeFileSync(resolve(cwd, "notes"), "initial");
       git("add", ".");
       git("commit", "-qm", "initial");
       const parent = git("rev-parse", "HEAD");
-      const result = spawnSync(process.execPath, ["scripts/release.mjs"], { cwd, encoding: "utf8" });
+      const plan = npmArgs[change]
+        ? spawnPlan("npm", ["run", ...npmArgs[change]])
+        : { file: process.execPath, args: ["scripts/release.mjs", ...(change === "equals-dry-run" || dryRunWithoutSection ? ["--type=minor", "--dry-run"] : [])], shell: false };
+      const result = spawnSync(plan.file, plan.args, {
+        cwd,
+        shell: plan.shell,
+        encoding: "utf8",
+        env: change === "npm-kept-upper" ? { ...process.env, NPM_CONFIG_DRY_RUN: "true" } : process.env,
+      });
+      if (edits[change]) {
+        const stagedFirst = edit.step === "none" && edit.when === "npm version" && ["staged", "index only"].includes(edit.mode);
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, stagedFirst ? /✗ Index changed during version bump\./u : new RegExp(`Other changes in [^\\n]*${escapeRegex(edit.file)}`, "u"));
+        assert.ok(result.stderr.includes(restore), result.stderr);
+        assert.doesNotMatch(result.stderr, /^\s+at /mu);
+        assert.equal(git("rev-parse", "HEAD"), parent);
+        assert.equal(git("tag"), "");
+        if (edit.step === "none") {
+          // npm itself fails without a package.json; every other case is stopped by the script.
+          assert.equal(result.status, edit.mode === "deleted" && edit.file === "package.json" ? 1 : 2, result.stderr);
+          const onDisk = resolve(cwd, edit.file);
+          if (edit.mode === "deleted") assert.equal(existsSync(onDisk), false);
+          else if (edit.mode === "put back") assert.equal(readFileSync(onDisk, "utf8").trim(), git("show", `HEAD:${edit.file}`));
+          else if (edit.mode === "cut short") assert.equal(readFileSync(onDisk, "utf8").length, 40);
+          else if (edit.mode !== "index only") assert.match(readFileSync(onDisk, "utf8"), /mine/iu);
+          if (["staged", "index only"].includes(edit.mode)) assert.match(git("show", `:${edit.file}`), /mine/iu);
+          git(...restore.split(" ").slice(1));
+          assert.equal(git("status", "--porcelain"), edit.file === "notes" ? "M  notes" : "");
+          if (edit.file === "notes") git("commit", "-qm", "notes");
+          const retry = spawnSync(process.execPath, ["scripts/release.mjs"], { cwd, encoding: "utf8", env: { ...process.env, FIXTURE_RETRY: "1" } });
+          assert.equal(retry.status, 0, retry.stderr);
+          assert.equal(git("tag"), "v1.0.1");
+          return;
+        }
+        if (edit.mode !== "index only") assert.match(readFileSync(resolve(cwd, edit.file), "utf8"), /mine/iu);
+        if (edit.mode !== "unstaged") assert.match(git("show", `:${edit.file}`), /mine/iu);
+        return;
+      }
+      if (change === "locked") {
+        assert.equal(result.status, 1, result.stderr);
+        const failures = [/✗ Command failed: git add/u, /^! Restore failed: fatal: .*index\.lock/mu].map((line) => result.stderr.search(line));
+        assert.ok(failures[0] >= 0 && failures[0] < failures[1], result.stderr);
+        assert.ok(result.stderr.includes(restore));
+        assert.doesNotMatch(result.stderr, /^\s+at /mu);
+        return;
+      }
       if (change.startsWith("before")) {
         assert.equal(result.status, 2, result.stderr);
         assert.equal(readFileSync(resolve(cwd, "CHANGELOG.md"), "utf8"), "manual edit");
         assert.equal(git("rev-parse", "HEAD"), parent);
         assert.equal(git("tag"), "");
-        continue;
+        return;
       }
-      assert.equal(result.status, change === "clean" ? 0 : ["switch", "success-commit"].includes(change) ? 2 : 1, result.stderr);
-      assert.equal(git("tag"), change === "clean" ? "v1.0.1" : "");
-      if (change === "clean") assert.equal(git("rev-parse", "v1.0.1^{}"), git("rev-parse", "HEAD"));
-      if (change === "fail") assert.equal(git("rev-parse", "HEAD"), parent);
+      if (untouched[change]) {
+        assert.doesNotMatch(result.stderr, /^✗.*npm run/mu);
+        assert.equal(result.status, untouched[change].status, result.stderr);
+        assert.match(result.stdout + result.stderr, untouched[change].output);
+        assert.equal(git("status", "--porcelain"), "");
+        assert.equal(git("rev-parse", "HEAD"), parent);
+        assert.equal(git("tag"), "");
+        return;
+      }
+      assert.equal(result.status, released[change] ? 0 : ["switch", "success-commit"].includes(change) ? 2 : 1, result.stderr);
+      assert.equal(git("tag"), released[change] ?? "");
+      if (released[change]) assert.equal(git("rev-parse", `${released[change]}^{}`), git("rev-parse", "HEAD"));
+      if (reformatted[change]) {
+        manifest.version = lock.version = lock.packages[""].version = "1.0.1";
+        assert.deepEqual([manifest, lock], files.slice(0, 2).map((file) => JSON.parse(git("show", `HEAD:${file}`))));
+        assert.match(git("show", "HEAD:CHANGELOG.md"), /^## \[1\.0\.1\]/mu);
+      }
+      if (change === "bump-other-staged") {
+        assert.equal(git("status", "--porcelain"), "M  notes");
+        assert.match(readFileSync(resolve(cwd, "notes"), "utf8"), /mine/iu);
+      }
+      if (["empty-changelog", "bump", "add", "tree", "lint", "hook", "fail"].includes(change)) {
+        assert.equal(git("status", "--porcelain"), "", change);
+        assert.equal(git("rev-parse", "HEAD"), parent);
+      }
       if (["unstaged", "staged", "commit", "success-commit"].includes(change)) {
         assert.equal(readFileSync(resolve(cwd, "notes"), "utf8"), "keep me");
         assert.equal(git("diff", "--cached", "--name-only"), change === "staged" ? "notes" : "");
@@ -599,7 +976,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
-  }
+  });
 });
 
 test("release dry run uses an explicit validated changelog date", () => {
@@ -617,7 +994,7 @@ test("invalid release dates fail before version or changelog changes", () => {
     if (date !== undefined) args.push(date);
     const result = spawnSync(process.execPath, args, { cwd: REPO_ROOT, encoding: "utf8" });
     assert.equal(result.status, 3);
-    assert.match(result.stderr, /--date must be a valid YYYY-MM-DD date/u);
+    assert.match(result.stderr, date === undefined ? /'--date <value>' argument missing/u : /--date must be a valid YYYY-MM-DD date/u);
     assert.doesNotMatch(result.stdout, /bumping|\$ npm version/u);
   }
   assert.deepEqual(files.map((name) => readFileSync(resolve(REPO_ROOT, name), "utf8")), before);

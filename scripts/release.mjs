@@ -22,27 +22,32 @@ import { execSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isEntryPoint, parseFlags } from "./release-artifact.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const PKG_PATH = resolve(REPO_ROOT, "package.json");
 const CHANGELOG_PATH = resolve(REPO_ROOT, "CHANGELOG.md");
 
-const args = parseArgs(process.argv.slice(2));
-const isDryRun = args["dry-run"] === true;
+const RELEASE_FILES = ["package.json", "package-lock.json", "CHANGELOG.md"];
+const RESTORE_COMMAND = `git restore --source=HEAD --staged --worktree ${RELEASE_FILES.join(" ")}`;
+const MANUAL_RESTORE = `Save any edits you want to keep, then run: ${RESTORE_COMMAND}`;
+const UNRELEASED_HEADER = /^## \[?Unreleased\]?\s*$/m;
 
-function parseArgs(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === "--dry-run") {
-      out[a.slice(2)] = true;
-    } else if (a.startsWith("--")) {
-      out[a.slice(2)] = argv[i + 1];
-      i += 1;
-    }
+let args = {};
+// Only main() may turn this off, so importing this module can never change the repository.
+let isDryRun = true;
+
+export function parseReleaseArgs(argv, env) {
+  const values = parseFlags(argv, {
+    type: { type: "string" },
+    version: { type: "string" },
+    date: { type: "string" },
+    "dry-run": { type: "boolean" },
+  }, env);
+  if (values.version !== undefined && !/^\d+\.\d+\.\d+$/.test(values.version)) {
+    throw new Error(`--version must be X.Y.Z, got '${values.version}'`);
   }
-  return out;
+  return values;
 }
 
 function log(msg) { console.log(`▸ ${msg}`); }
@@ -108,13 +113,7 @@ function bumpVersion(current, type) {
 }
 
 function resolveNewVersion(currentVersion) {
-  if (args.version) {
-    if (!/^\d+\.\d+\.\d+$/.test(args.version)) {
-      die(3, `--version must be X.Y.Z, got '${args.version}'`);
-    }
-    return args.version;
-  }
-  return bumpVersion(currentVersion, args.type ?? "patch");
+  return args.version ?? bumpVersion(currentVersion, args.type ?? "patch");
 }
 
 function resolveReleaseDate() {
@@ -137,6 +136,21 @@ function ensureTagFree(newVersion) {
   if (existing === tag) die(4, `tag '${tag}' already exists`);
 }
 
+export function changelogProblem(changelog) {
+  const match = UNRELEASED_HEADER.exec(changelog);
+  if (!match) return "CHANGELOG.md has no '## Unreleased' or '## [Unreleased]' section.";
+  const [section] = changelog.slice(match.index + match[0].length).split(/^## /m, 1);
+  const hasEntry = section.split("\n").some((line) => line.trim() !== "" && !line.startsWith("#"));
+  return hasEntry ? undefined : "CHANGELOG.md has no entries under Unreleased.";
+}
+
+function ensureChangelogEntries(changelog) {
+  const problem = changelogProblem(changelog);
+  if (problem === undefined) return;
+  if (!isDryRun) die(1, problem);
+  warn(`${problem} (would fail on a real run; continuing for dry-run only).`);
+}
+
 // 4. Update package.json AND package-lock.json in lockstep.
 // `npm version --no-git-tag-version` bumps the version in both files (and only the
 // package's own version fields — never a dependency that happens to share the string)
@@ -154,26 +168,14 @@ function updatePackageVersion(newVersion) {
 
 // 5. Update CHANGELOG: move ## [Unreleased] content into a dated header,
 //    leave a fresh empty ## [Unreleased] above for the next round.
-function updateChangelog(newVersion, releaseDate) {
-  const original = readFileSync(CHANGELOG_PATH, "utf-8");
-  // Accept both `## Unreleased` and `## [Unreleased]` (Keep-a-Changelog style).
-  const unreleasedHeader = /^## \[?Unreleased\]?\s*$/m;
-  const match = unreleasedHeader.exec(original);
-  if (!match) {
-    warn("CHANGELOG.md has no '## Unreleased' or '## [Unreleased]' section — skipping CHANGELOG update.");
-    return;
-  }
-  // Preserve whichever style the file uses for the new Unreleased header.
-  const preservedHeader = match[0];
-  const updated = original.replace(
-    unreleasedHeader,
-    `${preservedHeader}\n\n## [${newVersion}] - ${releaseDate}`
-  );
+function updateChangelog(prepared, newVersion, releaseDate) {
   if (isDryRun) {
-    log(`(dry-run) would insert '## [${newVersion}] - ${releaseDate}' below '${preservedHeader}'`);
+    if (UNRELEASED_HEADER.test(prepared.before["CHANGELOG.md"])) log(`(dry-run) would insert '## [${newVersion}] - ${releaseDate}' below the Unreleased header`);
     return;
   }
-  writeFileSync(CHANGELOG_PATH, updated);
+  // An edit saved during the version bump stays as it is; filesNotReadyToCommit reports it.
+  if (!holds("CHANGELOG.md", prepared.before)) return;
+  writeFileSync(CHANGELOG_PATH, prepared.bumped["CHANGELOG.md"]);
   log(`CHANGELOG.md → new section '## [${newVersion}] - ${releaseDate}'`);
 }
 
@@ -185,25 +187,108 @@ function runPipeline() {
   run("npm run test:contracts");
 }
 
+function readReleaseFiles() {
+  return Object.fromEntries(RELEASE_FILES.map((file) => [file, readFileSync(resolve(REPO_ROOT, file), "utf-8")]));
+}
+
+// What each release file should say once this run has bumped it.
+function bumpedFiles(before, next, releaseDate) {
+  const withVersion = (text) => {
+    const json = JSON.parse(text);
+    json.version = next;
+    if (json.packages?.[""]) json.packages[""].version = next;
+    return JSON.stringify(json);
+  };
+  return {
+    "package.json": withVersion(before["package.json"]),
+    "package-lock.json": withVersion(before["package-lock.json"]),
+    // Keep whichever style the file uses for the Unreleased header.
+    "CHANGELOG.md": before["CHANGELOG.md"].replace(UNRELEASED_HEADER, (header) => `${header}\n\n## [${next}] - ${releaseDate}`),
+  };
+}
+
+function holds(file, expected) {
+  // npm version rewrites a whole JSON file, so its formatting says nothing about who changed it.
+  const content = (text) => (file.endsWith(".json") ? JSON.stringify(JSON.parse(text)) : text);
+  try {
+    return content(readFileSync(resolve(REPO_ROOT, file), "utf-8")) === content(expected[file]);
+  } catch {
+    return false; // Missing, unreadable or cut short.
+  }
+}
+
+// To be restored, a file may hold its original content or this run's: neither is anyone's edit.
+function filesWithOtherEdits({ before, bumped }, read) {
+  const [staged, unstaged] = ["git diff --cached --name-only", "git diff --name-only"]
+    .map((command) => read(command)?.split("\n"));
+  // When git cannot answer, treat every file as edited.
+  if (!staged || !unstaged) return RELEASE_FILES;
+  return RELEASE_FILES.filter((file) => !(holds(file, before) || holds(file, bumped))
+    // Staged text that matches neither HEAD nor the file on disk is somebody else's.
+    || (staged.includes(file) && unstaged.includes(file)));
+}
+
+// To be committed, a file must hold this run's version, on disk and staged, and nothing else may be staged.
+function filesNotReadyToCommit({ bumped }) {
+  const staged = runCapture("git diff --cached --name-only").split("\n").filter(Boolean);
+  const unstaged = runCapture("git diff --name-only").split("\n");
+  return [
+    ...RELEASE_FILES.filter((file) => !holds(file, bumped) || unstaged.includes(file)),
+    ...staged.filter((file) => !RELEASE_FILES.includes(file)),
+  ];
+}
+
+function isCheckedOut(commit, branch, read = tryCapture) {
+  return read("git rev-parse HEAD") === commit && read("git symbolic-ref HEAD") === branch;
+}
+
+function unchangedBump(prepared, read = tryCapture) {
+  return isCheckedOut(prepared.parent, prepared.branch, read)
+    && read("git write-tree") === prepared.tree
+    && read("git diff --name-only") === "";
+}
+
+function restoreBlocker(prepared, read) {
+  if (!isCheckedOut(prepared.parent, prepared.branch, read)) return "HEAD or the branch changed";
+  const edited = filesWithOtherEdits(prepared, read);
+  if (edited.length > 0) return `Other changes in ${edited.join(", ")}`;
+  const frozen = prepared.tree !== undefined;
+  return frozen && !unchangedBump(prepared, read) ? "The checkout changed during the source gates" : undefined;
+}
+
+export function rollbackVersionBump(prepared, git = { read: tryCapture, run }) {
+  const blocker = restoreBlocker(prepared, git.read);
+  if (blocker) {
+    warn(`${blocker}. Nothing was restored. ${MANUAL_RESTORE}`);
+    return;
+  }
+  try {
+    git.run(RESTORE_COMMAND, { stdio: "pipe" });
+  } catch (error) {
+    const [reason] = String(error.stderr || error.message).trim().split("\n");
+    warn(`Restore failed: ${reason} ${MANUAL_RESTORE}`);
+    return;
+  }
+  warn(`Release was not committed. Restored ${RELEASE_FILES.join(", ")}.`);
+}
+
 // 7. Commit the exact source state that the artifact identifies.
 function commitRelease(newVersion) {
   run(`git commit -m "chore(release): v${newVersion}"`);
 }
 
 // 8. Build once, package once, and test that exact VSIX.
-function packageAndTest() {
+function packageAndTest(newVersion, release) {
   run("npm run build:release");
   run("npm run package:release");
   run("npm run test:integration:built");
   run("npm run test:vsix:built");
-  run("npm run verify:release");
+  run(`npm run verify:release -- --commit ${release.sha} --version ${newVersion}`);
 }
 
 // Never change a different checkout or discard edits made while the artifact gates ran.
 function unchangedRelease(release) {
-  return tryCapture("git rev-parse HEAD") === release.sha
-    && tryCapture("git symbolic-ref HEAD") === release.branch
-    && tryCapture("git status --porcelain") === "";
+  return isCheckedOut(release.sha, release.branch) && tryCapture("git status --porcelain") === "";
 }
 
 function tagRelease(newVersion, release) {
@@ -224,39 +309,58 @@ function rollbackReleaseCommit(release) {
 
 // --- main ---
 
-(function main() {
+function main() {
+  try {
+    args = parseReleaseArgs(process.argv.slice(2));
+  } catch (error) {
+    die(3, error.message);
+  }
+  isDryRun = args["dry-run"] === true;
+
   log(`release.mjs ${isDryRun ? "(dry-run)" : ""}`);
   const releaseDate = resolveReleaseDate();
 
-  const pkg = JSON.parse(readFileSync(PKG_PATH, "utf-8"));
-  const current = pkg.version;
+  // Read before the clean-tree check, so an edit saved after this point never counts as ours.
+  const before = readReleaseFiles();
+  const current = JSON.parse(before["package.json"]).version;
   const next = resolveNewVersion(current);
   log(`bumping ${current} → ${next}`);
 
   ensureCleanTree();
   ensureTagFree(next);
+  ensureChangelogEntries(before["CHANGELOG.md"]);
 
   const parent = runCapture("git rev-parse HEAD");
   const branch = isDryRun ? "" : runCapture("git symbolic-ref HEAD");
-  updatePackageVersion(next);
-  updateChangelog(next, releaseDate);
-  // Freeze the release inputs before running the gates. Never stage changes made during testing.
-  if (!isDryRun && runCapture("git diff --cached --name-only")) {die(2, "Index changed during version bump.");}
-  run("git add package.json package-lock.json CHANGELOG.md");
-  const tree = isDryRun ? "" : runCapture("git write-tree");
-  runPipeline();
-  if (!isDryRun && (runCapture("git rev-parse HEAD") !== parent || runCapture("git symbolic-ref HEAD") !== branch
-    || runCapture("git write-tree") !== tree || runCapture("git diff --name-only"))) {
-    die(2, "Checkout or index changed before the release commit.");
+  const prepared = { parent, branch, before, bumped: bumpedFiles(before, next, releaseDate), tree: undefined };
+  try {
+    updatePackageVersion(next);
+    updateChangelog(prepared, next, releaseDate);
+    // git add would overwrite an edit that exists only in the index.
+    if (!isDryRun && runCapture("git diff --cached --name-only")) {die(2, `Index changed during version bump. ${MANUAL_RESTORE}`);}
+    // Freeze the release inputs before running the gates. Never stage changes made during testing.
+    run(`git add ${RELEASE_FILES.join(" ")}`);
+    prepared.tree = isDryRun ? "" : runCapture("git write-tree");
+    // git add takes whatever is on disk by then, so check what it staged.
+    const others = isDryRun ? [] : filesNotReadyToCommit(prepared);
+    if (others.length > 0) {die(2, `Other changes in ${others.join(", ")} during the version bump. ${MANUAL_RESTORE}`);}
+    runPipeline();
+    if (!isDryRun && !unchangedBump(prepared)) {
+      die(2, "Checkout or index changed before the release commit.");
+    }
+    commitRelease(next);
+  } catch (error) {
+    console.error(`✗ ${error instanceof Error ? error.message : String(error)}`);
+    rollbackVersionBump(prepared);
+    process.exit(1);
   }
-  commitRelease(next);
   const release = { parent, branch, sha: runCapture("git rev-parse HEAD") };
   if (!isDryRun && (runCapture("git rev-parse HEAD~1") !== parent
-    || runCapture("git show -s --format=%T HEAD") !== tree || !unchangedRelease(release))) {
+    || runCapture("git show -s --format=%T HEAD") !== prepared.tree || !unchangedRelease(release))) {
     die(2, "Unexpected release commit or local changes. No tag was created.");
   }
   try {
-    packageAndTest();
+    packageAndTest(next, release);
   } catch (error) {
     rollbackReleaseCommit(release);
     die(1, error instanceof Error ? error.message : String(error));
@@ -284,4 +388,8 @@ function rollbackReleaseCommit(release) {
   log("If something is wrong, remove the tag and the release commit:");
   log(`  git tag -d v${next}`);
   log(`  git revert ${release.sha}`);
-})();
+}
+
+if (isEntryPoint(import.meta.url)) {
+  main();
+}

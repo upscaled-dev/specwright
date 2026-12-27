@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Refuse to push a scenario's text to an Xray test while another scenario's push to the same test is running, and say so. Pushes to different tests now run side by side. Previously the second push was dropped without a message.
 - Remove the five separate grouping commands, such as "Specwright: None", from the Command Palette. They stay in the **Group tests by** menu.
 - Name the limit when a feature or folder run stops because the generated spec directory has more than 12,000 entries or is nested more than 32 levels deep.
+- The release script stops before changing any file when `CHANGELOG.md` has no entries under Unreleased. It also refuses unknown or repeated flags, and its own flags when npm kept them because they came before `--`, and says which flags to add after `--`. Use `npm run release:minor -- --dry-run`.
 
 ### Fixed
 
@@ -66,6 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run features and folders when the generated spec directory contains a symbolic link, instead of refusing to run. Links are skipped, so specs reached only through a link are left out.
 - List every Specwright setting in **Specwright: Open Support Snapshot**, and leave out debug log entries, which pushed out run and error records.
 - Count a scenario once in its tag group when the feature and the scenario have the same tag.
+- The release script no longer starts a real release from `--type=minor --dry-run` or `npm run release --dry-run`. If the version bump, a source check or the release commit fails, it restores `package.json`, `package-lock.json` and `CHANGELOG.md`. If one of them holds your own edit, it restores nothing and prints the command to run. It also stops before the release commit when one of those files changed during the run or something else was staged.
+- The release script checks the packaged extension against the release commit and version. `npm run package:vsix` adds `-dirty` to the file name only when the tree had changes before its own version bump.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

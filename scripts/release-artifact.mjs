@@ -2,34 +2,33 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const PACKAGE_PATH = resolve(REPO_ROOT, "package.json");
 const CONTENTS_PATH = resolve(SCRIPT_DIR, "package-contents.json");
+const VSCE_PATH = resolve(REPO_ROOT, "node_modules", "@vscode", "vsce", "vsce");
 const DIST_DIR = resolve(REPO_ROOT, "dist");
 const REQUIRED_SBOM_COMPONENTS = [
   "@babel/parser", "@cucumber/cucumber-expressions", "@cucumber/tag-expressions", "@vscode/codicons", "marked", "minisearch",
 ];
 
-// git resolves to git.exe and spawns directly on every platform. npm and npx are
-// .cmd shims on Windows, which Node refuses to spawn without a shell (EINVAL since
-// the CVE-2024-27980 patch); a shell command line needs whitespace-quoted arguments.
+// git resolves to git.exe and spawns directly on every platform. npm is a .cmd shim
+// on Windows, which Node refuses to spawn without a shell (EINVAL since the
+// CVE-2024-27980 patch), so pass npm fixed arguments only. vsce takes checkout paths,
+// and cmd.exe expands % even inside quotes, so it runs from its own entry point.
 export function spawnPlan(name, args, platform = process.platform) {
-  if (platform !== "win32" || name === "git") {
-    return { file: name, args, shell: false };
+  if (name === "vsce") {
+    return { file: process.execPath, args: [VSCE_PATH, ...args], shell: false };
   }
-  return {
-    file: name,
-    args: args.map((arg) => (/\s/u.test(arg) ? `"${arg}"` : arg)),
-    shell: true,
-  };
+  return { file: name, args, shell: platform === "win32" && name === "npm" };
 }
 
-function capture(name, args) {
+export function capture(name, args) {
   const plan = spawnPlan(name, args);
   return execFileSync(plan.file, plan.args, {
     cwd: REPO_ROOT,
@@ -39,7 +38,7 @@ function capture(name, args) {
   }).trim();
 }
 
-function run(name, args) {
+export function run(name, args) {
   const plan = spawnPlan(name, args);
   execFileSync(plan.file, plan.args, { cwd: REPO_ROOT, shell: plan.shell, stdio: "inherit" });
 }
@@ -193,7 +192,7 @@ export function createReleaseArtifact(requestedPath) {
   const commit = releaseCommit();
   mkdirSync(dirname(paths.vsixPath), { recursive: true });
 
-  const listed = listedPackageFiles(capture("npx", ["vsce", "ls", "--no-dependencies"]));
+  const listed = listedPackageFiles(capture("vsce", ["ls", "--no-dependencies"]));
   assertPackageContents(listed, expectedContents());
   console.log(`package contents: ${listed.length} expected files`);
 
@@ -201,7 +200,7 @@ export function createReleaseArtifact(requestedPath) {
   // VSIX without its checksum and manifest, or --verify and the smoke test
   // start from a half-built dist.
   try {
-    run("npx", ["vsce", "package", "--no-dependencies", "--out", paths.vsixPath]);
+    run("vsce", ["package", "--no-dependencies", "--out", paths.vsixPath]);
     const digest = sha256(paths.vsixPath);
     const sbom = productionSbom();
     writeFileSync(paths.sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
@@ -230,27 +229,100 @@ export function createReleaseArtifact(requestedPath) {
   return paths;
 }
 
+// Node resolves symlinks in import.meta.url but not in process.argv.
+export function isEntryPoint(moduleUrl) {
+  const invoked = process.argv[1];
+  return Boolean(invoked) && existsSync(invoked) && realpathSync(invoked) === realpathSync(fileURLToPath(moduleUrl));
+}
+
+function settingName(name) {
+  return name.toLowerCase().replaceAll(/[-_]/gu, "");
+}
+
+// npm keeps a flag given before `--`, or set in its config, and exposes it only as
+// npm_config_<name>. It leaves the case and separators as they were written.
+function refuseKeptFlags(argv, options, env) {
+  const kept = Object.entries(env).flatMap(([setting, value]) => {
+    const spelling = /^npm_config_(.+)$/iu.exec(setting)?.[1] ?? "";
+    const name = Object.keys(options).find((option) => settingName(option) === settingName(spelling));
+    return name ? [{ setting, name, value }] : [];
+  });
+  if (kept.length === 0) return;
+
+  const settings = kept.map(({ setting, value }) => `${setting}=${value}`).join(", ");
+  const notes = new Set();
+  const flags = new Set();
+  for (const { name, value } of kept) {
+    // The script would refuse a second copy of a flag, so do not ask for one.
+    if (argv.some((arg) => arg === `--${name}` || arg.startsWith(`--${name}=`))) {
+      notes.add(` The script already receives its own --${name}.`);
+    } else {
+      // For `--date 2026-10-11` npm records "true" and passes the value on separately.
+      flags.add(options[name].type === "boolean" ? `--${name}` : `--${name}=${value === "true" ? "<value>" : value}`);
+    }
+  }
+  // Name only the flags to add: a full command could drop one the person already typed after --.
+  const addition = flags.size > 0 ? `, and add after --: ${[...flags].join(" ")}` : ".";
+  throw new Error(`npm kept ${settings}.${[...notes].join("")} Remove ${kept.length > 1 ? "them" : "it"} from before --, npm config and the environment${addition}`);
+}
+
+function parseStrictly(config) {
+  try {
+    return parseArgs(config);
+  } catch (error) {
+    // Node adds hints about positional arguments, which these scripts refuse too.
+    throw new TypeError(error.message.split(/\.\s/u, 1)[0]);
+  }
+}
+
+export function parseFlags(argv, options, env = process.env) {
+  refuseKeptFlags(argv, options, env);
+
+  const { values, positionals: [stray], tokens } = parseStrictly({ args: argv, options, allowPositionals: true, tokens: true });
+  if (stray !== undefined) {
+    throw new TypeError(`Unexpected argument '${stray}'. With npm, add after --: --<flag> ${stray}`);
+  }
+  const names = tokens.map(({ name }) => name);
+  const repeated = names.find((name, index) => names.indexOf(name) !== index);
+  if (repeated) {
+    throw new Error(`--${repeated} was given more than once`);
+  }
+  return values;
+}
+
 export function argumentValue(name) {
   const index = process.argv.indexOf(name);
   return index >= 0 ? process.argv[index + 1] : undefined;
 }
 
+function parseArtifactArgs(argv) {
+  const values = parseFlags(argv, {
+    verify: { type: "boolean" },
+    out: { type: "string" },
+    commit: { type: "string" },
+    version: { type: "string" },
+  });
+  // An unset shell variable must not switch off the commit or version check.
+  const empty = Object.keys(values).find((name) => values[name] === "");
+  if (empty) {
+    throw new Error(`--${empty} needs a value`);
+  }
+  return values;
+}
+
 async function main() {
-  const requestedPath = argumentValue("--out");
+  const { verify, out: requestedPath, commit, version } = parseArtifactArgs(process.argv.slice(2));
   const packageJson = JSON.parse(readFileSync(PACKAGE_PATH, "utf8"));
   const { vsixPath } = pathsFor(packageJson.version, requestedPath);
-  if (process.argv.includes("--verify")) {
-    console.log(`verified sha256: ${verifyReleaseArtifact(vsixPath, {
-      commit: argumentValue("--commit"),
-      version: argumentValue("--version"),
-    })}`);
+  if (verify) {
+    const digest = verifyReleaseArtifact(vsixPath, { commit, version });
+    console.log(`verified sha256: ${digest} (commit ${commit ?? "not checked"}, version ${version ?? "not checked"})`);
     return;
   }
   createReleaseArtifact(requestedPath);
 }
 
-const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";
-if (import.meta.url === invokedPath) {
+if (isEntryPoint(import.meta.url)) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

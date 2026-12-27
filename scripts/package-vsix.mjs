@@ -16,10 +16,10 @@
 //
 // Usage: node scripts/package-vsix.mjs   (invoked by `npm run package:vsix`)
 
-import { execSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { capture, isEntryPoint, run } from "./release-artifact.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
@@ -28,32 +28,35 @@ const OUT_DIR = resolve(REPO_ROOT, "packages");
 function log(msg) { console.log(`▸ ${msg}`); }
 function die(msg) { console.error(`✗ ${msg}`); process.exit(1); }
 
-function capture(cmd) {
-  return execSync(cmd, { cwd: REPO_ROOT, encoding: "utf-8" }).trim();
+function sourceSuffix(read) {
+  try {
+    const sha = read("git", ["rev-parse", "--short", "HEAD"]);
+    return read("git", ["status", "--porcelain"]) === "" ? `-g${sha}` : `-g${sha}-dirty`;
+  } catch {
+    log("not a git repository (or git unavailable), tagging build as 'nogit'");
+    return "-gnogit";
+  }
 }
 
-log("bumping patch version");
-execSync("npm version patch --no-git-tag-version", { cwd: REPO_ROOT, stdio: "inherit" });
+export function bumpAndName(commands = { capture, run }) {
+  // Read the source state first: the bump itself dirties the tree.
+  const suffix = sourceSuffix(commands.capture);
+  log("bumping patch version");
+  commands.run("npm", ["version", "patch", "--no-git-tag-version"]);
 
-const { version } = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf-8"));
-if (!version) { die("package.json has no version"); }
-
-let sha = "nogit";
-let dirty = false;
-try {
-  sha = capture("git rev-parse --short HEAD");
-  dirty = capture("git status --porcelain") !== "";
-} catch {
-  log("not a git repository (or git unavailable) — tagging build as 'nogit'");
+  const { version } = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf-8"));
+  if (!version) { die("package.json has no version"); }
+  return resolve(OUT_DIR, `specwright-${version}${suffix}.vsix`);
 }
 
-const suffix = dirty ? `-g${sha}-dirty` : `-g${sha}`;
-const outPath = resolve(OUT_DIR, `specwright-${version}${suffix}.vsix`);
+function main() {
+  const outPath = bumpAndName();
+  mkdirSync(OUT_DIR, { recursive: true });
+  log(`packaging ${outPath}`);
+  run("vsce", ["package", "--no-dependencies", "--out", outPath]);
+  log(`done: ${outPath}`);
+}
 
-mkdirSync(OUT_DIR, { recursive: true });
-log(`packaging ${outPath}`);
-execSync(`npx vsce package --no-dependencies --out "${outPath}"`, {
-  cwd: REPO_ROOT,
-  stdio: "inherit",
-});
-log(`done: ${outPath}`);
+if (isEntryPoint(import.meta.url)) {
+  main();
+}
