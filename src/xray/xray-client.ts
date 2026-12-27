@@ -5,10 +5,11 @@ import { AddTestsToContainerResult, NormalizedStatus, TestContainerKind, TestCon
 import { JIRA_KEY_SHAPE, projectFromKey } from "./xray-adapter";
 import { XrayCredentials } from "./xray-credential-store";
 import { XrayRegion, xrayBaseUrl } from "./xray-region";
-import { describeJwt, describeShape, graphqlErrorSummaries, NO_TOKEN_MESSAGE, readAuthToken } from "./xray-diagnostics";
-import { ambiguousReceipt, issueLabel, parseCreated, readString, receiptLabel, responseRecord, type XrayCreatedTest } from "./xray-receipt";
+import { describeJwt, graphqlErrorSummaries, NO_CREDENTIALS_MESSAGE, NO_TOKEN_MESSAGE, readAuthToken, stringifyShape } from "./xray-diagnostics";
+import { ambiguousReceipt, issueLabel, parseCreated, receiptLabel, responseRecord, type XrayCreatedTest } from "./xray-receipt";
 import { buildKeysJql, jqlString } from "./xray-search";
 import {
+  abortableRemoteSleep,
   operationIdentity,
   REMOTE_OPERATION_POLICY,
   retryAfterMilliseconds,
@@ -22,6 +23,7 @@ import {
   addTestsToContainerMutation,
   parseAddTestsToContainer,
   parseTestContainerTarget,
+  readString,
   resolveTestContainerQuery,
   xrayContainerShape,
 } from "./xray-test-containers";
@@ -130,8 +132,8 @@ class XrayQueryError extends Error {
   }
 }
 
-// A transient transport fault (429, 5xx, timeout, network) that backoff should retry. Exported because
-// {@link withBackoff} retries this class and nothing else, so every transport it wraps raises it.
+// A transient transport fault (429, 5xx, timeout, network) that backoff should retry. Exported
+// because the Jira attachment upload raises it too.
 export class RetryableError extends RetryableRemoteError {
   constructor(message: string, retryAfterMs?: number, status?: number) {
     super(message, retryAfterMs, status);
@@ -150,10 +152,11 @@ interface TimedResponse {
   status: number;
   ok: boolean;
   bodyText: string;
+  headers: Headers;
   retryAfterMs?: number | undefined;
 }
 
-function parseBody(bodyText: string): unknown {
+export function parseBody(bodyText: string): unknown {
   try {
     return JSON.parse(bodyText) as unknown;
   } catch {
@@ -173,43 +176,15 @@ function bodyBytes(body: RequestInit["body"]): number {
 
 /** A delay that ends on the signal instead of running to term, rejecting with {@link XrayAbortError}. */
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new XrayAbortError());
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(new XrayAbortError());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  return abortableRemoteSleep(ms, signal, () => new XrayAbortError());
 }
 
-export interface BackoffDeps {
-  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  random: () => number;
-  signal?: AbortSignal | undefined;
-}
-
-/**
- * Retries `run` under the shared GraphQL-read policy. A {@link RetryableError}
- * is the only error retried; every other one (an auth refusal, a cancel) comes straight back out. The
- * signal is read before each attempt and ends the delay itself, so an aborted caller starts no further
- * request.
- */
-export async function withBackoff<T>(run: () => Promise<T>, deps: BackoffDeps): Promise<T> {
-  return runRemoteOperation(() => run(), {
-    identity: operationIdentity("xray.graphql.read"),
-    sleep: deps.sleep,
-    random: deps.random,
-    signal: deps.signal,
-    abortError: () => new XrayAbortError(),
-  });
+function graphqlInit(query: string, jwt: string): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+    body: JSON.stringify({ query }),
+  };
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -452,6 +427,20 @@ export class XrayClient {
   // without growing this transport with their query and parser details.
   public readGraphql(query: string, signal?: AbortSignal): Promise<unknown> {
     return this.graphql(query, operationIdentity("xray.graphql.read"), signal, (body) => body);
+  }
+
+  /** Resolves once the client holds a token, signing in when it has none. */
+  public async login(signal?: AbortSignal): Promise<void> {
+    await this.getJwt(signal);
+  }
+
+  // One read answered as the server answered it. The connection test reports a 401 itself, so this
+  // neither signs in again nor drops the token.
+  public async rawGraphql(query: string, signal?: AbortSignal): Promise<TimedResponse> {
+    const jwt = await this.getJwt(signal);
+    return this.sendWithRetry(
+      `${this.base}/graphql`, graphqlInit(query, jwt), signal, operationIdentity("xray.graphql.read"), (received) => received
+    );
   }
 
   public fetchProjectCatalogue(
@@ -729,11 +718,7 @@ export class XrayClient {
     const read = REMOTE_OPERATION_POLICY[identity.name].class === "read";
     return this.sendAuthorized(
       `${this.base}/graphql`,
-      (jwt) => ({
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
-        body: JSON.stringify({ query }),
-      }),
+      (jwt) => graphqlInit(query, jwt),
       signal,
       identity,
       (response) => {
@@ -853,7 +838,7 @@ export class XrayClient {
   private async authenticate(signal?: AbortSignal): Promise<string> {
     const credentials = await this.deps.credentials();
     if (!credentials) {
-      throw new XrayAuthError("No stored Xray credentials for this site.");
+      throw new XrayAuthError(NO_CREDENTIALS_MESSAGE);
     }
     const response = await this.sendWithRetry(
       `${this.base}/authenticate`,
@@ -866,6 +851,7 @@ export class XrayClient {
       operationIdentity("xray.authenticate"),
       (received) => received
     );
+    this.deps.logger.info(`POST /authenticate → ${response.status}`);
     if (!response.ok) {
       // The bad-credential body may echo the request, so the credentials just sent are masked out of
       // it; what is left is the server's own wording, which is the only account of why it refused.
@@ -881,11 +867,14 @@ export class XrayClient {
     const jwt = readAuthToken(response.bodyText);
     if (jwt === undefined) {
       this.deps.logger.error(
-        `${NO_TOKEN_MESSAGE} Response shape:\n${JSON.stringify(describeShape(parseBody(response.bodyText)), null, 2)}`
+        `${NO_TOKEN_MESSAGE} Response shape:\n${stringifyShape(parseBody(response.bodyText))}`
       );
       throw new XrayAuthError(NO_TOKEN_MESSAGE);
     }
     this.deps.logger.info(describeJwt(jwt));
+    this.deps.logger.info(
+      `/authenticate body arrived ${response.bodyText.trim().startsWith('"') ? "quote-wrapped (JSON string)" : "NOT quote-wrapped"}`
+    );
     return jwt;
   }
 
@@ -945,7 +934,7 @@ export class XrayClient {
     }
   }
 
-  // The body read stays inside the timed window (matches the probe): a server that returns headers
+  // The body read stays inside the timed window: a server that returns headers
   // then stalls the stream trips the timeout instead of hanging. The caller's signal aborting is a
   // hard cancel (XrayAbortError); a timeout or network error is retryable transport noise.
   private async timedFetch(
@@ -966,8 +955,9 @@ export class XrayClient {
     try {
       const response = await this.fetchImpl(url, { ...init, signal: controller.signal });
       const bodyText = await response.text();
-      const retryAfterMs = retryAfterMilliseconds(response.headers?.get("retry-after") ?? null, this.now());
-      return { status: response.status, ok: response.ok, bodyText, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+      const headers = response.headers ?? new Headers();
+      const retryAfterMs = retryAfterMilliseconds(headers.get("retry-after"), this.now());
+      return { status: response.status, ok: response.ok, bodyText, headers, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     } catch (error) {
       if (operation && REMOTE_OPERATION_POLICY[operation.name].class !== "read") {
         this.requireCurrentAfterWrite(operation);

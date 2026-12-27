@@ -748,6 +748,23 @@ describe("XrayClient redaction", () => {
     expect(outcome.errors.some((e) => e.includes("Authentication failed"))).toBe(true);
   });
 
+  it("masks both the client ID and the client secret when a refused login echoes them", async () => {
+    const { logger, lines } = capturingLogger();
+    const clientId = "client-id-value-must-never-be-logged";
+    const client = makeClient({
+      credentials: () => Promise.resolve({ clientId, clientSecret: SECRET }),
+      fetchImpl: () => Promise.resolve(response(400, JSON.stringify({ client_id: clientId, client_secret: SECRET }))),
+      logger,
+    });
+
+    await expect(client.login()).rejects.toBeInstanceOf(XrayAuthError);
+
+    const emitted = lines.join("\n");
+    expect(emitted).toContain("Authentication failed (HTTP 400); response body");
+    expect(emitted).not.toContain(clientId);
+    expect(emitted).not.toContain(SECRET);
+  });
+
   it("scrubs a jwt-like token that shows up in a GraphQL error message", async () => {
     const { logger, lines } = capturingLogger();
     const client = makeClient({
@@ -1522,6 +1539,39 @@ describe("XrayClient token handling", () => {
     expect(bearers).toEqual([`Bearer ${JWT}`]);
     await client.fetchTestsByKeys(["CALC-1"]);
     expect(bearers).toEqual([`Bearer ${JWT}`, `Bearer ${JWT2}`]);
+  });
+});
+
+describe("XrayClient connection test reads", () => {
+  it("signs in once when a new client logs in", async () => {
+    const calls: string[] = [];
+    const client = makeClient({ fetchImpl: (url) => {
+      calls.push(url);
+      return Promise.resolve(response(200, JSON.stringify(JWT)));
+    } });
+
+    await client.login();
+
+    expect(calls).toEqual(["https://xray.cloud.getxray.app/api/v2/authenticate"]);
+  });
+
+  it.each([401, 403])("returns an HTTP %s reply as received and keeps its token for the next read", async (status) => {
+    let logins = 0;
+    const bearers: string[] = [];
+    const client = makeClient({ fetchImpl: (url, init) => {
+      if (url.endsWith("/authenticate")) {
+        logins += 1;
+        return Promise.resolve(response(200, JSON.stringify(JWT)));
+      }
+      bearers.push((init.headers as Record<string, string>)["Authorization"] ?? "");
+      return Promise.resolve(bearers.length === 1 ? response(status, "refused") : response(200, "{}"));
+    } });
+
+    await expect(client.rawGraphql("{ x }")).resolves.toMatchObject({ status, ok: false, bodyText: "refused" });
+    await expect(client.rawGraphql("{ x }")).resolves.toMatchObject({ status: 200, ok: true, bodyText: "{}" });
+
+    expect(logins).toBe(1);
+    expect(bearers).toEqual([`Bearer ${JWT}`, `Bearer ${JWT}`]);
   });
 });
 

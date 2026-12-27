@@ -788,6 +788,18 @@ describe("connection probe failure presentation and cancellation", () => {
     expect(show).toHaveBeenCalledOnce();
   });
 
+  it("logs the sign-in status, and logs it before the body of a refusal", async () => {
+    for (const status of [200, 401]) {
+      const deps = await seededDeps();
+      vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(makeResponse(status, JSON.stringify(FAKE_JWT)))));
+      await probeXrayConnection(deps, { authOnly: true });
+      const statusLine = deps.lines.findIndex((line) => line.includes(`POST /authenticate → ${status}`));
+      const next = status === 200 ? "JWT received" : "Authentication failed (HTTP 401); response body";
+      expect(statusLine).toBeGreaterThanOrEqual(0);
+      expect(deps.lines[statusLine + 1]).toContain(next);
+    }
+  });
+
   it("accepts a token that arrives without JSON quotes", async () => {
     const deps = await seededDeps();
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(makeResponse(200, FAKE_JWT))));
@@ -840,6 +852,35 @@ describe("connection probe failure presentation and cancellation", () => {
       ok: false, stage: "graphql", message: "Xray GraphQL probe failed (HTTP 403): denied",
     });
     expect(reads).toBe(2);
+  });
+
+  it("blames the region or license when the data host answers 401, without signing in again", async () => {
+    const deps = await seededDeps(() => ["CALC-1"]);
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      urls.push(url);
+      return Promise.resolve(url.endsWith("/authenticate")
+        ? makeResponse(200, JSON.stringify(FAKE_JWT)) : makeResponse(401, "Unauthorized"));
+    }));
+    await expect(probeXrayConnection(deps)).resolves.toMatchObject({
+      ok: false, stage: "graphql", message: graphqlFailureMessage({ status: 401, bodyText: "", errors: [] }),
+    });
+    expect(urls.filter((url) => url.endsWith("/authenticate"))).toHaveLength(1);
+    expect(urls).toHaveLength(3);
+  });
+
+  it("keeps transport text out of the message and the log when a GraphQL probe cannot reach Xray", async () => {
+    vi.useFakeTimers();
+    const deps = await seededDeps(() => ["CALC-1"]);
+    const transportText = "getaddrinfo ENOTFOUND proxy.customer.internal";
+    vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/authenticate")
+      ? Promise.resolve(makeResponse(200, JSON.stringify(FAKE_JWT))) : Promise.reject(new Error(transportText))));
+    const pending = probeXrayConnection(deps);
+    await vi.runAllTimersAsync();
+    const message = "Could not reach Xray: check your network connection.";
+    await expect(pending).resolves.toMatchObject({ ok: false, stage: "network", message });
+    expect(deps.lines.join("\n")).toContain(`GraphQL request error: ${message}`);
+    expect(deps.lines.join("\n")).not.toContain(transportText);
   });
 
   it("does not mistake a null GraphQL body for a successful connection", async () => {

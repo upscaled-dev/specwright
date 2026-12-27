@@ -34,10 +34,6 @@ function indexFeature(parsed: ParsedFeature): StepResolver {
   };
 }
 
-export function resolveScenarioSteps(parsed: ParsedFeature, ref: Parameters<StepResolver>[0]): ReturnType<StepResolver> {
-  return indexFeature(parsed)(ref);
-}
-
 // A resolver lives for one dialog refresh or one confirmed import.
 export function makeFeatureStepResolver(parser: FeatureParser): StepResolver {
   const files = new Map<string, StepResolver>();

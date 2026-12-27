@@ -16,6 +16,7 @@ import { graphqlErrorSummaries } from "./xray-diagnostics";
 import { XrayAbortError, type XrayClient } from "./xray-client";
 import { cacheStorageKey, removeSitelessEntries, type XrayCacheIdentity } from "./xray-metadata-cache";
 import { jqlString } from "./xray-search";
+import { readString } from "./xray-test-containers";
 
 const LIST_LIMIT = 50;
 const LIST_MEMBER_LIMIT = 50;
@@ -122,10 +123,6 @@ interface RawSet {
   tests?: { total?: unknown; results?: unknown } | null;
 }
 
-function string(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
-}
-
 function integer(value: unknown): number | undefined {
   return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : undefined;
 }
@@ -137,27 +134,27 @@ function members(value: unknown, limit = MAX_MEMBERS): { members: { key: string;
   let malformed = false;
   if (value.length > limit) {malformed = true;}
   for (const raw of (value as (RawMember | null)[]).slice(0, limit)) {
-    const key = string(raw?.jira?.key)?.toUpperCase();
+    const key = readString(raw?.jira?.key)?.toUpperCase();
     if (!key) {malformed = true; continue;}
     if (seen.has(key)) {continue;}
     seen.add(key);
-    const summary = string(raw?.jira?.summary);
+    const summary = readString(raw?.jira?.summary);
     output.push(summary ? { key, summary } : { key });
   }
   return { members: output, malformed };
 }
 
 function parseSet(raw: RawSet | null, memberLimit = MAX_MEMBERS): RemoteTestSet | undefined {
-  const key = string(raw?.jira?.key)?.toUpperCase();
-  const issueId = string(raw?.issueId);
+  const key = readString(raw?.jira?.key)?.toUpperCase();
+  const issueId = readString(raw?.issueId);
   if (!key || !issueId) {return undefined;}
   const total = integer(raw?.tests?.total);
   const parsed = members(raw?.tests?.results, memberLimit);
   const errors: string[] = [];
   if (total === undefined || parsed.malformed) {errors.push("Xray returned incomplete Test Set membership data.");}
   const complete = total !== undefined && !parsed.malformed && parsed.members.length === total;
-  const summary = string(raw?.jira?.summary);
-  const description = string(raw?.jira?.description);
+  const summary = readString(raw?.jira?.summary);
+  const description = readString(raw?.jira?.description);
   return {
     key,
     issueId,

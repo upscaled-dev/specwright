@@ -245,7 +245,7 @@ describe("searchJiraIssues", () => {
 // The retry/backoff seam. `run` injects a no-op `sleep`, so these exercise the branching without real
 // timers or wall-clock delay; no fake-timer plumbing needed (mirrors the jira-project-search tests).
 describe("searchJiraIssues retry/backoff", () => {
-  // withBackoff caps at MAX_ATTEMPTS = 4 (module-local); the count is the contract these tests pin.
+  // The jira.issues.read policy allows 4 attempts; the count is the contract these tests pin.
   const MAX_ATTEMPTS = 4;
 
   it("retries a 429 rate-limit and succeeds on the next attempt", async () => {

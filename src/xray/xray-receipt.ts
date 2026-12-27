@@ -1,6 +1,6 @@
 import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../traceability/adapter-contract";
 import { JIRA_KEY_SHAPE } from "./xray-adapter";
-import { record as isRecord } from "./xray-test-containers";
+import { readString, record as isRecord } from "./xray-test-containers";
 
 // The created issue read back from the SAME mutation response (§ mutation extract): `CreateTestResult
 // { test { issueId jira(fields:["key"]) } warnings }`, and the identical pair under `testSet`/`testPlan`
@@ -10,10 +10,6 @@ export interface XrayCreatedTest {
   readonly key?: string | undefined;
   readonly issueId?: string | undefined;
   readonly warnings: readonly string[];
-}
-
-export function readString(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 export function responseRecord(value: unknown): Record<string, unknown> | undefined {

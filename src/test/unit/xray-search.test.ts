@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildKeysJql, buildSearchJql, buildTestPlanJql, escapeJql, isKeyShaped, jqlString } from "../../xray/xray-search";
+import { buildKeysJql, buildSearchJql, escapeJql, isKeyShaped, jqlString } from "../../xray/xray-search";
 
 describe("escapeJql", () => {
   it("escapes backslashes before double-quotes so an injected quote can't break out of the literal", () => {
@@ -67,15 +67,5 @@ describe("buildSearchJql", () => {
     expect(buildSearchJql(["CALC"], "   ")).toBeUndefined();
     expect(buildSearchJql([], "login")).toBeUndefined();
     expect(buildSearchJql(["  "], "login")).toBeUndefined();
-  });
-});
-
-describe("buildTestPlanJql", () => {
-  it("rides the testPlanTests JQL function (getTests engine, no root getTestPlan query in the schema)", () => {
-    expect(buildTestPlanJql("CALC-100")).toBe('issue in testPlanTests("CALC-100")');
-  });
-
-  it("escapes the plan key inside the literal", () => {
-    expect(buildTestPlanJql('bad"key')).toBe('issue in testPlanTests("bad\\"key")');
   });
 });

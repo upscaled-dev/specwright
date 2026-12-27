@@ -37,6 +37,10 @@ export function describeShape(value: unknown, depth = 0): unknown {
   return typeof value;
 }
 
+export function stringifyShape(value: unknown): string {
+  return JSON.stringify(describeShape(value), null, 2);
+}
+
 // GraphQL failures arrive as HTTP 200 or 400 with an `errors` array. Error `message` and `extensions.code`
 // are the diagnostic payload the connection test exists to capture (§5 marks the error shape as a
 // live-verification item), so they are the deliberate exception to types-only logging: clipped and
@@ -65,6 +69,8 @@ export function errorShapeVerdict(probe: { readonly status: number; readonly err
   if (probe.status === 200 && probe.errors.length === 0) { return "unexpected-empty-success"; }
   return "unexpected-response";
 }
+
+export const NO_CREDENTIALS_MESSAGE = "No stored Xray credentials for this site.";
 
 export const NO_TOKEN_MESSAGE =
   "Xray sign-in did not return a token: a proxy or sign-in page may be answering for Xray.";

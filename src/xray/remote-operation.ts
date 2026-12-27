@@ -81,10 +81,14 @@ export function retryAfterMilliseconds(value: string | null, now = Date.now()): 
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-export function abortableRemoteSleep(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableRemoteSleep(
+  ms: number,
+  signal?: AbortSignal,
+  rejection: () => unknown = () => signal?.reason ?? new Error("Aborted")
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {reject(signal.reason ?? new Error("Aborted")); return;}
-    const onAbort = (): void => {clearTimeout(timer); reject(signal?.reason ?? new Error("Aborted"));};
+    if (signal?.aborted) {reject(rejection()); return;}
+    const onAbort = (): void => {clearTimeout(timer); reject(rejection());};
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();

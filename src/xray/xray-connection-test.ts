@@ -1,24 +1,15 @@
 import * as vscode from "vscode";
 import { Logger } from "../utils/logger";
-import { errMsg, maskValues, scrubJwtLike, serverMessage, serverText } from "../utils/text";
+import { errMsg, scrubJwtLike, serverMessage, serverText } from "../utils/text";
 import { normalizeSiteUrl, projectFromKey } from "./xray-adapter";
 import { XrayCredentialStore, XrayJiraCredentials } from "./xray-credential-store";
-import { XrayRegion, xrayBaseUrl } from "./xray-region";
+import { XrayRegion } from "./xray-region";
 import { JiraAccessError, JiraProject, fetchJiraIdentity, searchJiraProjects } from "./jira-project-search";
-import {
-  describeJwt, describeShape, errorShapeVerdict, graphqlErrorSummaries, NO_TOKEN_MESSAGE, readAuthToken,
-} from "./xray-diagnostics";
+import { errorShapeVerdict, graphqlErrorSummaries, NO_CREDENTIALS_MESSAGE, stringifyShape } from "./xray-diagnostics";
 import { buildKeysJql, jqlString } from "./xray-search";
-import {
-  abortableRemoteSleep,
-  operationIdentity,
-  RetryableRemoteError,
-  retryAfterMilliseconds,
-  runRemoteOperation,
-  type RemoteOperationName,
-} from "./remote-operation";
+import { RetryableRemoteError } from "./remote-operation";
+import { parseBody, XrayAuthError, XrayClient } from "./xray-client";
 
-const FETCH_TIMEOUT_MS = 30_000;
 const CONNECT_COMMAND = "playwrightBddRunner.traceability.connect";
 
 const MAX_PROBE_KEYS = 20;
@@ -81,84 +72,14 @@ export type XrayProbe = (
   signal?: AbortSignal
 ) => Promise<XrayConnectionOutcome>;
 
-interface TimedResponse {
-  status: number;
-  ok: boolean;
-  headers: Headers;
-  bodyText: string;
-}
-
-// The body read stays inside the timed window: a server that returns headers and then stalls the
-// stream must trip the 30s abort instead of hanging the command with the timer already cleared.
-async function timedFetch(
-  url: string,
-  init: RequestInit,
-  signal?: AbortSignal
-): Promise<TimedResponse> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  const onAbort = (): void => controller.abort(signal?.reason);
-  signal?.addEventListener("abort", onAbort, { once: true });
-  if (signal?.aborted) {onAbort();}
-  try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
-    const bodyText = await response.text();
-    return { status: response.status, ok: response.ok, headers: response.headers, bodyText };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-  }
-}
-
-async function classifiedFetch(
-  operation: RemoteOperationName,
-  url: string,
-  init: RequestInit,
-  logger: Logger,
-  signal?: AbortSignal
-): Promise<TimedResponse> {
-  return runRemoteOperation(async () => {
-    try {
-      const response = await timedFetch(url, init, signal);
-      if (response.status === 429 || response.status >= 500) {
-        throw new RetryableRemoteError(
-          `HTTP ${response.status}`,
-          retryAfterMilliseconds(response.headers.get("retry-after")),
-          response.status
-        );
-      }
-      return response;
-    } catch (error) {
-      if (signal?.aborted) {throw signal.reason ?? error;}
-      if (error instanceof RetryableRemoteError) {throw error;}
-      // Discard transport text at this boundary: remote-operation logging receives a stable
-      // classification, never an echoed request value or service-supplied detail.
-      throw new RetryableRemoteError(NETWORK_FAILURE);
-    }
-  }, {
-    identity: operationIdentity(operation),
-    logger,
-    signal,
-    sleep: abortableRemoteSleep,
-    random: Math.random,
-    abortError: () => signal?.reason ?? new Error("Aborted"),
-  });
-}
-
+// A refusal that ran out of retries carries a status and wording of its own. Any other transport
+// failure may echo the request, so it gets the fixed text.
 function transportFailure(error: unknown): string {
-  return error instanceof RetryableRemoteError ? error.message : NETWORK_FAILURE;
+  return error instanceof RetryableRemoteError && error.status !== undefined ? error.message : NETWORK_FAILURE;
 }
 
-function parseBody(bodyText: string): unknown {
-  try {
-    return JSON.parse(bodyText) as unknown;
-  } catch {
-    return bodyText;
-  }
-}
-
-function stringifyShape(value: unknown): string {
-  return JSON.stringify(describeShape(value), null, 2);
+function failureLogText(error: unknown): string {
+  return error instanceof RetryableRemoteError ? transportFailure(error) : scrubJwtLike(errMsg(error));
 }
 
 async function showErrorWithOutput(logger: Logger, message: string): Promise<void> {
@@ -199,21 +120,13 @@ interface GraphqlResult {
 }
 
 async function graphqlRequest(
-  base: string,
+  client: XrayClient,
   logger: Logger,
-  jwt: string,
   label: string,
   query: string,
   signal?: AbortSignal
 ): Promise<GraphqlResult> {
-  const response = await classifiedFetch("xray.graphql.read", `${base}/graphql`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${jwt}`,
-    },
-    body: JSON.stringify({ query }),
-  }, logger, signal);
+  const response = await client.rawGraphql(query, signal);
   const body = parseBody(response.bodyText);
   logger.info(`POST /graphql (${label}) → ${response.status}; response shape:\n${stringifyShape(body)}`);
   if (!response.ok) {
@@ -282,9 +195,8 @@ interface ProjectProbeResult {
 // probe. Absence from a TRUNCATED list is inconclusive, so the Xray total is still probed and
 // existsOnSite is left unset; the honest can't-verify caveat applies rather than a false not-found.
 async function probeProjects(
-  base: string,
+  client: XrayClient,
   logger: Logger,
-  jwt: string,
   keys: readonly string[],
   jiraKeys?: ReadonlySet<string> | undefined,
   jiraTruncated = false,
@@ -306,9 +218,8 @@ async function probeProjects(
       continue;
     }
     const { ok, body } = await graphqlRequest(
-      base,
+      client,
       logger,
-      jwt,
       `project ${project}`,
       projectCountQuery(project),
       signal
@@ -329,16 +240,14 @@ async function probeProjects(
 // unknown JQL field (returns 200 with a total, no errors) and so never forces an error. Never returns
 // anything the outcome depends on; graphqlRequest already logs the response shape + scrubbed summaries.
 async function probeErrorShape(
-  base: string,
+  client: XrayClient,
   logger: Logger,
-  jwt: string,
   signal?: AbortSignal
 ): Promise<void> {
   try {
     const probe = await graphqlRequest(
-      base,
+      client,
       logger,
-      jwt,
       "invalid-field error-shape probe",
       errorShapeQuery(),
       signal
@@ -346,43 +255,8 @@ async function probeErrorShape(
     logger.info(`invalid-field error-shape probe verdict: ${errorShapeVerdict(probe)}`);
   } catch (error) {
     if (signal?.aborted) {throw signal.reason ?? error;}
-    logger.error(`invalid-field error-shape probe request error: ${scrubJwtLike(errMsg(error))}`);
+    logger.error(`invalid-field error-shape probe request error: ${failureLogText(error)}`);
   }
-}
-
-type AuthResult = { ok: true; jwt: string } | { ok: false; message: string };
-
-async function authenticate(
-  base: string,
-  logger: Logger,
-  credentials: { clientId: string; clientSecret: string },
-  signal?: AbortSignal
-): Promise<AuthResult> {
-  const response = await classifiedFetch("xray.authenticate", `${base}/authenticate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ client_id: credentials.clientId, client_secret: credentials.clientSecret }),
-  }, logger, signal);
-  logger.info(`POST /authenticate → ${response.status}`);
-  if (!response.ok) {
-    // §5 leaves the bad-credential body undocumented and it may echo the request, so the credentials
-    // just sent are masked out of it; what is left is the server's own account of the refusal.
-    logger.error(
-      `Authentication failed (HTTP ${response.status}); response body:\n${serverText(maskValues(response.bodyText, [credentials.clientSecret, credentials.clientId]))}`
-    );
-    return { ok: false, message: authFailureMessage(response.status) };
-  }
-  const raw = response.bodyText;
-  const token = readAuthToken(raw);
-  if (token === undefined) {
-    logger.error(`${NO_TOKEN_MESSAGE} Response shape:\n${stringifyShape(parseBody(raw))}`);
-    return { ok: false, message: NO_TOKEN_MESSAGE };
-  }
-  logger.info(describeJwt(token));
-  logger.info(
-    `/authenticate body arrived ${raw.trim().startsWith('"') ? "quote-wrapped (JSON string)" : "NOT quote-wrapped"}`
-  );
-  return { ok: true, jwt: token };
 }
 
 function projectPhrase(p: XrayProjectSummary): string {
@@ -457,14 +331,6 @@ async function probeJira(
   return jira;
 }
 
-// Indicative, value-free auth messages shared by the toast and the panel status area (§5: no
-// credential/JWT value ever appears here).
-function authFailureMessage(status: number): string {
-  return status === 401
-    ? "Authentication failed: check your client ID and secret."
-    : `Authentication failed (HTTP ${status}).`;
-}
-
 /**
  * Runs the handshake and shape probes and returns a structured outcome without any UI. Test keys
  * come from the workspace (the `@TEST_` tag scan), never a prompt; nothing runs after a failed
@@ -478,31 +344,25 @@ export async function probeXrayConnection(
 ): Promise<XrayConnectionOutcome> {
   const { credentialStore, logger, knownTestKeys } = deps;
   const site = normalizeSiteUrl(deps.site);
-  const base = xrayBaseUrl(deps.region);
   const credentials = await credentialStore.getCredentials(deps.site);
   if (!credentials) {
-    return { ok: false, stage: "auth", site, message: "No stored Xray credentials for this site." };
+    return { ok: false, stage: "auth", site, message: NO_CREDENTIALS_MESSAGE };
   }
 
   logger.info(`Xray connection test starting for ${site} (region ${deps.region})`);
 
-  let auth: AuthResult;
+  // A client of its own signs in afresh and keeps this probe's cancellation apart from the live one.
+  const client = new XrayClient({ region: deps.region, logger, credentials: () => Promise.resolve(credentials) });
   try {
-    auth = await authenticate(base, logger, credentials, signal);
+    await client.login(signal);
   } catch (error) {
     if (signal?.aborted) {throw signal.reason ?? error;}
+    if (error instanceof XrayAuthError) {
+      return { ok: false, stage: "auth", site, message: error.message };
+    }
     logger.error("Authentication request failed");
-    return {
-      ok: false,
-      stage: "network",
-      site,
-      message: transportFailure(error),
-    };
+    return { ok: false, stage: "network", site, message: transportFailure(error) };
   }
-  if (!auth.ok) {
-    return { ok: false, stage: "auth", site, message: auth.message };
-  }
-  const jwt = auth.jwt;
 
   if (options.authOnly) {
     return { ok: true, stage: "ok", site, message: `Connected to ${site}` };
@@ -534,7 +394,7 @@ export async function probeXrayConnection(
     });
   }
 
-  const leg = await runGraphqlLeg(base, logger, jwt, keys, jiraKeys, jira.truncated, signal);
+  const leg = await runGraphqlLeg(client, logger, keys, jiraKeys, jira.truncated, signal);
   if (!leg.ok) {
     return finish({ ok: false, stage: leg.stage, site, message: leg.message });
   }
@@ -554,9 +414,8 @@ type GraphqlLegResult =
 
 /** The GraphQL probe sequence: two shape probes, the error-shape probe, then per-project counts. */
 async function runGraphqlLeg(
-  base: string,
+  client: XrayClient,
   logger: Logger,
-  jwt: string,
   keys: string[],
   jiraKeys: Set<string> | undefined,
   jiraTruncated: boolean,
@@ -564,11 +423,10 @@ async function runGraphqlLeg(
 ): Promise<GraphqlLegResult> {
   const jql = buildKeysJql(keys);
   try {
-    const probeA = await graphqlRequest(base, logger, jwt, "getTests", testsQuery(jql), signal);
+    const probeA = await graphqlRequest(client, logger, "getTests", testsQuery(jql), signal);
     const probeB = await graphqlRequest(
-      base,
+      client,
       logger,
-      jwt,
       "getTests + coverableIssues",
       coverageQuery(jql),
       signal
@@ -576,12 +434,12 @@ async function runGraphqlLeg(
     if (!probeA.ok || !probeB.ok) {
       return { ok: false, stage: "graphql", message: graphqlFailureMessage(probeA.ok ? probeB : probeA) };
     }
-    await probeErrorShape(base, logger, jwt, signal);
-    const probed = await probeProjects(base, logger, jwt, keys, jiraKeys, jiraTruncated, signal);
+    await probeErrorShape(client, logger, signal);
+    const probed = await probeProjects(client, logger, keys, jiraKeys, jiraTruncated, signal);
     return { ok: true, projects: probed.summaries, failed: probed.failed };
   } catch (error) {
     if (signal?.aborted) {throw signal.reason ?? error;}
-    logger.error(`GraphQL request error: ${scrubJwtLike(errMsg(error))}`);
+    logger.error(`GraphQL request error: ${failureLogText(error)}`);
     return { ok: false, stage: "network", message: transportFailure(error) };
   }
 }

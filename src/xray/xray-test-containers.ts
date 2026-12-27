@@ -23,7 +23,7 @@ export function resolveTestContainerQuery(kind: TestContainerKind, key: string):
   return `{ ${query}(jql: ${JSON.stringify(`key = ${jqlString(key)}`)}, limit: 1) { results { issueId jira(fields: ["key"]) } } }`;
 }
 
-function readString(value: unknown): string | undefined {
+export function readString(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
 

@@ -3,6 +3,7 @@ import { describeShape } from "./xray-diagnostics";
 import { JiraAccessError, jiraAccessError, JiraAccessMessages } from "./jira-project-search";
 import { readJira, type JiraConnection } from "./jira-request";
 import { jqlString } from "./xray-search";
+import { readString } from "./xray-test-containers";
 
 const PAGE_SIZE = 50;
 // Hard ceiling on issues enumerated per search (mirrors the 200-project cap): a very large result set
@@ -40,10 +41,6 @@ export interface JiraIssueSearchDeps extends JiraConnection {
   query: string;
   // The configured execution work type name. Every kind passes it; only the execution kind reads it.
   executionIssueType: string;
-}
-
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 interface IssuePage {

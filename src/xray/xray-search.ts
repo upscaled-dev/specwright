@@ -47,11 +47,3 @@ export function buildSearchJql(projectKeys: readonly string[], text: string): st
   const projectClause = quoted.length === 1 ? `project = ${quoted[0]}` : `project in (${quoted.join(", ")})`;
   return `${projectClause} AND summary ~ "${escapeJql(trimmed)}*"`;
 }
-
-// Resolve a Test Plan to its member tests. The schema doc has no root `getTestPlan` query (verified
-// against xray-graphql-schema.md), so this rides the documented `getTests(jql, limit, start)` engine
-// with Xray's `testPlanTests` JQL function, a flat query that honors the limit ≤ 100 / paginate
-// budget for free.
-export function buildTestPlanJql(planKey: string): string {
-  return `issue in testPlanTests(${jqlString(planKey)})`;
-}
