@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { generatedSpecFilter, isSameOrInsideDir, toPathFilterRegex } from "../utils/working-dir";
 import { listGeneratedSpecs } from "./generated-spec-freshness";
@@ -13,7 +13,10 @@ import {
 
 export type ExactGeneratedTargets =
   | { readonly targets: string[] }
-  | { readonly reason: string };
+  | { readonly reason: string; readonly tooLarge?: true };
+
+// Checking a row parses the whole spec on the extension host. 8 MiB holds thousands of outline rows; larger files block it for seconds.
+const MAX_EXACT_SPEC_BYTES = 8 * 1024 * 1024;
 
 export function generatedSpecPaths(
   workingDir: string,
@@ -23,37 +26,70 @@ export function generatedSpecPaths(
   return resolveGeneratedSpecPaths(workingDir, featuresGenDir, featurePath);
 }
 
-/** Scope a feature or folder using the source identities in the current generated directory. */
+/**
+ * Scope a feature or folder. The configured directory is read, so its specs are chosen by the source
+ * they record. Other projects can generate anywhere, so their specs are matched by path alone.
+ */
 export async function scopedGeneratedSpecFilter(workingDir: string, featuresGenDir: string, target: string, signal?: AbortSignal): Promise<string> {
   const root = path.resolve(workingDir, featuresGenDir);
   const candidates = await listGeneratedSpecs(root, signal);
-  if (candidates === undefined) {
+  if (candidates === undefined && !(await isMissing(root))) {
     throw new Error(`Could not scan generated specs in ${root}. Run bddgen and check playwrightBddRunner.featuresGenDir before retrying.`);
   }
+  const physicalRoot = path.resolve(await realpath(workingDir), featuresGenDir);
+  const physical = (value: string): string => path.join(physicalRoot, path.relative(root, value));
+  const scopes = new Map<string, string | undefined>();
   const newest = new Map<string, string>();
-  for (const spec of candidates) {
+  for (const spec of candidates ?? []) {
     signal?.throwIfAborted();
     const stem = spec.match(/^(.*\.feature)\.spec\.[jt]s$/u)?.[1];
     if (stem === undefined) {continue;}
+    scopes.set(physical(spec), undefined);
     const selected = newest.has(stem) ? newestGeneratedSpecPath(stem) : spec;
     if (selected === undefined) {throw new Error(`Generated specs for ${stem} changed during selection. Run bddgen and retry.`);}
     newest.set(stem, selected);
   }
-  const specs: string[] = [];
+  let matched = false;
   const header = Buffer.alloc(8192);
-  for (const spec of newest.values()) {
+  for (const [stem, spec] of newest) {
     const source = parseBddSourcePath(await readGeneratedHeader(spec, header, signal), workingDir);
     if (source === undefined) {
       throw new Error(`Generated spec ${spec} has no readable source identity. Run bddgen and retry.`);
     }
-    if (isSameOrInsideDir(source, target)) {specs.push(spec);}
+    if (isSameOrInsideDir(source, target)) {
+      matched = true;
+      scopes.set(physical(spec), physical(mirroredDirectory(stem, path.relative(target, source)) ?? spec));
+    }
   }
-  if (specs.length === 0) {
+  // Another project may still generate a feature of this project, so Playwright decides whether anything matches.
+  if (!matched && !isSameOrInsideDir(target, workingDir)) {
     throw new Error(`No generated specs match ${target}. Run bddgen and check playwrightBddRunner.featuresGenDir before retrying.`);
   }
-  const physicalRoot = path.resolve(await realpath(workingDir), featuresGenDir);
   signal?.throwIfAborted();
-  return generatedSpecFilter(physicalRoot, specs.sort().map((spec) => path.join(physicalRoot, path.relative(root, spec))));
+  // A target that holds the whole project has no path of its own to look for in another output directory.
+  const elsewhere = isSameOrInsideDir(workingDir, target) ? "//" : toPathFilterRegex(workingDir, target);
+  return generatedSpecFilter(physicalRoot, scopes, elsewhere);
+}
+
+async function isMissing(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** bddgen mirrors source folders. Drop the shared tail to find the directory generated from the target folder. */
+function mirroredDirectory(stem: string, sourceBelowTarget: string): string | undefined {
+  if (sourceBelowTarget === "") {return undefined;}
+  let directory = stem;
+  let rest = sourceBelowTarget;
+  while (rest !== "." && path.basename(directory) === path.basename(rest)) {
+    directory = path.dirname(directory);
+    rest = path.dirname(rest);
+  }
+  return directory;
 }
 
 async function readGeneratedHeader(spec: string, buffer: Buffer, signal?: AbortSignal): Promise<string> {
@@ -84,20 +120,37 @@ function samePath(first: string, second: string): boolean {
 
 interface VerifiedGeneratedSpec {
   readonly path: string;
+  /** Only the start of the file when it is too large. */
   readonly content: string;
+  readonly tooLarge: boolean;
+}
+
+function readStart(file: string): string {
+  const descriptor = fs.openSync(file, "r");
+  try {
+    const buffer = Buffer.alloc(8192);
+    return buffer.toString("utf8", 0, fs.readSync(descriptor, buffer));
+  } finally {
+    fs.closeSync(descriptor);
+  }
 }
 
 function readVerifiedGeneratedSpecs(
   workingDir: string,
   featuresGenDir: string,
   featurePath: string,
-  specPaths = generatedSpecPaths(workingDir, featuresGenDir, featurePath)
+  specPaths = generatedSpecPaths(workingDir, featuresGenDir, featurePath),
+  maxBytes = MAX_EXACT_SPEC_BYTES
 ): { specs: VerifiedGeneratedSpec[] } | { reason: string } {
   const specs: VerifiedGeneratedSpec[] = [];
   const foreignSources: string[] = [];
   for (const specPath of specPaths) {
     let content: string;
-    try {content = fs.readFileSync(specPath, "utf8");}
+    let tooLarge: boolean;
+    try {
+      tooLarge = fs.statSync(specPath).size > maxBytes;
+      content = tooLarge ? readStart(specPath) : fs.readFileSync(specPath, "utf8");
+    }
     catch {return { reason: `generated spec ${specPath} could not be read` };}
     const source = parseBddSourcePath(content, workingDir);
     if (source === undefined) {
@@ -109,7 +162,7 @@ function readVerifiedGeneratedSpecs(
       foreignSources.push(`${specPath} belongs to ${source}`);
       continue;
     }
-    specs.push({ path: specPath, content });
+    specs.push({ path: specPath, content, tooLarge });
   }
   if (specs.length === 0 && foreignSources.length > 0) {
     return {
@@ -150,7 +203,7 @@ export function missingStepSkipLines(
   featureFsPath: string
 ): ReadonlySet<number> {
   const lines = new Set<number>();
-  const verified = readVerifiedGeneratedSpecs(workingDir, featuresGenDir, featureFsPath);
+  const verified = readVerifiedGeneratedSpecs(workingDir, featuresGenDir, featureFsPath, undefined, Number.POSITIVE_INFINITY);
   if ("reason" in verified) {return lines;}
   for (const { content } of verified.specs) {
     for (const line of parseBddFileData(content)?.missingStepPickleLines ?? []) {
@@ -185,7 +238,13 @@ export function exactGeneratedTargets(
   if ("reason" in verified) {return verified;}
   const targets: string[] = [];
   const unmatched = new Set(sourceLines);
-  for (const { path: specPath, content } of verified.specs) {
+  for (const { path: specPath, content, tooLarge } of verified.specs) {
+    if (tooLarge) {
+      return {
+        reason: `generated spec ${specPath} is larger than the ${MAX_EXACT_SPEC_BYTES / 1024 / 1024} MiB limit for running single rows or scenarios. Run the whole feature, or split it into smaller features`,
+        tooLarge,
+      };
+    }
     const mapping = parseBddFileData(content);
     if (mapping === undefined) {
       return { reason: `invalid bddFileData mapping in ${specPath}. Regenerate it before running` };
@@ -248,13 +307,14 @@ export function needsGeneratedSpecs(
       featurePath
     );
     if ("reason" in verified) {return false;}
-    return "reason" in exactGeneratedTargets(
+    const exact = exactGeneratedTargets(
       workingDir,
       featuresGenDir,
       featurePath,
       sourceLineNumbers,
       verified.paths
     );
+    return "reason" in exact && exact.tooLarge !== true;
   }
   if (outlineName === undefined) {return false;}
   const verified = verifiedGeneratedSpecPaths(workingDir, featuresGenDir, featurePath);

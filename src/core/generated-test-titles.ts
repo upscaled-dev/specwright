@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { parse } from "@babel/parser";
 import type { Node, Statement } from "@babel/types";
 
-const MAX_CHARS = 2 * 1024 * 1024;
+const MAX_TITLE_CHARS = 2 * 1024 * 1024;
 
 interface GeneratedTestRegistrations {
   readonly testLines: ReadonlyMap<number, boolean>;
@@ -17,7 +17,6 @@ let lastCheck: { digest: string; registrations: GeneratedTestRegistrations | und
 export function inspectGeneratedTests(content: string, sourceLines: ReadonlyMap<number, number>): GeneratedTestRegistrations | undefined {
   const marker = [...content.matchAll(/^[\t ]*\/\/ == technical section ==[\t ]*\r?$/gmu)].at(-1);
   const code = marker ? content.slice(0, marker.index) : content;
-  if (code.length > MAX_CHARS) {return undefined;}
   // Include the technical section because it determines the generated-to-feature line map.
   const digest = createHash("sha256").update(content).digest("hex");
   if (lastCheck?.digest === digest) {return lastCheck.registrations;}
@@ -41,7 +40,7 @@ const TEST_MODIFIERS = new Set(["test.skip", "test.fixme", "test.fail"]);
 
 function readRegistrations(code: string, sourceLines: ReadonlyMap<number, number>): GeneratedTestRegistrations | undefined {
   // A long rule name can appear in thousands of complete titles.
-  let remaining = MAX_CHARS;
+  let remaining = MAX_TITLE_CHARS;
 
   const seen = new Map<string, number>();
   const testLines = new Map<number, boolean>();

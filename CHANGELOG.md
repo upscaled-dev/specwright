@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Save a feature file before creating tests from several scenarios or pushing scenario text to Xray. Specwright refuses both while the file has unsaved changes, so it does not create a test it cannot tag or push text you have not saved.
 - Test Insights rejects imported Playwright reports that start or end more than five minutes in the future. When its history is full, it shows one warning per session for test runs it cannot save.
 - Stop a Framework Map save that runs longer than two minutes and report that the graph was not saved. Save again to retry.
+- Run single scenarios and Examples rows from generated specs up to 8 MiB. Above that, Specwright asks you to run the whole feature or split it, instead of telling you to regenerate the spec.
+- Match feature and folder runs by path alone when the `playwrightBddRunner.featuresGenDir` directory does not exist, instead of refusing to run.
 
 ### Fixed
 
@@ -44,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Save the Framework Map again after a crash leaves its lock file behind, once the lock is at least four minutes old. Saving also works in a workspace folder opened through a symbolic link and on drives without hard links.
 - Include every Examples row in **Export All Scenarios** when comments, blank lines or a description split the table. Titles and tags containing `|` no longer shift catalog columns, and catalogs use the same order and path style on every machine.
 - Refresh the Framework Map, steps and tags when the workspace is inside a folder named like an excluded one, such as `test-results` or `node_modules`.
+- Run folders with hundreds of feature files without exceeding the command length limit.
+- Include projects whose `outputDir` differs from `playwrightBddRunner.featuresGenDir` in feature and folder runs. Specs there are matched by path, so a run can also include a stale spec or a feature whose path ends the same way. Single-scenario and Scenario Outline runs still use only the configured directory.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

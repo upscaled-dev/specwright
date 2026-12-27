@@ -121,15 +121,18 @@ describe("TestExecutor working-directory inference (monorepo)", () => {
     }
   });
 
-  it.each([false, true])("declines a delegated scope that has no matching generated spec (directory exists: %s)", async (exists) => {
+  it.each([false, true])("selects a delegated scope by path when no configured spec records it (directory exists: %s)", async (exists) => {
     const feature = write("features/pay.feature", "Feature: Payment\n");
     if (exists) {write(".features-gen/archive/features/pay.feature.spec.js", "// Generated from: archive/features/pay.feature\n");}
     const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), recordingShell, { workspace: makeWorkspace() });
 
     const result = await executor.runPathFilterWithOutput(feature);
 
-    expect(result.infrastructureFailure).toContain("Run bddgen and check playwrightBddRunner.featuresGenDir");
-    expect(calls).toEqual([]);
+    expect(result.infrastructureFailure ?? "").not.toContain("Run bddgen and check playwrightBddRunner.featuresGenDir");
+    expect(calls.flatMap(({ command }) => parseExecutableCommand(command).args)).toContainEqual(expect.stringContaining(String.raw`features/pay\.feature\.spec\.[jt]s$`));
+    const { args } = parseExecutableCommand(calls[0]!.command);
+    const filter = new RegExp(args[args.indexOf("test") + 1]!.slice(1, -1));
+    if (exists) {expect(filter.test(nodePath.join(tmpDir, ".features-gen/archive/features/pay.feature.spec.js"))).toBe(false);}
   });
 
   it("does not run a broader folder when verified selectors exceed the command budget", async () => {

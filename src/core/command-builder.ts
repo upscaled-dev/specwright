@@ -78,34 +78,13 @@ export class CommandBuilder {
   }
 
   /**
-   * Run every generated spec whose path matches a positional filter. Playwright treats the filter as
-   * a regular expression, so the caller passes an already forward-slashed, regex-escaped path (see
-   * `resolveBatchSelection`); a Windows-separator path would read as regex poison and match nothing
-   * (the v0.3.9 gotcha). Used by the batch feature/folder scopes.
+   * Run every generated spec matched by a positional filter. Playwright reads the filter as a regular
+   * expression, so the caller passes one built by `scopedGeneratedSpecFilter`: a raw Windows path
+   * matches nothing.
    *
    * `titles` intersects that filter with an anchored title grep, so several scenarios of one feature
    * run in one pass and a same-titled scenario in another feature cannot join them.
    */
-  public buildPathFilterCommand(
-    pathFilter: string,
-    tagExpression?: string,
-    titles: readonly string[] = []
-  ): string {
-    const commands = this.buildPathFilterCommandParts(pathFilter, tagExpression, titles);
-    return [commands.bddgenCommand, commands.playwrightCommand].filter(Boolean).join(" && ");
-  }
-
-  public buildPathFilterCommandParts(
-    pathFilter: string,
-    tagExpression?: string,
-    titles: readonly string[] = []
-  ): { bddgenCommand: string | undefined; playwrightCommand: string } {
-    return {
-      bddgenCommand: this.buildBddgen(tagExpression),
-      playwrightCommand: this.buildPathFilterPlaywrightCommand(pathFilter, titles),
-    };
-  }
-
   public buildPathFilterPlaywrightCommand(pathFilter: string, titles: readonly string[]): string {
     const playwrightParts: string[] = [this.config.playwrightCommand, this.quote(pathFilter)];
     if (titles.length > 0) {

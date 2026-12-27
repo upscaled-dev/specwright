@@ -215,8 +215,7 @@ describe("CommandBuilder", () => {
     const expression = "@smoke and not (@wip or @slow)";
 
     expect(builder.buildTagCommand(expression)).toMatch(/^npx playwright test/);
-    expect(builder.buildPathFilterCommand("features/a\\.feature", expression))
-      .not.toContain("bddgen");
+    expect(builder.buildBddgen(expression)).toBeUndefined();
     expect(builder.buildScenarioCommandParts({
       filePath: "/abs/features/a.feature",
       scenarioName: "A",
@@ -344,24 +343,20 @@ describe("CommandBuilder", () => {
     expect(cmd).not.toContain("--workers");
   });
 
-  it("passes a positional path filter through bddgen + playwright, not a --grep", () => {
+  it("passes a positional path filter to playwright, not a --grep", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
-    // The batch scope pre-escapes the filter (forward slashes + regex metacharacters); the builder
-    // just quotes it as a positional argument (shell-quoting doubles the backslash for the shell).
-    const cmd = builder.buildPathFilterCommand("features/login\\.feature");
-    expect(cmd).toMatch(/^npx bddgen && npx playwright test "features\/login/);
+    const cmd = builder.buildPathFilterPlaywrightCommand("features/login\\.feature", []);
+    expect(cmd).toMatch(/^npx playwright test "features\/login/);
     expect(cmd).not.toContain("--grep");
   });
 
   it("keeps a path filter and tag expression in the same generated run", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
-    const cmd = builder.buildPathFilterCommand(
-      "features/login\\.feature",
-      "@smoke and not @wip"
-    );
-    expect(cmd).toContain('npx bddgen --tags "@smoke and not @wip"');
-    expect(cmd).toContain('npx playwright test "features/login');
-    expect(cmd).not.toContain("--grep");
+    const tags = "@smoke and not @wip";
+    expect(builder.buildBddgen(tags)).toBe(`npx bddgen --tags "${tags}"`);
+    const run = parseExecutableCommand(builder.buildPathFilterPlaywrightCommand("features/login\\.feature", []));
+    expect(run.args).toContain("features/login\\.feature");
+    expect(run.args).not.toContain("--grep");
   });
 
   it("preserves filters, titles and tags through the Windows executable argument parser", () => {
@@ -372,10 +367,9 @@ describe("CommandBuilder", () => {
       const spec = 'C:\\repo\\.features-gen\\Pay $5 `today`.feature.spec.js';
       const pathFilter = toPathFilterRegex("C:\\repo", spec, "spec");
       const tags = '@pay\\$5 and not @`card`';
-      const { bddgenCommand, playwrightCommand } = builder.buildPathFilterCommandParts(pathFilter, tags, [title]);
 
-      const generation = parseExecutableCommand(bddgenCommand!);
-      const run = parseExecutableCommand(playwrightCommand);
+      const generation = parseExecutableCommand(builder.buildBddgen(tags)!);
+      const run = parseExecutableCommand(builder.buildPathFilterPlaywrightCommand(pathFilter, [title]));
       expect(generation.args.slice(-2)).toEqual(["--tags", tags]);
       expect(run.args).toContain(pathFilter);
       expect(new RegExp(pathFilter.slice(1, -1)).test(spec)).toBe(true);
@@ -391,14 +385,29 @@ describe("CommandBuilder", () => {
     }
   });
 
+  it.each([
+    String.raw`costs \$5`, String.raw`C:\\temp`, String.raw`\\server\share\f`, String.raw`v2\.0`, 'say "hi"',
+    String.raw`ends with \\`, "tick `x`", String.raw`a\"b`, "plain 'single'", "100% done", "semi; & | < >",
+    String.raw`(?:^| )Pay \$5 \(USD\)(?: @[^ ]+)*$`, String.raw`/(?:^|[/\\])\.features-gen[/\\]a\.feature\.spec\.js$/:6`,
+    "", " ", "tab\there", "new\nline", "\u00e9",
+  ])("round-trips the positional %j through the command parser on Windows", (value) => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
+      expect(parseExecutableCommand(builder.buildPathFilterPlaywrightCommand(value, [])).args)
+        .toEqual(["--no-install", "playwright", "test", value, "--reporter=list"]);
+    } finally {
+      platform.mockRestore();
+    }
+  });
+
   it("scopes several titles of one file to its positional filter and one escaped --grep", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
-    const cmd = builder.buildPathFilterCommand(
+    const cmd = builder.buildPathFilterPlaywrightCommand(
       "features/cart\\.feature",
-      undefined,
       ["Add to cart", "Checkout (guest)"]
     );
-    expect(cmd).toMatch(/^npx bddgen && npx playwright test "features\/cart/);
+    expect(cmd).toMatch(/^npx playwright test "features\/cart/);
     // Behavioral proof: reconstruct the regex from the (posix-shell-quoted) --grep argument and run
     // it against a realistic grep target, which Playwright joins with spaces as
     // `<spec path> <describes> <title> <tags>`.
@@ -416,7 +425,7 @@ describe("CommandBuilder", () => {
   it("anchors each titled path-filter --grep so a longer title is not swept in", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
     const regex = grepRegexOf(
-      builder.buildPathFilterCommand("features/cart\\.feature", undefined, ["Add to cart"])
+      builder.buildPathFilterPlaywrightCommand("features/cart\\.feature", ["Add to cart"])
     );
 
     expect(regex.test("features/cart.feature.spec.js Cart Add to cart @TEST_APEX-1")).toBe(true);

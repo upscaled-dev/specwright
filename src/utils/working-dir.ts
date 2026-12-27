@@ -92,13 +92,11 @@ export function workspaceFolderRootFor(
 
 /** An explicit Playwright regex keeps path selection case-sensitive. */
 export function toPathFilterRegex(workingDir: string, target: string, kind: "source" | "spec" = "source"): string {
-  const windows = [workingDir, target].some((value) => path.win32.isAbsolute(value) && !path.posix.isAbsolute(value));
-  const paths = windows ? path.win32 : path.posix;
+  const syntax = pathSyntax([workingDir, target]);
+  const { windows, paths, separator } = syntax;
   const absolute = canonicalCwd(paths.resolve(workingDir, target), windows);
   const relative = relativeChildPath(workingDir, absolute, paths);
   const base = relative ?? absolute;
-  const separator = windows ? String.raw`[/\\]` : "/";
-  const escaped = escapePath(base, paths.sep, separator);
   const start = relative === undefined ? "^" : `(?:^|${separator})`;
 
   // Source scopes match the mirrored paths inside generated roots.
@@ -108,23 +106,83 @@ export function toPathFilterRegex(workingDir: string, target: string, kind: "sou
   } else if (absolute.endsWith(".feature") && !isDirectory(absolute)) {
     end = String.raw`\.spec\.[jt]s$`;
   }
-  return `/${start}${escaped}${end}/`;
+  return `/${start}${pathPattern(base, syntax)}${end}/`;
 }
 
-/** Match verified generated specs by their complete paths as Playwright sees them. */
-export function generatedSpecFilter(root: string, specs: readonly string[]): string {
-  const windows = process.platform === "win32";
-  const separator = windows ? String.raw`[/\\]` : "/";
-  const escape = (value: string): string => escapePath(value, path.sep, separator);
-  const prefix = escape(canonicalCwd(root, windows));
-  const suffixes = specs.map((spec) => escape(path.relative(root, spec)));
-  return `/^${prefix}${root.endsWith(path.sep) ? "" : separator}(?:${suffixes.join("|")})$/`;
+/**
+ * Match the selected generated specs by their complete paths as Playwright sees them. `scopes` holds
+ * every known `.feature` spec. An unselected spec maps to undefined. A selected spec maps to the
+ * directory whose contents all belong to the run, or to its own path when it stands alone. Such a
+ * directory becomes one wildcard unless an unselected spec sits inside it, so the command does not
+ * grow with the number of features. Outside `root`, any `.feature` spec matching `elsewhere` is selected.
+ */
+export function generatedSpecFilter(root: string, scopes: ReadonlyMap<string, string | undefined>, elsewhere: string): string {
+  const syntax = pathSyntax([root]);
+  const alternatives = [".js", ".ts"].flatMap((extension) => {
+    const ending = `.feature.spec${extension}`;
+    const specs = [...scopes].filter(([spec]) => spec.endsWith(ending)).map(([spec, scope]) => ({
+      parts: canonicalCwd(spec.slice(0, -ending.length), syntax.windows).split(syntax.paths.sep),
+      coveredFrom: scope === undefined ? undefined : scope.split(syntax.paths.sep).length,
+    }));
+    return specs.some(isSelected) ? [specPattern(specs, 0, syntax) + escapeRegex(ending)] : [];
+  });
+  // With no spec known in `root` there is nothing to keep out, and a later generation may still fill it.
+  const notInRoot = scopes.size === 0 ? "" : `(?!${pathPattern(canonicalCwd(root, syntax.windows), syntax)}${syntax.separator})`;
+  const outside = String.raw`${notInRoot}(?=.*\.feature\.spec\.[jt]s$).*?${elsewhere.slice(1, -1)}`;
+  return `/^${anyOf([...alternatives.map((alternative) => `${alternative}$`), outside])}/`;
 }
 
-function escapePath(value: string, pathSeparator: string, regexSeparator: string): string {
-  return value.split(pathSeparator)
-    .map((component) => component.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join(regexSeparator);
+interface SpecNode {
+  readonly parts: readonly string[];
+  /** Number of leading path components after which everything belongs to the run. */
+  readonly coveredFrom: number | undefined;
+}
+
+function isSelected(spec: SpecNode): boolean {
+  return spec.coveredFrom !== undefined;
+}
+
+function specPattern(specs: readonly SpecNode[], depth: number, syntax: PathSyntax): string {
+  const covered = (spec: SpecNode): boolean => spec.coveredFrom !== undefined && depth >= spec.coveredFrom;
+  if (specs.every(covered)) {return ".*";}
+  const files: SpecNode[] = [];
+  const directories = new Map<string, SpecNode[]>();
+  for (const spec of specs) {
+    const name = spec.parts[depth] ?? "";
+    if (depth === spec.parts.length - 1) {files.push(spec);}
+    else if (directories.has(name)) {directories.get(name)?.push(spec);}
+    else {directories.set(name, [spec]);}
+  }
+  const alternatives = files.length > 0 && files.every(covered)
+    ? [`${syntax.nameCharacter}*`]
+    : files.filter(isSelected).map((spec) => escapeRegex(spec.parts[depth] ?? ""));
+  for (const [name, children] of directories) {
+    if (children.some(isSelected)) {
+      alternatives.push(escapeRegex(name) + syntax.separator + specPattern(children, depth + 1, syntax));
+    }
+  }
+  return anyOf(alternatives);
+}
+
+function anyOf(alternatives: readonly string[]): string {
+  return alternatives.length === 1 ? alternatives.join("") : `(?:${alternatives.join("|")})`;
+}
+
+type PathSyntax = ReturnType<typeof pathSyntax>;
+
+/** The path's own shape decides, so Windows filters can be checked on any host. */
+function pathSyntax(values: readonly string[]) {
+  return values.some((value) => path.win32.isAbsolute(value) && !path.posix.isAbsolute(value))
+    ? { windows: true, paths: path.win32, separator: String.raw`[/\\]`, nameCharacter: String.raw`[^/\\]` }
+    : { windows: false, paths: path.posix, separator: "/", nameCharacter: "[^/]" };
+}
+
+function pathPattern(value: string, { paths, separator }: PathSyntax): string {
+  return value.split(paths.sep).map(escapeRegex).join(separator);
+}
+
+function escapeRegex(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

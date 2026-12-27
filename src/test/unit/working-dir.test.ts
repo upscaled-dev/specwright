@@ -5,9 +5,49 @@ import * as path from "node:path";
 import {
   canonicalCwd,
   findNearestPlaywrightConfigDir,
+  generatedSpecFilter,
   isSameOrInsideDir,
   toPathFilterRegex,
 } from "../../utils/working-dir";
+
+describe("generatedSpecFilter", () => {
+  function matcher(root: string, scopes: Record<string, string | undefined>, elsewhere: string): RegExp {
+    return new RegExp(generatedSpecFilter(root, new Map(Object.entries(scopes)), elsewhere).slice(1, -1));
+  }
+
+  it.each([
+    ["a mapped drive", String.raw`z:\shop (1)\.features-gen`, String.raw`Z:\shop (1)\.features-gen`],
+    ["a network share", String.raw`\\server\share$\.features-gen`, String.raw`\\server\share$\.features-gen`],
+  ])("selects the same Windows specs with either separator on %s", (_name, root, reported) => {
+    const features = path.win32.join(root, "features");
+    const login = path.win32.join(features, "login");
+    const project = path.win32.dirname(root);
+    const filter = matcher(root, {
+      [path.win32.join(login, "a.feature.spec.js")]: login,
+      [path.win32.join(login, "b.feature.spec.js")]: login,
+      [path.win32.join(login, "foreign/c.feature.spec.js")]: undefined,
+      [path.win32.join(features, "login.feature.spec.js")]: undefined,
+    }, toPathFilterRegex(project, path.win32.join(project, "features/login")));
+    const matches = (name: string, output = reported): boolean[] => {
+      const spec = path.win32.join(output, "features", `${name}.feature.spec.js`);
+      return [filter.test(spec), filter.test(spec.replaceAll("\\", "/"))];
+    };
+    expect(["login/a", "login/b"].map((name) => matches(name))).toEqual([[true, true], [true, true]]);
+    expect(matches("login/a", "D:\\gen")).toEqual([true, true]);
+    expect(matches("login", "D:\\gen")).toEqual([false, false]);
+    expect(["login/foreign/c", "login", "Login/a", "login2/a"].flatMap((name) => matches(name))).not.toContain(true);
+  });
+
+  it("keeps a POSIX file name that contains a backslash", () => {
+    const filter = matcher("/ws/gen", {
+      "/ws/gen/a\\b.feature.spec.ts": "/ws/gen",
+      "/ws/gen/c.feature.spec.ts": "/ws/gen",
+      "/ws/gen/foreign/d.feature.spec.ts": undefined,
+    }, toPathFilterRegex("/ws", "/ws/features"));
+    expect(filter.test("/ws/gen/a\\b.feature.spec.ts")).toBe(true);
+    expect(filter.test("/ws/gen/foreign/d.feature.spec.ts")).toBe(false);
+  });
+});
 
 describe("toPathFilterRegex", () => {
   function matcher(workingDir: string, target: string, kind?: "spec"): RegExp {

@@ -105,9 +105,101 @@ describe("generated test targets", () => {
         ? (buffer: Buffer, offset: number, length: number, position: number) => target.read(buffer, offset, Math.min(9, length), position)
         : Reflect.get(target, prop, target) });
     });
-    await expect(scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature))).resolves.toContain("a\\.feature\\.spec\\.ts");
+    const filter = await scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature));
+    expect(new RegExp(filter.slice(1, -1)).test(path.join(fs.realpathSync(generated), "a.feature.spec.ts"))).toBe(true);
     fs.writeFileSync(path.join(generated, "b.feature.spec.ts"), "// Source identity missing\n");
     await expect(scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature))).rejects.toThrow(/b\.feature\.spec\.ts.*source identity/i);
+  });
+
+  it("keeps stale twins and foreign specs out of a folder run, and later specs out of a file run", async () => {
+    const write = (spec: string, source: string): string => {
+      const file = path.join(root, spec);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `// Generated from: ${source}\n`);
+      return path.join(fs.realpathSync(root), spec);
+    };
+    const generated = ".features-gen/features/cards";
+    const stale = write(`${generated}/a.feature.spec.js`, "features/cards/a.feature");
+    fs.utimesSync(stale, 1, 1);
+    const selected = [
+      write(`${generated}/a.feature.spec.ts`, "features/cards/a.feature"),
+      write(`${generated}/b.feature.spec.ts`, "features/cards/b.feature"),
+      write(`${generated}/old.feature.spec.js`, "features/cards/old.feature"),
+      "/elsewhere/admin/features/cards/a.feature.spec.ts",
+    ];
+    const excluded = [
+      stale,
+      write(`${generated}/shop/c.feature.spec.ts`, "packages/shop/c.feature"),
+      write(".features-gen/features/cash/a.feature.spec.ts", "features/cash/a.feature"),
+      "/elsewhere/admin/features/cards.feature.spec.ts",
+      "/elsewhere/admin/features/cards/handwritten.spec.ts",
+      "/elsewhere/admin/features/cards2/a.feature.spec.ts",
+    ];
+    const matcher = async (target: string): Promise<RegExp> =>
+      new RegExp((await scopedGeneratedSpecFilter(root, ".features-gen", path.join(root, target))).slice(1, -1));
+    const folder = await matcher("features/cards");
+    expect(selected.filter((spec) => !folder.test(spec))).toEqual([]);
+    expect(excluded.filter((spec) => folder.test(spec))).toEqual([]);
+    const file = await matcher("features/cards/b.feature");
+    expect(file.test(selected[1]!)).toBe(true);
+    expect(file.test(path.join(path.dirname(selected[1]!), "later.feature.spec.ts"))).toBe(false);
+  });
+
+  it("reads nothing outside the configured generated directory", async () => {
+    const generated = path.join(root, ".features-gen");
+    fs.mkdirSync(path.join(generated, "features"), { recursive: true });
+    fs.writeFileSync(path.join(generated, "features/a.feature.spec.ts"), "// Generated from: features/a.feature\n");
+    fs.mkdirSync(path.join(root, "notes"));
+    fs.writeFileSync(path.join(root, "notes/stray.feature.spec.ts"), "", { mode: 0o000 });
+    await expect(scopedGeneratedSpecFilter(root, ".features-gen", path.dirname(feature))).resolves.toBeTypeOf("string");
+    const visited = [fileIO.open, fileIO.opendir, fileIO.readdir, fileIO.readFile]
+      .flatMap((read) => vi.mocked(read as typeof fileIO.opendir).mock.calls.map(([target]) => String(target)));
+    expect(visited).toContain(generated);
+    expect(visited.filter((target) => !target.startsWith(generated))).toEqual([]);
+  });
+
+  it("refuses a configured path it cannot scan, and a target outside the project that no spec records", async () => {
+    const generated = path.join(root, ".features-gen");
+    const outside = path.join(path.dirname(root), "elsewhere/a.feature");
+    await expect(scopedGeneratedSpecFilter(root, ".features-gen", outside)).rejects.toThrow(/No generated specs match/);
+    fs.writeFileSync(generated, "not a directory");
+    await expect(scopedGeneratedSpecFilter(root, ".features-gen", feature)).rejects.toThrow(/Could not scan generated specs/);
+  });
+
+  it("checks the size of a spec before its contents", () => {
+    const spec = path.join(root, "rows.feature.spec.js");
+    fs.writeFileSync(spec, "// Generated from: features/a.feature\n".padEnd(8 * 1024 * 1024 + 1, " "));
+    expect(exactGeneratedTargets(root, ".features-gen", feature, 7, [spec])).toEqual({
+      reason: expect.stringContaining("is larger than the 8 MiB limit"), tooLarge: true,
+    });
+  });
+
+  it("targets a row in a spec up to 8 MiB and names the limit above it", () => {
+    const spec = path.join(root, "rows.feature.spec.js");
+    const limit = 8 * 1024 * 1024;
+    const rows = Array.from({ length: 3000 }, (_, index) => index);
+    const content = [
+      "// Generated from: features/a.feature",
+      ...rows.flatMap((row) => [`test('Row ${row}', async ({ Given }) => {`, `  await Given('${"a basket ".repeat(290)}');`, "});"]),
+      "// == technical section ==",
+      "const bddFileData = [ // bdd-data-start",
+      ...rows.map((row) => `  {"pwTestLine":${row * 3 + 2},"pickleLine":${row + 7},"steps":[]},`),
+      "]; // bdd-data-end",
+      "",
+    ].join("\n");
+    const run = () => exactGeneratedTargets(root, ".features-gen", feature, 3006, [spec]);
+    fs.writeFileSync(spec, content.padEnd(limit, " "));
+    expect(fs.statSync(spec).size).toBe(limit);
+    expect(run()).toEqual({ targets: ["rows.feature.spec.js:8999"] });
+    fs.writeFileSync(spec, content.padEnd(limit + 1, " "));
+    const refused = run();
+    if (!("reason" in refused)) {throw new Error("expected a refusal");}
+    expect(refused.reason).toContain(`${spec} is larger than the 8 MiB limit`);
+    expect(refused.reason).not.toMatch(/regenerate|bddgen/i);
+    const generated = path.join(root, ".features-gen/features/a.feature.spec.js");
+    fs.mkdirSync(path.dirname(generated), { recursive: true });
+    fs.renameSync(spec, generated);
+    expect(needsGeneratedSpecs(root, ".features-gen", feature, 3006, undefined, "Row 2999", false)).toBe(false);
   });
 
   it("checks duplicate titles only in projects that generated the selected row", () => {
@@ -176,7 +268,7 @@ describe("generated test targets", () => {
     expect(target()).toEqual({ reason: expect.stringContaining("feature lines 25 and 26") });
     expect(target()).toEqual({ reason: expect.stringContaining("feature lines 25 and 26") });
     write("x".repeat(2 * 1024 * 1024));
-    expect(target()).toEqual({ reason: expect.stringContaining("does not identify a generated test registration") });
+    expect(target()).toEqual({ targets: ["payments.spec.js:3"] });
   });
 
   it("matches a differently cased source identity on Windows", () => {
