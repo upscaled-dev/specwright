@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { opensScenario, scenarioGherkinSlice, scenarioScope } from "../../parsers/gherkin-slice";
+import { FeatureParser } from "../../parsers/feature-parser";
 
 describe("scenarioGherkinSlice", () => {
   const lines = (feature: string): string[] => feature.split("\n");
@@ -356,5 +357,21 @@ describe("opensScenario", () => {
     expect(opensScenario("Scenario: Checkout", "Log in")).toBe(false);
     expect(opensScenario(undefined, "Log in")).toBe(false);
     expect(opensScenario("", "Log in")).toBe(false);
+  });
+});
+
+describe("scenario slices around comments and descriptions", () => {
+  const featureText = (body: string[]): string => ["Feature: F", ...body, "", "@next", "Scenario: Next", "  Given z"].join("\n");
+
+  it.each([
+    ["a comment between the tags and their Examples", [
+      "Scenario Outline: Add", "  Given <a>", "", "  @edge", "  # boundary values", "  Examples:", "    | a |", "    | 9 |",
+    ]],
+    ["description lines that start with a keyword word", [
+      "Scenario: Pay", "  Background information: the card is stored.", "  Rule of thumb", "  Example data follows", "  Given a card",
+    ]],
+  ])("keeps %s", (_case, body) => {
+    const parsed = FeatureParser.create().parseFeatureContent(featureText(body));
+    expect(parsed?.scenarios.map(({ gherkin }) => gherkin)).toContain(body.join("\n"));
   });
 });

@@ -35,7 +35,7 @@ export class StepHoverProvider implements vscode.HoverProvider {
     const defs = await this.safeLoadDefs();
     if (!defs) {return undefined;}
 
-    const matches = this.resolver.findStepMatches(step.text, defs);
+    const { matches } = this.resolver.matchFeatureStep(step, defs);
     if (matches.length === 0) {return undefined;}
 
     const md = buildHoverMarkdown(matches);

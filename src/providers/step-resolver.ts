@@ -4,15 +4,16 @@ import { relativeChildPath } from "../utils/working-dir";
 import { Logger } from "../utils/logger";
 import {
   extractStepDefsFromSource,
-  extractStepText,
   ParsedStepDef,
 } from "./step-definition-provider";
 import { STEP_KEYWORDS } from "./step-keywords";
-import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
+import { FEATURE_LINE_RE, SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { buildExcludeGlob, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 import { findStepMatches } from "./match-step-definitions";
+import { collectOutlines, OutlineBlock, indexOutlinesByStepLine, stepCandidates } from "./outline-blocks";
+import { docStringMask } from "../parsers/gherkin-slice";
 
 export interface UnmatchedStep {
   line: number;
@@ -21,17 +22,16 @@ export interface UnmatchedStep {
   text: string;
 }
 
-export interface ParsedFeatureStep {
-  line: number;
-  keyword: string;
-  effectiveKeyword: "Given" | "When" | "Then";
-  text: string;
+export interface ParsedFeatureStep extends UnmatchedStep {
+  /** The texts this step runs as: one per distinct Examples row, or just `text` outside an outline. */
+  candidates: string[];
 }
 
 export interface ParsedStepDefWithFile extends ParsedStepDef {
   filePath: string;
 }
 
+const RULE_HEADING_RE = /^\s*Rule:/;
 const STEP_LINE_WITH_KEYWORD_RE = new RegExp(`^\\s*(${STEP_KEYWORDS})\\s+(.+?)\\s*$`);
 
 const CONFIG_NAMESPACE = "playwrightBddRunner";
@@ -345,32 +345,42 @@ export class StepResolver implements vscode.Disposable {
     this.cache.clear();
   }
 
-  public parseFeatureSteps(text: string): ParsedFeatureStep[] {
+  public parseFeatureSteps(
+    text: string,
+    outlines: OutlineBlock[] = collectOutlines(text.split("\n"), computeSkipRanges(text)),
+  ): ParsedFeatureStep[] {
     const lines = text.split("\n");
+    const fenced = docStringMask(lines);
+    const outlineByStepLine = indexOutlinesByStepLine(outlines);
     const steps: ParsedFeatureStep[] = [];
-    let lastConcreteKeyword: "Given" | "When" | "Then" | undefined;
+    let lastConcreteKeyword: "Given" | "When" | "Then" = "Given";
+    // Under a Feature or Rule heading, even `* a bullet` is description until a block opens.
+    let inDescription: boolean | undefined;
 
     for (let i = 0; i < lines.length; i++) {
+      if (fenced[i]) {continue;}
       const raw = lines[i] ?? "";
-      if (SCENARIO_BOUNDARY_RE.test(raw)) {
-        lastConcreteKeyword = undefined;
+      if (FEATURE_LINE_RE.test(raw)) {
+        inDescription ??= true;
         continue;
       }
+      if (SCENARIO_BOUNDARY_RE.test(raw)) {
+        lastConcreteKeyword = "Given";
+        inDescription = RULE_HEADING_RE.test(raw);
+        continue;
+      }
+      if (inDescription) {continue;}
       const m = STEP_LINE_WITH_KEYWORD_RE.exec(raw);
       if (!m) {continue;}
       const keyword = m[1] as "Given" | "When" | "Then" | "And" | "But" | "*";
       const text = m[2] ?? "";
 
-      let effective: "Given" | "When" | "Then";
-      if (keyword === "And" || keyword === "But" || keyword === "*") {
-        if (!lastConcreteKeyword) {continue;}
-        effective = lastConcreteKeyword;
-      } else {
-        effective = keyword;
+      if (keyword === "Given" || keyword === "When" || keyword === "Then") {
         lastConcreteKeyword = keyword;
       }
 
-      steps.push({ line: i, keyword, effectiveKeyword: effective, text });
+      const candidates = stepCandidates(text, outlineByStepLine.get(i));
+      steps.push({ line: i, keyword, effectiveKeyword: lastConcreteKeyword, text, candidates });
     }
 
     return steps;
@@ -381,7 +391,7 @@ export class StepResolver implements vscode.Disposable {
     const unmatched: UnmatchedStep[] = [];
     for (const step of this.parseFeatureSteps(featureText)) {
       if (skipRanges.has(step.line)) {continue;}
-      if (this.isStepMatched(step.text, defs)) {continue;}
+      if (!this.matchFeatureStep(step, defs).unmatched) {continue;}
       unmatched.push({
         line: step.line,
         keyword: step.keyword,
@@ -396,16 +406,21 @@ export class StepResolver implements vscode.Disposable {
     return findStepMatches(stepText, defs);
   }
 
-  public isStepMatched(stepText: string, defs: ParsedStepDef[]): boolean {
-    for (const def of defs) {
-      if (def.regex.test(stepText)) {return true;}
-    }
-    return false;
+  /**
+   * Definitions any row of the step reaches, in the order given, and whether some row reaches none. An outline
+   * without Examples values yet is matched on its written text.
+   */
+  public matchFeatureStep<T extends ParsedStepDef>(step: ParsedFeatureStep, defs: T[]): { matches: T[]; unmatched: boolean } {
+    const texts = step.candidates.length > 0 ? step.candidates : [step.text];
+    const matchesByText = texts.map((text) => findStepMatches(text, defs));
+    const reached = new Set(matchesByText.flat());
+    return {
+      matches: defs.filter((def) => reached.has(def)),
+      unmatched: matchesByText.some((matches) => matches.length === 0),
+    };
   }
 
   public invalidate(filePath: string): void {
     this.cache.delete(filePath);
   }
 }
-
-export { extractStepText };

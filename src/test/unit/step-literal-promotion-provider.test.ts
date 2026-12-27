@@ -110,7 +110,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("returns nothing when no def matches the step", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"` },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"`, candidates: [`I press "login"`] },
     ];
     const provider = new StepLiteralPromotionProvider(
       resolver as unknown as StepResolver,
@@ -128,7 +128,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("returns nothing when multiple defs match", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"` },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"`, candidates: [`I press "login"`] },
     ];
     resolver.defs = [
       defWithPattern("I press {string}", "/ws/steps/a.ts", 5),
@@ -151,7 +151,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("returns nothing when the matched def is a regex", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"` },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"`, candidates: [`I press "login"`] },
     ];
     const def = defWithPattern(`I press "login"`, "/ws/steps/a.ts", 5);
     def.isRegex = true;
@@ -172,7 +172,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("returns nothing when the def pattern lacks the literal", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"` },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"`, candidates: [`I press "login"`] },
     ];
     resolver.defs = [defWithPattern("I press {string}", "/ws/steps/a.ts", 0)];
     defDocLinesByPath.set("/ws/steps/a.ts", [`When('I press {string}', async () => {});`]);
@@ -192,7 +192,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("emits a WorkspaceEdit with both feature and def edits for a string literal", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"` },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: `I press "login"`, candidates: [`I press "login"`] },
     ];
     resolver.defs = [defWithPattern(`I press "login"`, "/ws/steps/a.ts", 0)];
     const defLine = `When('I press "login"', async () => {});`;
@@ -235,7 +235,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("edits the correct occurrence when the same literal repeats in the step", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "When", effectiveKeyword: "When", text: "I move 5 by 5" },
+      { line: 2, keyword: "When", effectiveKeyword: "When", text: "I move 5 by 5", candidates: ["I move 5 by 5"] },
     ];
     resolver.defs = [defWithPattern("I move 5 by 5", "/ws/steps/a.ts", 0)];
     const defLine = `When('I move 5 by 5', async () => {});`;
@@ -262,7 +262,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("emits an int-promotion action for an integer literal", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: "I have 42 items" },
+      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: "I have 42 items", candidates: ["I have 42 items"] },
     ];
     resolver.defs = [defWithPattern("I have 42 items", "/ws/steps/a.ts", 0)];
     const defLine = `Given('I have 42 items', async () => {});`;
@@ -290,7 +290,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("filters to a single action when the cursor is on one of several literals", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: `I add 5 items to "cart"` },
+      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: `I add 5 items to "cart"`, candidates: [`I add 5 items to "cart"`] },
     ];
     resolver.defs = [defWithPattern(`I add 5 items to "cart"`, "/ws/steps/a.ts", 0)];
     defDocLinesByPath.set("/ws/steps/a.ts", [`Given('I add 5 items to "cart"', async () => {});`]);
@@ -310,7 +310,7 @@ describe("StepLiteralPromotionProvider", () => {
   it("emits one action per literal when cursor is at start of step line", async () => {
     const resolver = new StubResolver();
     resolver.steps = [
-      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: `I add 5 items to "cart"` },
+      { line: 2, keyword: "Given", effectiveKeyword: "Given", text: `I add 5 items to "cart"`, candidates: [`I add 5 items to "cart"`] },
     ];
     resolver.defs = [defWithPattern(`I add 5 items to "cart"`, "/ws/steps/a.ts", 0)];
     defDocLinesByPath.set("/ws/steps/a.ts", [`Given('I add 5 items to "cart"', async () => {});`]);
@@ -333,7 +333,7 @@ describe("StepLiteralPromotionProvider when source or definitions change", () =>
 
   function ready(stepText: string, defLine = `Given('${stepText}', async () => {});`, logger?: Logger) {
     const resolver = new StubResolver();
-    resolver.steps = [{ line: 2, keyword: "Given", effectiveKeyword: "Given", text: stepText }];
+    resolver.steps = [{ line: 2, keyword: "Given", effectiveKeyword: "Given", text: stepText, candidates: [stepText] }];
     resolver.defs = [defWithPattern(stepText, defPath, 0)];
     defDocLinesByPath.set(defPath, [defLine]);
     const provider = new StepLiteralPromotionProvider(

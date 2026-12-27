@@ -106,23 +106,24 @@ export class StepUsageIndex implements vscode.Disposable {
     for (const entries of this.usagesByFeature.values()) {yield* entries;}
   }
 
-  /** One stable index snapshot for every definition in the requested editor. */
-  public usageCountsForFile(filePath: string): Promise<ReadonlyMap<number, number>> {
+  /**
+   * One stable index snapshot for every definition in the requested editor, keyed by `String(def.regex)`.
+   * Lines would only hold for the saved file; definitions sharing a regex share their usages.
+   */
+  public usageCountsForFile(filePath: string): Promise<ReadonlyMap<string, number>> {
     return this.query(() => {
-      const counts = new Map<number, number>();
-      for (const def of this.defsByKey.values()) {
-        if (def.filePath === filePath) {counts.set(def.line, 0);}
-      }
-      for (const entry of this.entries()) {
-        const def = this.defsByKey.get(entry.defKey);
-        if (def?.filePath === filePath) {counts.set(def.line, (counts.get(def.line) ?? 0) + 1);}
+      const usesByDefKey = new Map<string, number>();
+      for (const { defKey } of this.entries()) {usesByDefKey.set(defKey, (usesByDefKey.get(defKey) ?? 0) + 1);}
+      const counts = new Map<string, number>();
+      for (const [defKey, def] of this.defsByKey) {
+        if (def.filePath === filePath) {counts.set(String(def.regex), usesByDefKey.get(defKey) ?? 0);}
       }
       return counts;
     });
   }
 
   public async countUsagesForDef(def: ParsedStepDefWithFile): Promise<number> {
-    return (await this.usageCountsForFile(def.filePath)).get(def.line) ?? 0;
+    return (await this.usageCountsForFile(def.filePath)).get(String(def.regex)) ?? 0;
   }
 
   /** Reuse a running scan without starting one or reporting partial counts. */
@@ -269,18 +270,17 @@ export class StepUsageIndex implements vscode.Disposable {
     const steps = this.stepResolver.parseFeatureSteps(content);
     const defs = Array.from(this.defsByKey.values());
     const entries: FeatureUsageEntry[] = [];
-    const unmatched: UnmatchedStep[] = [];
+    const unmatchedSteps: UnmatchedStep[] = [];
     for (const step of steps) {
       if (skipRanges.has(step.line)) {continue;}
-      const matches = this.stepResolver.findStepMatches(step.text, defs);
-      if (matches.length === 0) {
-        unmatched.push({
+      const { matches, unmatched } = this.stepResolver.matchFeatureStep(step, defs);
+      if (unmatched) {
+        unmatchedSteps.push({
           line: step.line,
           keyword: step.keyword,
           effectiveKeyword: step.effectiveKeyword,
           text: step.text,
         });
-        continue;
       }
       for (const match of matches) {
         entries.push({
@@ -292,7 +292,7 @@ export class StepUsageIndex implements vscode.Disposable {
         });
       }
     }
-    return { entries, unmatched };
+    return { entries, unmatched: unmatchedSteps };
   }
 
   private installFeatureWatcher(pattern: string, update: (path: string, uri?: vscode.Uri) => void): void {

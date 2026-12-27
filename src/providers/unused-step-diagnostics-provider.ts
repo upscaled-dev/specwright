@@ -134,7 +134,7 @@ export class UnusedStepDiagnosticsProvider implements vscode.Disposable {
     if (!defs.length) {return [];}
     try {
       const counts = await this.index.usageCountsForFile(filePath);
-      return defs.filter((def) => !counts.get(def.line))
+      return defs.filter((def) => counts.get(String(def.regex)) === 0)
         .map((def) => buildDiagnostic(doc, def.line, def.pattern));
     } catch (error) {
       this.logger.warn("UnusedStepDiagnosticsProvider: usageCountsForFile failed", {

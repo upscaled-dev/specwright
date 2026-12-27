@@ -34,7 +34,7 @@ export class StepReferenceProvider implements vscode.ReferenceProvider {
   ): Promise<ParsedStepDefWithFile | undefined> {
     const all = await this.resolver.loadAllStepDefs(this.stepGlobs);
     for (const d of all) {
-      if (d.filePath === filePath && d.line === localDef.line) {return d;}
+      if (d.filePath === filePath && String(d.regex) === String(localDef.regex)) {return d;}
     }
     return undefined;
   }

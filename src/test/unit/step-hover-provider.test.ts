@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import * as vscode from "vscode";
 import { StepHoverProvider } from "../../providers/step-hover-provider";
 import { StepResolver, ParsedStepDefWithFile } from "../../providers/step-resolver";
+import { FEATURE, STEPS, stepWorkspace } from "./helpers/step-workspace";
 
 class FakeDocument {
   private readonly text: string;
@@ -149,7 +150,7 @@ describe("StepHoverProvider keyword resolution", () => {
     expect(result).toBeDefined();
   });
 
-  it("returns undefined for an orphan And with no prior concrete keyword", async () => {
+  it("returns a hover for a leading And", async () => {
     const defs = [defOf("I have a thing", "/ws/features/steps/a.ts", 5)];
     const provider = new StepHoverProvider(["features/steps/**/*.ts"], makeResolverWithDefs(defs));
     const text = [
@@ -159,10 +160,10 @@ describe("StepHoverProvider keyword resolution", () => {
     ].join("\n");
     const doc = new FakeDocument(text);
     const result = await provider.provideHover(doc as unknown as vscode.TextDocument, pos(2, 10));
-    expect(result).toBeUndefined();
+    expect(result).toBeDefined();
   });
 
-  it("returns undefined for an orphan But across a scenario boundary", async () => {
+  it("returns a hover for a leading But after another scenario", async () => {
     const defs = [defOf("I have a thing", "/ws/features/steps/a.ts", 5)];
     const provider = new StepHoverProvider(["features/steps/**/*.ts"], makeResolverWithDefs(defs));
     const text = [
@@ -175,7 +176,7 @@ describe("StepHoverProvider keyword resolution", () => {
     ].join("\n");
     const doc = new FakeDocument(text);
     const result = await provider.provideHover(doc as unknown as vscode.TextDocument, pos(5, 10));
-    expect(result).toBeUndefined();
+    expect(result).toBeDefined();
   });
 });
 
@@ -194,5 +195,25 @@ describe("StepHoverProvider doc-string suppression", () => {
     const doc = new FakeDocument(text);
     const result = await provider.provideHover(doc as unknown as vscode.TextDocument, pos(4, 10));
     expect(result).toBeUndefined();
+  });
+});
+
+describe("StepHoverProvider outline steps", () => {
+  it.each(["Examples:", "Scenarios:"])("shows the typed definition that a value under %s reaches", async (keyword) => {
+    const ws = stepWorkspace("Given('I have {int} items', async () => {});", [
+      "Feature: Shop", "  Scenario Outline: Order", "    Given I have <count> items",
+      `    ${keyword}`, "      | count |", "      | 5 |",
+    ].join("\n"));
+    try {
+      const provider = new StepHoverProvider(ws.globs, ws.resolver);
+      const hover = await provider.provideHover(ws.document(FEATURE), pos(2, 10));
+      const text = (hover?.contents[0] as vscode.MarkdownString | undefined)?.value;
+      expect(text).toContain("1 match");
+      expect(text).toContain("`I have {int} items`");
+      expect(text).toContain(STEPS);
+    } finally {
+      ws.dispose();
+      vi.restoreAllMocks();
+    }
   });
 });

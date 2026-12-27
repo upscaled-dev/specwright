@@ -173,37 +173,6 @@ describe("StepResolver.findUnmatchedSteps", () => {
     expect(unmatched[3]!.effectiveKeyword).toBe("Then");
   });
 
-  it("skips a leading * with no prior concrete keyword", () => {
-    const resolver = makeResolver();
-    const feature = [
-      "Feature: F",
-      "  Scenario: S",
-      "    * this dangles",
-      "    Given real start",
-    ].join("\n");
-
-    const unmatched = resolver.findUnmatchedSteps(feature, []);
-    expect(unmatched).toHaveLength(1);
-    expect(unmatched[0]!.keyword).toBe("Given");
-    expect(unmatched[0]!.effectiveKeyword).toBe("Given");
-    expect(unmatched[0]!.text).toBe("real start");
-  });
-
-  it("skips a leading And with no prior concrete keyword", () => {
-    const resolver = makeResolver();
-    const feature = [
-      "Feature: F",
-      "  Scenario: S",
-      "    And this dangles",
-      "    Given real start",
-    ].join("\n");
-
-    const unmatched = resolver.findUnmatchedSteps(feature, []);
-    expect(unmatched).toHaveLength(1);
-    expect(unmatched[0]!.effectiveKeyword).toBe("Given");
-    expect(unmatched[0]!.text).toBe("real start");
-  });
-
   it("does NOT inherit a prior scenario's keyword across a Scenario: boundary", () => {
     const resolver = makeResolver();
     const feature = [
@@ -216,11 +185,11 @@ describe("StepResolver.findUnmatchedSteps", () => {
     ].join("\n");
 
     const unmatched = resolver.findUnmatchedSteps(feature, []);
-    expect(unmatched).toHaveLength(2);
-    expect(unmatched[0]!.text).toBe("I click");
-    expect(unmatched[0]!.effectiveKeyword).toBe("When");
-    expect(unmatched[1]!.text).toBe("a real start");
-    expect(unmatched[1]!.effectiveKeyword).toBe("Given");
+    expect(unmatched.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["this dangles", "Given"],
+      ["a real start", "Given"],
+    ]);
   });
 
   it("does NOT inherit across a Scenario Outline: boundary", () => {
@@ -228,17 +197,18 @@ describe("StepResolver.findUnmatchedSteps", () => {
     const feature = [
       "Feature: F",
       "  Scenario: A",
-      "    Given x",
+      "    Then x",
       "  Scenario Outline: B",
       "    * this dangles",
       "    When real start",
     ].join("\n");
 
     const unmatched = resolver.findUnmatchedSteps(feature, []);
-    expect(unmatched).toHaveLength(2);
-    expect(unmatched[0]!.text).toBe("x");
-    expect(unmatched[1]!.text).toBe("real start");
-    expect(unmatched[1]!.effectiveKeyword).toBe("When");
+    expect(unmatched.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["x", "Then"],
+      ["this dangles", "Given"],
+      ["real start", "When"],
+    ]);
   });
 
   it("does not offer step-looking lines inside docstrings as unmatched", () => {
@@ -272,14 +242,19 @@ describe("StepResolver.findUnmatchedSteps", () => {
     ].join("\n");
 
     const unmatched = resolver.findUnmatchedSteps(feature, []);
-    expect(unmatched).toHaveLength(2);
-    expect(unmatched[0]!.text).toBe("I click");
-    expect(unmatched[1]!.text).toBe("setup");
-    expect(unmatched[1]!.effectiveKeyword).toBe("Given");
+    expect(unmatched.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["this dangles", "Given"],
+      ["setup", "Given"],
+    ]);
   });
 });
 
 describe("StepResolver.parseFeatureSteps", () => {
+  it.each(["  Given   I have 5 users  ", "\tWhen\tI have 5 users", "* I have 5 users"])("reads the step body of '%s'", (line) => {
+    expect(makeResolver().parseFeatureSteps(line).map(({ text }) => text)).toEqual(["I have 5 users"]);
+  });
+
   it("resolves And after Given to Given", () => {
     const resolver = makeResolver();
     const steps = resolver.parseFeatureSteps(
@@ -295,21 +270,6 @@ describe("StepResolver.parseFeatureSteps", () => {
     expect(steps[1]!.effectiveKeyword).toBe("Given");
   });
 
-  it("skips orphan And (no prior concrete keyword in current scenario)", () => {
-    const resolver = makeResolver();
-    const steps = resolver.parseFeatureSteps(
-      [
-        "Feature: F",
-        "  Scenario: S",
-        "    And this dangles",
-        "    Given a",
-      ].join("\n")
-    );
-    expect(steps).toHaveLength(1);
-    expect(steps[0]!.text).toBe("a");
-    expect(steps[0]!.effectiveKeyword).toBe("Given");
-  });
-
   it("does not let And at top of a new Scenario inherit the prior scenario's keyword", () => {
     const resolver = makeResolver();
     const steps = resolver.parseFeatureSteps(
@@ -322,8 +282,11 @@ describe("StepResolver.parseFeatureSteps", () => {
         "    Given real",
       ].join("\n")
     );
-    expect(steps.map((s) => s.text)).toEqual(["I click", "real"]);
-    expect(steps[1]!.effectiveKeyword).toBe("Given");
+    expect(steps.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["orphan", "Given"],
+      ["real", "Given"],
+    ]);
   });
 
   it("does not let And at top of a Rule:-scoped block inherit the prior scenario's keyword", () => {
@@ -339,8 +302,11 @@ describe("StepResolver.parseFeatureSteps", () => {
         "    Given real",
       ].join("\n")
     );
-    expect(steps.map((s) => s.text)).toEqual(["I click", "real"]);
-    expect(steps[1]!.effectiveKeyword).toBe("Given");
+    expect(steps.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["orphan", "Given"],
+      ["real", "Given"],
+    ]);
   });
 
   it("does not let And at top of an Example: block inherit the prior scenario's keyword", () => {
@@ -355,8 +321,11 @@ describe("StepResolver.parseFeatureSteps", () => {
         "    Given real",
       ].join("\n")
     );
-    expect(steps.map((s) => s.text)).toEqual(["I click", "real"]);
-    expect(steps[1]!.effectiveKeyword).toBe("Given");
+    expect(steps.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["orphan", "Given"],
+      ["real", "Given"],
+    ]);
   });
 
   it("does not let And at top of a Scenario Template: block inherit the prior scenario's keyword", () => {
@@ -371,8 +340,11 @@ describe("StepResolver.parseFeatureSteps", () => {
         "    Given real",
       ].join("\n")
     );
-    expect(steps.map((s) => s.text)).toEqual(["I click", "real"]);
-    expect(steps[1]!.effectiveKeyword).toBe("Given");
+    expect(steps.map(({ text, effectiveKeyword }) => [text, effectiveKeyword])).toEqual([
+      ["I click", "When"],
+      ["orphan", "Given"],
+      ["real", "Given"],
+    ]);
   });
 });
 
@@ -1010,5 +982,51 @@ describe("step discovery failures", () => {
     const resolver = makeResolver();
     try { expect(resolver.parseStepFile(directory)).toEqual([]); }
     finally { resolver.dispose(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("StepResolver doc strings and leading conjunctions", () => {
+  it.each(["Feature: toggles are on for this one", "Rule of thumb: pay once"])("keeps the steps after the description line '%s'", (line) => {
+    const feature = [
+      "Feature: Pay", "  Background:", `    ${line}`, "    Given a shop", "  Scenario Outline: S", `    ${line}`,
+      "    Given <count> cards", "    When I pay", "    Examples:", "      | count |", "      | 5 |",
+    ].join("\n");
+    expect(makeResolver().parseFeatureSteps(feature).map(({ candidates }) => candidates)).toEqual([["a shop"], ["5 cards"], ["I pay"]]);
+  });
+
+  it("reads a Rule line after a scenario as a heading, as Gherkin does", () => {
+    const feature = ["Feature: Pay", "  Scenario: S", "    Given a card", "  Rule: Members", "    * see the terms"].join("\n");
+    expect(makeResolver().parseFeatureSteps(feature).map(({ text }) => text)).toEqual(["a card"]);
+  });
+
+  it("does not read description lines under Feature or Rule as steps", () => {
+    const description = ["  * supports cards", "  And nothing else", "  But only for members", "  Given the usual limits"];
+    const feature = [
+      "Feature: Pay", ...description, "  Background:", "    * a shop", "  Rule: Members", ...description,
+      "    Scenario: Card", "      Given a card",
+    ].join("\n");
+    expect(makeResolver().findUnmatchedSteps(feature, []).map(({ text }) => text)).toEqual(["a shop", "a card"]);
+  });
+
+  it.each(["*", "And", "But"])("treats a leading %s as Given", (keyword) => {
+    const steps = makeResolver().parseFeatureSteps(
+      ["Feature: F", "  Scenario: A", "    When I click", "  Scenario: B", `    ${keyword} a basket`, `    ${keyword} a card`].join("\n")
+    );
+    expect(steps.slice(1)).toMatchObject([
+      { keyword, effectiveKeyword: "Given", text: "a basket" }, { keyword, effectiveKeyword: "Given", text: "a card" },
+    ]);
+  });
+
+  it("carries the keyword and the Examples past a Scenario line inside a doc string", () => {
+    const feature = [
+      "Feature: F", "  Scenario Outline: A", "    When I post", '      """', "      Scenario: embedded", "      Given fake", '      """',
+      "    And I have <count> items", "    Examples:", "      | count |", "      | 5 |",
+    ].join("\n");
+    const resolver = makeResolver();
+    expect(resolver.parseFeatureSteps(feature)).toMatchObject([
+      { text: "I post" }, { keyword: "And", effectiveKeyword: "When", text: "I have <count> items" },
+    ]);
+    const defs = extractStepDefsFromSource("When('I post', async () => {});\nWhen('I have {int} items', async () => {});");
+    expect(resolver.findUnmatchedSteps(feature, defs)).toEqual([]);
   });
 });

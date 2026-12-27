@@ -1,7 +1,6 @@
 import * as vscode from "vscode";
 import { Logger } from "../utils/logger";
 import { StepResolver } from "./step-resolver";
-import { STEP_KEYWORDS } from "./step-keywords";
 
 /**
  * Definition provider that jumps from a Gherkin step in a .feature file to its matching
@@ -35,22 +34,18 @@ export class StepDefinitionProvider implements vscode.DefinitionProvider {
     document: vscode.TextDocument,
     position: vscode.Position
   ): Promise<vscode.Location[] | undefined> {
-    const line = document.lineAt(position.line).text;
-    const stepText = extractStepText(line);
-    if (!stepText) {return undefined;}
+    const step = this.resolver.parseFeatureSteps(document.getText()).find(({ line }) => line === position.line);
+    if (!step) {return undefined;}
 
     const files = await this.resolver.findStepFiles(this.stepGlobs);
     const matches: vscode.Location[] = [];
 
     for (const file of files) {
-      const defs = this.resolver.parseStepFile(file);
-      for (const def of defs) {
-        if (def.regex.test(stepText)) {
-          matches.push(new vscode.Location(
-            vscode.Uri.file(file),
-            new vscode.Range(def.line, 0, def.line, 0)
-          ));
-        }
+      for (const def of this.resolver.matchFeatureStep(step, this.resolver.parseStepFile(file)).matches) {
+        matches.push(new vscode.Location(
+          vscode.Uri.file(file),
+          new vscode.Range(def.line, 0, def.line, 0)
+        ));
       }
     }
 
@@ -62,7 +57,7 @@ export interface ParsedStepDef {
   /** 0-based line number of the step definition call. */
   line: number;
   regex: RegExp;
-  /** Original pattern text (for debugging). */
+  /** Pattern exactly as written between the delimiters, JS escapes included; `regex` holds the decoded form. */
   pattern: string;
   /** True when the source was a regex literal (`/.../`), false for Cucumber-expression strings. */
   isRegex: boolean;
@@ -72,8 +67,6 @@ export interface ParsedStepDef {
    */
   keyword?: "Given" | "When" | "Then" | "Step" | undefined;
 }
-
-const STEP_LINE_RE = new RegExp(`^\\s*(?:${STEP_KEYWORDS})\\s+(.+?)\\s*$`);
 
 /** Matches: `Given(...`, `When(...`, `Then(...`, `Step(...` (case-sensitive; that's how playwright-bdd exposes them). */
 const STEP_CALL_RE = /(^|[^A-Za-z0-9_$.])(Given|When|Then|Step)\s*\(\s*([\s\S]*)$/;
@@ -111,12 +104,6 @@ function hasDefinitionShape(tail: string): boolean {
   return !/^(?:null|undefined)\s*[,)]/.test(afterComma);
 }
 
-/** From a feature-file line like `  Given I have 5 users`, return `I have 5 users`. */
-export function extractStepText(line: string): string | undefined {
-  const match = STEP_LINE_RE.exec(line);
-  return match?.[1];
-}
-
 /**
  * Extract all step definitions from a TypeScript/JavaScript source file.
  */
@@ -141,8 +128,8 @@ export function extractStepDefsFromSource(content: string): ParsedStepDef[] {
     if (!hasDefinitionShape(parsed.tail)) {continue;}
 
     const regex = parsed.isRegex
-      ? safeCompileRegex(anchorIfNeeded(parsed.text), parsed.flags)
-      : safeCompileRegex(`^${patternToRegexSource(parsed.text)}$`);
+      ? safeCompileRegex(parsed.text, parsed.flags)
+      : safeCompileRegex(`^${patternToRegexSource(decodeStringLiteral(parsed.text))}$`);
     if (!regex) {continue;}
 
     defs.push({
@@ -221,6 +208,18 @@ export function extractFirstString(expr: string): string | undefined {
   return m?.[2];
 }
 
+const JS_ESCAPE_RE =
+  /\\(?:u\{(0*(?:10|[0-9a-fA-F])?[0-9a-fA-F]{1,4})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))/g;
+const CONTROL_ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" };
+
+/** The runtime value of a JS string literal's source text (without its delimiters). */
+function decodeStringLiteral(source: string): string {
+  return source.replaceAll(JS_ESCAPE_RE, (_match, codePoint?: string, unicode?: string, hex?: string, char = "") => {
+    const digits = codePoint ?? unicode ?? hex;
+    return digits ? String.fromCodePoint(Number.parseInt(digits, 16)) : CONTROL_ESCAPES[char] ?? char;
+  });
+}
+
 /**
  * Pull the first regex literal from a JS/TS expression. Returns the pattern source
  * (without surrounding slashes) and any flags. We preserve flags so `Given(/foo/i, …)`
@@ -238,6 +237,7 @@ function extractFirstRegex(
 const REGEX_SPECIALS_RE = /[.*+?^$|(){}[\]\\]/;
 
 const PARAM_TYPE_SOURCES: Record<string, string> = {
+  "": ".*",
   int: String.raw`-?\d+`,
   float: String.raw`-?\d*\.?\d+`,
   word: String.raw`\S+`,
@@ -253,8 +253,8 @@ interface LiteralChar {
  * Convert a Cucumber-Expression-style pattern to a regex source, following
  * cucumber-expressions semantics as used by playwright-bdd:
  *   {int}/{float} numeric, {word} non-space, {string} quoted text (quotes included),
- *   {} and {customName} as non-greedy wildcards, optional text `(s)` and
- *   alternation `a/b`. `\{`, `\(`, `\/` escape those constructs to literals.
+ *   {} any text including none, {customName} as a non-greedy wildcard, optional text
+ *   `(s)` and alternation `a/b`. `\{`, `\(`, `\/`, `\\` escape to literals.
  */
 export function patternToRegexSource(pattern: string): string {
   let out = "";
@@ -268,7 +268,7 @@ export function patternToRegexSource(pattern: string): string {
   while (i < pattern.length) {
     const ch = pattern[i] ?? "";
     const next = pattern[i + 1];
-    if (ch === "\\" && next !== undefined && "{}()/".includes(next)) {
+    if (ch === "\\" && next !== undefined && "{}()/\\".includes(next)) {
       literal.push({ ch: next, escaped: true });
       i += 2;
       continue;
@@ -340,21 +340,6 @@ function escapeLiteralText(text: string): string {
 
 function escapeLiteralChar(ch: string): string {
   return REGEX_SPECIALS_RE.test(ch) ? `\\${ch}` : ch;
-}
-
-function anchorIfNeeded(pattern: string): string {
-  if (pattern.startsWith("^") && endsWithUnescapedDollar(pattern)) {return pattern;}
-  // Wrap in a group so top-level alternation stays inside the anchors.
-  return `^(?:${pattern})$`;
-}
-
-function endsWithUnescapedDollar(pattern: string): boolean {
-  if (!pattern.endsWith("$")) {return false;}
-  let backslashes = 0;
-  for (let i = pattern.length - 2; i >= 0 && pattern[i] === "\\"; i--) {
-    backslashes += 1;
-  }
-  return backslashes % 2 === 0;
 }
 
 function safeCompileRegex(source: string, flags?: string): RegExp | undefined {

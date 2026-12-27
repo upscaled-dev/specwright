@@ -4,10 +4,8 @@ import { ExtensionConfig } from "../core/extension-config";
 import { Logger } from "../utils/logger";
 import { ParsedStepDefWithFile, StepResolver } from "./step-resolver";
 import { computeSkipRanges } from "./feature-skip-ranges";
-import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
+import { collectOutlines, OutlineBlock, OutlineExamplesBlock, PLACEHOLDER_RE } from "./outline-blocks";
 import { toWorkspaceRelative } from "../utils/workspace-path";
-import { substituteOutlineValues } from "../parsers/outline-values";
-import { parseRow } from "./feature-table-formatter-helpers";
 
 const DEBOUNCE_MS = 300;
 
@@ -212,18 +210,16 @@ function buildDiagnostics(
   resolver: StepResolver
 ): BuildResult {
   const skipRanges = computeSkipRanges(text);
-  const steps = resolver.parseFeatureSteps(text);
   const lines = text.split("\n");
   const outlines = collectOutlines(lines, skipRanges);
-  const outlineByStepLine = indexOutlinesByStepLine(outlines);
+  const steps = resolver.parseFeatureSteps(text, outlines);
   const diagnostics: vscode.Diagnostic[] = [];
   const infos: Array<UnmatchedStepInfo | undefined> = [];
   const ambiguousInfos: Array<AmbiguousStepInfo | undefined> = [];
 
   for (const step of steps) {
     if (skipRanges.has(step.line)) {continue;}
-    const candidates = stepCandidates(step.text, outlineByStepLine.get(step.line));
-    const matchesByCandidate = candidates.map((candidate) => resolver.findStepMatches(candidate, defs));
+    const matchesByCandidate = step.candidates.map((candidate) => resolver.findStepMatches(candidate, defs));
     if (matchesByCandidate.length === 0) {continue;}
     const unmatched = matchesByCandidate.some((matches) => matches.length === 0);
     const ambiguous = matchesByCandidate
@@ -285,27 +281,6 @@ function buildDiagnostics(
   return { diagnostics, infos, ambiguousInfos };
 }
 
-const PLACEHOLDER_RE = /<([^<>\s]+)>/g;
-// PLACEHOLDER_RE is global (stateful lastIndex); .test needs a flagless twin.
-const HAS_PLACEHOLDER_RE = new RegExp(PLACEHOLDER_RE.source);
-const OUTLINE_HEADER_RE = /^\s*(?:Scenario Outline:|Scenario Template:)/;
-const EXAMPLES_HEADER_RE = /^\s*Examples\s*:/;
-const STEP_KEYWORD_RE = /^\s*(Given|When|Then|And|But|\*)\s+/;
-
-interface OutlineExamplesBlock {
-  headerLine: number;
-  headers: Array<{ name: string; cellStart: number; cellEnd: number }>;
-  headerNames: string[];
-  rows: string[][];
-}
-
-interface OutlineBlock {
-  stepLines: number[];
-  examples: OutlineExamplesBlock[];
-  /** Placeholders referenced in step data tables / docstrings: used, but never "undeclared". */
-  attachmentPlaceholders: Set<string>;
-}
-
 function buildOutlineDiagnostics(
   lines: string[],
   outlines: OutlineBlock[]
@@ -330,34 +305,6 @@ function buildOutlineDiagnostics(
   }
 
   return diagnostics;
-}
-
-function indexOutlinesByStepLine(outlines: OutlineBlock[]): Map<number, OutlineBlock> {
-  const byLine = new Map<number, OutlineBlock>();
-  for (const outline of outlines) {
-    for (const line of outline.stepLines) {byLine.set(line, outline);}
-  }
-  return byLine;
-}
-
-function substituteOutlineStep(template: string, outline: OutlineBlock): string[] {
-  return outline.examples.flatMap((block) =>
-    block.rows.map((row) => substituteOutlineValues(template, block.headerNames, row))
-  );
-}
-
-/**
- * Deduped substituted texts for an outline step: a step with no placeholder (or repeated
- * Examples values) substitutes identically for every row, and each candidate costs a full
- * resolver pass. An Examples table with no data rows yields no candidates; a step
- * referencing no column is then still checked literally, while one with placeholders is
- * skipped (no values to guess parameter types from).
- */
-function stepCandidates(stepText: string, outline: OutlineBlock | undefined): string[] {
-  if (!outline) {return [stepText];}
-  const candidates = [...new Set(substituteOutlineStep(stepText, outline))];
-  if (candidates.length === 0 && !HAS_PLACEHOLDER_RE.test(stepText)) {return [stepText];}
-  return candidates;
 }
 
 function collectDeclaredColumns(outline: OutlineBlock): Set<string> {
@@ -412,117 +359,6 @@ function emitUnusedForBlock(
     diag.code = StepDiagnosticsProvider.UNUSED_COLUMN_CODE;
     out.push(diag);
   }
-}
-
-interface OutlineWalkState {
-  outlines: OutlineBlock[];
-  current: OutlineBlock | null;
-  currentExamples: OutlineExamplesBlock | null;
-  expectingHeaderRow: boolean;
-}
-
-function flushOutline(state: OutlineWalkState): void {
-  if (state.current) {state.outlines.push(state.current);}
-  state.current = null;
-  state.currentExamples = null;
-  state.expectingHeaderRow = false;
-}
-
-function handleOutlineLine(
-  raw: string,
-  i: number,
-  state: OutlineWalkState,
-  skipRanges: Set<number>
-): void {
-  if (OUTLINE_HEADER_RE.test(raw)) {
-    flushOutline(state);
-    state.current = { stepLines: [], examples: [], attachmentPlaceholders: new Set() };
-    return;
-  }
-  if (!state.current) {return;}
-  if (SCENARIO_BOUNDARY_RE.test(raw) && !EXAMPLES_HEADER_RE.test(raw)) {
-    flushOutline(state);
-    return;
-  }
-  if (EXAMPLES_HEADER_RE.test(raw)) {
-    state.currentExamples = { headerLine: i, headers: [], headerNames: [], rows: [] };
-    state.current.examples.push(state.currentExamples);
-    state.expectingHeaderRow = true;
-    return;
-  }
-  if (state.currentExamples && state.expectingHeaderRow) {
-    handleHeaderRow(raw, i, state);
-    return;
-  }
-  if (state.currentExamples && raw.trim().startsWith("|")) {
-    state.currentExamples.rows.push(parseTableCells(raw));
-    return;
-  }
-  if (skipRanges.has(i)) {
-    collectAttachmentPlaceholders(raw, state.current);
-    return;
-  }
-  if (STEP_KEYWORD_RE.test(raw)) {state.current.stepLines.push(i);}
-}
-
-function collectAttachmentPlaceholders(raw: string, outline: OutlineBlock): void {
-  if (raw.trim().startsWith("#")) {return;}
-  for (const m of raw.matchAll(PLACEHOLDER_RE)) {
-    const name = m[1];
-    if (name) {outline.attachmentPlaceholders.add(name);}
-  }
-}
-
-function handleHeaderRow(raw: string, i: number, state: OutlineWalkState): void {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("|") && trimmed.endsWith("|") && state.currentExamples) {
-    state.currentExamples.headers = parseHeaderRow(raw);
-    state.currentExamples.headerNames = parseTableCells(raw);
-    state.currentExamples.headerLine = i;
-    state.expectingHeaderRow = false;
-  }
-}
-
-function parseTableCells(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("|") || !trimmed.endsWith("|")) {return [];}
-  // parseRow keeps the \| escape for the formatter; substitution wants the literal pipe.
-  return parseRow(trimmed).map((cell) => cell.replaceAll(String.raw`\|`, "|"));
-}
-
-function collectOutlines(lines: string[], skipRanges: Set<number>): OutlineBlock[] {
-  const state: OutlineWalkState = {
-    outlines: [],
-    current: null,
-    currentExamples: null,
-    expectingHeaderRow: false,
-  };
-  for (let i = 0; i < lines.length; i++) {
-    handleOutlineLine(lines[i] ?? "", i, state, skipRanges);
-  }
-  flushOutline(state);
-  return state.outlines;
-}
-
-function parseHeaderRow(raw: string): Array<{ name: string; cellStart: number; cellEnd: number }> {
-  const headers: Array<{ name: string; cellStart: number; cellEnd: number }> = [];
-  const pipePositions: number[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "|") {pipePositions.push(i);}
-  }
-  if (pipePositions.length < 2) {return headers;}
-  for (let p = 0; p < pipePositions.length - 1; p++) {
-    const start = (pipePositions[p] as number) + 1;
-    const end = pipePositions[p + 1] as number;
-    const cellRaw = raw.slice(start, end);
-    const trimmed = cellRaw.trim();
-    if (trimmed.length === 0) {continue;}
-    const leading = cellRaw.indexOf(trimmed);
-    const cellStart = start + leading;
-    const cellEnd = cellStart + trimmed.length;
-    headers.push({ name: trimmed, cellStart, cellEnd });
-  }
-  return headers;
 }
 
 function dedupAndSortMatches(

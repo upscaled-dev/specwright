@@ -4,6 +4,7 @@ import { UnusedStepDiagnosticsProvider } from "../../providers/unused-step-diagn
 import { StepResolver } from "../../providers/step-resolver";
 import { StepUsageIndex } from "../../providers/step-usage-index";
 import type { Logger } from "../../utils/logger";
+import { STEPS, stepWorkspace } from "./helpers/step-workspace";
 
 class FakeDocument {
   public readonly uri: { fsPath: string; scheme: string; toString: () => string };
@@ -27,18 +28,16 @@ class FakeDocument {
 }
 
 interface FakeIndexHandle {
-  setCount(filePath: string, line: number, count: number): void;
+  setCount(filePath: string, step: string, count: number): void;
   fireChange(): void;
   asIndex: StepUsageIndex;
 }
 
 function makeFakeIndex(): FakeIndexHandle {
-  const counts = new Map<string, number>();
+  const countsByFile = new Map<string, Map<string, number>>();
   const subscribers: Array<() => void> = [];
   const asIndex = {
-    usageCountsForFile: async (filePath: string) => new Map([...counts]
-      .filter(([key]) => key.startsWith(`${filePath}:`))
-      .map(([key, count]) => [Number(key.slice(filePath.length + 1)), count])),
+    usageCountsForFile: async (filePath: string) => new Map(countsByFile.get(filePath)),
     onDidChangeUsages: (cb: () => void): { dispose: () => void } => {
       subscribers.push(cb);
       return {
@@ -50,8 +49,9 @@ function makeFakeIndex(): FakeIndexHandle {
     },
   } as unknown as StepUsageIndex;
   return {
-    setCount: (filePath, line, count) => {
-      counts.set(`${filePath}:${line}`, count);
+    setCount: (filePath, step, count) => {
+      const counts = countsByFile.get(filePath) ?? new Map<string, number>();
+      countsByFile.set(filePath, counts.set(String(new RegExp(`^${step}$`)), count));
     },
     fireChange: () => {
       for (const cb of [...subscribers]) {cb();}
@@ -111,6 +111,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     const source = `Given("I am never called", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
+    fake.setCount(filePath, "I am never called", 0);
     const resolver = makeFakeResolver([filePath]);
     const provider = new UnusedStepDiagnosticsProvider(resolver, fake.asIndex, [filePath], stubLogger);
     provider.start();
@@ -137,7 +138,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     const source = `Given("I have a thing", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 0, 3);
+    fake.setCount(filePath, "I have a thing", 3);
     const resolver = makeFakeResolver([filePath]);
     const provider = new UnusedStepDiagnosticsProvider(resolver, fake.asIndex, [filePath], stubLogger);
     provider.start();
@@ -160,9 +161,9 @@ describe("UnusedStepDiagnosticsProvider", () => {
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
     const snapshot = vi.spyOn(fake.asIndex, "usageCountsForFile");
-    fake.setCount(filePath, 0, 2);
-    fake.setCount(filePath, 1, 0);
-    fake.setCount(filePath, 2, 5);
+    fake.setCount(filePath, "I have a thing", 2);
+    fake.setCount(filePath, "I do an action", 0);
+    fake.setCount(filePath, "I see a result", 5);
     const resolver = makeFakeResolver([filePath]);
     const provider = new UnusedStepDiagnosticsProvider(resolver, fake.asIndex, [filePath], stubLogger);
     provider.start();
@@ -183,7 +184,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     const source = `Given("I have a thing", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 0, 0);
+    fake.setCount(filePath, "I have a thing", 0);
     const resolver = makeFakeResolver([filePath]);
     const provider = new UnusedStepDiagnosticsProvider(resolver, fake.asIndex, [filePath], stubLogger);
 
@@ -192,7 +193,7 @@ describe("UnusedStepDiagnosticsProvider", () => {
     await provider.refreshDocument(doc as unknown as vscode.TextDocument);
     expect(probeCollection(provider).getDiagnostics(doc.uri)).toHaveLength(1);
 
-    fake.setCount(filePath, 0, 4);
+    fake.setCount(filePath, "I have a thing", 4);
     fake.fireChange();
     await new Promise((r) => setTimeout(r, 350));
 
@@ -234,5 +235,24 @@ describe("UnusedStepDiagnosticsProvider", () => {
     expect(diags).toEqual([]);
 
     provider.dispose();
+  });
+});
+
+describe("UnusedStepDiagnosticsProvider with unsaved edits", () => {
+  it("keeps saved usage attached to definitions that moved in the buffer", async () => {
+    const saved = ["Given('a basket', async () => {});", "When('never called', async () => {});"].join("\n");
+    const ws = stepWorkspace(saved, "Feature: Shop\n  Scenario: Order\n    Given a basket\n");
+    const provider = new UnusedStepDiagnosticsProvider(ws.resolver, ws.index, ws.globs, stubLogger);
+    try {
+      provider.start();
+      const buffer = ws.document(STEPS, `// unsaved\n${saved}\nThen('just typed', async () => {});`);
+      await provider.refreshDocument(buffer);
+      expect(probeCollection(provider).getDiagnostics(buffer.uri).map(({ message, range }) => [message, range.start.line]))
+        .toEqual([["Step definition is never used: `never called`", 2]]);
+    } finally {
+      provider.dispose();
+      ws.dispose();
+      vi.restoreAllMocks();
+    }
   });
 });

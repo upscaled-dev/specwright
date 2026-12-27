@@ -129,7 +129,7 @@ describe("step diagnostics editor lifecycle", () => {
 
 describe("unused step diagnostics failures and lifecycle", () => {
   function unusedProvider(count = vi.fn(async () => 0)): UnusedStepDiagnosticsProvider {
-    const index = { usageCountsForFile: async () => new Map([[0, await count()]]), onDidChangeUsages: () => ({ dispose: () => {} }) } as unknown as StepUsageIndex;
+    const index = { usageCountsForFile: async () => new Map([[String(definitions[0]!.regex), await count()]]), onDidChangeUsages: () => ({ dispose: () => {} }) } as unknown as StepUsageIndex;
     const result = new UnusedStepDiagnosticsProvider(resolver, index, ["steps/*.ts"], Logger.create());
     provider = result;
     return result;

@@ -9,9 +9,9 @@ export const SCENARIO_KEYWORDS = [
 export const EXAMPLES_KEYWORDS = ["Examples:", "Scenarios:"] as const;
 
 // `Example` is a scenario keyword the parser accepts, so a slice must stop at one or it would run to
-// the end of the file. The trailing `\b` is what keeps `Examples:` out of this set: the `s` blocks the
-// word boundary, so an outline's tables stay inside their outline.
-const NEXT_SCENARIO_BLOCK = /^(Feature|Rule|Background|Scenario Outline|Scenario Template|Scenario|Example)\b/;
+// the end of the file. The colon is part of the keyword: it keeps `Examples:` out of this set, so an
+// outline's tables stay inside their outline, and it lets a description line start with "Background".
+const NEXT_SCENARIO_BLOCK = /^(Feature|Rule|Background|Scenario Outline|Scenario Template|Scenario|Example):/;
 
 // A line split off a CRLF document keeps its trailing "\r"; every caller that compares or rewrites
 // such a line wants it gone first.
@@ -31,13 +31,13 @@ export function opensScenario(line: string | undefined, name: string): boolean {
   return keyword !== undefined && trimmed.slice(keyword.length).trim() === name;
 }
 
-// Skipping blank and tag lines from `from`, does the next structural line open an Examples block?
+// Skipping blank, comment and tag lines from `from`, does the next structural line open an Examples block?
 // (i.e. do these tags belong to an Examples block of the current outline, not the next scenario).
 function tagsLeadIntoExamples(lines: readonly string[], from: number): boolean {
   let j = from;
   while (j < lines.length) {
     const ahead = stripCr(lines[j] ?? "").trim();
-    if (ahead === "" || ahead.startsWith("@")) {
+    if (ahead === "" || ahead.startsWith("#") || ahead.startsWith("@")) {
       j++;
       continue;
     }

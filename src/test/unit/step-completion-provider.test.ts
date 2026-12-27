@@ -451,3 +451,19 @@ describe("completion across non-step lines", () => {
     expect(items?.map((item) => item.label)).toEqual(["a basket"]);
   });
 });
+
+describe("StepCompletionProvider replacement range", () => {
+  it.each([
+    ["    Given I have", 10],
+    ["    Given ", 10],
+    ["    *   I have a th", 8],
+  ])("replaces everything typed after the keyword in '%s'", async (line, start) => {
+    const provider = new StepCompletionProvider(
+      ["steps/*.ts"], makeResolverWithDefs([defOf("I have a thing", "/ws/steps/a.ts", 1)])
+    );
+    const doc = new FakeDocument(["Feature: F", "  Scenario: S", "    Given I am ready", line].join("\n"));
+    const items = await provider.provideCompletionItems(doc as unknown as vscode.TextDocument, pos(3, line.length));
+    expect(items).toHaveLength(1);
+    expect(items![0]!.range).toEqual(new vscode.Range(3, start, 3, line.length));
+  });
+});

@@ -6,10 +6,11 @@ import * as vscode from "vscode";
 import {
   StepDefinitionProvider,
   extractStepDefsFromSource,
-  extractStepText,
   patternToRegexSource,
 } from "../../providers/step-definition-provider";
 import { STEP_KEYWORDS } from "../../providers/step-keywords";
+import { fakeDoc } from "./helpers/command-manager-harness";
+import { FEATURE, STEPS, stepWorkspace } from "./helpers/step-workspace";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -22,31 +23,6 @@ describe("STEP_KEYWORDS contract", () => {
 });
 
 describe("StepDefinitionProvider helpers", () => {
-  describe("extractStepText", () => {
-    it("returns trimmed step body for Given/When/Then/And/But", () => {
-      expect(extractStepText("  Given I have 5 users")).toBe("I have 5 users");
-      expect(extractStepText("When I click submit")).toBe("I click submit");
-      expect(extractStepText("Then it works")).toBe("it works");
-      expect(extractStepText("  And another step")).toBe("another step");
-      expect(extractStepText("    But not this one")).toBe("not this one");
-    });
-
-    it("returns trimmed step body for the * generic keyword", () => {
-      expect(extractStepText("  * I do something")).toBe("I do something");
-      expect(extractStepText("* I have valid credentials")).toBe("I have valid credentials");
-    });
-
-    it("returns undefined for non-step lines", () => {
-      expect(extractStepText("Feature: foo")).toBeUndefined();
-      expect(extractStepText("")).toBeUndefined();
-    });
-
-    it("accepts multiple spaces or a tab between keyword and step body", () => {
-      expect(extractStepText("  Given   I have 5 users")).toBe("I have 5 users");
-      expect(extractStepText("\tWhen\tI click submit")).toBe("I click submit");
-    });
-  });
-
   describe("patternToRegexSource", () => {
     const compile = (pattern: string): RegExp => new RegExp(`^${patternToRegexSource(pattern)}$`);
 
@@ -174,27 +150,29 @@ describe("StepDefinitionProvider helpers", () => {
       expect(defs[1]!.regex.test("I press enter")).toBe(true);
     });
 
-    it("adds an end anchor to a start-only pattern", () => {
+    it("leaves a start-only pattern open at the end, as Cucumber does", () => {
       const [definition] = extractStepDefsFromSource("Given(/^a basket/, async () => {});");
       expect(definition?.regex.test("a basket")).toBe(true);
-      expect(definition?.regex.test("a basket and more")).toBe(false);
+      expect(definition?.regex.test("a basket and more")).toBe(true);
+      expect(definition?.regex.test("not a basket")).toBe(false);
     });
 
-    it("anchors a regex literal with top-level alternation as a whole", () => {
+    it("matches an unanchored regex literal anywhere in the step", () => {
       const src = "When(/I click|I press/, async () => {});";
       const defs = extractStepDefsFromSource(src);
       expect(defs).toHaveLength(1);
       expect(defs[0]!.regex.test("I click")).toBe(true);
       expect(defs[0]!.regex.test("I press")).toBe(true);
-      expect(defs[0]!.regex.test("they say I press enter")).toBe(false);
+      expect(defs[0]!.regex.test("they say I press enter")).toBe(true);
     });
 
-    it("anchors a regex literal whose trailing $ is escaped (literal dollar)", () => {
+    it("does not read an escaped trailing dollar as an anchor", () => {
       const src = String.raw`Then(/the price is 10\$/, async () => {});`;
       const defs = extractStepDefsFromSource(src);
       expect(defs).toHaveLength(1);
       expect(defs[0]!.regex.test("the price is 10$")).toBe(true);
-      expect(defs[0]!.regex.test("the price is 10$ or more")).toBe(false);
+      expect(defs[0]!.regex.test("the price is 10$ or more")).toBe(true);
+      expect(defs[0]!.regex.test("the price is 10")).toBe(false);
     });
 
     it("parses a regex literal containing / inside a character class and keeps d/v-style flags", () => {
@@ -355,14 +333,12 @@ describe("StepDefinitionProvider navigation", () => {
     ].join("\n"));
     const findFiles = vi.spyOn(vscode.workspace, "findFiles")
       .mockResolvedValue([vscode.Uri.file(stepFile)]);
-    const document = {
-      lineAt: (line: number) => ({ text: [
-        "Feature: Checkout",
-        '  When I press "Checkout"',
-        "  Then the order is paid",
-        "  Given I open an unrelated page",
-      ][line] ?? "" }),
-    } as unknown as vscode.TextDocument;
+    const document = fakeDoc([
+      "Scenario: Checkout",
+      '  When I press "Checkout"',
+      "  Then the order is paid",
+      "  Given I open an unrelated page",
+    ].join("\n"));
     const provider = new StepDefinitionProvider(["**/*.steps.ts"]);
 
     try {
@@ -381,5 +357,61 @@ describe("StepDefinitionProvider navigation", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("StepDefinitionProvider outline steps", () => {
+  it("lists definitions in file order whatever the row order", async () => {
+    const ws = stepWorkspace([
+      "Given('I pay {int}', async () => {});", "Given('I pay {float}', async () => {});", "Given(/^I pay 1/, async () => {});",
+    ].join("\n"), [
+      "Feature: Shop", "  Scenario Outline: Order", "    Given I pay <sum>", "    Examples:", "      | sum |", "      | 1.5 |", "      | 5 |",
+    ].join("\n"));
+    try {
+      const provider = new StepDefinitionProvider(ws.globs, undefined, ws.resolver);
+      const locations = await provider.provideDefinition(ws.document(FEATURE), new vscode.Position(2, 10));
+      expect(locations?.map(({ range }) => range.start.line)).toEqual([0, 1, 2]);
+    } finally {
+      ws.dispose();
+    }
+  });
+
+  const STEP_SOURCE = ["Given('I have {int} items', async () => {});", "When('I enter {string}', async () => {});"].join("\n");
+
+  it.each([
+    ["an Examples value", 2, ["    Examples:", "      | count |", "      | 5 |"], 0],
+    ["a Scenarios value", 2, ["    Scenarios:", "      | count |", "      | 5 |"], 0],
+    ["the written text while the outline has no Examples", 3, [], 1],
+  ])("opens the definition matched by %s", async (_case, line, examples, target) => {
+    const ws = stepWorkspace(STEP_SOURCE, [
+      "Feature: Shop", "  Scenario Outline: Order", "    Given I have <count> items", '    When I enter "<name>"', ...examples,
+    ].join("\n"));
+    try {
+      const provider = new StepDefinitionProvider(ws.globs, undefined, ws.resolver);
+      const locations = await provider.provideDefinition(ws.document(FEATURE), new vscode.Position(line, 10));
+      expect(locations?.map(({ uri, range }) => [uri.fsPath, range.start.line]))
+        .toEqual([[ws.document(STEPS).uri.fsPath, target]]);
+    } finally {
+      ws.dispose();
+    }
+  });
+});
+
+describe("string literal escapes in definitions", () => {
+  it.each([
+    [String.raw`Given('I\'m logged in', async () => {});`, "I'm logged in"],
+    [String.raw`Given("I press \"save\"", async () => {});`, 'I press "save"'],
+    ["Given(`I press \\`save\\` for \\${5}`, async () => {});", "I press `save` for ${5}"],
+    [String.raw`Given('caf\u00e9 \u{1F600} \x41', async () => {});`, "caf\u00e9 \u{1F600} A"],
+    [String.raw`Given('I press \\{ctrl\\}', async () => {});`, "I press {ctrl}"],
+    [String.raw`Given('I open C:\\\\temp', async () => {});`, String.raw`I open C:\temp`],
+  ])("matches the runtime value of %s", (source, step) => {
+    const [definition] = extractStepDefsFromSource(source);
+    expect(definition?.regex.test(step)).toBe(true);
+  });
+
+  it("keeps an incomplete code point escape from hiding other definitions", () => {
+    const source = String.raw`Given('bad \u{FFFFFFF}', async () => {});` + "\nWhen('I pay', async () => {});";
+    expect(extractStepDefsFromSource(source).some(({ regex }) => regex.test("I pay"))).toBe(true);
   });
 });

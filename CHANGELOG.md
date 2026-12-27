@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+
+- Match Scenario Outline steps through their Examples values in Go to Definition, hover, Find All References and usage counts. Step definitions written with escaped characters, such as `'I\'m logged in'`, now match, and regular expressions without `^` or `# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+ match anywhere in the step, as Cucumber does.
+- Generate step definitions that match steps containing slashes, parentheses or backslashes. An unquoted `<placeholder>` becomes `{}`, so it accepts any Examples value.
+- Keep usage counts and unused-step warnings on the right definitions while a step file has unsaved edits. Accepting a step suggestion replaces the text you typed after the keyword.
+- Keep the whole scenario when comparing it with Xray or pushing it. The text no longer stops at a comment between tags and their Examples block, or at a description line that starts with a word such as "Background".
 
 ## [0.12.0] - 2026-12-23
 ### Changed

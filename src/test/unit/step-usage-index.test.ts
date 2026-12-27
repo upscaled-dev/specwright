@@ -7,6 +7,7 @@ import { StepUsageIndex } from "../../providers/step-usage-index";
 import { StepResolver, ParsedStepDefWithFile } from "../../providers/step-resolver";
 import type { ExtensionConfig } from "../../core/extension-config";
 import type { Logger } from "../../utils/logger";
+import { FEATURE, stepWorkspace } from "./helpers/step-workspace";
 
 const stubLogger = {
   info: (): void => {},
@@ -494,11 +495,11 @@ describe("StepUsageIndex", () => {
     featureContents.set(uri.fsPath, "Feature: Shop\nScenario: Order\nGiven a basket\nAnd a basket\nThen paid");
     const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs(defs), stubLogger);
     const before = await index.usageCountsForFile(file);
-    expect(before).toEqual(new Map([[0, 2], [2, 2], [5, 1]]));
+    expect(before).toEqual(new Map([["/^a basket$/", 2], ["/^paid$/", 1]]));
     featureContents.set(uri.fsPath, "Feature: Shop\nScenario: Order\nGiven a basket");
     watchers[0]!.triggerChange(uri);
-    expect(await index.usageCountsForFile(file)).toEqual(new Map([[0, 1], [2, 1], [5, 0]]));
-    expect(before.get(5)).toBe(1);
+    expect(await index.usageCountsForFile(file)).toEqual(new Map([["/^a basket$/", 1], ["/^paid$/", 0]]));
+    expect(before.get("/^paid$/")).toBe(1);
     index.dispose();
   });
 
@@ -888,5 +889,48 @@ describe("StepUsageIndex", () => {
       [5, "But", "When", "also undefined"],
     ]);
     idx.dispose();
+  });
+});
+
+describe("StepUsageIndex outline steps", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const STEP_SOURCE = "Given('I have {int} items', async () => {});";
+  const table = (keyword: string, ...rows: string[]): string => [
+    "Feature: Shop", "  Scenario Outline: Order", "    Given I have <count> items",
+    `    ${keyword}`, "      | count |", ...rows.map((row) => `      | ${row} |`),
+  ].join("\n");
+
+  it.each(["Examples:", "Scenarios:"])("counts a typed definition reached only through %s values", async (keyword) => {
+    const ws = stepWorkspace(STEP_SOURCE, table(keyword, "5", "6"));
+    try {
+      const [usages] = [...(await ws.index.getAllUsages()).values()];
+      expect(usages).toEqual([
+        { featurePath: ws.document(FEATURE).uri.fsPath, line: 2, stepText: "I have <count> items", keyword: "Given" },
+      ]);
+      expect(await ws.index.getUnmatchedSteps()).toEqual(new Map());
+    } finally {
+      ws.dispose();
+    }
+  });
+
+  it.each(["Examples:", "Scenarios:"])("lists an undefined step as unmatched while its %s table has no rows", async (keyword) => {
+    const ws = stepWorkspace("Given('a basket', async () => {});", table(keyword));
+    try {
+      expect([...(await ws.index.getUnmatchedSteps()).values()].flat()).toMatchObject([{ text: "I have <count> items" }]);
+    } finally {
+      ws.dispose();
+    }
+  });
+
+  it("lists an outline step as unmatched when one row has no definition", async () => {
+    const ws = stepWorkspace(STEP_SOURCE, table("Examples:", "5", "many"));
+    try {
+      const [usages] = [...(await ws.index.getAllUsages()).values()];
+      expect(usages).toHaveLength(1);
+      expect([...(await ws.index.getUnmatchedSteps()).values()].flat()).toMatchObject([{ text: "I have <count> items" }]);
+    } finally {
+      ws.dispose();
+    }
   });
 });

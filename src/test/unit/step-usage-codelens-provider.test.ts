@@ -2,6 +2,8 @@ import { describe, it, vi, expect } from "vitest";
 import * as vscode from "vscode";
 import { StepUsageCodeLensProvider } from "../../providers/step-usage-codelens-provider";
 import { StepUsageIndex } from "../../providers/step-usage-index";
+import { StepReferenceProvider } from "../../providers/step-reference-provider";
+import { FEATURE, STEPS, stepWorkspace } from "./helpers/step-workspace";
 
 class FakeDocument {
   public readonly uri: { fsPath: string; scheme: string };
@@ -18,17 +20,15 @@ class FakeDocument {
 }
 
 interface FakeIndex {
-  setCount(filePath: string, line: number, count: number): void;
+  setCount(filePath: string, step: string, count: number): void;
   asIndex: StepUsageIndex;
 }
 
 function makeFakeIndex(): FakeIndex {
-  const counts = new Map<string, number>();
+  const countsByFile = new Map<string, Map<string, number>>();
   const subscribers: Array<() => void> = [];
   const asIndex = {
-    usageCountsForFile: async (filePath: string) => new Map([...counts]
-      .filter(([key]) => key.startsWith(`${filePath}:`))
-      .map(([key, count]) => [Number(key.slice(filePath.length + 1)), count])),
+    usageCountsForFile: async (filePath: string) => new Map(countsByFile.get(filePath)),
     onDidChangeUsages: (cb: () => void): { dispose: () => void } => {
       subscribers.push(cb);
       return {
@@ -40,8 +40,9 @@ function makeFakeIndex(): FakeIndex {
     },
   } as unknown as StepUsageIndex;
   return {
-    setCount: (filePath, line, count) => {
-      counts.set(`${filePath}:${line}`, count);
+    setCount: (filePath, step, count) => {
+      const counts = countsByFile.get(filePath) ?? new Map<string, number>();
+      countsByFile.set(filePath, counts.set(String(new RegExp(`^${step}$`)), count));
     },
     asIndex,
   };
@@ -53,7 +54,7 @@ describe("StepUsageCodeLensProvider", () => {
     const source = `Given("I am never called", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 0, 0);
+    fake.setCount(filePath, "I am never called", 0);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -76,7 +77,7 @@ describe("StepUsageCodeLensProvider", () => {
     const source = `Given("I have a thing", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 0, 5);
+    fake.setCount(filePath, "I have a thing", 5);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -92,7 +93,7 @@ describe("StepUsageCodeLensProvider", () => {
     const source = `When("I do an action", async () => {});`;
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 0, 1);
+    fake.setCount(filePath, "I do an action", 1);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -113,9 +114,9 @@ describe("StepUsageCodeLensProvider", () => {
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
     const snapshot = vi.spyOn(fake.asIndex, "usageCountsForFile");
-    fake.setCount(filePath, 0, 2);
-    fake.setCount(filePath, 1, 1);
-    fake.setCount(filePath, 2, 0);
+    fake.setCount(filePath, "I have a thing", 2);
+    fake.setCount(filePath, "I do an action", 1);
+    fake.setCount(filePath, "I see a result", 0);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -136,7 +137,7 @@ describe("StepUsageCodeLensProvider", () => {
     ].join("\n");
     const doc = new FakeDocument(source, filePath);
     const fake = makeFakeIndex();
-    fake.setCount(filePath, 2, 3);
+    fake.setCount(filePath, "I have a thing", 3);
     const provider = new StepUsageCodeLensProvider(fake.asIndex);
 
     const lenses = await provider.provideCodeLenses(doc as unknown as vscode.TextDocument);
@@ -166,5 +167,27 @@ describe("StepUsageCodeLensProvider", () => {
 
     expect(lenses).toEqual([]);
     provider.dispose();
+  });
+});
+
+describe("StepUsageCodeLensProvider with unsaved edits", () => {
+  it("shows the saved count on a moved definition and opens that definition's references", async () => {
+    const saved = ["Given('a basket', async () => {});", "When('never called', async () => {});"].join("\n");
+    const ws = stepWorkspace(saved, "Feature: Shop\n  Scenario: Order\n    Given a basket\n");
+    const provider = new StepUsageCodeLensProvider(ws.index);
+    try {
+      const buffer = ws.document(STEPS, `// unsaved\n${saved}`);
+      const lenses = await provider.provideCodeLenses(buffer);
+      expect(lenses.map(({ command, range }) => [command?.title, range.start.line])).toEqual([["Used 1 time", 1], ["Unused", 2]]);
+
+      const [, position] = lenses[0]!.command!.arguments as [vscode.Uri, vscode.Position];
+      const references = await new StepReferenceProvider(ws.resolver, ws.index, ws.globs)
+        .provideReferences(buffer, position, { includeDeclaration: false });
+      expect(references?.map(({ uri, range }) => [uri.fsPath, range.start.line])).toEqual([[ws.document(FEATURE).uri.fsPath, 2]]);
+    } finally {
+      provider.dispose();
+      ws.dispose();
+      vi.restoreAllMocks();
+    }
   });
 });

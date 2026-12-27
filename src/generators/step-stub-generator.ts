@@ -1,4 +1,4 @@
-export type InferredCucumberType = "{string}" | "{int}" | "{float}";
+export type InferredCucumberType = "{string}" | "{int}" | "{float}" | "{}";
 export type InferredTsType = "string" | "number";
 
 export interface InferredParam {
@@ -83,7 +83,8 @@ function collectPlaceholders(stepText: string, claimed: boolean[], matches: RawM
     markClaimed(claimed, start, end);
     const inner = (m[1] ?? "").trim();
     const baseName = safeIdentifier(inner);
-    matches.push({ start, end, cucumberType: "{string}", tsType: "string", baseName });
+    // `{string}` only matches quoted text; `{}` accepts whatever a row puts here, blank cells included.
+    matches.push({ start, end, cucumberType: "{}", tsType: "string", baseName });
   }
 }
 
@@ -150,23 +151,17 @@ function buildPatternAndParams(
   let pattern = "";
   let cursor = 0;
   for (const m of matches) {
-    pattern += escapeBraces(stepText.slice(cursor, m.start));
+    pattern += escapeExpression(stepText.slice(cursor, m.start));
     pattern += m.cucumberType;
     cursor = m.end;
     params.push({ name: m.baseName, type: m.tsType, cucumberType: m.cucumberType });
   }
-  pattern += escapeBraces(stepText.slice(cursor));
+  pattern += escapeExpression(stepText.slice(cursor));
   return { pattern, params };
 }
 
-function escapeBraces(s: string): string {
-  let out = "";
-  for (const ch of s) {
-    if (ch === "{") {out += "\\{";}
-    else if (ch === "}") {out += "\\}";}
-    else {out += ch;}
-  }
-  return out;
+function escapeExpression(text: string): string {
+  return text.replaceAll(/[\\{}()/]/g, String.raw`\$&`);
 }
 
 function markClaimed(claimed: boolean[], start: number, end: number): void {

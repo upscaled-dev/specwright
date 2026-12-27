@@ -20,7 +20,7 @@ export class StepUsageCodeLensProvider implements vscode.CodeLensProvider, vscod
     const counts = await this.index.usageCountsForFile(document.uri.fsPath);
     const lenses: vscode.CodeLens[] = [];
     for (const def of defs) {
-      const count = counts.get(def.line);
+      const count = counts.get(String(def.regex));
       if (count === undefined) {continue;}
       const title = titleFor(count);
       const range = new vscode.Range(def.line, 0, def.line, 0);

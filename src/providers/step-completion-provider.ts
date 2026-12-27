@@ -52,9 +52,11 @@ export class StepCompletionProvider implements vscode.CompletionItemProvider {
     const deduped = dedupeByPattern(defs);
     if (deduped.size === 0) {return undefined;}
 
+    const typedStart = position.character - (match[3]?.length ?? 0);
+    const range = new vscode.Range(position.line, typedStart, position.line, position.character);
     const items: vscode.CompletionItem[] = [];
     for (const entry of deduped.values()) {
-      items.push(buildCompletionItem(entry, effectiveKeyword));
+      items.push(buildCompletionItem(entry, effectiveKeyword, range));
     }
     return items;
   }
@@ -109,7 +111,11 @@ function dedupeByPattern(defs: ParsedStepDefWithFile[]): Map<string, DedupedDef>
   return deduped;
 }
 
-function buildCompletionItem(entry: DedupedDef, effectiveKeyword: ConcreteKeyword): vscode.CompletionItem {
+function buildCompletionItem(
+  entry: DedupedDef,
+  effectiveKeyword: ConcreteKeyword,
+  range: vscode.Range
+): vscode.CompletionItem {
   const { label, humanized } = humanizeRegexSource(entry.pattern, entry.isRegex);
   const item = new vscode.CompletionItem(label, vscode.CompletionItemKind.Snippet);
   const snippet = patternToSnippet(label);
@@ -122,6 +128,7 @@ function buildCompletionItem(entry: DedupedDef, effectiveKeyword: ConcreteKeywor
   item.detail = `Playwright-BDD · ${effectiveKeyword}`;
   item.documentation = buildDocumentation(entry);
   item.filterText = label;
+  item.range = range;
   return item;
 }
 
