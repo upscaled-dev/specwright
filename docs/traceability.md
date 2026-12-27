@@ -374,14 +374,15 @@ must not be used for managed execution hosts or delegated bridge adapters.
 | A mapped test says it is not found remotely | The key may be mistyped, belong to a different project or site, or name an issue that is not an Xray test. Sync again after correcting the tag or connection. |
 | Preflight reports a duplicate or incompatible mapping | Use one test tag per scenario unit and one scenario unit per test. For publishing or Push, link a Gherkin-compatible Xray test. |
 | Push is blocked by drift | Another person may have changed the remote Gherkin since the last sync. Sync, review the intended overwrite, then try again. Examples-block mappings cannot be pushed. |
-| Publish has no local runs | Enable the Traceability panel first: with it off, no run is publishable. Then check that the scenarios carry a valid test tag, that you started the run from the Testing view or with **Run Locally and Publish…**, and that preflight did not exclude them, and run them again. Only the last 10 runs are kept, and **Clear Local Run History…** empties them. |
+| Publish has no local runs | Enable the Traceability panel first: with it off, no run is publishable. Then check that the scenarios carry a valid test tag, that you started the run from the Testing view or with **Run Locally and Publish…**, and that preflight did not exclude them, and run them again. The Publish tab keeps up to 10 readable runs. |
 | A new execution cannot be created | Check project permissions and the Xray Test Execution work-type mapping. If your project uses another standard-level name, set `xray.executionIssueType` to that name. |
 | Attachments are unavailable or fail | Add Jira credentials for issue uploads, check the site's upload limit and file size, then use the pending-attachment retry. A successful result import is not repeated. |
 | Specwright cannot recover the publish ledger | You can still run tests locally. Reload the VS Code window to retry recovery. Until recovery succeeds, Specwright blocks publishing, creating a Test Execution and clearing the ledger so it can keep track of earlier uploads. |
+| Saved history requires a newer Specwright version | Use a version that can read those records. This version preserves unfamiliar records and their attachment copies. Publishing and attachment retries require enough information to rule out an unreadable publication for that run. If the entire run history cannot be safely updated, new runs are available for the current session. |
 
 ## Trial cleanup
 
-For a clean trial, run **Specwright: Clear Local Run History…** from the Command Palette or the last item in the Traceability panel's overflow menu to remove this workspace's recorded local runs and, if you choose, its local publish ledger. This does not delete remote records.
+For a clean trial, run **Specwright: Clear Local Run History…** from the Command Palette or the last item in the Traceability panel's overflow menu to remove this workspace's readable local runs and, if you choose, its readable publication records. Unfamiliar local records and remote records are preserved.
 
 Delete any trial Tests, Test Sets, Test Plans, Test Executions, and attachments through Jira/Xray using an account with permission to do so. When you are finished, use **Disconnect from Xray** to remove stored credentials from VS Code Secret Storage.
 

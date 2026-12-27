@@ -12,6 +12,9 @@ import {
 import { BatchSelection, PreflightDecision, RunArtifact, RunArtifactResult } from "../../traceability/contracts";
 import { ScenarioResult } from "../../utils/playwright-json-parser";
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { storyCatalog } from "../../stories/story-catalog";
+import { canonicalizeXrayKey, JIRA_KEY_SHAPE } from "../../xray/xray-adapter";
 
 const logger = Logger.create();
 
@@ -278,7 +281,7 @@ describe("RunArtifactStore", () => {
     const memento = fakeMemento();
     const store = new RunArtifactStore(memento, logger);
     const saved = artifact({ id: "saved", shards: [shard({ command: "" })] });
-    const overhead = Buffer.byteLength(JSON.stringify([saved]));
+    const overhead = Buffer.byteLength(JSON.stringify([{ ...saved, version: 1 }]));
     const full = { ...saved, shards: [shard({ command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace - overhead) })] };
     store.append(full);
     const latest = store.latest();
@@ -480,6 +483,139 @@ describe("RunArtifactStore", () => {
     const reloaded = new RunArtifactStore(memento, logger);
     expect(reloaded.list()).toEqual(store.list());
     expect(reloaded.latest()).toEqual(sealed);
+  });
+
+  it("keeps unfamiliar runs in order and reloads the known run sealed by capture", () => {
+    const key = "specwright.runArtifacts";
+    const gapKey = `${key}.coverageGapAfter`;
+    const future = { version: 99, id: "newer", kind: "future-run", payload: { rows: 42 } };
+    const recognizable = { ...artifact({ id: "newer-valid" }), version: 99, payload: { history: ["original"] } };
+    const older = artifact({ id: "older" });
+    const memento = fakeMemento({ [key]: [future, recognizable, older], [gapKey]: future.id });
+    const store = new RunArtifactStore(memento, logger);
+    expect(store.list()).toEqual([older]);
+    expect(memento.get(key)).toEqual([future, recognizable, older]);
+    expect(store.coverageGapAfter()).toBe(older.id);
+
+    const handle = store.beginBatch(FEATURE_SEL);
+    store.contributeShard(handle, shard({ details: [scenario({ scenarioName: "Approve payment" })] }));
+    const sealed = store.sealBatch(handle, "complete")!;
+    expect(memento.get(key)).toEqual([{ ...sealed, version: 1 }, future, recognizable, older]);
+
+    const reloaded = new RunArtifactStore(memento, logger);
+    expect(reloaded.list().map((run) => run.id)).toEqual([sealed.id, older.id]);
+    expect(reloaded.latest()?.results[0]?.scenario.name).toBe("Approve payment");
+    expect(reloaded.coverageGapAfter()).toBe(older.id);
+    expect(memento.get(gapKey)).toBe(future.id);
+    expect(reloaded.clear()).toBe(2);
+    expect(memento.get(key)).toEqual([future, recognizable]);
+    expect(memento.get(gapKey)).toBe(future.id);
+  });
+
+  it("preserves the gap for older unfamiliar runs when the readable anchor expires", () => {
+    const key = "specwright.runArtifacts";
+    const gapKey = `${key}.coverageGapAfter`;
+    const newer = { version: 99, id: "newer", rows: [] };
+    const anchor = artifact({ id: "anchor" });
+    const older = { version: 99, id: "older", rows: [] };
+    const memento = fakeMemento({ [key]: [newer, anchor, older], [gapKey]: anchor.id });
+    const store = new RunArtifactStore(memento, logger);
+    for (let index = 0; index < 10; index++) {store.append(artifact({ id: `current-${index}` }));}
+    expect(store.coverageGapAfter()).toBeUndefined();
+    expect(memento.get<RunArtifact[]>(key)?.slice(-2)).toEqual([newer, older]);
+    expect(memento.get(gapKey)).toBe(older.id);
+    expect(new RunArtifactStore(memento, logger).coverageGapAfter()).toBeUndefined();
+  });
+
+  it.each([
+    { marker: "newest", boundary: "newest" },
+    { marker: "oldest", boundary: "after-unreadable" },
+  ])("uses the first coverage boundary without rewriting the explicit $marker marker", ({ marker, boundary }) => {
+    const key = "specwright.runArtifacts";
+    const gapKey = `${key}.coverageGapAfter`;
+    const memento = fakeMemento({
+      [key]: [
+        artifact({ id: "newest" }), { version: 2, payload: { result: "unknown" } },
+        artifact({ id: "after-unreadable" }), artifact({ id: "oldest" }),
+      ],
+      [gapKey]: marker,
+    });
+    const store = new RunArtifactStore(memento, logger);
+    expect(store.coverageGapAfter()).toBe(boundary);
+    store.append(artifact({ id: "fresh" }));
+    expect(store.coverageGapAfter()).toBe(boundary);
+    expect(new RunArtifactStore(memento, logger).coverageGapAfter()).toBe(boundary);
+    expect(memento.get(gapKey)).toBe(marker);
+  });
+
+  it.each([
+    { kind: "unknown container", unfamiliar: { version: 99, artifacts: [{ id: "hidden", rows: 3 }] } },
+    { kind: "oversized record", unfamiliar: [{ version: 99, id: "full", payload: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace) }] },
+  ])("keeps a run available in the session with an $kind", ({ unfamiliar }) => {
+    const key = "specwright.runArtifacts";
+    const gapKey = `${key}.coverageGapAfter`;
+    const memento = fakeMemento({ [key]: unfamiliar, [gapKey]: "hidden" });
+    const update = vi.spyOn(memento, "update");
+    const store = new RunArtifactStore(memento, logger);
+    store.append(artifact({ id: "current" }));
+    expect(store.latest()?.id).toBe("current");
+    expect(store.clear()).toBe(1);
+    expect(update).not.toHaveBeenCalled();
+    expect(memento.get(key)).toBe(unfamiliar);
+    expect(memento.get(gapKey)).toBe("hidden");
+  });
+
+  it.each(["array", "serialized", "oversized"] as const)("withholds legacy passes behind a saved %s record", (kind) => {
+    const key = "specwright.runArtifacts";
+    const content = "Feature: Checkout\n  @REQ_SHOP-142\n  Scenario: S\n    Given a valid card";
+    const parsed = FeatureParser.create(logger).parseFeatureContent(content)!.scenarios[0]!;
+    const filePath = "/ws/a.feature";
+    const version = "1/2/3/4/5";
+    const grammar = { testPrefix: "TEST_", reqPrefix: "REQ_", keyShape: JIRA_KEY_SHAPE, canonicalizeKey: canonicalizeXrayKey };
+    const targets = [{ scenario: { ...parsed, filePath }, source: `${filePath}:${parsed.lineNumber}`, version }];
+    const passed = result({ sourceVersion: version });
+    const prior = artifact({ id: "last-pass", startedAt: 1, results: [passed] });
+    const failed = { ...prior, id: "unknown", results: [{ ...passed, outcome: "failed" }] };
+    const unknown = kind === "array" ? [2, failed] : kind === "serialized" ? JSON.stringify({ ...failed, version: 2 })
+      : { version: 2, id: "unknown", opaque: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace) };
+    const records = kind === "oversized" ? [prior, unknown] : [unknown, prior];
+    const saved = fakeMemento({ [key]: records });
+    const update = vi.spyOn(saved, "update");
+    const view = (store: RunArtifactStore) =>
+      storyCatalog(targets, grammar, undefined, new Map(), store.list(), [], store.coverageGapAfter());
+    const showStatus = (store: RunArtifactStore) => view(store).stories.get("SHOP-142")?.rows[0]?.status;
+    expect(showStatus(new RunArtifactStore(fakeMemento({ [key]: [null, 42, "  ", prior] }), logger))).toBe("Passed");
+
+    const store = new RunArtifactStore(saved, logger);
+    expect(store.list()).toEqual([prior]);
+    expect(showStatus(store)).toBe("No result");
+    expect(view(store).evidenceGap).toBe(true);
+    expect(update).not.toHaveBeenCalled();
+    store.append(artifact({ id: "fresh-failure", startedAt: 2, results: [{ ...passed, outcome: "failed" }] }));
+    expect(showStatus(store)).toBe("Failed");
+
+    const reloaded = new RunArtifactStore(saved, logger);
+    expect(reloaded.list().at(-1)).toEqual(prior);
+    expect(showStatus(reloaded)).toBe(kind === "oversized" ? "No result" : "Failed");
+    if (kind === "oversized") {
+      expect(update).not.toHaveBeenCalled();
+      expect(saved.get(key)).toBe(records);
+    } else {
+      expect(saved.get(key)).toContainEqual(unknown);
+    }
+  });
+
+  it("matches a saved UUID gap anchor without rewriting its spelling", () => {
+    const key = "specwright.runArtifacts";
+    const anchor = artifact({ id: "abcd1234-1234-4020-8020-abcdef123456" });
+    const saved = fakeMemento({
+      [key]: [artifact({ id: "fresh" }), anchor],
+      [`${key}.coverageGapAfter`]: anchor.id.toUpperCase(),
+    });
+    const update = vi.spyOn(saved, "update");
+    const store = new RunArtifactStore(saved, logger);
+    expect(store.coverageGapAfter()).toBe(anchor.id);
+    expect(update).not.toHaveBeenCalled();
   });
 
   it("freezes stored artifacts and clones on append so later input mutation can't leak in", () => {
@@ -750,7 +886,7 @@ describe("artifact identity fallbacks", () => {
     expect(results[0]?.iterations).toEqual([{ name: "Example #1", outcome: "failed", durationMs: 5, attempts: 1 }]);
   });
 
-  it("ignores primitive entries in a persisted artifact list", () => {
+  it("keeps known artifacts available alongside unfamiliar primitive slots", () => {
     const store = new RunArtifactStore(fakeMemento({ "specwright.runArtifacts": [null, "stale", 7, artifact({ id: "valid" })] }), logger);
     expect(store.list().map(value => value.id)).toEqual(["valid"]);
   });

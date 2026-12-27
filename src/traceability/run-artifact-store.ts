@@ -11,6 +11,7 @@ import { readFileVersion } from "./file-version";
 import { Logger } from "../utils/logger";
 import { EXECUTION_LIMITS } from "../core/execution-limits";
 import { refIdentity, scenarioRefFromResult, type ScenarioRef } from "./scenario-ref";
+import { isPossibleStoredRecord, openStoredHistory, storedRunIdentity } from "./stored-history";
 import {
   BatchSelection,
   PreflightDecision,
@@ -447,20 +448,23 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-function serializedArtifactBytes(artifact: RunArtifact): number {
-  return Buffer.byteLength(JSON.stringify(artifact));
+function hydrateArtifact(value: RunArtifact): RunArtifact {
+  return {
+    ...value,
+    // Old runs retain their status and key for append. They cannot certify today's Gherkin or files.
+    results: value.results.map((result) => (result.sourceVersion ? result : {
+      ...result, sourceVersion: "unverified",
+      evidenceVersions: Object.fromEntries(result.evidenceRefs.map((ref) => [ref, "unverified"])),
+    })),
+  };
 }
 
-function pruneArtifacts(artifacts: RunArtifact[], maxArtifacts: number, newestBytes?: number): void {
-  let bytes = 2; // Array brackets.
-  let kept = 0;
-  for (const artifact of artifacts) {
-    if (kept === maxArtifacts) {break;}
-    bytes += kept === 0 ? newestBytes ?? serializedArtifactBytes(artifact) : 1 + serializedArtifactBytes(artifact);
-    if (bytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {break;}
-    kept++;
-  }
-  artifacts.length = kept;
+function serializedBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function persistedArtifactId(value: unknown): string | undefined {
+  return record(value) && typeof value["id"] === "string" ? value["id"] : undefined;
 }
 
 // The last few sealed run artifacts, newest first, mirrored into workspaceState so they survive a
@@ -470,8 +474,15 @@ export class RunArtifactStore implements RunArtifactStoreContract {
   private static readonly COVERAGE_GAP_KEY = `${RunArtifactStore.STORAGE_KEY}.coverageGapAfter`;
   private static readonly MAX = 10;
 
+  private readonly history: ReturnType<typeof openStoredHistory<RunArtifact>>["history"];
+  private readonly preservedBytes: number;
+  private readonly writable: boolean;
+  private readonly gapWritable: boolean;
   private readonly artifacts: RunArtifact[];
+  private readonly firstRunBeforeUnreadable: string | undefined;
   private gapAfter: string | null | undefined;
+  private persistedGap: string | undefined;
+  private opaqueGapAfter: string | undefined;
   private openBuilder: ArtifactBuilder | undefined;
   private openHandle: number | undefined;
   private nextHandle = 1;
@@ -488,32 +499,44 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     private readonly captureObserver?: RunCaptureObserver
   ) {
     const stored = memento.get<unknown>(RunArtifactStore.STORAGE_KEY);
-    const candidates = Array.isArray(stored) ? stored : [];
+    const { slots, history } = openStoredHistory(stored,
+      (candidate) => (isValidArtifact(candidate) ? candidate : undefined), (artifact) => artifact.id);
+    const unreadableIndex = slots.findIndex(({ known, raw }) => known === undefined && isPossibleStoredRecord(raw));
+    this.history = history;
+    const { unfamiliar } = history;
+    const preservedBytes = unfamiliar.length === 0 ? 2 : serializedBytes(unfamiliar) + 1;
+    this.writable = this.history.writable && preservedBytes <= EXECUTION_LIMITS.artifactBytesPerWorkspace;
+    this.preservedBytes = this.writable ? preservedBytes : 2;
+    this.firstRunBeforeUnreadable = this.writable && unreadableIndex < 0 ? undefined :
+      slots.slice(this.writable ? unreadableIndex + 1 : 0).find(({ known }) => known !== undefined)?.known?.id;
+    if (!this.writable) {this.logger.warn("Saved run history could not be safely updated. New runs are available for this session.");}
+
     const gap = memento.get<unknown>(RunArtifactStore.COVERAGE_GAP_KEY);
-    const gapIndex = typeof gap === "string" ? candidates.findIndex(run => record(run) && run["id"] === gap) : -1;
-    let newerRuns = 0;
-    const artifacts = candidates
-      .filter((artifact, index): artifact is RunArtifact => {
-        if (!isValidArtifact(artifact)) {return false;}
-        if (index < gapIndex) {newerRuns++;}
-        return true;
-      })
-      .slice(0, RunArtifactStore.MAX)
-      .map((artifact) => ({
-        ...artifact,
-        // Old runs retain their status and key for append. They cannot certify today's Gherkin or files.
-        results: artifact.results.map((result) => (result.sourceVersion ? result : {
-          ...result, sourceVersion: "unverified",
-          evidenceVersions: Object.fromEntries(result.evidenceRefs.map((ref) => [ref, "unverified"])),
-        })),
-      }));
-    pruneArtifacts(artifacts, RunArtifactStore.MAX);
-    this.artifacts = artifacts.map(deepFreeze);
-    if (artifacts.length !== candidates.length) {this.save(RunArtifactStore.STORAGE_KEY, this.artifacts);}
-    // A corrupt anchor still separates newer evidence from older history. An orphaned marker
-    // has no known position, so the boundary starts at the newest retained run.
-    this.gapAfter = typeof gap === "string" ? this.artifacts[newerRuns]?.id : undefined;
-    if (gap !== this.gapAfter) {this.saveGap();}
+    this.gapWritable = this.writable && (gap === undefined || gap === null || typeof gap === "string");
+    const gapIndex = typeof gap === "string" ? slots.findIndex(({ raw }) => {
+      const id = persistedArtifactId(raw);
+      return id !== undefined && storedRunIdentity(id) === storedRunIdentity(gap);
+    }) : -1;
+    const opaqueAnchor = gapIndex >= 0 && slots[gapIndex]?.known === undefined;
+    if (typeof gap === "string") {
+      const firstOpaque = slots.slice(Math.max(0, gapIndex))
+        .find(({ known, raw }) => known === undefined && persistedArtifactId(raw) !== undefined)?.raw;
+      this.opaqueGapAfter = persistedArtifactId(firstOpaque);
+    }
+    const newerRuns = gapIndex < 0 ? 0 : slots.slice(0, gapIndex).filter(({ known }) => known !== undefined).length;
+    const known = slots.flatMap(({ known }) => (known === undefined ? [] : [known]));
+    this.artifacts = known.slice(0, RunArtifactStore.MAX).map(hydrateArtifact);
+    this.prune();
+    this.artifacts.forEach(deepFreeze);
+    if (this.artifacts.length !== known.length) {this.saveHistory();}
+    // An unfamiliar anchor still separates newer evidence from older history. For a marker with no
+    // readable position, start the boundary at the newest retained run.
+    this.gapAfter = gap === undefined || gap === null ? undefined : this.artifacts[newerRuns]?.id;
+    this.persistedGap = typeof gap === "string" ? gap : undefined;
+    const retainedGap = opaqueAnchor ? this.persistedGap : this.gapAfter ?? this.opaqueGapAfter;
+    const sameGap = typeof gap === "string" && retainedGap !== undefined &&
+      storedRunIdentity(gap) === storedRunIdentity(retainedGap);
+    if (!sameGap && gap !== retainedGap) {this.saveGap(retainedGap);}
   }
 
   // Installed once at wiring time (the traceability model outlives batches and provider swaps). The
@@ -556,20 +579,30 @@ export class RunArtifactStore implements RunArtifactStoreContract {
   }
 
   public append(artifact: RunArtifact): void {
-    const bytes = serializedArtifactBytes(artifact);
-    if (bytes + 2 > EXECUTION_LIMITS.artifactBytesPerWorkspace) {
+    const bytes = serializedBytes(this.history.serialize(artifact));
+    if (bytes + this.preservedBytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {
       this.logger.warn("Run artifact exceeds the workspace storage budget and was not retained", {
         artifactId: artifact.id,
         maxBytes: EXECUTION_LIMITS.artifactBytesPerWorkspace,
       });
       const after = this.latest()?.id;
       this.gapAfter = after ?? null;
-      if (after !== undefined) {this.saveGap();}
+      let retainedGap = after;
+      if (this.history.unfamiliar.length > 0) {
+        const records = this.history.merge(this.artifacts);
+        const unfamiliarAnchor = records.find((raw) => {
+          const id = persistedArtifactId(raw);
+          return id !== undefined && !this.artifacts.some(artifact => storedRunIdentity(artifact.id) === storedRunIdentity(id));
+        });
+        this.opaqueGapAfter = persistedArtifactId(unfamiliarAnchor);
+        retainedGap = persistedArtifactId(records.find(raw => persistedArtifactId(raw) !== undefined));
+      }
+      if (retainedGap !== undefined) {this.saveGap(retainedGap);}
       this.changeEmitter.fire();
       return;
     }
     this.artifacts.unshift(deepFreeze(structuredClone(artifact)));
-    pruneArtifacts(this.artifacts, RunArtifactStore.MAX, bytes);
+    this.prune(bytes);
     this.persist();
   }
 
@@ -590,10 +623,11 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     return [...this.artifacts];
   }
 
-  // Runs at and before this artifact predate a run that could not be retained. Null means a run was
-  // omitted from an empty buffer in this session.
+  // Use the newest boundary from omitted and unreadable runs. The unreadable run itself remains in
+  // storage, so only omissions need a separate marker.
   public coverageGapAfter(): string | null | undefined {
-    return this.gapAfter;
+    if (this.gapAfter === null) {return null;}
+    return this.artifacts.find(({ id }) => id === this.gapAfter || id === this.firstRunBeforeUnreadable)?.id;
   }
 
   public latestOutcome(testKey: string): RunArtifactOutcome | undefined {
@@ -607,19 +641,37 @@ export class RunArtifactStore implements RunArtifactStoreContract {
 
   // Preserve the boundary as newer artifacts arrive, until the old history drops out of the buffer.
   private persist(): void {
-    this.save(RunArtifactStore.STORAGE_KEY, this.artifacts);
+    this.saveHistory();
     const gap = this.gapAfter;
     if (gap !== undefined && (gap === null ? !this.artifacts.length || this.latest()?.state === "complete" :
       !this.artifacts.some(artifact => artifact.id === gap))) {
       this.gapAfter = undefined;
-      if (gap !== null) {this.saveGap();}
+      if (gap !== null && this.persistedGap !== this.opaqueGapAfter) {this.saveGap(this.opaqueGapAfter);}
     }
     this.changeEmitter.fire();
   }
 
-  private saveGap(): void {
-    const gap = this.gapAfter;
-    this.save(RunArtifactStore.COVERAGE_GAP_KEY, gap ?? undefined, () => this.gapAfter === gap);
+  private prune(newestBytes?: number): void {
+    let bytes = this.preservedBytes;
+    let kept = 0;
+    for (const artifact of this.artifacts) {
+      if (kept === RunArtifactStore.MAX) {break;}
+      bytes += kept === 0 ? newestBytes ?? serializedBytes(this.history.serialize(artifact))
+        : 1 + serializedBytes(this.history.serialize(artifact));
+      if (bytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {break;}
+      kept++;
+    }
+    this.artifacts.length = kept;
+  }
+
+  private saveHistory(): void {
+    if (this.writable) {this.save(RunArtifactStore.STORAGE_KEY, this.history.merge(this.artifacts));}
+  }
+
+  private saveGap(gap: string | undefined): void {
+    if (!this.gapWritable) {return;}
+    this.persistedGap = gap;
+    this.save(RunArtifactStore.COVERAGE_GAP_KEY, gap, () => this.persistedGap === gap);
   }
 
   private save(key: string, value: unknown, retry?: () => boolean): void {

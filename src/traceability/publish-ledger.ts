@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Memento } from "vscode";
 import { Logger } from "../utils/logger";
+import { isBareSiteHost, normalizeSiteUrl } from "../utils/site-url";
 import { isAttachmentSnapshot, type AttachmentSnapshot } from "./attachment-spool";
+import { isPossibleStoredRecord, openStoredHistory, storedRunIdentity } from "./stored-history";
 
 export type PendingAttachment = AttachmentSnapshot;
 
@@ -94,6 +96,10 @@ function withoutPublication(entries: readonly LedgerEntry[], entry: LedgerEntry)
   return entries.filter((existing) => existing !== settled);
 }
 
+function matchesRun(entry: LedgerEntry, artifactId: string, site: string): boolean {
+  return entry.site === site && storedRunIdentity(entry.artifactId) === storedRunIdentity(artifactId);
+}
+
 // The most recent entry for this artifact ON THE CURRENT SITE; the idempotency banner reads it.
 // Site-scoping is deliberate: a key published under a different site says nothing about this one.
 export function findLedgerEntry(
@@ -101,7 +107,7 @@ export function findLedgerEntry(
   artifactId: string,
   site: string
 ): LedgerEntry | undefined {
-  return entries.find((entry) => entry.artifactId === artifactId && entry.site === site);
+  return entries.find((entry) => matchesRun(entry, artifactId, site));
 }
 
 export function publicationIdentity(entry: LedgerEntry): string {
@@ -117,7 +123,7 @@ export function findLedgerPublication(
   publicationId: string,
 ): LedgerEntry | undefined {
   return entries.find((entry) =>
-    entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+    matchesRun(entry, artifactId, site) && publicationIdentity(entry) === publicationId
   );
 }
 
@@ -131,12 +137,25 @@ export function withUpdatedPending(
   site: string,
   pendingAttachments: readonly AttachmentSnapshot[]
 ): LedgerEntry[] {
-  const newest = entries.findIndex((entry) => entry.artifactId === artifactId && entry.site === site);
+  const newest = entries.findIndex((entry) => matchesRun(entry, artifactId, site));
   return entries.map((entry, index) => (index === newest ? { ...entry, pendingAttachments } : entry));
 }
 
 function isOptional(value: unknown, guard: (value: unknown) => boolean): boolean {
   return value === undefined || guard(value);
+}
+
+function scopedSite(value: unknown): string | undefined {
+  if (typeof value !== "string") {return undefined;}
+  const host = normalizeSiteUrl(value);
+  if (host.endsWith(".")) {return undefined;}
+  try {
+    return isBareSiteHost(host) ? host : undefined;
+  } catch {return undefined;}
+}
+
+function validArtifactId(value: unknown): value is string {
+  return typeof value === "string" && /^\S+$/.test(value);
 }
 
 interface StoredPublishedLedgerEntry extends Omit<LedgerEntry, "pendingAttachments" | "inFlightAttachments"> {
@@ -155,7 +174,7 @@ function isValidEntry(value: unknown): value is StoredLedgerEntry {
   const entry = value as Record<string, unknown>;
   const isNumber = (v: unknown): boolean => typeof v === "number";
   const common = (
-    typeof entry["artifactId"] === "string" &&
+    validArtifactId(entry["artifactId"]) &&
     typeof entry["site"] === "string" &&
     typeof entry["account"] === "string" &&
     typeof entry["publishedAt"] === "number" &&
@@ -190,6 +209,7 @@ function isValidEntry(value: unknown): value is StoredLedgerEntry {
 export class PublishLedger {
   private static readonly STORAGE_KEY = "specwright.publishLedger";
 
+  private readonly history: ReturnType<typeof openStoredHistory<LedgerEntry>>["history"];
   private entries: LedgerEntry[];
   // Memory only, so a reload mid-import shows the attempt for what it then is: an unknown outcome.
   // One slot is enough because `TraceabilityPublishCommands.runPublish` allows one publish at a time.
@@ -203,35 +223,39 @@ export class PublishLedger {
     private readonly logger: Logger
   ) {
     const stored = memento.get<unknown>(PublishLedger.STORAGE_KEY);
-    const entries = (Array.isArray(stored) ? stored : []).filter(isValidEntry);
-    const legacyCount = entries.reduce(
-      (count, entry) => count + entry.pendingAttachments.filter((item) => typeof item === "string").length,
-      0
-    );
-    this.entries = entries.map((entry): LedgerEntry => {
+    let legacyCount = 0;
+    const { slots, history } = openStoredHistory<LedgerEntry>(stored, (entry) => {
+      if (!isValidEntry(entry)) {return undefined;}
+      const site = entry.site === "" ? "" : scopedSite(entry.site);
+      if (site === undefined) {return undefined;}
+      legacyCount += entry.pendingAttachments.filter((item) => typeof item === "string").length;
       return entry.kind === "outcome-unknown"
-        ? entry as OutcomeUnknownLedgerEntry
+        ? { ...entry, site } as OutcomeUnknownLedgerEntry
         : {
             ...entry,
+            site,
             pendingAttachments: entry.pendingAttachments.filter(isAttachmentSnapshot),
             ...(entry.inFlightAttachments === undefined
               ? {}
               : { inFlightAttachments: entry.inFlightAttachments.filter(isAttachmentSnapshot) }),
           } as LedgerEntry;
-    });
-    if (legacyCount > 0) {
+    }, (entry) => JSON.stringify([entry.artifactId, entry.site, publicationIdentity(entry)]));
+    this.history = history;
+    this.entries = slots.flatMap(({ known }) => (known === undefined ? [] : [known]));
+    if (!this.history.writable) {
+      this.initialization = Promise.reject(new PublishLedgerPersistenceError("This version cannot read the saved publish ledger."));
+    } else if (legacyCount > 0) {
       this.logger.warn("Discarded legacy pending attachment paths; select the files again", { discarded: legacyCount });
       this.initialization = this.persist(this.entries).then(
         () => {this.initialized = true;},
         () => {throw new PublishLedgerPersistenceError("Reload the window to retry ledger recovery.");}
       );
-      // Construction cannot await Memento. Keep the rejection observable through `ready` and every
-      // mutation while attaching a handler now so an unopened ledger cannot leak an unhandled rejection.
-      this.initialization.catch(() => undefined);
     } else {
       this.initialized = true;
       this.initialization = Promise.resolve();
     }
+    // Construction cannot await Memento. Keep the rejection observable through `ready` and mutations.
+    this.initialization.catch(() => undefined);
   }
 
   public ready(): Promise<void> {
@@ -240,6 +264,27 @@ export class PublishLedger {
 
   public get recovered(): boolean {
     return this.initialized;
+  }
+
+  public get allowsSnapshotCleanup(): boolean {
+    return this.history.writable && !this.history.unfamiliar.some(isPossibleStoredRecord);
+  }
+
+  private requireReadablePublication(artifactId: string, site: string): void {
+    const currentSite = scopedSite(site);
+    const currentId = storedRunIdentity(artifactId);
+    const mayMatch = this.history.unfamiliar.some((value) => {
+      if (!isPossibleStoredRecord(value)) {return false;}
+      if (typeof value === "string") {return true;}
+      const entry = value as Record<string, unknown>;
+      const savedId = entry["artifactId"];
+      if (validArtifactId(savedId) && storedRunIdentity(savedId) !== currentId) {return false;}
+      const savedSite = scopedSite(entry["site"]);
+      return savedSite === undefined || currentSite === undefined || savedSite === currentSite;
+    });
+    if (mayMatch || (site !== "" && this.entries.some((entry) => matchesRun(entry, artifactId, "")))) {
+      throw new PublishLedgerPersistenceError("A saved publication may concern this run and requires a newer version of Specwright.");
+    }
   }
 
   public find(artifactId: string, site: string): LedgerEntry | undefined {
@@ -262,8 +307,11 @@ export class PublishLedger {
   // Saves an import's record before it is sent. It evicts nothing, since the import may yet be refused, and
   // stays out of every reader's sight until `record` settles it.
   public begin(attempt: OutcomeUnknownLedgerEntry): Promise<void> {
-    this.importing = publicationIdentity(attempt);
-    return this.update((current) => ({ next: [attempt, ...current], result: undefined }));
+    return this.update((current) => {
+      this.requireReadablePublication(attempt.artifactId, attempt.site);
+      this.importing = publicationIdentity(attempt);
+      return { next: [attempt, ...current], result: undefined };
+    });
   }
 
   public record(entry: LedgerEntry): Promise<AttachmentSnapshot[]> {
@@ -279,7 +327,7 @@ export class PublishLedger {
         ...item.pendingAttachments,
         ...(item.inFlightAttachments ?? []),
       ]).filter((snapshot) => !retained.has(snapshot.ref));
-      return { next, result: evicted };
+      return { next, result: this.allowsSnapshotCleanup ? evicted : [] };
     });
     // Even when the save fails: the attempt must then warn before a republish.
     return saved.finally(() => {
@@ -308,7 +356,7 @@ export class PublishLedger {
       const before = findLedgerEntry(current, artifactId, site)?.pendingAttachments ?? [];
       const next = withUpdatedPending(current, artifactId, site, pendingAttachments);
       const retained = new Set(pendingAttachments.map((snapshot) => snapshot.ref));
-      return { next, result: before.filter((snapshot) => !retained.has(snapshot.ref)) };
+      return { next, result: this.allowsSnapshotCleanup ? before.filter((snapshot) => !retained.has(snapshot.ref)) : [] };
     });
   }
 
@@ -325,8 +373,9 @@ export class PublishLedger {
     ref: string,
   ): Promise<AttachmentReservation> {
     return this.update((current) => {
+      this.requireReadablePublication(artifactId, site);
       const index = current.findIndex((entry) =>
-        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+        matchesRun(entry, artifactId, site) && publicationIdentity(entry) === publicationId
       );
       const entry = current[index];
       const pendingIndex = entry?.pendingAttachments.findIndex((item) => item.ref === ref) ?? -1;
@@ -357,7 +406,7 @@ export class PublishLedger {
   ): Promise<void> {
     return this.update((current) => {
       const index = current.findIndex((entry) =>
-        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+        matchesRun(entry, artifactId, site) && publicationIdentity(entry) === publicationId
       );
       const entry = current[index];
       if (index < 0 || entry === undefined) {
@@ -388,6 +437,9 @@ export class PublishLedger {
 
   public async discardSnapshotRefs(refs: readonly string[]): Promise<void> {
     if (refs.length === 0) {return;}
+    if (!this.allowsSnapshotCleanup) {
+      throw new PublishLedgerPersistenceError("Saved publications require a newer version of Specwright to clean up attachments.");
+    }
     const removed = new Set(refs);
     await this.update((current) => ({
       next: current.map((entry) => ({
@@ -405,10 +457,10 @@ export class PublishLedger {
   public clear(): Promise<{ readonly removed: number; readonly snapshots: readonly AttachmentSnapshot[] }> {
     return this.update((current) => ({
       next: [],
-      result: { removed: current.length, snapshots: current.flatMap((entry) => [
+      result: { removed: current.length, snapshots: this.allowsSnapshotCleanup ? current.flatMap((entry) => [
         ...entry.pendingAttachments,
         ...(entry.inFlightAttachments ?? []),
-      ]) },
+      ]) : [] },
     }));
   }
 
@@ -434,7 +486,7 @@ export class PublishLedger {
   ): AttachmentReservation {
     const transition = (to: "pending" | "discard" | "uncertain"): Promise<void> => this.update((current) => {
       const index = current.findIndex((entry) =>
-        entry.artifactId === artifactId && entry.site === site && publicationIdentity(entry) === publicationId
+        matchesRun(entry, artifactId, site) && publicationIdentity(entry) === publicationId
       );
       const entry = current[index];
       if (index < 0 || entry === undefined || !(entry.inFlightAttachments ?? []).some((item) => item.ref === file.ref)) {
@@ -465,7 +517,7 @@ export class PublishLedger {
 
   private async persist(entries: readonly LedgerEntry[]): Promise<void> {
     try {
-      await Promise.resolve(this.memento.update(PublishLedger.STORAGE_KEY, entries));
+      await Promise.resolve(this.memento.update(PublishLedger.STORAGE_KEY, this.history.merge(entries)));
     } catch (error) {
       this.logger.error("Failed to persist the publish ledger");
       throw new PublishLedgerPersistenceError(error);

@@ -3103,6 +3103,96 @@ describe("traceability pending attachments against a reference the response neve
     }
   });
 
+  it.skipIf(process.platform === "win32").each([
+    { form: "scoped", savedSite: SITE },
+    { form: "wrapped", savedSite: SITE },
+    { form: "URL", savedSite: `https://${SITE}/` },
+    { form: "mixed case", savedSite: SITE.toUpperCase() },
+    { form: "padded", savedSite: `  ${SITE}  ` },
+    { form: "unscopable", savedSite: "https://other.example.invalid/project" },
+    { form: "another host", savedSite: "https://Other.Example.Invalid/", separateHost: true },
+    { form: "unversioned with null run", savedSite: SITE, savedRun: null, unversioned: true, blocksOtherRun: true },
+    { form: "version 1 with blank run", savedSite: SITE, savedRun: " ", version: 1, blocksOtherRun: true },
+    { form: "unknown run on another host", savedSite: "https://other.example.invalid/", savedRun: null, separateHost: true },
+    { form: "recognized equivalent site and UUID", savedSite: `http://${SITE.toUpperCase()}/`, version: 1, recognized: true,
+      runId: "abcd1234-1234-4020-8020-abcdef123456", savedRun: "ABCD1234-1234-4020-8020-ABCDEF123456" },
+    { form: "future tuple", savedSite: SITE, blocksOtherRun: true },
+    { form: "serialized attempt", savedSite: SITE, blocksOtherRun: true, serialized: true },
+    { form: "equivalent UUID", savedSite: `https://${SITE.toUpperCase()}/`,
+      runId: "abcd1234-1234-4020-8020-abcdef123456", savedRun: "ABCD1234-1234-4020-8020-ABCDEF123456" },
+    { form: "different uppercase UUID", savedSite: SITE, separateHost: true,
+      runId: "abcd1234-1234-4020-8020-abcdef123456", savedRun: "ABCDEF12-1234-4020-8020-ABCD12345678" },
+  ])("preserves attachment bytes when retrying with a saved publication ($form)", async ({
+    form, savedSite, savedRun, separateHost, unversioned, version, recognized, blocksOtherRun, serialized, runId,
+  }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-future-attachments-"));
+    const storage = memento();
+    const logger = Logger.create();
+    const { store: credentials } = mapCredentialStore();
+    const manager = CommandManager.create(makeContext({
+      config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: root,
+    }));
+    manager.setCredentialStore(credentials);
+    try {
+      await credentials.setJiraCredentials(SITE, "qa@example.com", "token");
+      const source = path.join(root, "receipt.txt");
+      fs.writeFileSync(source, "settled payment");
+      const [file] = await new AttachmentSpool(root, logger).seal([source]);
+      const saved = path.join(root, "attachment-spool", file!.ref);
+      if (!recognized) {
+        const pastExpiry = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+        fs.utimesSync(saved, pastExpiry, pastExpiry);
+      }
+      const earlier: LedgerEntry = {
+        artifactId: runId ?? "run-1", executionRef: "PAY-1", publicationId: "known", site: SITE,
+        account: "id", publishedAt: 1, pendingAttachments: [file!],
+      };
+      const recovery = {
+        ...earlier, artifactId: savedRun === undefined ? earlier.artifactId : savedRun, site: savedSite,
+        kind: "outcome-unknown", mode: "append", operationId: "pending", publicationId: "pending",
+        executionRef: undefined, pendingAttachments: [], recovery: { snapshot: file },
+      };
+      const record = form === "wrapped" ? { version: 2, entry: recovery }
+        : form === "future tuple" ? [2, recovery]
+          : unversioned ? recovery : { ...recovery, version: version ?? 2 };
+      const future = serialized ? JSON.stringify(record) : record;
+      await storage.update("specwright.publishLedger", [
+        future, earlier, { ...earlier, artifactId: "run-2", executionRef: "PAY-2" },
+      ]);
+      const ledger = new PublishLedger(storage, logger);
+      manager.setPublishLedger(ledger);
+      const posts: string[] = [];
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
+        const form = await new Response(init.body, { headers: new Headers(init.headers) }).formData();
+        posts.push(`${url}: ${await (form.get("file") as File).text()}`);
+        return Response.json([{ id: "1" }]);
+      });
+      const delegate = publishCommands(manager).publishDelegate();
+      const shouldUpload = separateHost === true;
+      const uploadTo = (key: string) => `https://${SITE}/rest/api/3/issue/${key}/attachments: settled payment`;
+      await expect(delegate.attachPending(earlier.artifactId, "known")).resolves.toEqual({ remaining: shouldUpload || recognized ? 0 : 1 });
+      expect(posts).toEqual(shouldUpload ? [uploadTo("PAY-1")] : []);
+      expect(new PublishLedger(storage, logger).findPublication(earlier.artifactId, SITE, "known")?.pendingAttachments)
+        .toEqual(shouldUpload ? [] : [file]);
+      if (!recognized) {
+        const otherRunBlocked = form === "wrapped" || blocksOtherRun;
+        await expect(delegate.attachPending("run-2", "known")).resolves.toEqual({ remaining: otherRunBlocked ? 1 : 0 });
+        expect(posts).toEqual([
+          ...(shouldUpload ? [uploadTo("PAY-1")] : []),
+          ...(otherRunBlocked ? [] : [uploadTo("PAY-2")]),
+        ]);
+      }
+      expect(fs.readFileSync(saved, "utf8")).toBe("settled payment");
+      expect(storage.get("specwright.publishLedger")).toContainEqual(future);
+    } finally {
+      manager.dispose();
+      credentials.dispose();
+      vi.unstubAllGlobals();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["before lookup", "during metadata"])("retains the original site's attachment on a switch %s", async (when) => {
     const values = { "xray.siteUrl": SITE };
     const ledger = await pendingReport(SITE);

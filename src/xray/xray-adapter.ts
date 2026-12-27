@@ -17,7 +17,10 @@ import {
   TraceabilityAdapter,
 } from "../traceability/contracts";
 import { hasExecutionRef } from "../traceability/publish-core";
+import { normalizeSiteUrl } from "../utils/site-url";
 import { XrayCredentialStore } from "./xray-credential-store";
+
+export { normalizeSiteUrl } from "../utils/site-url";
 
 // A Jira/Xray issue key: a project part (which may itself contain hyphens/underscores), then a
 // trailing `-<number>`. The project is everything before that last `-<number>`, so JIRA_KEY_SHAPE
@@ -30,19 +33,6 @@ export const JIRA_KEY_SHAPE = new RegExp(`^${JIRA_PROJECT_KEY}-\\d+$`);
 export function projectFromKey(key: string): string {
   const match = /^(.*)-\d+$/.exec(key);
   return match?.[1] ?? key;
-}
-
-/**
- * Accept a bare host, a full URL, or a trailing-slashed value and reduce it to a bare host.
- * Lowercased: hostnames are case-insensitive, and the result keys SecretStorage entries, so case
- * variants of one site must resolve to one credential slot.
- */
-export function normalizeSiteUrl(raw: string): string {
-  let host = raw.trim().replace(/^https?:\/\//i, "");
-  while (host.endsWith("/")) {
-    host = host.slice(0, -1);
-  }
-  return host.toLowerCase();
 }
 
 const DEFAULT_TEST_PREFIX = "TEST_";

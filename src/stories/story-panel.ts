@@ -220,7 +220,7 @@ export class StoryPanel implements vscode.Disposable {
     const jiraNotice = stale ?? details?.notice ?? (this.notice || jiraStatus ? "" : jira ? "Load Jira details to compare criteria with local mappings."
       : "Jira details unavailable. Only known mappings are shown.");
     const busy = this.loading || this.running || this.saving || !!this.request;
-    const gapNotice = this.catalog.evidenceGap ? "A recent run was too large to retain. Rerun tests with no result to verify coverage." : "";
+    const gapNotice = this.catalog.evidenceGap ? "Evidence from a recent run is unavailable. Rerun tests with no result to verify coverage." : "";
     const view = this.browser.render(this.catalog.stories, {
       notice: [this.notice, jiraStatus, gapNotice].filter(Boolean).join(" "),
       jira, jiraNotice, staleStories: [...this.staleJira.keys()], busy, xray: this.deps.traceability.traceabilityPanelActive,

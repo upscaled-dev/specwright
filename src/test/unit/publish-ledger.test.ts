@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { Memento } from "vscode";
 import * as vscode from "vscode";
 import {
@@ -12,7 +12,11 @@ import {
   withUpdatedPending,
 } from "../../traceability/publish-ledger";
 import { buildExecutionRows } from "../../traceability/board-data";
+import type { RunArtifact } from "../../traceability/contracts";
+import { runPublishFlow } from "../../traceability/publish-flow";
 import { Logger, LogLevel } from "../../utils/logger";
+
+const RUN_UUID = "abcd1234-1234-4020-8020-abcdef123456";
 
 function entry(over: Omit<Partial<LedgerEntry>, "pendingAttachments"> & { pendingAttachments?: readonly unknown[] } = {}): LedgerEntry {
   return {
@@ -244,6 +248,152 @@ describe("PublishLedger", () => {
 
     expect(ledger.find("run-1", "acme.atlassian.net")?.executionRef).toBe("XNP-5");
     expect(Array.isArray(memento.store.get("specwright.publishLedger"))).toBe(true);
+  });
+
+  it("round-trips unfamiliar publications through legacy migration and a known publication", async () => {
+    const site = "acme.atlassian.net";
+    const attachment = snapshot("b");
+    const future = { artifactId: "future", kind: "future-outcome", version: 99, recovery: { state: "unresolved" } };
+    const recognizable = { ...entry({ artifactId: "future-valid", pendingAttachments: ["/keep/literal"] }), version: 99 };
+    const unresolved = publishAttempt({ artifactId: "unresolved", site, account: "client-1", publishedAt: 8, mode: "append" });
+    const legacy = entry({ artifactId: "legacy", pendingAttachments: ["/ws/report.zip", attachment] });
+    const migrated = { ...legacy, pendingAttachments: [attachment] };
+    const memento = fakeMemento([legacy, future, recognizable, unresolved]);
+    const ledger = new PublishLedger(memento, logger);
+    await ledger.ready();
+    expect(memento.get("specwright.publishLedger")).toEqual([migrated, future, recognizable, unresolved]);
+
+    const published = entry({ artifactId: "current", executionRef: "PAY-42" });
+    await ledger.record(published);
+    expect(memento.get("specwright.publishLedger")).toEqual([
+      { ...published, version: 1 }, migrated, future, recognizable, unresolved,
+    ]);
+    const reloaded = new PublishLedger(memento, logger);
+    expect(reloaded.entriesForSite(site)).toEqual([published, migrated, unresolved]);
+    expect(reloaded.find("unresolved", site)).toMatchObject({ kind: "outcome-unknown", operationId: unresolved.operationId });
+    await expect(reloaded.discardSnapshotRefs([attachment.ref])).rejects.toThrow(/newer version/i);
+    await expect(reloaded.clear()).resolves.toEqual({ removed: 3, snapshots: [] });
+    expect(memento.get("specwright.publishLedger")).toEqual([future, recognizable]);
+  });
+
+  it("keeps a future ledger container intact and blocks writes through recovery", async () => {
+    const stored = { version: 99, entries: [entry()] };
+    const memento = fakeMemento(stored);
+    const ledger = new PublishLedger(memento, logger);
+    const attempt = publishAttempt({ artifactId: "run-1", site: "acme.atlassian.net", account: "client-1", publishedAt: 2000, mode: "append" });
+    await expect(ledger.ready()).rejects.toThrow(/cannot read the saved publish ledger/i);
+    expect(ledger.recovered).toBe(false);
+    await expect(ledger.begin(attempt)).rejects.toBeInstanceOf(PublishLedgerPersistenceError);
+    await expect(ledger.clear()).rejects.toBeInstanceOf(PublishLedgerPersistenceError);
+    expect(memento.get("specwright.publishLedger")).toBe(stored);
+  });
+
+  it.each([
+    { form: "scoped", savedSite: "pay.example.invalid" },
+    { form: "wrapped", savedSite: "pay.example.invalid" },
+    { form: "URL", savedSite: "https://pay.example.invalid/" },
+    { form: "mixed case", savedSite: "Pay.Example.Invalid" },
+    { form: "padded", savedSite: "  pay.example.invalid  " },
+    { form: "unscopable", savedSite: "https://other.example.invalid/project" },
+    { form: "another host", savedSite: "https://Other.Example.Invalid/", unrelated: true },
+    { form: "another run", savedSite: "pay.example.invalid", savedRun: "run-2", unrelated: true },
+    { form: "unversioned with null run", savedSite: "pay.example.invalid", savedRun: null, unversioned: true },
+    { form: "version 1 with blank run", savedSite: "pay.example.invalid", savedRun: " ", version: 1 },
+    { form: "unusable site on another run", savedSite: "pay.example.invalid.", savedRun: "run-2", version: 1, unrelated: true },
+    { form: "unusable site", savedSite: "pay.example.invalid.", version: 1 },
+    { form: "unknown run on another host", savedSite: "https://other.example.invalid/", savedRun: null, unrelated: true },
+    { form: "future tuple", savedSite: "pay.example.invalid" },
+    { form: "opaque", savedSite: "pay.example.invalid" },
+    { form: "serialized attempt", savedSite: "pay.example.invalid", serialized: true },
+    { form: "serialized attempt claiming another host and run", savedSite: "other.example.invalid", savedRun: "run-2", serialized: true },
+    { form: "same UUID in uppercase", savedSite: "https://Pay.Example.Invalid/", savedRun: RUN_UUID.toUpperCase(), runId: RUN_UUID },
+    { form: "different UUID in uppercase", savedSite: "pay.example.invalid", savedRun: "ABCDEF12-1234-4020-8020-ABCD12345678",
+      runId: RUN_UUID, unrelated: true },
+    { form: "case-sensitive opaque ID", savedSite: "pay.example.invalid", savedRun: "RUN-1", unrelated: true },
+  ])("scopes an unfamiliar publication before dispatching an import ($form)", async ({
+    form, savedSite, savedRun, unrelated, unversioned, version, serialized, runId,
+  }) => {
+    const site = "pay.example.invalid";
+    const earlier = entry({ site, executionRef: "PAY-11", artifactId: runId ?? "run-1" });
+    const unresolved = {
+      ...publishAttempt({ artifactId: earlier.artifactId, site: savedSite, account: "client-1", publishedAt: 1500, mode: "append" }),
+      ...(savedRun !== undefined ? { artifactId: savedRun } : {}),
+    };
+    const record = form === "wrapped" ? { version: 2, entry: unresolved }
+      : form === "future tuple" ? [2, unresolved]
+        : form === "opaque" ? { state: { recovery: "uncertain" } }
+          : unversioned ? unresolved : { ...unresolved, version: version ?? 2 };
+    const future = serialized ? JSON.stringify(record) : record;
+    const memento = fakeMemento([future, earlier]);
+    const ledger = new PublishLedger(memento, logger);
+    const run: RunArtifact = {
+      id: earlier.artifactId, createdAt: 123, state: "complete", shards: [], preflight: [], selection: { kind: "suite" },
+      results: [{
+        scenario: { filePath: "/ws/pay.feature", name: "Approve payment", line: 2, kind: "scenario" },
+        testKey: "PAY-1", outcome: "passed", durationMs: 15, attempts: 1, flaky: false, evidenceRefs: [],
+      }],
+    };
+    const publish = vi.fn(async () => ({ ref: { kind: "execution" as const, key: "PAY-12" }, imported: 1, warnings: [] }));
+    const reportFailure = vi.fn();
+    await runPublishFlow({
+      site, account: "client-1", now: () => 2000, runs: () => [run],
+      defaultProjectKey: "PAY", knownProjectKeys: ["PAY"], jiraSearchAvailable: false,
+      changedSinceRun: () => 0, priorEntryFor: (id) => ledger.find(id, site),
+      publishing: { publish },
+      attachments: async () => ({ available: false, uploadLimitBytes: 0, suggestions: [], evidenceStream: "evidence" }),
+      presentDialog: async () => ({
+        runId: run.id, request: { mode: "append", executionKey: "PAY-11" }, attachments: [],
+      }),
+      presentRetry: async () => undefined,
+      sealAttachments: () => [],
+      attachFiles: async () => ({ failed: [], cancelled: [] }),
+      beginPublish: (attempt) => ledger.begin(attempt),
+      recordPublish: async (published) => {await ledger.record(published);},
+      withdrawPublish: (attempt) => ledger.withdraw(attempt),
+      reportNoRuns: vi.fn(), reportCancelled: vi.fn(), reportSuccess: vi.fn(), reportPartialAttachments: vi.fn(),
+      reportFailure,
+    });
+
+    if (unrelated) {
+      expect(reportFailure).not.toHaveBeenCalled();
+      expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: run.id }),
+        { mode: "append", executionKey: "PAY-11" }, undefined);
+      expect(new PublishLedger(memento, logger).find(run.id, site)?.executionRef).toBe("PAY-12");
+      expect(memento.get("specwright.publishLedger")).toContainEqual(future);
+    } else {
+      expect(reportFailure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        message: expect.stringMatching(/Nothing was published.*newer version of Specwright/),
+      }));
+      expect(publish).not.toHaveBeenCalled();
+      expect(memento.get("specwright.publishLedger")).toEqual([future, earlier]);
+    }
+  });
+
+  it("reads the newest recognized outcome across equivalent Jira site forms", () => {
+    const site = "shop.example.invalid";
+    const earlier = entry({ site, executionRef: "SHOP-111", artifactId: RUN_UUID });
+    const attempt = publishAttempt({
+      artifactId: RUN_UUID.toUpperCase(), account: earlier.account, publishedAt: 1500,
+      mode: "append", site: "http://Shop.Example.Invalid/",
+    });
+    const snapshot = [{ ...attempt, version: 1 }, earlier];
+    const saved = fakeMemento(snapshot);
+    const ledger = new PublishLedger(saved, logger);
+    expect(ledger.find(earlier.artifactId, site)).toEqual({ ...attempt, site });
+    expect(ledger.entriesForSite(site).map(({ executionRef }) => executionRef)).toEqual([undefined, "SHOP-111"]);
+    expect(saved.get("specwright.publishLedger")).toBe(snapshot);
+  });
+
+  it("ignores blank and numeric slots while preserving them", async () => {
+    const prior = entry();
+    const saved = fakeMemento([null, 42, "  ", prior]);
+    const ledger = new PublishLedger(saved, logger);
+    expect(ledger.allowsSnapshotCleanup).toBe(true);
+    const attempt = publishAttempt({
+      artifactId: prior.artifactId, site: prior.site, account: prior.account, mode: "append", publishedAt: 1500,
+    });
+    await expect(ledger.begin(attempt)).resolves.toBeUndefined();
+    expect(saved.get("specwright.publishLedger")).toEqual([{ ...attempt, version: 1 }, null, 42, "  ", prior]);
   });
 
   it("atomically reserves one exact publication reference across concurrent retries and survives reload", async () => {

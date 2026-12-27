@@ -469,9 +469,11 @@ export class TraceabilityPublishCommands {
     const identity = publicationIdentity(entry);
     const { remaining, uploaded, retryable, notes } = await retryPendingAttachments({
       entry, ledger,
-      discard: (files) => this.attachmentSpool?.discard(files),
+      discard: (files) => {
+        if (ledger.allowsSnapshotCleanup) {this.attachmentSpool?.discard(files);}
+      },
       upload: (files, reserveRetry) => this.attachFiles(site, execution, files, {
-        operationId: entry.operationId, reserveRetry,
+        operationId: entry.operationId, reserveRetry, retainSnapshots: !ledger.allowsSnapshotCleanup,
       }),
     });
     const siteCurrent = site === this.deps.siteUrl();
@@ -497,6 +499,7 @@ export class TraceabilityPublishCommands {
   private async cleanupAttachmentSpool(): Promise<void> {
     if (this.attachmentSpool === undefined) {return;}
     const ledger = this.deps.publishLedger();
+    if (ledger?.allowsSnapshotCleanup === false) {return;}
     await pruneAttachmentSpool(
       this.attachmentSpool,
       (candidates) => ledger?.discardSnapshotRefs(candidates) ?? Promise.resolve()
@@ -560,11 +563,12 @@ export class TraceabilityPublishCommands {
     site: string,
     executionKey: string,
     files: readonly PendingAttachment[],
-    { signal, operationId, policy, reserveRetry, onProgress }: {
+    { signal, operationId, policy, reserveRetry, retainSnapshots, onProgress }: {
       signal?: AbortSignal | undefined;
       operationId?: string | undefined;
       policy?: Pick<PublishAttachmentsModel, "available" | "uploadLimitBytes"> | undefined;
       reserveRetry?: ReserveAttachmentRetry | undefined;
+      retainSnapshots?: boolean | undefined;
       onProgress?: ((progress: JiraAttachmentUploadProgress) => void) | undefined;
     },
   ): Promise<AttachmentUploadResult> {
@@ -575,7 +579,8 @@ export class TraceabilityPublishCommands {
         blocked: files.map((file) => ({ file, reason })),
       });
       if (!isSiteCurrent()) {return blocked();}
-      if (this.attachmentSpool === undefined) {return blocked(NO_ATTACHMENT_STORAGE);}
+      const spool = this.attachmentSpool;
+      if (spool === undefined) {return blocked(NO_ATTACHMENT_STORAGE);}
       const credentials = await this.deps.jiraCredentials(site);
       if (credentials === undefined || !isSiteCurrent()) {
         return blocked();
@@ -593,7 +598,7 @@ export class TraceabilityPublishCommands {
         logger: this.logger,
         signal: trustedSignal,
         isSiteCurrent,
-        spool: this.attachmentSpool,
+        spool: retainSnapshots ? { openSnapshot: spool.openSnapshot.bind(spool), discard: () => 0 } : spool,
         operationId,
         reserveRetry,
         ...(onProgress === undefined ? {} : { onProgress }),

@@ -1,4 +1,4 @@
-import { normalizeSiteUrl } from "./xray-adapter";
+import { isBareSiteHost, normalizeSiteUrl } from "../utils/site-url";
 import { parseXrayRegion } from "./xray-region";
 
 export interface XraySetupValidationErrors {
@@ -24,7 +24,7 @@ export function validateXraySetupInput(
     errors.site = "Enter a host like acme.atlassian.net";
   } else {
     try {
-      if (new URL(`https://${normalized}`).hostname !== normalized) {
+      if (!isBareSiteHost(normalized)) {
         errors.site = "Enter a bare host (no path or port), like acme.atlassian.net";
       }
     } catch {

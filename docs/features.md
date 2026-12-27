@@ -164,7 +164,7 @@ Results come from retained local runs and must match the saved feature version, 
 
 An outline run leaves results from separately mapped Examples blocks available. A batch that runs individual scenarios also keeps prior results for scenarios excluded during preflight.
 
-If a run is too large to retain, Story Explorer and Coverage stop using results from before that run. Rerun the affected examples to verify their coverage.
+If a run is too large to retain or the installed version of Specwright cannot read it, Story Explorer and Coverage stop using results from before that run. Rerun the affected examples to verify their coverage.
 
 ## Steps panel
 

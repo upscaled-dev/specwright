@@ -1172,7 +1172,7 @@ describe("Story Explorer", () => {
           outlineName: "Authorize <method>", status: "failed" }] });
       expect(store.sealBatch(batch, state)).toBeUndefined();
       expect(outcomes(h.detail())).toEqual(["No result", "No result"]);
-      expect(h.detail().notice).toContain("too large to retain");
+      expect(h.detail().notice).toContain("Evidence from a recent run is unavailable");
       expect(runnableRuns(store.list()).map(run => run.id)).toEqual([earlier.id]);
 
       h.panel.dispose();
@@ -1188,9 +1188,56 @@ describe("Story Explorer", () => {
       await reopened.send({ type: "run" });
       expect(reopened.runHandler.mock.calls[0]?.[0].include).toEqual([reopened.items[0]]);
       expect(outcomes(reopened.detail())).toEqual(["Passed", "No result"]);
-      expect(reopened.detail().notice).toContain("too large to retain");
+      expect(reopened.detail().notice).toContain("Evidence from a recent run is unavailable");
       expect(runnableRuns(reloaded.list()).at(-1)?.id).toBe(earlier.id);
     });
+
+  it("withholds stale passes behind an unreadable run until the examples are rerun", async () => {
+    const key = "specwright.runArtifacts";
+    const gapKey = `${key}.coverageGapAfter`;
+    const saved = memento();
+    const logger = Logger.create();
+    const content = "Feature: Checkout\n\n  @REQ_SHOP-142 @TEST_SHOP-6\n  Scenario: Checkout\n    Given a valid card";
+    const fixture = await open({ content, additionalFeatures: ["unrelated.feature"] });
+    const checkout = fixture.cases[0]!;
+    const earlier = passedScenarios(fixture, [checkout]);
+    const future = {
+      ...earlier, version: 2, id: "failed-checkout",
+      results: earlier.results.map(result => ({ ...result, outcome: "failed" })),
+    };
+    await saved.update(key, [future, earlier]);
+    fixture.panel.dispose();
+
+    const store = new RunArtifactStore(saved, logger);
+    const h = await open({ file: fixture.file, content, runStore: store });
+    await h.story();
+    expect(h.detail().rows).toMatchObject([{ name: "Checkout", status: "No result" }]);
+    expect(h.detail().story).toMatchObject({ passed: 0 });
+    expect(h.detail().notice).toContain("unavailable");
+
+    const unrelated = fixture.cases[1]!;
+    store.append(passedScenarios(fixture, [unrelated], { kind: "scenario", scenario: scenarioRefFromScenario(unrelated) }));
+    expect(h.detail().rows).toMatchObject([{ name: "Checkout", status: "No result" }]);
+    expect(saved.get(key)).toContainEqual(future);
+    expect(saved.get(gapKey)).toBeUndefined();
+    h.panel.dispose();
+
+    const reloaded = new RunArtifactStore(saved, logger);
+    const reopened = await open({ file: fixture.file, content, runStore: reloaded });
+    await reopened.story();
+    expect(reopened.detail().rows).toMatchObject([{ name: "Checkout", status: "No result" }]);
+    expect(reopened.detail().story).toMatchObject({ passed: 0 });
+    expect(reopened.detail().notice).toContain("unavailable");
+    reopened.runHandler.mockImplementationOnce(() => reloaded.append(
+      passedScenarios(reopened, [checkout], { kind: "scenario", scenario: scenarioRefFromScenario(checkout) })
+    ));
+    await reopened.send({ type: "select", id: 0, selected: true });
+    await reopened.send({ type: "run" });
+    expect(reopened.runHandler.mock.calls[0]?.[0].include).toEqual([reopened.items[0]]);
+    expect(reopened.detail().rows).toMatchObject([{ name: "Checkout", status: "Passed" }]);
+    expect(reopened.detail().story).toMatchObject({ passed: 1 });
+    expect(reopened.detail().notice).not.toContain("Evidence from a recent run is unavailable");
+  });
 
   it("warns about an oversized first run until a completed run is retained", async () => {
     const store = new RunArtifactStore(memento(), Logger.create());
@@ -1201,9 +1248,9 @@ describe("Story Explorer", () => {
       command: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace), success: true, exitCode: 0, details: [] });
     store.append(oversized.seal("complete"));
     expect(h.detail().rows.map(row => row.status)).toEqual(["No result", "No result"]);
-    expect(h.detail().notice).toContain("too large to retain");
+    expect(h.detail().notice).toContain("Evidence from a recent run is unavailable");
     store.append(new ArtifactBuilder({ kind: "suite" }).seal("cancelled"));
-    expect(h.detail().notice).toContain("too large to retain");
+    expect(h.detail().notice).toContain("Evidence from a recent run is unavailable");
     store.append(passedScenarios(h));
     expect(h.detail().rows.map(row => row.status)).toEqual(["Passed", "Passed"]);
     expect(h.detail().notice).toBe("");
