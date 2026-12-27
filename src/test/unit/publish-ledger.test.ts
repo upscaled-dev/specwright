@@ -6,6 +6,7 @@ import {
   LedgerEntry,
   PublishLedger,
   PublishLedgerPersistenceError,
+  publishAttempt,
   STANDALONE_ARTIFACT_PREFIX,
   withLedgerEntry,
   withUpdatedPending,
@@ -70,6 +71,13 @@ describe("withLedgerEntry", () => {
   it("prepends the newest entry", () => {
     const list = withLedgerEntry([entry({ artifactId: "old" })], entry({ artifactId: "new" }));
     expect(list.map((e) => e.artifactId)).toEqual(["new", "old"]);
+  });
+
+  it("replaces the entry of the same publication and keeps the run's earlier publishes", () => {
+    const earlier = entry({ publicationId: "first" });
+    const attempt = entry({ publicationId: "second", kind: "outcome-unknown", operationId: "second" });
+    const landed = entry({ publicationId: "second", executionRef: "XNP-2" });
+    expect(withLedgerEntry([attempt, earlier], landed)).toEqual([landed, earlier]);
   });
 
   it("caps the ledger at fifty entries", () => {
@@ -366,6 +374,51 @@ describe("PublishLedger", () => {
 
     expect(evicted).toEqual(seeded[49]!.pendingAttachments);
     expect(ledger.entriesForSite("acme.atlassian.net")).toHaveLength(50);
+  });
+
+  it("keeps a full history through an import whose window closed, evicting only once the next publish settles", async () => {
+    const oldest = snapshot("a");
+    const memento = fakeMemento(Array.from({ length: 50 }, (_, index) =>
+      entry({ artifactId: `run-${index}`, pendingAttachments: index === 49 ? [oldest] : [] })));
+    const site = "acme.atlassian.net";
+    const attempt = publishAttempt({ artifactId: "run-new", site, account: "client-1", publishedAt: 2000, mode: "append" });
+    const ledger = new PublishLedger(memento, logger);
+    await ledger.begin(attempt);
+    expect(ledger.find("run-new", site)).toBeUndefined();
+    expect(ledger.entriesForSite(site)).toHaveLength(50);
+
+    const reloaded = new PublishLedger(memento, logger);
+    expect(reloaded.find("run-new", site)).toMatchObject({ kind: "outcome-unknown" });
+    expect(reloaded.entriesForSite(site)).toHaveLength(51);
+
+    await expect(reloaded.record(entry({ artifactId: "run-new", publicationId: attempt.publicationId }))).resolves.toEqual([oldest]);
+    expect(reloaded.entriesForSite(site)).toHaveLength(50);
+  });
+
+  it.each(["refused", "settled"] as const)("holds an import in flight out of the cap while another entry is recorded (%s)", async (ending) => {
+    const [oldest, secondOldest] = [snapshot("a"), snapshot("b")];
+    const pendingAt = new Map([[49, [oldest]], [48, [secondOldest]]]);
+    const memento = fakeMemento(Array.from({ length: 50 }, (_, index) =>
+      entry({ artifactId: `run-${index}`, pendingAttachments: pendingAt.get(index) ?? [] })));
+    const site = "acme.atlassian.net";
+    const stored = (): LedgerEntry[] => new PublishLedger(memento, logger).entriesForSite(site);
+    const attempt = publishAttempt({ artifactId: "run-new", site, account: "client-1", publishedAt: 2000, mode: "append" });
+    const ledger = new PublishLedger(memento, logger);
+    await ledger.begin(attempt);
+
+    await expect(ledger.record(entry({ artifactId: "standalone:XNP-9", executionRef: "XNP-9" }))).resolves.toEqual([oldest]);
+    expect(stored()).toHaveLength(51);
+    expect(ledger.find("run-new", site)).toBeUndefined();
+
+    if (ending === "refused") {
+      await ledger.withdraw(attempt);
+      expect(stored().at(-1)).toMatchObject({ artifactId: "run-48", pendingAttachments: [secondOldest] });
+    } else {
+      await expect(ledger.record(entry({ artifactId: "run-new", publicationId: attempt.publicationId })))
+        .resolves.toEqual([secondOldest]);
+      expect(stored()[0]).toMatchObject({ artifactId: "run-new", executionRef: "XNP-1" });
+    }
+    expect(stored()).toHaveLength(50);
   });
 
   it("loads existing entries from the memento, dropping malformed ones", () => {

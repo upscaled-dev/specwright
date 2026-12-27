@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Stop retrying a sign-in or read when Xray or Jira asks for a pause of more than one minute. The request fails at once and the error says how long to wait.
+- Publish saves a recovery record before it sends results, and sends nothing if that record cannot be saved. If the window closes during an import, the run is shown as possibly succeeded when you return.
+- **Clear Local Run History…** asks you to wait while results are being imported or attachments are uploading.
 
 ### Fixed
 
@@ -30,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Name the rate limit or server outage when Xray or Jira reads and connection tests run out of retries, in place of advice to check your network connection.
 - Show Xray's reason when it refuses a query or change with an error such as HTTP 400. A proxy or sign-in page that answers for Xray is no longer accepted as a successful sign-in.
 - Allow more upload time for large result imports. Cancelling a search no longer stops a sync that is waiting on the same Xray sign-in.
+- Show Xray's own reason when a publish is refused. Publish no longer offers to send results again when Xray's response names no execution key or cannot be read.
+- Show new feature files in traceability without a delay of up to five minutes.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

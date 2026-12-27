@@ -14,6 +14,7 @@ import { ExtensionConfig } from "../../core/extension-config";
 import { TestExecutor } from "../../core/test-executor";
 import { RunArtifact, TraceabilityAdapter } from "../../traceability/contracts";
 import { IntegrationAdapterError } from "../../traceability/adapter-contract";
+import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
 import { XrayAdapter } from "../../xray/xray-adapter";
 import { XrayImportError } from "../../xray/execution-importers";
 import { BoardPanel, BoardPanelDeps } from "../../traceability/board-panel";
@@ -26,7 +27,7 @@ import {
   captureFileVersions,
   RunArtifactStore,
 } from "../../traceability/run-artifact-store";
-import { PublishLedger, PublishLedgerPersistenceError } from "../../traceability/publish-ledger";
+import { type LedgerEntry, PublishLedger } from "../../traceability/publish-ledger";
 import { AttachmentSpool } from "../../traceability/attachment-spool";
 import type { TraceabilitySnapshot, TraceLink } from "../../traceability/traceability-model";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
@@ -764,6 +765,7 @@ describe("traceability publishLastRun: Publish tab", () => {
         }>;
       };
       __receive: (message: unknown) => Promise<void>;
+      __setViewState: (active: boolean) => void;
       dispose: () => void;
     }>;
     __resetWebviewPanels: () => void;
@@ -1157,6 +1159,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       config: configWith({ "xray.siteUrl": "acme.atlassian.net" }),
     }));
     manager.setCredentialStore(credentials);
+    manager.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     manager.setTraceabilitySubsystem({
       ...subsystem,
       rebuildNow: () => Promise.resolve(),
@@ -1858,6 +1861,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
     const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
+    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
     const commands = publishCommands(mgr);
 
@@ -1926,6 +1930,12 @@ describe("traceability publishLastRun: Publish tab", () => {
     ).enabled;
     expect(syncEnabled()).toBe(false);
     expect(attach).toHaveBeenCalledOnce();
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Clear runs and ledger" as never);
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    await commands.clearLocalRunHistory();
+    expect(info).toHaveBeenCalledExactlyOnceWith(
+      "Wait for the current board operation to finish before clearing local run history."
+    );
 
     release();
     await pending;
@@ -1943,6 +1953,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
     const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
+    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
     const commands = publishCommands(mgr);
 
@@ -2049,6 +2060,271 @@ describe("traceability publishLastRun: Publish tab", () => {
     return { tabs: posts(panel, "activate", "shell").map((message) => message.tab), rebuilds, retryOffers: retryOffers() };
   }
 
+  interface XrayImportRig {
+    teardown: () => void;
+    stored: () => LedgerEntry | undefined;
+    manager: CommandManager;
+    refocusBoard: () => void;
+    executionsTab: () => unknown;
+  }
+
+  // The production path from the form to the wire: Xray adapter, registry boundary, commands, and a ledger
+  // over storage a reload can read back. Only the network is replaced.
+  async function publishThroughXray(
+    respond: (rig: XrayImportRig) => Response | Promise<Response>,
+    { storage = memento(), confirms = 1 }: { storage?: ReturnType<typeof memento>; confirms?: number } = {}
+  ) {
+    const site = "acme.atlassian.net";
+    const featurePath = writeTempFeature("Feature: Checkout\n\nScenario: a\n  Given a completed checkout\n");
+    const context = makeContext({ config: configWith({ "xray.siteUrl": site }) });
+    const store = new RunArtifactStore(memento(), context.logger);
+    const run = publishableArtifact();
+    store.append({ ...run, results: [{ ...run.results[0]!, scenario: { filePath: featurePath, line: 3, name: "a", kind: "scenario" } }] });
+    const { store: credentials } = mapCredentialStore();
+    await credentials.setCredentials(site, "client", "secret");
+    const registry = new TraceabilityAdapterRegistry();
+    registry.register(createXrayAdapterFactory(
+      credentials,
+      () => Promise.resolve(connected(site)),
+      memento(),
+      { createStepResolver: () => makeFeatureStepResolver(context.featureParser), workspaceRootFor: () => path.dirname(featurePath) },
+      trustedWorkspace()
+    ));
+    const adapter = (await registry.activate("xray", { config: context.config, logger: context.logger }))!;
+    let active: TraceabilityAdapter | undefined = adapter;
+    const teardown = (): void => {
+      active = undefined;
+      Promise.resolve(adapter.dispose?.()).catch(() => undefined);
+    };
+    const reload = (): PublishLedger => new PublishLedger(storage, Logger.create());
+    const ledger = reload();
+    const manager = CommandManager.create({ ...context, runArtifactStore: store });
+    const refocusBoard = (): void => {
+      win.__webviewPanels[0]!.__setViewState(false);
+      win.__webviewPanels[0]!.__setViewState(true);
+    };
+    const snapshotChanged = new vscode.EventEmitter<void>();
+    const executionsTab = (): unknown => {
+      snapshotChanged.fire();
+      return posts(win.__webviewPanels[0]!, "render", "board").at(-1)!["executions"];
+    };
+    const imports = vi.fn(() => respond({
+      teardown, stored: () => reload().find("run-1", site), manager, refocusBoard, executionsTab,
+    }));
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
+      if (url.endsWith("/import/execution/cucumber/multipart")) {
+        const response = await imports();
+        init?.signal?.throwIfAborted();
+        return response;
+      }
+      throw new Error(`Unexpected remote request: ${url}`);
+    });
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const logged = vi.spyOn(context.logger, "error");
+    manager.setPublishLedger(ledger);
+    manager.setCredentialStore(credentials);
+    manager.setTraceabilitySubsystem({
+      ...connectedSubsystem(), getActiveAdapter: () => active, rebuildNow: () => Promise.resolve(),
+      onDidChangeSnapshot: snapshotChanged.event,
+    } as unknown as TraceabilitySubsystem);
+    const operation = publishCommands(manager).runPublish();
+    try {
+      await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
+      const panel = win.__webviewPanels[0]!;
+      await receive(panel, { type: "ready" });
+      await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+      const retries = (): ReturnType<typeof posts> => posts(panel, "retry", "publish");
+      for (let confirmed = 1; confirmed <= confirms; confirmed += 1) {
+        await receive(panel, { surface: "publish", ...CONFIRM });
+        await Promise.race([
+          operation,
+          vi.waitFor(() => expect(retries()).toHaveLength(confirmed), { timeout: 5_000 }),
+        ]);
+      }
+      const retryOffers = retries().length;
+      if (retryOffers > 0) {await receive(panel, { surface: "publish", type: "cancel" });}
+      await operation;
+      return {
+        imports, info, warning, error, logged, retryOffers, store, entries: reload().entriesForSite(site),
+        offeredRuns: retries().at(-1)?.["runs"], executions: executionsTab(),
+      };
+    } finally {
+      win.__resetWebviewPanels();
+      await operation;
+      await adapter.dispose?.();
+      credentials.dispose();
+      vi.unstubAllGlobals();
+      fs.rmSync(path.dirname(featurePath), { recursive: true, force: true });
+    }
+  }
+
+  it("shows and logs Xray's own reason when an import is refused, leaving no ledger entry", async () => {
+    let duringImport: LedgerEntry | undefined;
+    const { error, logged, retryOffers, entries } = await publishThroughXray(({ stored }) => {
+      duringImport = stored();
+      return Response.json({ error: "Project CALC is not permitted" }, { status: 400 });
+    });
+
+    expect(error).toHaveBeenCalledWith("Publish failed: Project CALC is not permitted");
+    expect(logged).toHaveBeenCalledWith("Publish failed", { status: 400, message: "Project CALC is not permitted" });
+    expect(duringImport).toMatchObject({ kind: "outcome-unknown", mode: "create-new" });
+    expect(retryOffers).toBe(1);
+    expect(entries).toEqual([]);
+  });
+
+  it("holds a durable unknown outcome while the import is in flight and replaces it once it lands", async () => {
+    let duringImport: LedgerEntry | undefined;
+    const { entries } = await publishThroughXray(({ stored }) => {
+      duringImport = stored();
+      return Response.json({ key: "CALC-100", id: "2100" });
+    });
+
+    expect(duringImport).toMatchObject({ kind: "outcome-unknown", artifactId: "run-1", pendingAttachments: [] });
+    expect(entries).toMatchObject([{ executionRef: "CALC-100", publicationId: duringImport!.publicationId }]);
+    expect(entries[0]).not.toHaveProperty("kind");
+  });
+
+  it("sends nothing when the recovery record cannot be saved before the import", async () => {
+    const storage = memento();
+    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full"));
+    const { imports, error, retryOffers } = await publishThroughXray(() => Response.json({ key: "CALC-100" }), { storage });
+
+    expect(imports).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/^Publish failed: Nothing was published.*disk full/));
+    expect(retryOffers).toBe(1);
+  });
+
+  it("confirms an import whose response names no key", async () => {
+    const { info, error, retryOffers, entries } = await publishThroughXray(() =>
+      Response.json({ self: "https://acme.atlassian.net/rest/api/2/issue/2100" }));
+
+    expect(info).toHaveBeenCalledWith(expect.stringContaining("created an execution with no key: 1 result imported"));
+    expect(error).not.toHaveBeenCalled();
+    expect(retryOffers).toBe(0);
+    expect(entries).toMatchObject([{ executionRef: "" }]);
+  });
+
+  it("reports an unknown outcome when a settings change aborts the import in flight", async () => {
+    const { imports, info, warning, error, retryOffers, entries, executions } = await publishThroughXray(({ teardown }) => {
+      teardown();
+      return Response.json({ key: "CALC-100", id: "2100" });
+    });
+
+    expect(imports).toHaveBeenCalledOnce();
+    expect(entries).toMatchObject([{ kind: "outcome-unknown", artifactId: "run-1" }]);
+    expect(warning).toHaveBeenCalledWith(expect.stringMatching(
+      new RegExp(`^Publish outcome unknown: .*Check the remote service before retrying\\. Operation ID ${entries[0]!.operationId}\\.$`)
+    ));
+    expect(info).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(retryOffers).toBe(0);
+    expect(executions).toMatchObject([{ keyLabel: "Possibly succeeded" }]);
+  });
+
+  it("never presents a refused publish as possibly succeeded, even when the board is refocused mid-import", async () => {
+    let duringImport: unknown;
+    const { offeredRuns, executions, entries } = await publishThroughXray(({ refocusBoard, executionsTab }) => {
+      refocusBoard();
+      duringImport = executionsTab();
+      return Response.json({ error: "Project CALC is not permitted" }, { status: 400 });
+    });
+
+    expect(duringImport).toEqual([]);
+    expect(offeredRuns).toEqual([expect.objectContaining({ id: "run-1" })]);
+    expect((offeredRuns as Array<{ republish?: unknown }>)[0]!.republish).toBeUndefined();
+    expect(executions).toEqual([]);
+    expect(entries).toEqual([]);
+  });
+
+  // A ledger at its cap whose two oldest entries still hold a pending file.
+  const fullHistory = (): LedgerEntry[] => Array.from({ length: 50 }, (_, index) => ({
+    artifactId: `old-${index}`, executionRef: `CALC-${index + 1}`, site: "acme.atlassian.net", account: "client",
+    publishedAt: 1_000 - index,
+    pendingAttachments: index < 48 ? [] : [{
+      ref: `000000${index}-0000-4000-8000-000000000000`, name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1,
+    }],
+  }));
+
+  it("keeps all fifty entries and their pending files through two refused imports", async () => {
+    const storage = memento();
+    const history = fullHistory();
+    await storage.update("specwright.publishLedger", history);
+    const discard = vi.spyOn(AttachmentSpool.prototype, "discard");
+
+    const { imports, retryOffers, entries } = await publishThroughXray(
+      () => Response.json({ error: "Project CALC is not permitted" }, { status: 400 }),
+      { storage, confirms: 2 }
+    );
+
+    expect(imports).toHaveBeenCalledTimes(2);
+    expect(retryOffers).toBe(2);
+    expect(entries).toEqual(history);
+    expect(discard.mock.calls.flatMap(([snapshots]) => snapshots)).toEqual([]);
+  });
+
+  it("loses only the oldest entry when an execution is created during an import that is then refused", async () => {
+    const storage = memento();
+    const history = fullHistory();
+    await storage.update("specwright.publishLedger", history);
+    const discard = vi.spyOn(AttachmentSpool.prototype, "discard");
+
+    const { entries } = await publishThroughXray(async ({ manager }) => {
+      await (traceabilityCommands(manager) as unknown as {
+        recordCreatedExecution(key: string, summary: string, site: string): Promise<void>;
+      }).recordCreatedExecution("CALC-900", "Nightly", "acme.atlassian.net");
+      return Response.json({ error: "Project CALC is not permitted" }, { status: 400 });
+    }, { storage });
+
+    expect(entries).toEqual([expect.objectContaining({ executionRef: "CALC-900" }), ...history.slice(0, 49)]);
+    expect(discard.mock.calls.flatMap(([snapshots]) => snapshots)).toEqual(history[49]!.pendingAttachments);
+  });
+
+  it("says so when the record of a refused import cannot be cleared", async () => {
+    const storage = memento();
+    const save = storage.update.bind(storage);
+    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full")).mockImplementationOnce(save);
+
+    const { warning, error, logged, retryOffers, offeredRuns, executions, entries } = await publishThroughXray(
+      ({ refocusBoard }) => {
+        refocusBoard();
+        return Response.json({ error: "Project CALC is not permitted" }, { status: 400 });
+      },
+      { storage }
+    );
+
+    expect(error).toHaveBeenCalledWith("Publish failed: Project CALC is not permitted");
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      "Nothing was published, but the recovery record could not be cleared. After a reload this run may show as possibly succeeded."
+    );
+    expect(logged).toHaveBeenCalledWith("Failed to clear the record of a refused publish", {
+      artifactId: "run-1", message: expect.stringContaining("disk full"),
+    });
+    expect(retryOffers).toBe(1);
+    expect((offeredRuns as Array<{ republish?: unknown }>)[0]!.republish).toBeUndefined();
+    expect(executions).toEqual([]);
+    expect(entries).toMatchObject([{ kind: "outcome-unknown" }]);
+  });
+
+  it("refuses to clear local history while an import is in flight, then clears it afterwards", async () => {
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Clear runs and ledger" as never);
+    let commands: TraceabilityPublishCommands | undefined;
+    const { info, store, entries } = await publishThroughXray(async ({ manager }) => {
+      commands = publishCommands(manager);
+      await commands.clearLocalRunHistory();
+      return Response.json({ key: "CALC-100", id: "2100" });
+    });
+
+    expect(info).toHaveBeenCalledWith("Wait for the current board operation to finish before clearing local run history.");
+    expect(store.list()).toHaveLength(1);
+    expect(entries).toMatchObject([{ executionRef: "CALC-100" }]);
+
+    await commands!.clearLocalRunHistory();
+    expect(store.list()).toEqual([]);
+  });
+
   // The settle leaves the Publish tab on its idle hint, so a publish that landed has to hand the user the
   // row it just created: rebuild the board first, then bring the Executions tab forward.
   it("rebuilds the board and shows the Executions tab after a successful publish", async () => {
@@ -2078,9 +2354,11 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("reports a failed recovery save without offering to resend the confirmed import", async () => {
     const storage = memento();
-    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full"));
+    const save = storage.update.bind(storage);
+    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full")).mockImplementationOnce(save);
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const { retryOffers } = await publishOnce([CONFIRM], { ledger: new PublishLedger(storage, Logger.create()) });
+    expect(new PublishLedger(storage, Logger.create()).find("run-1", "")?.kind).toBe("outcome-unknown");
     expect(error).toHaveBeenCalledWith(expect.stringContaining("recovery state was not saved"));
     expect(retryOffers).toBe(0);
   });
@@ -2201,9 +2479,10 @@ describe("traceability publishLastRun: Publish tab", () => {
   });
 
   it("warns that the remote result may have landed when its recovery record cannot be saved", async () => {
-    const ledger = new PublishLedger(memento(), Logger.create());
-    const record = vi.spyOn(ledger, "record")
-      .mockRejectedValue(new PublishLedgerPersistenceError(new Error("disk full")));
+    const storage = memento();
+    const save = storage.update.bind(storage);
+    vi.spyOn(storage, "update").mockRejectedValue(new Error("disk full")).mockImplementationOnce(save);
+    const ledger = new PublishLedger(storage, Logger.create());
     const publish = vi.fn().mockResolvedValue({
       ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [],
     });
@@ -2212,9 +2491,9 @@ describe("traceability publishLastRun: Publish tab", () => {
     await publishOnce([CONFIRM], { ledger, publish });
 
     expect(publish).toHaveBeenCalledOnce();
-    expect(record).toHaveBeenCalledOnce();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("Results may have been published, but recovery state was not saved"));
     expect(error.mock.calls.at(-1)?.[0]).toContain("disk full");
+    expect(ledger.find("run-1", "")).toMatchObject({ kind: "outcome-unknown" });
   });
 
   it("reports a successful import when an issue evidence file exceeds the Jira limit", async () => {
@@ -2262,8 +2541,9 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it.each([false, true])("warns about a wrapped unknown publish outcome (local storage fails: %s)", async (storageFails) => {
     const storage = memento();
+    const save = storage.update.bind(storage);
     const update = vi.spyOn(storage, "update");
-    if (storageFails) {update.mockRejectedValue(new Error("disk full"));}
+    if (storageFails) {update.mockRejectedValue(new Error("disk full")).mockImplementationOnce(save);}
     const ledger = new PublishLedger(storage, Logger.create());
     const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown", "Response was interrupted.");
     const publish = vi.fn().mockRejectedValue(
@@ -2276,7 +2556,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
     const message = String(warning.mock.calls.at(-1)?.[0]);
     expect(message).toContain("Publish outcome unknown");
-    expect(message).toContain("Correlation: publish-unknown.");
+    expect(message).toContain("Operation ID publish-unknown.");
     expect(message).toContain("Check the remote service before retrying.");
     expect(error).not.toHaveBeenCalled();
     expect(retryOffers).toBe(0);
@@ -2286,20 +2566,15 @@ describe("traceability publishLastRun: Publish tab", () => {
       CONFIRM.request,
       expect.any(AbortSignal)
     );
-    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledTimes(2);
     const recovered = new PublishLedger(storage, Logger.create()).find("run-1", "");
-    if (storageFails) {
-      expect(message).toContain("possibly succeeded");
-      expect(message).toContain("local recovery record could not be saved");
-      expect(message).toContain("disk full");
-      expect(recovered).toBeUndefined();
-    } else {
-      expect(message).toContain("may have reached the remote service");
-      expect(recovered).toMatchObject({
-        kind: "outcome-unknown", operationId: "publish-unknown", mode: "create-new", pendingAttachments: [],
-      });
-      expect(recovered).not.toHaveProperty("executionRef");
-    }
+    expect(message).toContain("may have reached the remote service");
+    // The record saved before the import survives a failed update; it only lacks the provider's id.
+    expect(recovered).toMatchObject({
+      kind: "outcome-unknown", mode: "create-new", pendingAttachments: [],
+      operationId: storageFails ? recovered!.publicationId : "publish-unknown",
+    });
+    expect(recovered).not.toHaveProperty("executionRef");
   });
 
   it("neither rebuilds nor switches tabs on cancel, routing back to the Mapping tab", async () => {
@@ -2327,6 +2602,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
     const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
+    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
     mgr.setTraceabilitySubsystem(
       connectedSubsystem([], NO_PROJECT_SCOPE, () => {
         win.__webviewPanels[0]!.dispose();

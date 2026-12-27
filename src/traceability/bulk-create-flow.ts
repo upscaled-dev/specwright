@@ -61,6 +61,7 @@ export async function runBulkCreate(
       break;
     }
     let write: TagWrite<"inserted"> | undefined;
+    let refusal = "the feature file edit was not applied";
     try {
       deps.report(scenario, index);
       if (!(await deps.locationHolds(scenario))) {
@@ -76,7 +77,12 @@ export async function runBulkCreate(
             return test;
           },
           insertTag: async (key) => {
-            write = await deps.insertTag(scenario, key);
+            try {
+              write = await deps.insertTag(scenario, key);
+            } catch (error) {
+              write = "rejected";
+              refusal += `: ${errMsg(error)}`;
+            }
           },
           merge: deps.merge,
         },
@@ -86,7 +92,7 @@ export async function runBulkCreate(
         const idNote = test.issueId !== undefined ? ` (issue id ${test.issueId})` : "";
         failed.push({ scenario, reason: `the test was created${idNote} but its key could not be read back, so no tag was inserted` });
       } else if (write === "rejected") {
-        failed.push({ scenario, reason: `${test.key} was created, but the feature file edit was not applied` });
+        failed.push({ scenario, reason: `${test.key} was created, but ${refusal}` });
       } else {
         created.push({ scenario, key: test.key });
       }

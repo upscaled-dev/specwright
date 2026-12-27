@@ -9,6 +9,7 @@ import {
   BatchInvocation,
   resolveBatchSelection,
 } from "../traceability/batch-selection";
+import { IntegrationAdapterError } from "../traceability/adapter-contract";
 import { BoardPanel } from "../traceability/board-panel";
 import {
   BatchSelection,
@@ -38,7 +39,6 @@ import {
   type ReserveAttachmentRetry,
   PublishAttachmentsModel,
   PublishRunSources,
-  OutcomeUnknownRecoveryPersistenceError,
   publishRunOptions,
   runnableRuns,
   runPublishFlow,
@@ -55,7 +55,7 @@ import type { ExecutionArtifactCatalog } from "../ui/execution-artifacts";
 import type { ScenarioRef } from "../traceability/scenario-ref";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import { Logger } from "../utils/logger";
-import { plural } from "../utils/text";
+import { errMsg, plural, scrubJwtLike } from "../utils/text";
 import { makeFeatureStepResolver } from "../xray/feature-step-resolver";
 import { XrayImportError } from "../xray/execution-importers";
 import { fetchJiraAttachmentMeta, type JiraAttachmentUploadProgress } from "../xray/jira-attachments";
@@ -117,6 +117,8 @@ export class TraceabilityPublishCommands {
   private readonly attachmentSpool: AttachmentSpool;
   private readonly retries = new Map<string, Promise<PendingAttachmentsResult>>();
   private publishInFlight: Promise<void> | undefined;
+  // The open form is waiting on the user, so its publish has nothing sealed, sent, or recorded yet.
+  private formWaiting = false;
 
   constructor(private readonly logger: Logger, private readonly deps: TraceabilityPublishCommandDeps) {
     const root = deps.attachmentSpoolRoot();
@@ -286,8 +288,8 @@ export class TraceabilityPublishCommands {
         jiraSearchAvailable,
         knownProjectKeys: this.deps.projectUniverse(adapter),
         attachments: () => this.buildPublishAttachments(controller.signal, site),
-        presentDialog: (model) => flow.present(model),
-        presentRetry: (selectedRunId) => flow.presentRetry(selectedRunId),
+        presentDialog: (model) => this.awaitForm(flow.present(model)),
+        presentRetry: (selectedRunId) => this.awaitForm(flow.presentRetry(selectedRunId)),
         attachFiles: (executionKey, files, flowSignal, operationId, policy, reserveRetry) =>
           this.deps.mutation(() => this.attachFiles(site, executionKey, files, {
             signal: flowSignal, operationId, policy, reserveRetry,
@@ -304,10 +306,27 @@ export class TraceabilityPublishCommands {
         reportStatus: (text) => flow.setBusyText(text),
         discardAttachments: (files) =>
           this.attachmentSpool.discard(files.filter(isAttachmentSnapshot)),
+        beginPublish: async (attempt) => {
+          await requireLedger().begin(attempt);
+          // Until the provider answers, this ID is all an interrupted publish has; tie it to the log.
+          this.logger.info("Publish started", { operationId: attempt.operationId, artifactId: attempt.artifactId });
+        },
         recordPublish: async (entry) => {
           const evicted = await requireLedger().record(entry);
           this.attachmentSpool.discard(evicted);
           published = true;
+        },
+        withdrawPublish: async (attempt) => {
+          try {
+            await requireLedger().withdraw(attempt);
+          } catch (error) {
+            this.logger.error("Failed to clear the record of a refused publish", {
+              artifactId: attempt.artifactId, message: scrubJwtLike(errMsg(error)),
+            });
+            vscode.window.showWarningMessage(
+              "Nothing was published, but the recovery record could not be cleared. After a reload this run may show as possibly succeeded."
+            );
+          }
         },
         reserveAttachments: (entry) => (file) =>
           requireLedger().reservePendingAttachment(entry.artifactId, entry.site, publicationIdentity(entry), file.ref),
@@ -366,6 +385,15 @@ export class TraceabilityPublishCommands {
     }
   }
 
+  private async awaitForm<T>(answer: Promise<T>): Promise<T> {
+    this.formWaiting = true;
+    try {
+      return await answer;
+    } finally {
+      this.formWaiting = false;
+    }
+  }
+
   public async clearLocalRunHistory(): Promise<void> {
     const choice = await vscode.window.showWarningMessage(
       "Clear this workspace's local run history?",
@@ -378,6 +406,11 @@ export class TraceabilityPublishCommands {
       "Clear runs and ledger"
     );
     if (choice !== "Clear runs" && choice !== "Clear runs and ledger") {return;}
+    // Uploads read the files and the ledger entry this would delete, and a retry needs both.
+    if ((this.publishInFlight !== undefined && !this.formWaiting) || this.retries.size > 0) {
+      vscode.window.showInformationMessage("Wait for the current board operation to finish before clearing local run history.");
+      return;
+    }
 
     const runs = this.deps.runArtifactStore?.clear() ?? 0;
     const cleared = choice === "Clear runs and ledger"
@@ -648,26 +681,13 @@ export class TraceabilityPublishCommands {
   }
 
   private reportPublishFailure(error: unknown): void {
-    if (error instanceof OutcomeUnknownRecoveryPersistenceError) {
-      this.logger.warn("Publish outcome unknown; local recovery record was not saved", {
-        operationId: error.operationId,
-        persistenceCause: error.persistenceCause,
-      });
-      vscode.window.showWarningMessage(
-        `Publish outcome unknown: it possibly succeeded. Correlation: ${error.operationId}. `
-        + `The local recovery record could not be saved: ${error.persistenceCause}. Check the remote service before retrying.`
-      );
-      return;
-    }
     const ambiguity = remoteOutcomeUnknown(error);
     if (ambiguity) {
       this.logger.warn("Publish outcome unknown; the remote operation possibly succeeded", {
         operationId: ambiguity.operationId,
         message: ambiguity.message,
       });
-      vscode.window.showWarningMessage(
-        `Publish outcome unknown: ${ambiguity.message} Correlation: ${ambiguity.operationId}.`
-      );
+      vscode.window.showWarningMessage(`Publish outcome unknown: ${ambiguity.recoveryMessage}`);
       return;
     }
     if (error instanceof PublishLedgerPersistenceError) {
@@ -677,17 +697,21 @@ export class TraceabilityPublishCommands {
       );
       return;
     }
-    if (error instanceof XrayImportError) {
+    // The adapter boundary wraps what the provider threw; the user needs the provider's words.
+    const reason = error instanceof IntegrationAdapterError && error.code === "provider-failed"
+      ? error.cause ?? error
+      : error;
+    if (reason instanceof XrayImportError) {
       this.logger.error("Publish failed", {
-        status: error.status,
-        message: error.serverMessage ?? error.message,
+        status: reason.status,
+        message: reason.serverMessage ?? reason.message,
       });
       vscode.window.showErrorMessage(
-        `Publish failed: ${error.serverMessage ?? `HTTP ${error.status}`}`
+        `Publish failed: ${reason.serverMessage ?? `HTTP ${reason.status}`}`
       );
       return;
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const message = scrubJwtLike(errMsg(reason));
     this.logger.error("Publish failed", { message });
     vscode.window.showErrorMessage(`Publish failed: ${message}`);
   }

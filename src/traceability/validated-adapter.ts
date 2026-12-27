@@ -169,6 +169,10 @@ function checked<T>(
   valid: Validator<T>
 ): T {
   assertActive(adapterId, state);
+  return validated(adapterId, response, read, valid);
+}
+
+function validated<T>(adapterId: string, response: string, read: () => unknown, valid: Validator<T>): T {
   try {
     const value = read();
     if (!valid(value, new ValidationBudget())) {throw responseError(adapterId, response);}
@@ -179,7 +183,9 @@ function checked<T>(
   }
 }
 
-async function accepted<T>(
+// A remote write that finished stays finished, so its result reaches the caller even when the adapter was
+// disposed while the request was in flight.
+async function written<T>(
   adapterId: string,
   state: AdapterState,
   operation: string,
@@ -194,7 +200,19 @@ async function accepted<T>(
     if (error instanceof IntegrationAdapterError) {throw error;}
     throw providerError(adapterId, operation, error);
   }
-  return checked(adapterId, state, `${operation} response`, () => value, valid);
+  return validated(adapterId, `${operation} response`, () => value, valid);
+}
+
+async function accepted<T>(
+  adapterId: string,
+  state: AdapterState,
+  operation: string,
+  request: () => Promise<unknown>,
+  valid: Validator<T>
+): Promise<T> {
+  const value = await written(adapterId, state, operation, request, valid);
+  assertActive(adapterId, state);
+  return value;
 }
 
 async function completed(
@@ -443,7 +461,8 @@ function outcome(value: unknown, budget: ValidationBudget): value is PublishOutc
   if (!object(value, budget) || !object(value["ref"], budget) || value["ref"]["kind"] !== "execution") {
     return false;
   }
-  return nonEmptyText(value["ref"]["key"], budget)
+  // An empty key is a confirmed import whose response named no execution (see hasExecutionRef).
+  return text(value["ref"]["key"], budget)
     && nonNegativeNumber(value["imported"], budget)
     && texts(value["warnings"], budget)
     && optional(value["counts"], budget, (counts, b): counts is NonNullable<PublishOutcome["counts"]> => object(counts, b)
@@ -681,16 +700,16 @@ function authoringOf(
   const createTestExecution = source.createTestExecution?.bind(source);
   const pushGherkin = source.pushGherkin?.bind(source);
   return {
-    createTest: (spec, signal) => accepted(
+    createTest: (spec, signal) => written(
       adapterId, state, "testAuthoring.createTest", () => createTest(spec, signalFor(state, signal)), authored
     ),
     ...(createTestSet
-      ? { createTestSet: (spec, signal) => accepted(
+      ? { createTestSet: (spec, signal) => written(
           adapterId, state, "testAuthoring.createTestSet", () => createTestSet(spec, signalFor(state, signal)), authored
         ) }
       : {}),
     ...(createTestPlan
-      ? { createTestPlan: (spec, signal) => accepted(
+      ? { createTestPlan: (spec, signal) => written(
           adapterId, state, "testAuthoring.createTestPlan", () => createTestPlan(spec, signalFor(state, signal)), authored
         ) }
       : {}),
@@ -704,7 +723,7 @@ function authoringOf(
         ) }
       : {}),
     ...(addTestsToContainer
-      ? { addTestsToContainer: (kind, issueId, testIssueIds, signal) => accepted(
+      ? { addTestsToContainer: (kind, issueId, testIssueIds, signal) => written(
           adapterId,
           state,
           "testAuthoring.addTestsToContainer",
@@ -713,7 +732,7 @@ function authoringOf(
         ) }
       : {}),
     ...(createTestExecution
-      ? { createTestExecution: (spec, signal) => accepted(
+      ? { createTestExecution: (spec, signal) => written(
           adapterId,
           state,
           "testAuthoring.createTestExecution",
@@ -722,7 +741,7 @@ function authoringOf(
         ) }
       : {}),
     ...(pushGherkin
-      ? { pushGherkin: (issueId, gherkin, signal) => accepted(
+      ? { pushGherkin: (issueId, gherkin, signal) => written(
           adapterId,
           state,
           "testAuthoring.pushGherkin",
@@ -748,7 +767,7 @@ function publishingOf(
       () => searchTargets(kind, query, signalFor(state, signal)),
       targets
     ),
-    publish: (artifact, request, signal) => accepted(
+    publish: (artifact, request, signal) => written(
       adapterId,
       state,
       "resultPublishing.publish",

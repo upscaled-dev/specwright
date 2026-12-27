@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
 import { runTraceabilitySync } from "../../traceability/traceability-sync";
 import { MetadataCapability, RemoteMetadataSnapshot, SyncProgress, SyncScope } from "../../traceability/contracts";
+import { ExtensionConfig } from "../../core/extension-config";
+import { currentAdapterVersions } from "../../traceability/adapter-contract";
+import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
+import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import { Logger, LogLevel } from "../../utils/logger";
 
 function snapshot(overrides: Partial<RemoteMetadataSnapshot> = {}): RemoteMetadataSnapshot {
@@ -82,5 +86,20 @@ describe("runTraceabilitySync", () => {
 
     expect(result.ok).toBe(false);
     expect(result.cancelled).toBe(false);
+  });
+
+  it("logs the provider's reason when a registered adapter's sync fails", async () => {
+    const source = new InMemoryTraceabilityAdapter({ connected: true });
+    vi.spyOn(source.metadata, "sync").mockRejectedValue(new Error("HTTP 403: Browse permission is missing"));
+    const registry = new TraceabilityAdapterRegistry();
+    registry.register({
+      id: source.id, ...currentAdapterVersions("connection", "metadata", "resultPublishing"), create: () => source,
+    });
+    const adapter = await registry.activate(source.id, { config: ExtensionConfig.create(), logger });
+    const error = vi.spyOn(logger, "error");
+
+    await runTraceabilitySync({ metadata: adapter!.metadata!, scope, signal: new AbortController().signal, logger });
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("HTTP 403: Browse permission is missing"));
   });
 });

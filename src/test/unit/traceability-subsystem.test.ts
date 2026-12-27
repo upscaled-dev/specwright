@@ -1531,6 +1531,51 @@ describe("TraceabilitySubsystem connection indicator", () => {
     await subsystem.shutdown();
   });
 
+  it("verifies once across unrelated settings changes and still shows a new default project", async () => {
+    const setIndicator = spyIndicator();
+    const { config, set, fireChange } = makeConfig();
+    const verify = vi.fn(() => Promise.resolve({ status: "ok" as const, message: "Connected to acme" }));
+    const { subsystem } = build(config, undefined, Logger.create(), makeConnection(true, verify));
+    await subsystem.applyCurrent();
+    await vi.waitFor(() => expect(indicatorCalls(setIndicator).at(-1)?.state).toBe("ok"));
+
+    set({ xrayDefaultProjectKey: "CALC" });
+    for (let index = 0; index < 25; index += 1) {fireChange();}
+    await vi.waitFor(() => expect(indicatorCalls(setIndicator).at(-1)).toMatchObject({ state: "ok", defaultProject: "CALC" }));
+    expect(verify).toHaveBeenCalledOnce();
+    await subsystem.shutdown();
+  });
+
+  it("verifies again when activation is requested, even if a settings change supersedes the request", async () => {
+    const { config, fireChange } = makeConfig();
+    const verify = vi.fn(() => Promise.resolve({ status: "ok" as const, message: "Connected to acme" }));
+    const { subsystem } = build(config, undefined, Logger.create(), makeConnection(true, verify));
+    await subsystem.applyCurrent();
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+
+    subsystem.applyCurrent().catch(() => undefined);
+    fireChange();
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+    await subsystem.shutdown();
+  });
+
+  it("verifies again when the site changes and returns before the panel reconciles", async () => {
+    const { config, set, fireChange } = makeConfig({ xraySiteUrl: "north.atlassian.net" });
+    const verify = vi.fn(() => Promise.resolve({ status: "ok" as const, message: "Connected" }));
+    const { subsystem } = build(config, undefined, Logger.create(), makeConnection(true, verify));
+    await subsystem.applyCurrent();
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+
+    set({ xraySiteUrl: "south.atlassian.net" });
+    fireChange();
+    expect(subsystem.connected).toBe(false);
+    set({ xraySiteUrl: "north.atlassian.net" });
+    fireChange();
+    await vi.waitFor(() => expect(verify).toHaveBeenCalledTimes(2));
+    expect(subsystem.connected).toBe(true);
+    await subsystem.shutdown();
+  });
+
   it("commits an auth-failed indicator when verify reports auth-failed", async () => {
     const setIndicator = spyIndicator();
     const { config } = makeConfig();

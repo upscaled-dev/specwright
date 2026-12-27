@@ -1,10 +1,11 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { scenarioGherkinSlice } from "../../parsers/gherkin-slice";
+import { ExtensionConfig } from "../../core/extension-config";
 import { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { Logger } from "../../utils/logger";
 import { normalizePathKey, PlaywrightJsonParser, ScenarioStatus } from "../../utils/playwright-json-parser";
@@ -507,6 +508,23 @@ describe("buildTraceabilitySnapshot: remote-absence verdict", () => {
     const snap = buildTraceabilitySnapshot([parse(DEMO_FEATURE)], {}, GRAMMAR, remote);
     expect(link(snap.links, "DEMO-404").remoteMissing).toBe(true);
   });
+
+  it("reads the verified-absent keys once however many links the workspace has", () => {
+    let reads = 0;
+    const count = 200;
+    const keys = Array.from({ length: count }, (_, index) => `DEMO-${index + 1}`);
+    const verifiedAbsentKeys = new Proxy(keys, {
+      get: (target, property, receiver) => {
+        if (typeof property === "string" && /^\d+$/.test(property)) {reads += 1;}
+        return Reflect.get(target, property, receiver) as unknown;
+      },
+    });
+    const feature = `Feature: F\n\n${keys.map((key) => `@TEST_${key}\nScenario: ${key}\n  Given x\n`).join("\n")}`;
+    const snap = buildTraceabilitySnapshot([parse(feature)], {}, GRAMMAR, remoteSnapshot([], { completeProjects: [], verifiedAbsentKeys }));
+
+    expect(snap.links.filter((item) => item.remoteMissing)).toHaveLength(count);
+    expect(reads).toBe(count);
+  });
 });
 
 const OUTLINE_FEATURE = `Feature: F
@@ -675,6 +693,29 @@ describe("TraceabilityModel.rebuild badge precedence (readStatusMap)", () => {
     fs.utimesSync(oversized, new Date(future), new Date(future));
 
     expect(await rebuiltResult(featurePath, store)).toBe("passed");
+  });
+
+  it("finds a feature created since the last rebuild", async () => {
+    const { root, featurePath } = makeWorkspace();
+    const logger = Logger.create();
+    const files = [featurePath];
+    vi.spyOn(vscode.workspace, "findFiles").mockImplementation(() => Promise.resolve(files.map((file) => vscode.Uri.file(file))));
+    const discovery = TestDiscoveryManager.create(logger, ExtensionConfig.create());
+    const adapter = { id: "xray", label: "Xray", keyGrammar: GRAMMAR, browseUrl: () => undefined } as unknown as TraceabilityAdapter;
+    const model = new TraceabilityModel(
+      FeatureParser.create(logger), discovery, PlaywrightJsonParser.create(logger), adapter, new RunResultStore(), logger
+    );
+    try {
+      await model.rebuild();
+      const added = path.join(root, "added.feature");
+      fs.writeFileSync(added, FEATURE_SRC.replaceAll("CALC-1", "CALC-2"));
+      files.push(added);
+      await model.rebuild();
+      expect(model.snapshot.links.map((link) => link.testKey)).toEqual(["CALC-1", "CALC-2"]);
+    } finally {
+      model.dispose();
+      vi.restoreAllMocks();
+    }
   });
 
   it("removes a deleted feature from the rebuilt model", async () => {

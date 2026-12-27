@@ -69,6 +69,9 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   private connectionEpoch = 0;
   private connectionAbort: AbortController | undefined;
   private connectionRefreshActive = false;
+  // A connection check is owed: activation was asked for, or the committed state was dropped. Every settings
+  // change reconciles, and one that leaves the connection identity alone must not authenticate again.
+  private connectionRefreshDue = true;
   private readonly connectionTasks = new Set<Promise<void>>();
   // Mirrors the value last written to the connected context key, so callers that cannot read a context
   // key back (the board's quiet loads) gate on the same verdict the UI does.
@@ -109,7 +112,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     private readonly traceabilityView?: TraceabilityViewProvider
   ) {
     this.configChangeDisposable = config.addChangeListener(() => {
-      this.applyCurrent().catch(() => undefined);
+      this.reconcile().catch(() => undefined);
     });
     // The store outlives model rebuilds and provider swaps, so subscribe once here: a Test Explorer
     // run's fresh badges land without a workspace report on disk (P1 exit criterion).
@@ -117,9 +120,15 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   }
 
   public applyCurrent(): Promise<void> {
+    this.connectionRefreshDue = true;
+    return this.reconcile();
+  }
+
+  private reconcile(): Promise<void> {
     if (this.disposed) {return this.reconcileTail;}
     if (this.connectionRefreshActive && !this.connectionMatchesConfig()) {
       this.connectionRefreshActive = false;
+      this.connectionRefreshDue = true;
       this.connectionEpoch += 1;
       this.connectionAbort?.abort();
       this.commitConnectedContext(false);
@@ -298,8 +307,12 @@ export class TraceabilitySubsystem implements vscode.Disposable {
         : undefined;
     if (this.panelAttached && signature !== undefined && this.lastSignature === signature) {
       await this.commitEnabledContext(true);
-      this.connectionRefreshActive = true;
-      this.queueConnectionRefresh();
+      if (this.connectionRefreshDue) {
+        this.connectionRefreshActive = true;
+        this.queueConnectionRefresh();
+      } else {
+        this.commitConnectionIndicator();
+      }
       return;
     }
     // A changed signature (provider swap, prefix, or pattern) rebuilds the whole panel so the new
@@ -375,6 +388,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
 
   private queueConnectionRefresh(): void {
     if (!this.connectionRefreshActive || this.disposed) {return;}
+    this.connectionRefreshDue = false;
     const task = this.refreshConnectionState();
     this.connectionTasks.add(task);
     task.then(

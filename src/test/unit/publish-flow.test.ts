@@ -4,7 +4,6 @@ import {
   PublishDialogModel,
   PublishDialogResult,
   PublishFlowDeps,
-  OutcomeUnknownRecoveryPersistenceError,
   publishRunOptions,
   runPublishFlow,
 } from "../../traceability/publish-flow";
@@ -18,13 +17,14 @@ import {
   RunArtifactOutcome,
   RunArtifactResult,
   RunArtifactState,
+  TraceabilityAdapter,
 } from "../../traceability/contracts";
 import { ScenarioRef } from "../../traceability/scenario-ref";
 import { UNKNOWN_EXECUTION } from "../../traceability/publish-core";
 import { projectFromKey } from "../../xray/xray-adapter";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
 import { ExtensionConfig } from "../../core/extension-config";
-import { currentAdapterVersions, IntegrationAdapterError } from "../../traceability/adapter-contract";
+import { currentAdapterVersions } from "../../traceability/adapter-contract";
 import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import { Logger } from "../../utils/logger";
@@ -75,17 +75,20 @@ function spyPublishing(outcome: PublishOutcome = OUTCOME): {
   return { capability: { publish, searchTargets }, publish, searchTargets };
 }
 
-async function registeredPublishing(publish: ResultPublishingCapability["publish"]): Promise<ResultPublishingCapability> {
-  const source = new InMemoryTraceabilityAdapter({ connected: true });
-  vi.spyOn(source.resultPublishing, "publish").mockImplementation(publish);
+async function registeredAdapter(source: InMemoryTraceabilityAdapter): Promise<TraceabilityAdapter> {
   const registry = new TraceabilityAdapterRegistry();
   registry.register({
     id: source.id,
     ...currentAdapterVersions("connection", "metadata", "resultPublishing"),
     create: () => source,
   });
-  const adapter = await registry.activate(source.id, { config: ExtensionConfig.create(), logger: Logger.create() });
-  return adapter!.resultPublishing!;
+  return (await registry.activate(source.id, { config: ExtensionConfig.create(), logger: Logger.create() }))!;
+}
+
+async function registeredPublishing(publish: ResultPublishingCapability["publish"]): Promise<ResultPublishingCapability> {
+  const source = new InMemoryTraceabilityAdapter({ connected: true });
+  vi.spyOn(source.resultPublishing, "publish").mockImplementation(publish);
+  return (await registeredAdapter(source)).resultPublishing!;
 }
 
 const CREATE_REQUEST: PublishRequest = { mode: "create-new", project: "CALC", summary: "s" };
@@ -108,6 +111,14 @@ function dialogResult(request: PublishRequest, attachments: readonly string[] = 
   return { runId, request, attachments };
 }
 
+// A refused publish takes back the exact record it saved before the import.
+function expectWithdrawn(d: PublishFlowDeps): void {
+  const [attempt] = vi.mocked(d.beginPublish).mock.calls[0]!;
+  expect(d.beginPublish).toHaveBeenCalledOnce();
+  expect(d.recordPublish).not.toHaveBeenCalled();
+  expect(d.withdrawPublish).toHaveBeenCalledExactlyOnceWith(attempt);
+}
+
 function deps(runs: readonly RunArtifact[], over: Partial<PublishFlowDeps> = {}): PublishFlowDeps {
   const publishing = over.publishing ?? spyPublishing().capability;
   return {
@@ -128,7 +139,9 @@ function deps(runs: readonly RunArtifact[], over: Partial<PublishFlowDeps> = {})
     ),
     attachFiles: vi.fn(() => Promise.resolve(uploadResult())),
     sealAttachments: (files) => files as never,
+    beginPublish: vi.fn(),
     recordPublish: vi.fn(),
+    withdrawPublish: vi.fn(),
     reportNoRuns: vi.fn(),
     reportSuccess: vi.fn(),
     reportPartialAttachments: vi.fn(),
@@ -592,7 +605,11 @@ describe("runPublishFlow: publish", () => {
     expect(publishing.publish).toHaveBeenCalledTimes(1);
     expect(publishing.publish.mock.calls[0]).toEqual([run, CREATE_REQUEST, undefined]);
     expect(d.recordPublish).toHaveBeenCalledTimes(1);
-    expect(d.recordPublish).toHaveBeenCalledWith({
+    const attempt = vi.mocked(d.beginPublish).mock.calls[0]![0];
+    expect(attempt).toMatchObject({ kind: "outcome-unknown", artifactId: "run-1", mode: "create-new" });
+    expect(d.withdrawPublish).not.toHaveBeenCalled();
+    expect(d.recordPublish).toHaveBeenLastCalledWith({
+      publicationId: attempt.publicationId,
       artifactId: "run-1",
       executionRef: "XNP-100",
       site: "acme.atlassian.net",
@@ -656,7 +673,7 @@ describe("runPublishFlow: publish", () => {
 
     await runPublishFlow(d);
 
-    const entry = (d.recordPublish as ReturnType<typeof vi.fn>).mock.calls[0]![0] as LedgerEntry;
+    const entry = (d.recordPublish as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as LedgerEntry;
     expect(entry.mode).toBe("append");
     expect(entry.summary).toBeUndefined();
   });
@@ -680,10 +697,10 @@ describe("runPublishFlow: publish", () => {
     await runPublishFlow(d);
 
     expect(publishing.publish).toHaveBeenCalledTimes(1);
-    expect(d.recordPublish).toHaveBeenCalledTimes(1);
+    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionRef: "XNP-100" }));
   });
 
-  it("reports failure and records nothing when the import rejects", async () => {
+  it("reports failure and leaves nothing recorded when the import rejects", async () => {
     const publish = vi.fn(() => Promise.reject(new Error("HTTP 400: no results")));
     const d = deps([artifact()], {
       publishing: { publish },
@@ -693,7 +710,7 @@ describe("runPublishFlow: publish", () => {
     await runPublishFlow(d);
 
     expect(d.reportFailure).toHaveBeenCalledTimes(1);
-    expect(d.recordPublish).not.toHaveBeenCalled();
+    expectWithdrawn(d);
     expect(d.reportSuccess).not.toHaveBeenCalled();
   });
 
@@ -725,10 +742,15 @@ describe("runPublishFlow: publish", () => {
     expect(publish).toHaveBeenCalledTimes(2);
     expect(publish.mock.calls[1]![0].id).toBe("run-1");
     expect(d.reportSuccess).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 0);
-    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ executionRef: "XNP-100" }));
+    const [refused, second] = vi.mocked(d.beginPublish).mock.calls.map(([attempt]) => attempt);
+    expect(d.withdrawPublish).toHaveBeenCalledExactlyOnceWith(refused);
+    expect(second!.publicationId).not.toBe(refused!.publicationId);
+    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ executionRef: "XNP-100", publicationId: second!.publicationId })
+    );
   });
 
-  it("ends the flow when the retry is cancelled, recording nothing", async () => {
+  it("ends the flow when the retry is cancelled, leaving nothing recorded", async () => {
     const publish = vi.fn(() => Promise.reject(new Error("HTTP 500")));
     const d = deps([artifact()], {
       publishing: { publish },
@@ -740,7 +762,7 @@ describe("runPublishFlow: publish", () => {
 
     expect(publish).toHaveBeenCalledTimes(1);
     expect(d.presentRetry).toHaveBeenCalledTimes(1);
-    expect(d.recordPublish).not.toHaveBeenCalled();
+    expectWithdrawn(d);
   });
 });
 
@@ -1158,7 +1180,10 @@ describe("runPublishFlow: cancellation", () => {
 
     await runPublishFlow(d);
 
+    const attempt = vi.mocked(d.beginPublish).mock.calls[0]![0];
+    expect(d.withdrawPublish).not.toHaveBeenCalled();
     expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith({
+      publicationId: attempt.publicationId,
       kind: "outcome-unknown",
       artifactId: "run-1",
       site: "acme.atlassian.net",
@@ -1171,51 +1196,83 @@ describe("runPublishFlow: cancellation", () => {
     expect(publish).toHaveBeenCalledExactlyOnceWith(run, CREATE_REQUEST, expect.any(AbortSignal));
     expect(d.presentRetry).not.toHaveBeenCalled();
     expect(d.reportSuccess).not.toHaveBeenCalled();
-    const reported = vi.mocked(d.reportFailure).mock.calls[0]?.[0];
-    expect(reported).toBeInstanceOf(IntegrationAdapterError);
-    expect(reported).toMatchObject({ code: "provider-failed", cause: rejection });
+    expect(d.reportFailure).toHaveBeenCalledExactlyOnceWith(unknown);
   });
 
-  it("reports persistence failure instead of losing an ambiguous publish record", async () => {
+  it("treats an import whose response the boundary cannot read as unknown and offers no retry", async () => {
+    const d = deps([artifact()], {
+      publishing: await registeredPublishing(() => Promise.resolve({ ...OUTCOME, imported: -1 })),
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+    });
+
+    await runPublishFlow(d);
+
+    expect(d.presentRetry).not.toHaveBeenCalled();
+    const recorded = vi.mocked(d.recordPublish).mock.calls.at(-1)![0];
+    expect(recorded.kind).toBe("outcome-unknown");
+    expect(d.reportFailure).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ name: "RemoteOutcomeUnknownError", operationId: recorded.operationId })
+    );
+  });
+
+  it("records an import that lands after its adapter was disposed", async () => {
+    const source = new InMemoryTraceabilityAdapter({ connected: true });
+    vi.spyOn(source.resultPublishing, "publish").mockImplementation(async () => {
+      await adapter.dispose?.();
+      return OUTCOME;
+    });
+    const adapter = await registeredAdapter(source);
+    const d = deps([artifact()], {
+      publishing: adapter.resultPublishing!,
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+    });
+
+    await runPublishFlow(d);
+
+    expect(d.reportSuccess).toHaveBeenCalledWith(OUTCOME, CREATE_REQUEST, 0);
+    expect(d.recordPublish).toHaveBeenLastCalledWith(expect.objectContaining({ executionRef: "XNP-100" }));
+    expect(d.reportFailure).not.toHaveBeenCalled();
+    expect(d.presentRetry).not.toHaveBeenCalled();
+  });
+
+  it("still reports an unknown outcome without a retry when its operation id cannot be saved", async () => {
     const unknown = new RemoteOutcomeUnknownError("Publishing results", "publish-unknown");
-    const secret = `${"a".repeat(40)}.${"b".repeat(40)}.${"c".repeat(40)}`;
-    const persistenceError = new Error(`disk full ${secret}`);
     const sealed = {
-      ref: "00000001-0000-4000-8000-000000000000",
-      name: "report.zip",
-      size: 5,
-      sha256: "a".repeat(64),
-      createdAt: 1,
+      ref: "00000001-0000-4000-8000-000000000000", name: "report.zip", size: 5, sha256: "a".repeat(64), createdAt: 1,
     };
     const discardAttachments = vi.fn();
-    const recoveryState: LedgerEntry[] = [];
     const d = deps([artifact()], {
-      publishing: {
-        publish: vi.fn(() => Promise.reject(unknown)),
-      },
+      publishing: { publish: vi.fn(() => Promise.reject(unknown)) },
       presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST, ["/ws/report.zip"]))),
       sealAttachments: vi.fn(() => [sealed]),
-      recordPublish: vi.fn(async (record) => {
-        await Promise.reject(persistenceError);
-        recoveryState.push(record);
-      }),
+      recordPublish: vi.fn().mockRejectedValue(new Error("disk full")),
       discardAttachments,
     });
 
     await runPublishFlow(d);
 
     expect(discardAttachments).toHaveBeenCalledWith([sealed]);
-    const reported = (d.reportFailure as ReturnType<typeof vi.fn>).mock.calls[0]![0];
-    expect(reported).toBeInstanceOf(OutcomeUnknownRecoveryPersistenceError);
-    expect(reported).toMatchObject({
-      operationId: "publish-unknown",
-      ambiguity: unknown,
-    });
-    expect(reported.persistenceCause).toContain("disk full");
-    expect(reported.persistenceCause).not.toContain(secret);
-    expect(recoveryState).toEqual([]);
-    expect(d.reportFailure).not.toHaveBeenCalledWith(unknown);
+    expect(d.reportFailure).toHaveBeenCalledExactlyOnceWith(unknown);
+    expect(d.withdrawPublish).not.toHaveBeenCalled();
     expect(d.presentRetry).not.toHaveBeenCalled();
+  });
+
+  it("masks token text when the record before the import cannot be saved", async () => {
+    const secret = `${"a".repeat(40)}.${"b".repeat(40)}.${"c".repeat(40)}`;
+    const publishing = spyPublishing();
+    const d = deps([artifact()], {
+      publishing: publishing.capability,
+      presentDialog: vi.fn(() => Promise.resolve(dialogResult(CREATE_REQUEST))),
+      beginPublish: vi.fn(() => Promise.reject(new Error(`disk full ${secret}`))),
+    });
+
+    await runPublishFlow(d);
+
+    expect(publishing.publish).not.toHaveBeenCalled();
+    const message = String(vi.mocked(d.reportFailure).mock.calls[0]![0]);
+    expect(message).toContain("Nothing was published");
+    expect(message).toContain("disk full");
+    expect(message).not.toContain(secret);
   });
 
   it("ledgers only recoverable files and names the ambiguous attachment after a confirmed import", async () => {
@@ -1346,7 +1403,7 @@ describe("runPublishFlow: cancellation", () => {
     expect(d.presentRetry).not.toHaveBeenCalled();
     expect(d.reportFailure).not.toHaveBeenCalled();
     expect(d.reportCancelled).toHaveBeenCalledWith();
-    expect(d.recordPublish).not.toHaveBeenCalled();
+    expectWithdrawn(d);
   });
 
   // The toast speaks for the whole pending set the ledger took, not just the cancelled slice: a file that

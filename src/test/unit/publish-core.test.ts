@@ -164,6 +164,20 @@ describe("publishableResults", () => {
     expect(result.excludedCount).toBe(1);
   });
 
+  it("reconciles exclusions without comparing every result with every decision", () => {
+    let reads = 0;
+    const count = 400;
+    const results = Array.from({ length: count }, (_, index) =>
+      makeResult(ref(`features/${index}.feature`, 3, "Add"), { testKey: `CALC-${index}` }));
+    const decisions = results.map(({ scenario, testKey }): PreflightDecision => ({
+      testKey, state: "invalid-key", outcome: "exclude",
+      scenario: { ...scenario, get filePath() {reads += 1; return scenario.filePath;} },
+    }));
+
+    expect(publishableResults(artifact(results, decisions.slice(1))).publishable.map((r) => r.testKey)).toEqual(["CALC-0"]);
+    expect(reads).toBeLessThan(count * 10);
+  });
+
   it("honors an Examples-block exclusion after capture normalizes it to an outline result", () => {
     const block: ScenarioRef = {
       ...ref("features/calc.feature", 5, "Divide · edge cases", "examplesBlock"),
@@ -180,6 +194,15 @@ describe("publishableResults", () => {
 
     expect(result.publishable).toEqual([]);
     expect(result.excludedCount).toBe(1);
+  });
+
+  it("honors an Examples-block exclusion by test key when the captured outline names another file", () => {
+    const block = ref("features/calc.feature", 12, "Divide · edge", "examplesBlock");
+    const captured = makeResult(ref("features/moved.feature", 15, "Divide", "outline"), { testKey: "CALC-1" });
+    const result = publishableResults(
+      artifact([captured], [{ scenario: block, testKey: "CALC-1", state: "incompatible-test-type", outcome: "exclude" }])
+    );
+    expect(result).toMatchObject({ publishable: [], excludedCount: 1 });
   });
 
   it("does not exclude a same-named plain scenario at a different line", () => {

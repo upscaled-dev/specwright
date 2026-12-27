@@ -163,6 +163,22 @@ describe("runBulkCreate", () => {
     expect(merged).toEqual(["CALC-1", "CALC-2"]);
   });
 
+  it("names the created key when the tag write throws, still merges it, and keeps going", async () => {
+    const { deps, merged } = rig([created("CALC-1"), created("CALC-2")]);
+    const throwing: BulkCreateDeps = {
+      ...deps,
+      insertTag: (item, key) => (item === A ? Promise.reject(new Error("document closed")) : deps.insertTag(item, key)),
+    };
+
+    const result = await runBulkCreate([A, B], "CALC", throwing, new AbortController().signal);
+
+    expect(result.failed).toEqual([{
+      scenario: A, reason: "CALC-1 was created, but the feature file edit was not applied: document closed",
+    }]);
+    expect(result.created.map((entry) => entry.key)).toEqual(["CALC-2"]);
+    expect(merged).toEqual(["CALC-1", "CALC-2"]);
+  });
+
   it("fails a create that answered no readable key, naming the issue id and tagging nothing", async () => {
     const { deps, tagged, merged } = rig([{ issueId: "45678", warnings: [] }]);
 

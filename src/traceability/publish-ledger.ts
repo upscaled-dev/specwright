@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Memento } from "vscode";
 import { Logger } from "../utils/logger";
 import { isAttachmentSnapshot, type AttachmentSnapshot } from "./attachment-spool";
@@ -60,6 +61,17 @@ export function isOutcomeUnknownEntry(entry: LedgerEntry): entry is OutcomeUnkno
   return entry.kind === "outcome-unknown";
 }
 
+// The record of a publish before its answer. Its own ID stands in as the operation ID until the provider
+// names one, so a record left by a closed window carries an ID that only this extension's log knows.
+export function publishAttempt(
+  publish: Pick<OutcomeUnknownLedgerEntry, "artifactId" | "site" | "account" | "publishedAt" | "mode">
+): OutcomeUnknownLedgerEntry {
+  const id = randomUUID();
+  return { ...publish, kind: "outcome-unknown", pendingAttachments: [], publicationId: id, operationId: id };
+}
+
+// Applied whenever an entry is recorded. An import in flight is held out of the trim and adds one entry on
+// top; one whose window closed before it settled counts as an ordinary entry at the next record.
 const MAX_ENTRIES = 50;
 
 // A standalone execution create has no run artifact, so it borrows the `artifactId` slot under this
@@ -69,10 +81,17 @@ const MAX_ENTRIES = 50;
 // it and can never resolve to a standalone entry.
 export const STANDALONE_ARTIFACT_PREFIX = "standalone:";
 
-// Prepend the newest entry and cap the list. At 50 the ledger is both the idempotency source (the
-// re-publish banner reads the matching entry) and the Executions board's local publish history.
+// Prepend the newest entry and cap the list. An entry of the same publication is replaced: a publish
+// records its unknown outcome before the import and settles that same record afterwards. At 50 the ledger
+// is both the idempotency source (the re-publish banner reads the matching entry) and the Executions
+// board's local publish history.
 export function withLedgerEntry(entries: readonly LedgerEntry[], entry: LedgerEntry): LedgerEntry[] {
-  return [entry, ...entries].slice(0, MAX_ENTRIES);
+  return [entry, ...withoutPublication(entries, entry)].slice(0, MAX_ENTRIES);
+}
+
+function withoutPublication(entries: readonly LedgerEntry[], entry: LedgerEntry): LedgerEntry[] {
+  const settled = findLedgerPublication(entries, entry.artifactId, entry.site, publicationIdentity(entry));
+  return entries.filter((existing) => existing !== settled);
 }
 
 // The most recent entry for this artifact ON THE CURRENT SITE; the idempotency banner reads it.
@@ -172,6 +191,9 @@ export class PublishLedger {
   private static readonly STORAGE_KEY = "specwright.publishLedger";
 
   private entries: LedgerEntry[];
+  // Memory only, so a reload mid-import shows the attempt for what it then is: an unknown outcome.
+  // One slot is enough because `TraceabilityPublishCommands.runPublish` allows one publish at a time.
+  private importing: string | undefined;
   private mutation: Promise<void> = Promise.resolve();
   private readonly initialization: Promise<void>;
 
@@ -180,7 +202,7 @@ export class PublishLedger {
     private readonly logger: Logger
   ) {
     const stored = memento.get<unknown>(PublishLedger.STORAGE_KEY);
-    const entries = (Array.isArray(stored) ? stored : []).filter(isValidEntry).slice(0, MAX_ENTRIES);
+    const entries = (Array.isArray(stored) ? stored : []).filter(isValidEntry);
     const legacyCount = entries.reduce(
       (count, entry) => count + entry.pendingAttachments.filter((item) => typeof item === "string").length,
       0
@@ -212,7 +234,7 @@ export class PublishLedger {
   }
 
   public find(artifactId: string, site: string): LedgerEntry | undefined {
-    return findLedgerEntry(this.entries, artifactId, site);
+    return findLedgerEntry(this.settled(), artifactId, site);
   }
 
   public findPublication(artifactId: string, site: string, publicationId: string): LedgerEntry | undefined {
@@ -221,12 +243,25 @@ export class PublishLedger {
 
   // Entries for the current site only; the tree/board never renders another site's keys.
   public entriesForSite(site: string): LedgerEntry[] {
-    return this.entries.filter((entry) => entry.site === site);
+    return this.settled().filter((entry) => entry.site === site);
+  }
+
+  private settled(): LedgerEntry[] {
+    return this.entries.filter((entry) => publicationIdentity(entry) !== this.importing);
+  }
+
+  // Saves an import's record before it is sent. It evicts nothing, since the import may yet be refused, and
+  // stays out of every reader's sight until `record` settles it.
+  public begin(attempt: OutcomeUnknownLedgerEntry): Promise<void> {
+    this.importing = publicationIdentity(attempt);
+    return this.update((current) => ({ next: [attempt, ...current], result: undefined }));
   }
 
   public record(entry: LedgerEntry): Promise<AttachmentSnapshot[]> {
-    return this.update((current) => {
-      const next = withLedgerEntry(current, entry);
+    const saved = this.update((current) => {
+      const inFlight = current.filter((item) =>
+        publicationIdentity(item) === this.importing && this.importing !== publicationIdentity(entry));
+      const next = [...inFlight, ...withLedgerEntry(this.settled(), entry)];
       const retained = new Set(next.flatMap((item) => [
         ...item.pendingAttachments.map((snapshot) => snapshot.ref),
         ...(item.inFlightAttachments ?? []).map((snapshot) => snapshot.ref),
@@ -236,6 +271,20 @@ export class PublishLedger {
         ...(item.inFlightAttachments ?? []),
       ]).filter((snapshot) => !retained.has(snapshot.ref));
       return { next, result: evicted };
+    });
+    // Even when the save fails: the attempt must then warn before a republish.
+    return saved.finally(() => {
+      if (this.importing === publicationIdentity(entry)) {this.importing = undefined;}
+    });
+  }
+
+  // Takes back the record of a publish the remote service definitely refused.
+  public withdraw(attempt: OutcomeUnknownLedgerEntry): Promise<void> {
+    return this.update((current) => {
+      const next = withoutPublication(current, attempt);
+      // The refusal stands even when this save fails, and the next save then clears the stored record.
+      this.entries = next;
+      return { next, result: undefined };
     });
   }
 

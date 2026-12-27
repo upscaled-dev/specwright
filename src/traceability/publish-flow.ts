@@ -4,7 +4,6 @@ import {
   ResultPublishingCapability,
   RunArtifact,
 } from "./contracts";
-import { randomUUID } from "node:crypto";
 import {
   type AttachmentReservation,
   type PublishLedger,
@@ -12,11 +11,13 @@ import {
   LedgerEntry,
   PublishLedgerPersistenceError,
   publicationIdentity,
+  publishAttempt,
   type OutcomeUnknownLedgerEntry,
   type PendingAttachment,
 } from "./publish-ledger";
 import { normalizeProjectKeys } from "./project-scope";
-import { remoteOutcomeUnknown, type RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { IntegrationAdapterError } from "./adapter-contract";
+import { remoteOutcomeUnknown, RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg, scrubJwtLike } from "../utils/text";
 import { isJiraAttachmentFilenameAllowed } from "../webview/jira-attachment-policy";
 import {
@@ -247,7 +248,11 @@ export interface PublishFlowDeps extends PublishRunSources {
     evidence?: { version?: string | undefined; index: number; total: number }): Promise<readonly PendingAttachment[]> | readonly PendingAttachment[];
   reportStatus?(text: string): void;
   discardAttachments?(files: readonly PendingAttachment[]): void;
+  // One publish on the ledger: begun before the import, then recorded once it settles or withdrawn once it is
+  // refused. A withdrawal that cannot be saved is the caller's to report; it never rejects.
+  beginPublish(attempt: OutcomeUnknownLedgerEntry): Promise<void> | void;
   recordPublish(entry: LedgerEntry): Promise<void> | void;
+  withdrawPublish(attempt: OutcomeUnknownLedgerEntry): Promise<void> | void;
   // Present only at the production boundary. It makes the initial post-import upload use the same
   // exact-entry reservation as a later Retry action.
   reserveAttachments?(entry: LedgerEntry): ReserveAttachmentRetry;
@@ -366,25 +371,7 @@ interface ConfirmedPublish {
   readonly dialog: PublishDialogResult;
   readonly outcome: PublishOutcome;
   readonly attachments: readonly PendingAttachment[];
-}
-
-export class OutcomeUnknownRecoveryPersistenceError extends Error {
-  public readonly operationId: string;
-  public readonly persistenceCause: string;
-
-  constructor(
-    public readonly ambiguity: RemoteOutcomeUnknownError,
-    cause: unknown
-  ) {
-    const persistenceCause = scrubJwtLike(errMsg(cause));
-    super(
-      `Publish possibly succeeded, but its local recovery record could not be saved. `
-      + `Correlation: ${ambiguity.operationId}. Recovery error: ${persistenceCause}`
-    );
-    this.name = "OutcomeUnknownRecoveryPersistenceError";
-    this.operationId = ambiguity.operationId;
-    this.persistenceCause = persistenceCause;
-  }
+  readonly publicationId: string;
 }
 
 function ledgerEntryFor(
@@ -392,7 +379,8 @@ function ledgerEntryFor(
   artifact: RunArtifact,
   request: PublishRequest,
   outcome: PublishOutcome,
-  pendingAttachments: readonly PendingAttachment[]
+  pendingAttachments: readonly PendingAttachment[],
+  publicationId: string
 ): LedgerEntry {
   const summary = outcome.counts ?? summarizePublishable(publishableResults(artifact));
   return {
@@ -402,6 +390,7 @@ function ledgerEntryFor(
     account: deps.account,
     publishedAt: deps.now(),
     pendingAttachments,
+    publicationId,
     ...(outcome.operationId !== undefined ? { operationId: outcome.operationId } : {}),
     ...(request.mode === "create-new" ? { summary: request.summary } : {}),
     mode: request.mode,
@@ -412,22 +401,22 @@ function ledgerEntryFor(
   };
 }
 
-function outcomeUnknownEntryFor(
-  deps: PublishFlowDeps,
-  artifact: RunArtifact,
-  request: PublishRequest,
-  error: RemoteOutcomeUnknownError
-): OutcomeUnknownLedgerEntry {
-  return {
-    kind: "outcome-unknown",
-    artifactId: artifact.id,
-    site: deps.site,
-    account: deps.account,
-    publishedAt: deps.now(),
-    pendingAttachments: [],
-    operationId: error.operationId,
-    mode: request.mode,
-  };
+// The import must never start without its record on disk, or a reload mid-request would forget it happened.
+async function recordAttempt(deps: PublishFlowDeps, attempt: OutcomeUnknownLedgerEntry): Promise<void> {
+  try {
+    await deps.beginPublish(attempt);
+  } catch (error) {
+    throw new Error(`Nothing was published because its recovery record could not be saved. ${scrubJwtLike(errMsg(error))}`);
+  }
+}
+
+// The boundary judges a response only once the provider has answered, so an answer it cannot read says
+// nothing about whether the import landed.
+function unknownOutcome(error: unknown, operationId: string): RemoteOutcomeUnknownError | undefined {
+  return remoteOutcomeUnknown(error)
+    ?? (error instanceof IntegrationAdapterError && error.code === "malformed-response"
+      ? new RemoteOutcomeUnknownError("The publish", operationId, error.message)
+      : undefined);
 }
 
 // Present, publish, and on a definite failure come back to the same dialog instead of dropping the user on an idle
@@ -454,31 +443,34 @@ async function confirmAndPublish(
       deps.reportFailure(new Error("That run is no longer in this workspace's run history, so it cannot be published."));
       return undefined;
     }
+    const attempt = publishAttempt({
+      artifactId: artifact.id, site: deps.site, account: deps.account, publishedAt: deps.now(), mode: dialog.request.mode,
+    });
     let attachments: readonly PendingAttachment[] | undefined;
+    let recorded = false;
     try {
       attachments = await deps.sealAttachments(dialog.attachments, model.attachments.uploadLimitBytes, deps.signal);
+      await recordAttempt(deps, attempt);
+      recorded = true;
       try {deps.reportStatus?.("Importing results…");} catch { /* optional status */ }
       return {
         artifact,
         dialog,
         attachments,
+        publicationId: publicationIdentity(attempt),
         outcome: await deps.publishing.publish(artifact, dialog.request, deps.signal),
       };
     } catch (error) {
-      const ambiguity = remoteOutcomeUnknown(error);
+      if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
+      const ambiguity = unknownOutcome(error, publicationIdentity(attempt));
       if (ambiguity) {
         try {
-          await deps.recordPublish(outcomeUnknownEntryFor(deps, artifact, dialog.request, ambiguity));
-        } catch (persistenceError) {
-          if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
-          deps.reportFailure(new OutcomeUnknownRecoveryPersistenceError(ambiguity, persistenceError));
-          return undefined;
-        }
-        if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
-        deps.reportFailure(error);
+          await deps.recordPublish({ ...attempt, operationId: ambiguity.operationId });
+        } catch { /* the record saved before the import still marks this publish as unknown */ }
+        deps.reportFailure(ambiguity);
         return undefined;
       }
-      if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
+      if (recorded) {await deps.withdrawPublish(attempt);}
       // A cancelled import rejects like any other failure; only the signal separates the two.
       if (deps.signal?.aborted) {
         deps.reportCancelled();
@@ -499,8 +491,9 @@ async function confirmAndPublish(
  * remotely. Only AFTER a successful import are run-level attachments and issue-routed evidence uploaded;
  * a failed upload records the pending files on the ledger and offers Retry, never rolling back the import.
  * A run already on the ledger shows an inline republish banner (no modal); submit proceeds directly.
- * A definite import failure keeps the dialog on the picked run for a retry. An unknown outcome is
- * recorded with its operation ID and settles the tab.
+ * The ledger holds an unknown outcome from before the import until its answer. A definite import failure
+ * withdraws it and keeps the dialog on the picked run for a retry; an outcome that stays unknown keeps the
+ * record, with the provider's operation ID, and settles the tab.
  * No publishable run, or cancel/close, makes ZERO transport calls.
  * An aborted `signal` stops the transport at the next boundary; that is reported as cancelled, and never
  * re-offers the dialog.
@@ -555,9 +548,8 @@ export async function runPublishFlow(deps: PublishFlowDeps): Promise<void> {
   // The confirmed Xray execution is durable before optional evidence preparation begins. Each automatic
   // evidence snapshot joins this exact record immediately after sealing, never in a final bulk replace.
   const checkpoint = {
-    ...ledgerEntryFor(deps, artifact, dialog.request, confirmed.outcome, files),
+    ...ledgerEntryFor(deps, artifact, dialog.request, confirmed.outcome, files, confirmed.publicationId),
     ...(evidencePaths.size ? { unpreparedEvidence: evidencePaths.size } : {}),
-    ...(deps.reserveAttachments === undefined ? {} : { publicationId: confirmed.outcome.operationId ?? randomUUID() }),
   };
   const reserveRetry = uploadable ? deps.reserveAttachments?.(checkpoint) : undefined;
   if (reserveRetry !== undefined) {
@@ -627,7 +619,7 @@ export async function runPublishFlow(deps: PublishFlowDeps): Promise<void> {
 
   if (reserveRetry === undefined) {
     try {
-      await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, pending));
+      await deps.recordPublish(ledgerEntryFor(deps, artifact, dialog.request, outcome, pending, confirmed.publicationId));
     } catch (error) {
       deps.discardAttachments?.(files);
       deps.reportFailure(error);

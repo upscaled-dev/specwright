@@ -7,7 +7,7 @@ import {
   RunArtifactResult,
 } from "./contracts";
 import { plural } from "../utils/text";
-import { sameScenario } from "./scenario-ref";
+import { normalizePath, sameScenario } from "./scenario-ref";
 
 // Only a `complete` run is publishable; a cancelled or partial run never reaches the publish dialog
 // as a publishable payload (§8-P2 exit criterion).
@@ -33,14 +33,6 @@ function matchesExclusion(result: RunArtifactResult, decision: PreflightDecision
     return false;
   }
   const excluded = decision.scenario;
-  // Older artifacts could record an Examples block as an outline row.
-  if (
-    result.testKey !== undefined
-    && result.scenario.kind === "outline"
-    && excluded.kind === "examplesBlock"
-  ) {
-    return true;
-  }
   if (result.scenario.kind === "examplesBlock" || excluded.kind === "examplesBlock") {
     return result.scenario.kind === excluded.kind &&
       result.scenario.line === excluded.line && sameScenario(result.scenario, excluded);
@@ -66,11 +58,24 @@ export function publishableResults(artifact: RunArtifact): PublishableResults {
   const cached = reconciled.get(artifact);
   if (cached) {return cached;}
   const exclusions = artifact.preflight.filter((decision) => decision.outcome === "exclude");
+  // Every match below needs the same file, except one: older artifacts could record an Examples block as an
+  // outline row, and those pair by test key alone.
+  const byFile = new Map<string, PreflightDecision[]>();
+  const excludedBlockKeys = new Set<string | undefined>();
+  for (const decision of exclusions) {
+    const file = normalizePath(decision.scenario.filePath);
+    const decisions = byFile.get(file);
+    if (decisions) {decisions.push(decision);} else {byFile.set(file, [decision]);}
+    if (decision.scenario.kind === "examplesBlock") {excludedBlockKeys.add(decision.testKey);}
+  }
+  const isExcluded = (result: RunArtifactResult): boolean =>
+    (result.testKey !== undefined && result.scenario.kind === "outline" && excludedBlockKeys.has(result.testKey))
+    || (byFile.get(normalizePath(result.scenario.filePath))?.some((decision) => matchesExclusion(result, decision)) ?? false);
   const publishable: PublishableResult[] = [];
   let excludedCount = 0;
   let unmappedCount = 0;
   for (const result of artifact.results) {
-    if (exclusions.some((decision) => matchesExclusion(result, decision))) {
+    if (isExcluded(result)) {
       excludedCount += 1;
       continue;
     }

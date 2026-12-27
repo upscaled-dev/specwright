@@ -246,6 +246,9 @@ export function buildTraceabilitySnapshot(
   const lookupStatus = (file: string, line: number) => evidence.get(`${normalizePathKey(file)}:${line}`)?.status;
   const links: TraceLink[] = [];
   const untraced: UntracedScenario[] = [];
+  // A successful key-batch fetch that queried a key and did not get it back proves absence outright (§5),
+  // independent of catalogue scope; this covers a tag whose project is not in the configured scope.
+  const verifiedAbsent = new Set(remote?.verifiedAbsentKeys.map((key) => key.toLowerCase()));
 
   const addLink = (
     testKey: string,
@@ -281,7 +284,7 @@ export function buildTraceabilitySnapshot(
       if (meta.gherkin !== undefined && localGherkin !== undefined && hasGherkinDrift(localGherkin, meta.gherkin)) {
         link.drift = true;
       }
-    } else if (inCompleteCatalogue(link.project, remote) || isVerifiedAbsent(testKey, remote)) {
+    } else if (inCompleteCatalogue(link.project, remote) || verifiedAbsent.has(testKey.toLowerCase())) {
       link.remoteMissing = true;
     }
     links.push(link);
@@ -446,13 +449,6 @@ function inCompleteCatalogue(
   return (remote?.completeProjects ?? []).some((p) => p.toLowerCase() === project.toLowerCase());
 }
 
-// A successful key-batch fetch that queried this key and did not get it back proves absence outright
-// (§5), independent of catalogue scope; this covers a tag whose project is not in the configured
-// catalogue scope.
-function isVerifiedAbsent(testKey: string, remote: RemoteMetadataSnapshot | undefined): boolean {
-  return remote?.verifiedAbsentKeys.some((key) => key.toLowerCase() === testKey.toLowerCase()) ?? false;
-}
-
 // Orphans are only authoritative inside a catalogue that was fetched whole, so they are derived per
 // project: a project whose fetch fell short may be missing the very scenarios that would cover a key,
 // while its siblings keep every orphan they earned.
@@ -535,8 +531,9 @@ export class TraceabilityModel implements vscode.Disposable {
   public async rebuild(): Promise<void> {
     let files: string[];
     try {
-      // The subsystem's watchers drive invalidation; let the discovery cache absorb event bursts.
-      files = await this.discoveryManager.discoverTestFiles();
+      // A rebuild is often the news that a feature appeared or went away, which a cached list would hide.
+      // The subsystem's debounce absorbs event bursts.
+      files = await this.discoveryManager.discoverTestFiles({ forceRefresh: true });
     } catch (error) {
       this.logger.warn("Traceability discovery failed", { error: String(error) });
       files = [];

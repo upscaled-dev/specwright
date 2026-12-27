@@ -1,6 +1,6 @@
 import { Logger } from "../utils/logger";
 import { MetadataCapability, SyncProgress, SyncScope } from "./contracts";
-import { plural } from "../utils/text";
+import { errMsg, plural } from "../utils/text";
 
 export interface TraceabilitySyncResult {
   ok: boolean;
@@ -26,7 +26,7 @@ export async function runTraceabilitySync(deps: TraceabilitySyncDeps): Promise<T
   try {
     await deps.metadata.sync(deps.scope, deps.signal, deps.onProgress);
   } catch (error) {
-    deps.logger.error(`Traceability sync failed: ${String(error)}`);
+    deps.logger.error(`Traceability sync failed: ${errMsg(error)}`);
     return { ok: false, message: "Sync failed: see the output channel for details.", cancelled: false };
   }
   if (deps.signal.aborted) {
