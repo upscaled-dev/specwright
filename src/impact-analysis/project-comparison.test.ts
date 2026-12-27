@@ -108,9 +108,13 @@ it("keeps the original passages and asks for review beyond the rule comparison l
     after: { wording, wordingStart: description.indexOf(wording), criterion: { end: description.length } },
   });
   expect(report).not.toHaveProperty("comparison");
+  const paragraphs = description.split("\n").map(text => ({ type: "paragraph", content: [{ type: "text", text }] }));
+  const partial = readProject({ ...initial, issues: [{ ...initial.issues[0]!,
+    description: { type: "doc", content: [...paragraphs, { type: "rule" }] } }] });
+  expect(checkProjectRules(partial, "SHOP-142", "AC1", "AC2")).toMatchObject({ question: expect.stringContaining("incomplete") });
 });
 
-it("withholds comparisons and conflicts for an incomplete Jira description", () => {
+it("withholds conflicts for an incomplete Jira description", () => {
   const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
   const description = { type: "doc", content: [
     paragraph("Domestic transfers only."),
@@ -119,12 +123,39 @@ it("withholds comparisons and conflicts for an incomplete Jira description", () 
     { type: "rule" },
   ] };
   const partial = readProject({ ...changed, issues: [{ ...issue, description }] });
-  for (const result of [compareProjectRules(before, partial, "SHOP-142", "AC1"), checkProjectRules(partial, "SHOP-142", "AC1", "AC2")]) {
+  const changedContext = compareProjectRules(before, partial, "SHOP-142", "AC1");
+  const pair = checkProjectRules(partial, "SHOP-142", "AC1", "AC2");
+  for (const result of [changedContext, pair]) {
     expect(result).toMatchObject({
       status: "confirmation-required", question: expect.stringContaining("incomplete"), after: { descriptionIncomplete: true },
     });
-    expect(result).not.toHaveProperty("comparison");
   }
+  expect(changedContext).not.toHaveProperty("comparison");
+  expect(pair).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+});
+
+it("shows the changed amount beside the question when a Jira description is incomplete", () => {
+  const paragraph = (...content: object[]) => ({ type: "paragraph", content });
+  const text = (value: string) => ({ type: "text", text: value });
+  const withMention = (snapshot: typeof initial, rule: string) => readProject({ ...snapshot, issues: [{ ...snapshot.issues[0]!,
+    description: { type: "doc", content: [
+      paragraph(text("Owned by "), { type: "mention", attrs: { id: "42" } }), paragraph(text(`AC1- ${rule}`)),
+    ] } }] });
+  const report = compareProjectRules(withMention(initial, "The bank must review payouts above USD 5,000."),
+    withMention(changed, "The bank must review payouts at least USD 5,000."), "SHOP-142", "AC1");
+  expect(report).toMatchObject({
+    status: "confirmation-required", mode: "revisions", question: expect.stringContaining("incomplete"),
+    comparison: { changes: [{ field: "boundary", before: { text: "above USD 5,000" }, after: { text: "at least USD 5,000" } }] },
+  });
+  expect(report).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+});
+
+it("asks instead of citing a conflict when two criteria set a minimum and a maximum", () => {
+  const description = "AC1- The bank must keep the balance above USD 100.\nAC2- The bank must not keep the balance above USD 5,000.";
+  const data = readProject({ ...initial, issues: [{ ...initial.issues[0]!, description }] });
+  expect(checkProjectRules(data, "SHOP-142", "AC1", "AC2")).toHaveProperty("comparison", expect.objectContaining({
+    evidence: { overlap: "unknown" }, questions: [expect.objectContaining({ kind: "unsupported" })],
+  }));
 });
 
 it("cites two conflicting criteria in one snapshot and distinguishes a historical reversal", () => {

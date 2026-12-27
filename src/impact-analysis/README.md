@@ -141,13 +141,25 @@ For two rules in the [same export](example/conflict.json), run the following com
 node out/impact.cjs --check src/impact-analysis/example/conflict.json SHOP-142 AC1 AC2
 ```
 
-These rules require and forbid the same review at USD 5,000.01. A change across revisions appears as a change in the wording or obligation. The conflict finding is reserved for rules in one snapshot.
+These rules require and forbid the same review at USD 5,000.01. A change across revisions appears as a change in the wording or obligation. The conflict finding is reserved for rules in one snapshot and needs “must” or “shall” on both sides. When opposite rules overlap at another strength, such as “must” and “should not”, a question names the two, with an amount both rules cover when they have one, and the overlap stays unknown.
 
-The [comparison](rule-comparison.ts) recognizes a single actor, modal verb, action and supported condition. It checks exact cents for USD, EUR, GBP, CAD and AUD. Separate questions flag vague timing such as “respond quickly”, unresolved references and exemptions. A changed scope or uncertain identity needs confirmation. The tool does not interpret arbitrary prose or a full Gherkin scenario. Review the original passages before deciding which tests to change.
+The [comparison](rule-comparison.ts) reads one sentence shape with a small vocabulary. It gives a definite answer only when it knows every word in both rules. Any other word produces a question, even when the meaning looks obvious to a person. The question names the first word it does not know in the first part it cannot read, such as the actor “underwriter”, or an unclear “may not”. If that part has no such word before a second rule in a sentence of its own, the question quotes that rule and asks to compare each one on its own. With no such word and no second rule, it quotes the whole part, or names the part alone when it holds no words. The exception is a guard or exemption directly before or after a word such as “must”. With no unknown word before it, the question names the word that starts it, such as “when” or “unless”. A passage without “must”, “shall”, “should” or “may” gets a question about the missing obligation.
 
-For an amount such as “flag invoices above GBP 19”, the action needs a separate object. A guard such as “if the amount is above GBP 19” needs “is” or “are” before a verbal comparison. Symbols such as `>` can stand alone. A change in one direction returns a single `evidence.boundary`. Switching from “above GBP 19” to “below GBP 19” returns two examples in `evidence.boundaries`, one for each direction.
+- The actor is “the” and a known role, such as “the bank” or “the reviewer”.
+- The obligation is “must”, “shall”, “should” or “may”, with an optional “not”. “May not” produces a question because it can forbid an action or describe a possibility.
+- The action is a verb that handles one item at a time and a known item, such as “review payouts” or “flag the invoice”. The verbs are audit, decline, flag, inspect, refuse, reject and review.
+- The scope, when present, is a known region or customer group, such as “in Europe” or “for new customers”.
+- The condition, when present, is an amount after the action, an amount in a guard such as “if the amount is above GBP 19”, or a state such as “if the account is open”. A guard needs “is” before a verbal comparison. Symbols such as `>` can stand alone.
 
-When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If an unchanged part of the story might limit the rule, `confirmation-required` includes the local changes with unknown overlap. An incomplete description, an uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
+There is no setting for new words. To add one, edit its constant near the top of [rule-comparison.ts](rule-comparison.ts) and rebuild the command. The constants are `actors`, `itemVerbs`, `item`, `measure`, `states`, `regions` and `customerKinds`. The comments beside them say which words must stay out.
+
+The verb decides what an amount means. In “review payouts above USD 5,000”, the amount selects the payouts to review. In “block deposits at least USD 100”, it could be how much to hold. Verbs such as approve, authorize, block, escalate, keep, refund and verify can set the amount, so they produce a question, even when the amount is in a guard. So do extra descriptions (“new payouts”, “manually review”), quantities (“certain payouts”), degrees (“slightly above”), passive rules (“payouts must be reviewed”) and actors without “the”.
+
+Amounts are exact to the cent in USD, EUR, GBP, CAD and AUD. Two steps such as “verify identity before release funds” are compared for order only. Separate questions flag vague timing such as “respond quickly”, unresolved references and exemptions. A changed scope or uncertain identity needs confirmation. Review the original passages before deciding which tests to change.
+
+A change in one direction returns a single `evidence.boundary`. Switching from “above GBP 19” to “below GBP 19” returns two examples in `evidence.boundaries`, one for each direction.
+
+When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If an unchanged part of the story might limit the rule, `confirmation-required` includes the local changes with unknown overlap. An incomplete description is handled the same way, with a question to check the criteria in Jira. An uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
 
 ## Review defect history
 

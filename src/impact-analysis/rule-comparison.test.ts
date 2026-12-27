@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { compareRules } from "./rule-comparison";
 
 const above = "The bank must review payouts above USD 5,000.";
@@ -63,29 +63,44 @@ it("cites both mandatory passages and a cent where their incompatible obligation
   expect(report.changes.map(({ field }) => field)).not.toContain("obligation");
   expect(compareRules("The bank must review payouts.", "The bank must not review payouts.").evidence)
     .toMatchObject({ conflict: { before: { text: "The bank must review payouts." } } });
-  expect(compareRules("The bank should review payouts.", "The bank must not review payouts.").evidence)
-    .toEqual({ overlap: "overlapping" });
+});
+
+it.each([
+  ["must", "should not"], ["should", "must not"], ["may", "must not"], ["may", "should not"], ["shall", "should not"], ["should", "should not"],
+])("asks about %s against %s where both rules cover the same amounts", (required, forbidden) => {
+  const before = `The system ${required} flag transfers above EUR 1,000.`;
+  const compare = (range: string) => compareRules(before, `The system ${forbidden} flag transfers ${range}.`);
+  const report = compare("above EUR 1,000");
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toEqual([{
+    kind: "ambiguity", prompt: `The passages say "${required}" and "${forbidden}" about cases they share, such as EUR 1000.01. Is that difference intended?`,
+    before: { start: 11, end: 11 + required.length, text: required }, after: { start: 11, end: 11 + forbidden.length, text: forbidden },
+  }]);
+  expect(compare("at least EUR 9,000").questions).toMatchObject([{ prompt: expect.stringContaining("such as EUR 9000.00.") }]);
+  expect(compareRules(`The bank ${required} flag transfers.`, `The bank ${forbidden} flag transfers.`).questions)
+    .toMatchObject([{ prompt: expect.stringContaining("about the same cases.") }]);
+  expect(compare("below EUR 500")).toMatchObject({ evidence: { overlap: "disjoint" }, questions: [] });
 });
 
 it("distinguishes disjoint thresholds and only matches identical clear text conditions", () => {
-  const before = "The bank must approve payouts if the amount equals USD 5,000.";
-  expect(compareRules(before, "The bank must not approve payouts if the amount > USD 5,000.").evidence.overlap)
+  const before = "The bank must review payouts if the amount equals USD 5,000.";
+  expect(compareRules(before, "The bank must not review payouts if the amount > USD 5,000.").evidence.overlap)
     .toBe("unknown");
   const disjoint = compareRules(
-    "The bank must approve payouts if the amount = USD 5,000.",
-    "The bank must not approve payouts if the amount > USD 5,000.",
+    "The bank must review payouts if the amount = USD 5,000.",
+    "The bank must not review payouts if the amount > USD 5,000.",
   );
   expect(disjoint.evidence).toEqual({ overlap: "disjoint" });
-  const conditioned = "The bank must approve payouts if the account is open.";
-  expect(compareRules(conditioned, "If the account is open, the bank must not approve payouts.").evidence)
+  const conditioned = "The bank must review payouts if the account is open.";
+  expect(compareRules(conditioned, "If the account is open, the bank must not review payouts.").evidence)
     .toMatchObject({ overlap: "overlapping", conflict: {} });
-  expect(compareRules(conditioned, "If the account is closed, the bank must not approve payouts.").evidence)
+  expect(compareRules(conditioned, "If the account is closed, the bank must not review payouts.").evidence)
     .toEqual({ overlap: "unknown" });
 });
 
 it("shows changes in actor, action, obligation and scope while withholding a conclusion", () => {
   const before = "The bank must review payouts for domestic customers above USD 5,000.";
-  const after = "The partner may approve payouts in Europe at least USD 5,000.";
+  const after = "The partner may audit payouts in Europe at least USD 5,000.";
   const report = compareRules(before, after);
   expect(report.changes.map(({ field }) => field)).toEqual(["actor", "action", "obligation", "scope", "condition", "boundary"]);
   expect(report).toMatchObject({
@@ -130,11 +145,11 @@ it.each([
 });
 
 it("withholds on quoted, compound or uncertain conditions", () => {
-  const base = "The bank must approve payouts if the account is open.";
+  const base = "The bank must review payouts if the account is open.";
   for (const after of [
-    "The bank must not approve payouts if the account is open or balance is sufficient.",
-    "The bank must not approve payouts if the account is active when the request arrives.",
-    "The bank must not approve payouts if account eligibility applies.",
+    "The bank must not review payouts if the account is open or balance is sufficient.",
+    "The bank must not review payouts if the account is active when the request arrives.",
+    "The bank must not review payouts if account eligibility applies.",
     'The bank must not display "unless exempt".',
     "The bank must not display 'unless exempt'.",
     'The bank must not display "unless exempt.',
@@ -220,12 +235,162 @@ it.each(["A third of", "A quarter of", "A fifth of", "A ninth of", "A twentieth 
   expect(compareRules(before, after).evidence).toEqual({ overlap: "unknown" });
 });
 
-it("accepts an unquantified measurement in a supported guard", () => {
-  const before = "The bank must flag claims if the length of pipe > GBP 19.";
-  const after = before.replace(">", "≥");
-  expect(compareRules(before, after).evidence).toMatchObject({
+it("finds a boundary only for a guard subject it knows", () => {
+  const compare = (subject: string) => {
+    const before = `The bank must flag claims if the ${subject} > GBP 19.`;
+    return compareRules(before, before.replace(">", "≥"));
+  };
+  expect(compare("claim value").evidence).toMatchObject({
     boundary: { value: "19.00", unit: "GBP", beforeApplies: false, afterApplies: true },
   });
+  const unknown = compare("length of pipe");
+  expect(unknown.evidence).toEqual({ overlap: "unknown" });
+  expect(unknown.questions).toMatchObject([{ kind: "unsupported" }]);
+});
+
+it.each([
+  ["the actor slot", "The zorb must review payouts above USD 50."],
+  ["the actor slot without an article", "Banks must review payouts above USD 50."],
+  ["the verb slot", "The bank must zorb payouts above USD 50."],
+  ["the item slot", "The bank must review zorbs above USD 50."],
+  ["a word before the verb", "The bank must zorb review payouts above USD 50."],
+  ["a word before the item", "The bank must review zorb payouts above USD 50."],
+  ["a word before the operator", "The bank must review payouts zorb above USD 50."],
+  ["the scope slot", "The bank must review payouts above USD 50 for zorb customers."],
+  ["a word before the guard", "The bank must review payouts zorb if the amount is above USD 50."],
+  ["the guard subject", "The bank must review payouts if the zorb is above USD 50."],
+  ["the guard predicate", "The bank must review payouts if the amount zorbs above USD 50."],
+  ["a word before the guard operator", "The bank must review payouts if the amount is zorb above USD 50."],
+  ["the guard state", "The bank must review payouts if the account is zorb."],
+])("asks about an unknown word in %s", (_slot, rule) => {
+  for (const other of [rule.replace("above", "at least"), rule.replace("must", "must not")].filter(text => text !== rule)) {
+    const report = compareRules(rule, other);
+    expect(report.evidence).toEqual({ overlap: "unknown" });
+    expect(report.questions).toContainEqual(expect.objectContaining({ kind: "unsupported" }));
+    expect(report.changes).toContainEqual(expect.objectContaining({ field: "passage" }));
+  }
+});
+
+it.each([
+  ["keep the balance above USD 100", "keep the balance above USD 5,000"],
+  ["refund payouts at least USD 5", "refund payouts more than USD 500"],
+  ["verify payouts at least USD 10", "verify payouts more than USD 5,000"],
+  ["block deposits at least USD 100", "block deposits more than USD 1,000"],
+  ["authorize payments at least USD 1", "authorize payments more than USD 100"],
+  ["approve refunds at least USD 5", "approve refunds more than USD 500"],
+  ["escalate payments above USD 100", "escalate payments above USD 5,000"],
+])("does not read the amount a rule sets as the items it covers in %s", (required, forbidden) => {
+  const report = compareRules(`The bank must ${required}.`, `The bank must not ${forbidden}.`);
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toMatchObject([{ kind: "unsupported" }]);
+});
+
+it("uses the same action frame for an amount in a guard", () => {
+  const guard = "if the amount is above USD 50.";
+  expect(compareRules(`The bank must review payouts ${guard}`, `The bank must not review payouts ${guard}`).evidence)
+    .toMatchObject({ conflict: { witness: { value: "50.01", unit: "USD" } } });
+  expect(compareRules(`The bank must keep payouts ${guard}`, `The bank must not keep payouts ${guard}`).evidence)
+    .toEqual({ overlap: "unknown" });
+});
+
+it.each(["audit", "decline", "flag", "inspect", "refuse", "reject", "review"])("reads the amount as the items to %s", verb => {
+  expect(compareRules(`The bank must ${verb} payouts at least USD 10.`, `The bank must not ${verb} payouts more than USD 5,000.`).evidence)
+    .toMatchObject({ conflict: { witness: { value: "5000.01", unit: "USD" } } });
+});
+
+it.each([
+  ["The underwriter must review payouts above USD 50.", "actor", "underwriter"],
+  ["The bank may not review payouts above USD 50.", "obligation", "may not"],
+  ["The bank must keep payouts above USD 50.", "action", "keep"],
+  ["The bank must review payouts over USD 50.", "action", "over"],
+  ["The bank must review payouts above USD 50 net.", "action", "net"],
+  ["The bank must review payouts above USD 50 for retail customers.", "scope", "retail"],
+  ["The bank must review payouts if the shortfall is above USD 50.", "condition", "shortfall"],
+  ["The bank must review payouts if the amount isn't above USD 50.", "condition", "isn't"],
+  ["Payouts must review payouts above USD 50.", "actor", "Payouts"],
+  ["The bank must review payouts above USD 50, including bonuses.", "action", "including"],
+  ["The bank must review payouts above USD 50; smaller payouts are automatic.", "action", "smaller"],
+  ["The bank must review payouts above USD 50. Refunds follow another policy.", "action", "follow"],
+  ["The bank must review (urgent) payouts above USD 50.", "action", "urgent"],
+  ["The bank must review payouts above USD 50.;", "action", "review payouts above USD 50.;"],
+  ["For payouts above USD 50, the zorb must review payouts.", "actor", "zorb"],
+  ["If the amount is above USD 50 the bank must review payouts.", "", "If the amount is above USD 50 the bank"],
+  ["When the shortfall is above USD 50 the bank must review payouts.", "", "shortfall"],
+  ["Even if the amount is above USD 50, the bank must review payouts.", "", "Even"],
+  ["Unless the amount is above USD 50, the bank must review payouts.", "", "Unless"],
+  ["Only when the amount is above USD 50, the bank must review payouts.", "", "Only"],
+  ["The bank if the amount is above USD 50 must review payouts.", "", "if"],
+  ["If the account is open, the bank, unless told, must review payouts.", "", "unless"],
+  ["Must the bank review payouts?", "", "Must the bank review payouts?"],
+  ["The bank must, unless the customer is exempt, review payouts above USD 50.", "", "unless"],
+  ["The bank shall, when the balance is below USD 50, review payouts.", "", "when"],
+  ["The bank must review payouts above USD 50. The bank must not review payouts below USD 20.", "second rule",
+    "The bank must not review payouts below USD 20"],
+  ["The bank must review payouts above USD 50.\nThe customer may decline the payout.", "second rule", "The customer may decline the payout"],
+  ["The bank must review payouts. If the amount is above USD 50.25, the bank should flag payouts.", "second rule",
+    "If the amount is above USD 50.25, the bank should flag payouts"],
+  ["The bank must keep payouts. The bank must review payouts.", "action", "keep"],
+  ["The bank must review payouts above USD 50. In May the bank rests.", "action", "rests"],
+  ["The bank reviews payouts in May.", "obligation", "reviews"],
+  ["The bank mustn't review payouts above USD 50.", "obligation", "mustn't"],
+  ["The bank must review payouts within Europe above USD 50.", "scope", "within"],
+  ["The bank must review payouts in certain cases.", "scope", "certain"],
+  ["The bank must review payouts in Europe very carefully.", "action", "very"],
+  ["The bank must review payouts in Europe twice.", "action", "twice"],
+  ["The bank must review payouts in excess of USD 50.", "action", "excess"],
+  ["Must not review payouts above USD 50.", "", "Must not review payouts above USD 50"],
+  ["The bank must review payouts above USD 50, the system must not flag transfers below USD 50.", "action",
+    "review payouts above USD 50, the system must not flag transfers"],
+  ["The bank may not review payouts. The customer may decline the payout.", "obligation", "may not"],
+  ["The bank must review the bank above USD 50. The customer may decline the payout.", "second rule", "The customer may decline the payout"],
+  ["The bank must review payouts. The bank must reject payouts. The bank must flag payouts.", "second rule", "The bank must reject payouts"],
+  ["The bank must review payouts and the bank must flag payouts.", "action", "and"],
+  ["The bank must not, review payouts above USD 50.", "action", "not, review payouts"],
+])("names what it cannot read in %s", (rule, slot, text) => {
+  const report = compareRules("The bank must review payouts above USD 50.", rule);
+  const start = rule.indexOf(text);
+  expect(report.questions).toContainEqual({
+    kind: "unsupported", prompt: `The comparison cannot read ${slot && `the ${slot} `}"${text}". ${
+      slot === "second rule" ? "Can each rule be compared on its own?" : "Can it be stated in words the comparison knows?"}`,
+    after: { start, end: start + text.length, text },
+  });
+});
+
+it("names a different unread part on each side and cites a whole passage without an obligation", () => {
+  const before = "The payout limit is USD 50.";
+  expect(compareRules(before, "The bank must keep payouts.").questions).toContainEqual({
+    kind: "unsupported",
+    prompt: 'The comparison cannot read the obligation or the action "keep". Can it be stated in words the comparison knows?',
+    before: { start: 0, end: before.length, text: before }, after: { start: 14, end: 18, text: "keep" },
+  });
+});
+
+it.each([
+  "The bank must not, when the account is open, review payouts.",
+  "The bank must not, unless the customer is exempt, review payouts.",
+  "The bank must not when the account is open review payouts.",
+])("names the action alone when nothing follows not in %s", rule => {
+  expect(compareRules("The bank must review payouts above USD 50.", rule).questions).toContainEqual({
+    kind: "unsupported", prompt: "The comparison cannot read the action. Can it be stated in words the comparison knows?",
+    after: { start: 0, end: rule.length, text: rule },
+  });
+});
+
+it("asks to reword one side and to separate the rules on the other", () => {
+  const second = "The customer may decline the payout";
+  const after = `The bank must review payouts. ${second}.`;
+  expect(compareRules("The bank must keep payouts.", after).questions).toContainEqual({
+    kind: "unsupported",
+    prompt: `The comparison cannot read the action "keep" or the second rule "${second}". ${
+      "Can it be stated in words the comparison knows?"} Can each rule be compared on its own?`,
+    before: { start: 14, end: 18, text: "keep" }, after: { start: 30, end: 30 + second.length, text: second },
+  });
+});
+
+it("asks whether may not forbids an action", () => {
+  const report = compareRules("The bank may not review payouts.", "The bank must review payouts.");
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.questions).toMatchObject([{ kind: "unsupported" }]);
 });
 
 it.each(["ʼ", "ʻ"])("withholds applicability for a negated symbolic comparison with the modifier letter %s", mark => {
@@ -273,7 +438,7 @@ it("asks for a time target without inventing one", () => {
   expect(report.questions).toMatchObject([{
     kind: "ambiguity", prompt: "What measurable time limit applies to this action?",
     before: { text: "quickly" }, after: { text: "promptly" },
-  }, { kind: "scope" }]);
+  }, { kind: "unsupported" }]);
   expect(report.evidence).toEqual({ overlap: "unknown" });
   expect(compareRules(before, "The service must respond quickly within 3 seconds.").questions.find(row => row.kind === "ambiguity")?.after)
     .toBeUndefined();
@@ -287,6 +452,31 @@ it("bounds passage input and handles long whitespace without relying on a risky 
   expect(compareRules(`The bank${spaces}must review payouts above USD 5,000.`, atLeast).evidence.boundary)
     .toMatchObject({ value: "5000.00", beforeApplies: false, afterApplies: true });
   expect(compareRules(`The bank${spaces}reviews payouts.`, atLeast).evidence.overlap).toBe("unknown");
+});
+
+it("does a fixed number of linear scans however long the passage is", () => {
+  const scans = (length: number) => {
+    const calls: { source: string; characters: number }[] = [];
+    const exec = RegExp.prototype.exec;
+    const spy = vi.spyOn(RegExp.prototype, "exec").mockImplementation(function (this: RegExp, text: string) {
+      calls.push({ source: this.source, characters: text.length });
+      return exec.call(this, text);
+    });
+    try {compareRules(`The bank must review ${"a".repeat(length)} above USD 50.`, above);} finally {spy.mockRestore();}
+    return calls;
+  };
+  const short = scans(1_000);
+  const long = scans(8_000);
+  expect(long.length).toBe(short.length);
+  expect(Math.max(...long.map(({ characters }) => characters))).toBeLessThan(8_100);
+  // An unanchored alternative that opens with an open run and then needs more text rescans the run from every position.
+  const rescans = /(?:^|\|)(?:\[[^\]]*\]|\\\w(?:\{[^}]*\})?|\.|G)[+*](?!$|\|)/;
+  const withoutGroups = (source: string): string => {
+    const outer = source.replaceAll(/\((?:[^()\\]|\\.)*\)/g, "G");
+    return outer === source ? source : withoutGroups(outer);
+  };
+  expect("(?:x)+ly$").toSatisfy((source: string) => rescans.test(withoutGroups(source)));
+  expect(long.map(({ source }) => source).filter(source => rescans.test(withoutGroups(source)))).toEqual([]);
 });
 
 it("agrees with direct comparisons around every pair of signed cent thresholds", () => {

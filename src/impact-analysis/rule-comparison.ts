@@ -1,3 +1,5 @@
+import { truncate } from "../utils/text";
+
 export const maxRulePassageLength = 8_192;
 const units = new Set(["USD", "EUR", "GBP", "CAD", "AUD"]);
 const operatorNames = {
@@ -21,12 +23,14 @@ type Question = {
   before?: Span;
   after?: Span;
 };
+// Where reading stopped. The slot is absent when a misplaced guard or exception hides it, and the span when no text is at fault.
+type Unread = { slot?: "actor" | "obligation" | "action" | "scope" | "condition" | "second rule"; span?: Span | undefined };
 type Parsed = {
   parts: Partial<Record<Field, Part>>;
   threshold?: Threshold;
   reference?: Span;
   vague: Span | undefined;
-  supported: boolean;
+  unread: Unread | undefined;
 };
 type Value = { value: string; unit: string };
 type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
@@ -34,19 +38,36 @@ type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
 const numericTail = /(?<op>>=|<=|[><=≥≤]|\b(?:above|below|at\s+least|at\s+most|greater\s+than|more\s+than|less\s+than|equal\s+to)\b)\s*(?:(?<unit>[A-Z]{3}|[$€£¥])\s*)?(?<amount>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/di;
 const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
 const vagueTime = /\b(?:quickly|promptly|soon|timely|as soon as possible)\b/i;
-const compound = /\b(?:and|or|nor|either|unless|if|when|whenever|where|wherever|while|until|before|after|prior|following|during|once|then|otherwise|only|must|shall|should|may)\b/i;
-export const negativeWording = /n['‘’ʼʻ＇]t\b|\b(?:cannot|not|no|never|without)\b/i;
-const ambiguousWording = /\b(?:regardless|irrespective|apart|even|despite|notwithstanding|although|albeit|in\s+(?:spite|defiance|the\s+(?:face|teeth))\s+of)\b/i;
-const quantifier = /\b(?:all|any|both|each|every|few|many|most|none|several|some|multiple|numerous|half|percent|percentage|one|two|three|four|five|six|seven|eight|nine|ten|dozen|hundred|thousand|million|billion)\b/i;
-const proportion = /\b(?:minority|majority|plurality|handful|fraction|proportion|portion|share|subset|halves|quarters?|(?:third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|[a-z]+teenth|[a-z]+tieth)s?)\s+of\b/i;
 const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|she|him|her|his|i|me|my|this|that|these|those)\b/i;
-const unresolvedQuantity = /\b(?:above|below|over|under|at\s+(?:least|most)|(?:greater|more|less)\s+than|equal\s+to|exactly|roughly|approximately|about|around|nearly|almost|USD|EUR|GBP|CAD|AUD|JPY|CHF|CNY|NZD|INR|BRL|ZAR|HKD|SGD|KRW|dollars?|cents?|euros?|pounds?)\b/i;
-const thresholdModifier = /\b(?:well|far|just|much|little|way|very|too|quite|rather|barely|enough)\b|\ba\s+(?:shade|touch|bit|notch)\b|[\p{L}\p{M}]+ly$/iu;
-const articles = new Set(["a", "an", "the"]);
-const linkingVerbs = new Set(["be", "become", "appear", "feel", "look", "remain", "seem", "sound", "stay"]);
-const particles = new Set("about across ahead along apart around aside away back by down forward in off on out over past through together under up".split(" "));
-const stateComplements = new Set("active closed constant flat high idle level low open ready short stable steady still unchanged".split(" "));
-const embeddedPredicate = /\b(?:am|is|are|was|were|be|been|being|can|could|will|would|might)\b/i;
+
+// A firm answer needs every word below. A word nobody listed becomes a question, so a missing entry costs an answer and never
+// makes one wrong. Leave out words that count, negate, hedge or point elsewhere, such as "others", "remainder" and "latter".
+const oneOf = (words: string) => `(?:${words.replaceAll(" ", "|")})`;
+const modals = oneOf("must shall should may");
+const guardWords = oneOf("if when");
+const scopeWords = oneOf("for in within");
+const actors = oneOf("application approver bank buyer cashier clerk customer lender manager merchant partner platform processor "
+  + "provider reviewer seller service shop store system teller user vendor");
+// The amount must only select items. Leave out a verb whose amount can be how much to act on, as in "approve", "block" or "keep".
+const itemVerbs = oneOf("audit decline flag inspect refuse reject review");
+const item = oneOf("account claim deposit expense invoice order payment payout purchase refund transaction transfer withdrawal");
+const measure = oneOf("amount balance cost price total value");
+const regions = oneOf("africa asia australia britain canada europe");
+const customerKinds = oneOf("business corporate domestic existing new overseas");
+const states = oneOf("active closed frozen open overdue pending unpaid");
+const frame = {
+  actor: new RegExp(`^the ${actors}$`),
+  action: new RegExp(`^${itemVerbs} (?:the )?${item}s?$`),
+  scope: new RegExp(`^(?:in ${regions}|for (?:${customerKinds} )?customers)$`),
+  subject: new RegExp(`^(?:the )?(?:${item}|(?:${item} )?${measure})$`),
+  state: new RegExp(`^${states}$`),
+  // Order never yields a conflict or an amount. Two words leave no room to qualify "before" or "after".
+  step: /^\p{L}+ \p{L}+$/u,
+};
+
+// Any word the frame uses in any slot. It only picks the word a question names.
+const known = new RegExp(`^(?:the|is|in|for|not|${modals}|${guardWords}|customers|${actors}|${itemVerbs}|${item}s?|${measure}|${regions}|${customerKinds}|${states}|${
+  oneOf([...Object.keys(operatorNames), ...units].join(" "))}|[$€£¥]?[+-]?[\\d.,]*\\d)$`, "i");
 
 const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, " ").trim();
 
@@ -58,18 +79,6 @@ function span(source: string, start = 0, end = source.length): Span {
   return { text: trimmed, start: from, end: from + trimmed.length };
 }
 
-function plain(text: string) {
-  return /^[\p{L}\p{M}][\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'’-]*)*$/u.test(text)
-    && !compound.test(text) && !negativeWording.test(text) && !ambiguousWording.test(text)
-    && !quantifier.test(text) && !proportion.test(text) && !unresolvedQuantity.test(text);
-}
-
-function hasImplicitObject(action: string) {
-  const [verb, second, ...rest] = action.split(" ");
-  return !!verb && !!second && !linkingVerbs.has(verb) && !particles.has(second) && !stateComplements.has(second)
-    && (articles.has(second) ? rest.length === 1 : rest.length === 0);
-}
-
 export function exceptionIn(text: string) {
   for (const match of text.matchAll(exceptionTokens)) {
     if (match[1]) {return match;}
@@ -77,8 +86,50 @@ export function exceptionIn(text: string) {
   return undefined;
 }
 
+// Punctuation around a word is not part of it. A percent sign is, because it changes what a number means.
+const punctuation = ".,;:!?()\"'“”‘’";
+function wordsIn(source: string, fragment: Span) {
+  return [...fragment.text.matchAll(new RegExp(`[^\\s${punctuation}](?:\\S*[^\\s${punctuation}])?`, "g"))]
+    .map(({ 0: word, index }) => span(source, fragment.start + index, fragment.start + index + word.length));
+}
+
+function unknownIn(source: string, fragment: Span) {
+  return wordsIn(source, fragment).find(word => !known.test(word.text));
+}
+
+function unreadIn(source: string, fragment: Span) {
+  return unknownIn(source, fragment) ?? (wordsIn(source, fragment).length ? fragment : undefined);
+}
+
+// "May" with a capital is read as the month.
+function hasObligation(text: string) {
+  return new RegExp(`\\b${modals}\\b`, "i").test(text.replaceAll("May", ""));
+}
+
+function secondRule(source: string) {
+  return [...source.matchAll(/(?:[^.;!?\n]|[.;!?](?=\S))+/g)]
+    .map(({ 0: sentence, index }) => span(source, index, index + sentence.length))
+    .filter(sentence => hasObligation(sentence.text))[1];
+}
+
+function withoutObligation(source: string, main: Span): Unread {
+  const word = unknownIn(source, main);
+  if (hasObligation(source)) {
+    // A guard or exception ended the clause before its obligation. The next word is the one that ended it.
+    return { span: word ?? wordsIn(source, span(source, main.end))[0] ?? main };
+  }
+  return { slot: "obligation", ...(word && frame.actor.test(normalize(source.slice(main.start, word.start))) && { span: word }) };
+}
+
+// A scope is a preposition with one or two words at the end of the action. Words after a complete scope belong to the action.
+function inScope(source: string, action: Span, word: Span) {
+  const phrase = new RegExp(`(?<=\\s)${scopeWords}(?:\\s+\\S+){1,2}$`, "i").exec(action.text);
+  const start = action.start + (phrase?.index ?? action.text.length);
+  return word.start >= start && !frame.scope.test(normalize(source.slice(start, word.start)));
+}
+
 function qualify(source: string, text: Span) {
-  const marker = /\b(?:if|when)(?=\s)/i.exec(text.text);
+  const marker = new RegExp(`\\b${guardWords}(?=\\s)`, "i").exec(text.text);
   if (!marker) {return undefined;}
   const mode = marker[0].toLowerCase();
   if (marker.index === 0) {
@@ -119,8 +170,8 @@ function locateThreshold(source: string, input: Span) {
 }
 
 function splitScope(source: string, input: Span) {
-  const match = /(?<=\s)(?:for|in|within)(?=\s)/i.exec(input.text);
-  if (!match || !plain(input.text.slice(match.index + match[0].length).trim())) {return { body: input };}
+  const match = new RegExp(`(?<=\\s)${scopeWords}(?=\\s)`, "i").exec(input.text);
+  if (!match || !frame.scope.test(normalize(input.text.slice(match.index)))) {return { body: input };}
   const at = input.start + match.index;
   return { body: span(source, input.start, at), scope: span(source, at, input.end) };
 }
@@ -131,7 +182,7 @@ function sequence(source: Span) {
   if (connectors.length !== 1 || !match) {return undefined;}
   const left = normalize(source.text.slice(0, match.index));
   const right = normalize(source.text.slice(match.index + match[0].length));
-  if (!plain(left) || !plain(right) || left === right || !left.includes(" ") || !right.includes(" ")) {return undefined;}
+  if (!frame.step.test(left) || !frame.step.test(right) || left === right) {return undefined;}
   const order = match[1]?.toLowerCase() === "before" ? [left, right] : [right, left];
   return { actions: [left, right].sort().join("\n"), order: order.join("\n") };
 }
@@ -152,14 +203,14 @@ function parse(source: string): Parsed {
   const text = terminator ? span(source, mainText.start, mainText.end - 1) : mainText;
   const qualified = qualify(source, text);
   const main = qualified?.main ?? text;
-  const modal = /(?<=\s)(?:must|shall|should|may)(?=\s)/i.exec(main.text);
-  if (!modal) {return { parts, vague, supported: false };}
+  const modal = new RegExp(`(?<=\\s)${modals}(?=\\s)`, "i").exec(main.text);
+  if (!modal) {return { parts, vague, unread: withoutObligation(source, main) };}
 
   const at = main.start + modal.index;
   const actor = span(source, main.start, at);
   const obligation = span(source, at, at + modal[0].length);
   const actionTail = span(source, obligation.end, main.end);
-  const negative = /^not(?=\s|$)/i.test(actionTail.text);
+  const negative = new RegExp(`^not(?=\\s|[\\s${punctuation}]*$)`, "i").test(actionTail.text);
   const polarity = negative ? span(source, actionTail.start, actionTail.start + 3) : undefined;
   const body = polarity ? span(source, polarity.end, actionTail.end) : actionTail;
   add("actor", actor);
@@ -182,37 +233,43 @@ function parse(source: string): Parsed {
     add("unit", threshold.unitSpan, threshold.unit);
   }
 
+  const clearAction = frame.action.test(normalize(action.body.text));
   let condition: Condition | undefined;
-  if (numeric) {
+  if (numeric && explicitGuard) {
     const prefix = normalize(numeric.prefix.text);
-    if (explicitGuard) {
-      const subject = prefix.replace(/ (?:is|are)$/, "");
-      const hasPredicate = subject !== prefix || /^[><=≥≤]/.test(numeric.threshold.span.text);
-      if (hasPredicate && plain(subject) && !embeddedPredicate.test(subject) && !thresholdModifier.test(subject)) {
-        condition = { mode, subject, value: "amount" };
-      }
-    } else {
-      const subject = normalize(action.body.text);
-      if (plain(prefix) && hasImplicitObject(subject) && !thresholdModifier.test(subject) && !thresholdModifier.test(prefix)) {
-        condition = { mode, subject, value: "amount" };
-      }
-    }
+    const subject = prefix.replace(/ is$/, "");
+    const hasPredicate = subject !== prefix || /^[><=≥≤]/.test(numeric.threshold.span.text);
+    if (hasPredicate && frame.subject.test(subject)) {condition = { mode, subject, value: "amount" };}
+  } else if (numeric && clearAction) {
+    condition = { mode, subject: normalize(action.body.text), value: "amount" };
   } else if (explicitGuard) {
-    const copula = /(?<=\s)(?:is|are)(?=\s)/i.exec(explicitGuard.text);
-    if (copula) {
-      const subject = normalize(explicitGuard.text.slice(0, copula.index));
-      const value = normalize(explicitGuard.text.slice(copula.index + copula[0].length));
-      if (plain(subject) && plain(value)) {condition = { mode, subject, value };}
-    }
+    const [subject = "", value = "", ...rest] = normalize(explicitGuard.text).split(" is ");
+    if (!rest.length && frame.subject.test(subject) && frame.state.test(value)) {condition = { mode, subject, value };}
   }
   const conditionSpan = qualified?.condition ?? numeric?.threshold.span;
   if (conditionSpan) {add("condition", conditionSpan, condition ? JSON.stringify(condition) : normalize(conditionSpan.text));}
 
   const reference = [actor, action.body, scope, explicitGuard].find(fragment => fragment && unresolvedReference.test(fragment.text));
-  const clearActor = plain(actor.text);
-  const clearAction = plain(action.body.text) || !!order;
-  const supported = clearActor && clearAction && (!conditionSpan || !!condition);
-  return { parts, vague, supported, ...(reference && { reference }), ...(threshold && { threshold }) };
+  // "May not" can forbid an action or only say that it might not happen.
+  const unclearModal = polarity && normalize(obligation.text) === "may";
+  let unread: Unread | undefined;
+  if (!frame.actor.test(normalize(actor.text))) {
+    // Without its comma, a leading guard runs into the actor.
+    const guarded = new RegExp(`^${guardWords}\\s`, "i").test(actor.text);
+    unread = { ...(!guarded && { slot: "actor" }), span: unreadIn(source, actor) };
+  } else if (unclearModal) {
+    unread = { slot: "obligation", span: span(source, obligation.start, polarity.end) };
+  } else if (!clearAction && !order) {
+    const found = unreadIn(source, action.body);
+    unread = { slot: found && inScope(source, action.body, found) ? "scope" : "action", span: found };
+  } else if (conditionSpan && !condition) {
+    unread = { slot: "condition", span: unreadIn(source, explicitGuard ?? conditionSpan) };
+  }
+  const second = unread && secondRule(source);
+  // An unknown word before the second rule is named itself, and so is an unclear "may not". Any other part may have run into that rule.
+  const own = unread?.slot === "obligation" ? unread.span : unread?.span && unknownIn(source, unread.span);
+  if (second && !(own && own.start < second.start)) {unread = { slot: "second rule", span: second };}
+  return { parts, vague, unread, ...(reference && { reference }), ...(threshold && { threshold }) };
 }
 
 function limit(operator: Operator, amount: bigint): Interval {
@@ -253,7 +310,7 @@ function changedBoundaries(first: Interval, second: Interval, candidates: readon
 
 export function compareRules(before: string, after: string) {
   if ([before, after].some(text => typeof text !== "string" || text.length > maxRulePassageLength || !text.trim())) {
-    throw new Error("Expected two nonempty rule passages of at most 8,192 characters.");
+    throw new Error(`Expected two nonempty rule passages of at most ${maxRulePassageLength.toLocaleString("en-US")} characters.`);
   }
   const a = parse(before);
   const b = parse(after);
@@ -271,9 +328,17 @@ export function compareRules(before: string, after: string) {
     questions.push({ kind, prompt, ...(left && { before: left }), ...(right && { after: right }) });
   };
   if (a.vague || b.vague) {ask("ambiguity", "What measurable time limit applies to this action?", a.vague, b.vague);}
-  if (!a.supported || !b.supported) {
-    ask("unsupported", "Can each passage be stated as one actor, obligation, action and supported condition?",
-      !a.supported ? span(before) : undefined, !b.supported ? span(after) : undefined);
+  if (a.unread || b.unread) {
+    const [left, right] = [a, b].map(rule => (rule.reference ? undefined : rule.unread));
+    if (left || right) {
+      const names = [left, right].flatMap(unread => (unread
+        ? [[unread.slot && `the ${unread.slot}`, unread.span && `"${truncate(unread.span.text, 80)}"`].filter(Boolean).join(" ")] : []));
+      const slots = [left, right].flatMap(unread => (unread ? [unread.slot] : []));
+      const reword = slots.some(slot => slot !== "second rule") ? " Can it be stated in words the comparison knows?" : "";
+      const separate = slots.includes("second rule") ? " Can each rule be compared on its own?" : "";
+      ask("unsupported", `The comparison cannot read ${[...new Set(names)].join(" or ")}.${reword}${separate}`,
+        left && (left.span ?? span(before)), right && (right.span ?? span(after)));
+    }
     if (before.trim() !== after.trim()) {changes.push({ field: "passage", before: span(before), after: span(after) });}
   }
   const hasException = spanFor(a, "exception") ?? spanFor(b, "exception");
@@ -284,7 +349,7 @@ export function compareRules(before: string, after: string) {
   const hasReferences = a.reference ?? b.reference;
   if (hasReferences) {
     ask("scope", "Which subject does each reference identify?", a.reference, b.reference);
-  } else if (a.supported && b.supported && !matchesScope) {
+  } else if (!a.unread && !b.unread && !matchesScope) {
     ask("scope", "Do both passages cover the same actor, action and conditions?",
       spanFor(a, "scope") ?? spanFor(a, "condition") ?? span(before),
       spanFor(b, "scope") ?? spanFor(b, "condition") ?? span(after));
@@ -303,7 +368,7 @@ export function compareRules(before: string, after: string) {
   let overlap: "overlapping" | "disjoint" | "unknown" = "unknown";
   let boundaries: ReturnType<typeof changedBoundaries> = {};
   let conflict: { before: Span; after: Span; witness?: Value } | undefined;
-  const supported = a.supported && b.supported && matchesScope && !hasException && !hasReferences && !a.vague && !b.vague
+  const supported = !a.unread && !b.unread && matchesScope && !hasException && !hasReferences && !a.vague && !b.vague
     && !spanFor(a, "order") && !spanFor(b, "order");
   let witness: Value | undefined;
   if (supported && !x && !y) {overlap = "overlapping";}
@@ -318,8 +383,16 @@ export function compareRules(before: string, after: string) {
       boundaries = changedBoundaries(first, second, [left, right, left - 1n, left + 1n, right - 1n, right + 1n], x.unit);
     }
   }
-  if (overlap === "overlapping" && !same("polarity") && a.parts.obligation?.key === "must" && b.parts.obligation?.key === "must") {
-    conflict = { before: span(before), after: span(after), ...(witness && { witness }) };
+  if (overlap === "overlapping" && !same("polarity")) {
+    if (a.parts.obligation?.key === "must" && b.parts.obligation?.key === "must") {
+      conflict = { before: span(before), after: span(after), ...(witness && { witness }) };
+    } else {
+      const [first, second] = ([[before, a], [after, b]] as const).map(([source, rule]) =>
+        span(source, spanFor(rule, "obligation")?.start, (spanFor(rule, "polarity") ?? spanFor(rule, "obligation"))?.end));
+      ask("ambiguity", `The passages say "${normalize(first?.text ?? "")}" and "${normalize(second?.text ?? "")
+      }" about ${witness ? `cases they share, such as ${witness.unit} ${witness.value}` : "the same cases"}. Is that difference intended?`, first, second);
+      overlap = "unknown";
+    }
   }
   return {
     before, after, spans: { before: spans(a), after: spans(b) }, changes, questions,

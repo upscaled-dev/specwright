@@ -1,8 +1,10 @@
 import { localCriterionId } from "../stories/criterion-id";
 import { contextSpans, criterionWording, type ProjectIssue, type readProject } from "./project-input";
-import { compareRules, exceptionIn, maxRulePassageLength, negativeWording } from "./rule-comparison";
+import { compareRules, exceptionIn, maxRulePassageLength } from "./rule-comparison";
 
 type Snapshot = ReturnType<typeof readProject>;
+
+const negativeWording = /n['‘’ʼʻ＇]t\b|\b(?:cannot|not|no|never|without)\b/i;
 
 // An unchanged exemption can still exclude the amount that changed.
 function restriction(text: string) {
@@ -54,25 +56,25 @@ function compare(before: Snapshot, after: Snapshot, key: string, criterion: stri
       || (Date.parse(original.updated) === Date.parse(current.updated) && left.wording !== right.wording)))) {
     return confirm("Check the source revisions against the capture times.");
   }
-  if (left.descriptionIncomplete || right.descriptionIncomplete) {
-    return confirm("A Jira description is incomplete. Check the original criteria in Jira.");
-  }
+  const incomplete = left.descriptionIncomplete || right.descriptionIncomplete
+    ? "A Jira description is incomplete. Check the original criteria in Jira." : undefined;
   if (!left.wording || !right.wording || original.criteria.length !== current.criteria.length
     || original.criteria.some((item, i) => current.criteria[i]?.id !== item.id)) {
-    return confirm(identityQuestion);
+    return confirm(incomplete ?? identityQuestion);
   }
   if (original.summary !== current.summary || JSON.stringify(left.context) !== JSON.stringify(right.context)
     || original.criteria.some((item, i) => item.id !== id && item.text !== current.criteria[i]?.text)) {
-    return confirm("Confirm the scope of the changed context or companion criteria.");
+    return confirm(incomplete ?? "Confirm the scope of the changed context or companion criteria.");
   }
   const mode = paired ? "same-snapshot" : "revisions";
   if (Math.max(left.wording.length, right.wording.length) > maxRulePassageLength) {
-    return { ...confirm("Review the original criteria. One or both rule passages exceed the 8,192-character comparison limit."), mode };
+    return { ...confirm(incomplete ?? `Review the original criteria. One or both rule passages exceed the ${
+      maxRulePassageLength.toLocaleString("en-US")}-character comparison limit.`), mode };
   }
   const comparison = compareRules(left.wording, right.wording);
-  if (left.qualification || right.qualification) {
+  if (incomplete || left.qualification || right.qualification) {
     return {
-      ...confirm("Does the surrounding restriction or exemption apply to this rule?"),
+      ...confirm(incomplete ?? "Does the surrounding restriction or exemption apply to this rule?"),
       mode,
       comparison: { ...comparison, evidence: { overlap: "unknown" as const } },
     };
