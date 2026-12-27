@@ -7,7 +7,8 @@ import {
   publishRunOptions,
   runPublishFlow,
 } from "../../traceability/publish-flow";
-import { LedgerEntry } from "../../traceability/publish-ledger";
+import { LedgerEntry, PublishLedger } from "../../traceability/publish-ledger";
+import { RunArtifactStore } from "../../traceability/run-artifact-store";
 import {
   BatchSelection,
   PublishOutcome,
@@ -28,6 +29,7 @@ import { currentAdapterVersions } from "../../traceability/adapter-contract";
 import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import { Logger } from "../../utils/logger";
+import { fakeMemento } from "./helpers/test-provider-fixture";
 
 const CREATED_AT = Date.UTC(2026, 6, 22, 9, 0, 0);
 
@@ -92,6 +94,7 @@ async function registeredPublishing(publish: ResultPublishingCapability["publish
 }
 
 const CREATE_REQUEST: PublishRequest = { mode: "create-new", project: "CALC", summary: "s" };
+const APPEND_REQUEST: PublishRequest = { mode: "append", executionKey: "CALC-100" };
 
 const ATTACHMENTS_MODEL: PublishAttachmentsModel = {
   available: true,
@@ -591,6 +594,87 @@ describe("runPublishFlow: a confirm against a moved run list", () => {
 });
 
 describe("runPublishFlow: publish", () => {
+  it.each([CREATE_REQUEST, APPEND_REQUEST])("sends only eligible results to the registered provider in $mode", async (request) => {
+    const source = new InMemoryTraceabilityAdapter({ connected: true });
+    const publish = vi.spyOn(source.resultPublishing, "publish");
+    const publishing = (await registeredAdapter(source)).resultPublishing!;
+    const kept = mapped("Approve card", "CALC-1");
+    const scenario = { ...result("Decline card").scenario, line: 9 };
+    const excluded = { ...mapped("Decline card", "CALC-2", "failed"), scenario, evidenceRefs: ["declined.png"] };
+    const unmapped = result("Review card");
+    const decision = { scenario, testKey: "CALC-2", state: "duplicate-mapping", outcome: "exclude" } as const;
+    const run = Object.freeze({ ...artifact({ results: [kept, excluded, unmapped] }), preflight: [decision] });
+    const d = deps([run], { publishing, presentDialog: () => Promise.resolve(dialogResult(request)) });
+
+    await runPublishFlow(d);
+
+    const projected = { ...run, results: [kept], preflight: [] };
+    expect(publish).toHaveBeenCalledExactlyOnceWith(projected, request, expect.any(AbortSignal));
+    expect(source.publications).toEqual([{
+      artifact: projected, executionKey: request.mode === "append" ? request.executionKey : "CALC-1",
+    }]);
+    expect(d.recordPublish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ passed: 1, failed: 0, total: 1 }));
+    expect(run.results).toEqual([kept, excluded, unmapped]);
+    expect(run.preflight).toEqual([decision]);
+  });
+
+  it.each([CREATE_REQUEST, APPEND_REQUEST])("never imports an empty reconciled run in $mode", async (request) => {
+    const source = new InMemoryTraceabilityAdapter({ connected: true });
+    const publishing = (await registeredAdapter(source)).resultPublishing!;
+    const run = artifact({ results: [mapped("Decline card", "CALC-2", "failed")] });
+    const excluded: RunArtifact = {
+      ...run, preflight: [{ scenario: run.results[0]!.scenario, testKey: "CALC-2", state: "duplicate-mapping", outcome: "exclude" }],
+    };
+    const empty = deps([excluded], { publishing });
+    await runPublishFlow(empty);
+    expect(empty.reportNoRuns).toHaveBeenCalledOnce();
+    expect(empty.presentDialog).not.toHaveBeenCalled();
+    expect(empty.beginPublish).not.toHaveBeenCalled();
+
+    let current = run;
+    const changed = deps([run], {
+      publishing, runs: () => [current], presentDialog: () => {
+        current = excluded;
+        return Promise.resolve(dialogResult(request));
+      },
+    });
+    await runPublishFlow(changed);
+    expect(changed.reportFailure).toHaveBeenCalledOnce();
+    expect(changed.beginPublish).not.toHaveBeenCalled();
+    expect(source.publications).toEqual([]);
+  });
+
+  it("keeps the frozen run and ledger counts intact when a registered adapter consumes its input", async () => {
+    const logger = Logger.create();
+    const memento = fakeMemento();
+    const store = new RunArtifactStore(memento, logger);
+    const ledger = new PublishLedger(memento, logger);
+    const original = artifact({ results: [mapped("Approve card", "CALC-1")] });
+    store.append(original);
+    expect(Object.isFrozen(store.latest())).toBe(true);
+    const seen: string[] = [];
+    const publishing = await registeredPublishing(async (batch) => {
+      const row = Array.prototype.shift.call(batch.results) as { testKey: string };
+      seen.push(row.testKey);
+      row.testKey = "CHANGED-1";
+      return OUTCOME;
+    });
+    const d = deps([original], {
+      publishing, runs: () => store.list(), presentDialog: () => Promise.resolve(dialogResult(APPEND_REQUEST)),
+      beginPublish: (attempt) => ledger.begin(attempt),
+      recordPublish: async (entry) => {await ledger.record(entry);},
+      priorEntryFor: (id) => ledger.find(id, "acme.atlassian.net"),
+    });
+
+    for (const occurrence of [1, 2]) {
+      await runPublishFlow(d);
+      expect(d.reportSuccess).toHaveBeenCalledTimes(occurrence);
+      expect(ledger.find(original.id, d.site)).toMatchObject({ passed: 1, failed: 0, total: 1 });
+      expect(store.latest()).toEqual(original);
+    }
+    expect(seen).toEqual(["CALC-1", "CALC-1"]);
+  });
+
   it("publishes the selected run and records + reports success (no re-confirm modal)", async () => {
     const publishing = spyPublishing();
     const run = artifact();
@@ -638,7 +722,7 @@ describe("runPublishFlow: publish", () => {
 
     await runPublishFlow(d);
 
-    expect(publishing.publish.mock.calls[0]![0]).toBe(older);
+    expect(publishing.publish.mock.calls[0]![0]).toEqual(older);
     expect(d.recordPublish).toHaveBeenCalledWith(expect.objectContaining({ artifactId: "old" }));
   });
 

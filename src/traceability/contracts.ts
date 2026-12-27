@@ -535,9 +535,8 @@ export interface ResultPublishingCapability {
     signal?: AbortSignal
   ): Promise<readonly PublishTarget[]>;
   // One batch → one execution: create-new imports via the create path, append via the append path.
-  // The reconcile filter (`publishableResults`) runs INSIDE; a result being present in the artifact
-  // is not consent to publish it. Deferred creation: this single call creates the execution WITH its
-  // results; it never invokes a remote runner.
+  // The publish flow supplies only reconciled, mapped results. Preflight decisions stay in local run
+  // history. This single call creates the execution with its results or appends to an existing one.
   publish(artifact: RunArtifact, request: PublishRequest, signal?: AbortSignal): Promise<PublishOutcome>;
 }
 

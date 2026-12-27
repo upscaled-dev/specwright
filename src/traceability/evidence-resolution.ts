@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileVersion, readFileVersion } from "./file-version";
 import { plural } from "../utils/text";
+import { fileInFolder } from "../utils/working-dir";
 
 // Conservative caps; the official Xray import size limits are undocumented (open item). A single
 // evidence file over the file cap, or one that would push the running total past the total cap, is
@@ -35,13 +36,20 @@ function refBaseName(ref: string): string {
 // The fs seam evidence resolution reads through; the `nodeEvidenceFs` default is swapped for a fake
 // map in tests so no real screenshot has to exist on disk.
 export interface EvidenceFs {
-  exists(absPath: string): boolean | Promise<boolean>;
+  exists(absPath: string, root: string): boolean | Promise<boolean>;
   read(absPath: string, maxBytes: number, version?: string, signal?: AbortSignal): Buffer | undefined | Promise<Buffer | undefined>;
   version?(absPath: string): Promise<string | undefined>;
 }
 
 export const nodeEvidenceFs: EvidenceFs = {
-  exists: async (file) => (await readFileVersion(file)) !== undefined,
+  exists: async (file, root) => {
+    try {
+      const resolved = await fileInFolder(file, root);
+      return resolved !== undefined && (await readFileVersion(resolved)) !== undefined;
+    } catch {
+      return false;
+    }
+  },
   version: readFileVersion,
   read: async (absPath, maxBytes, expected, signal) => {
     const file = await fs.promises.open(absPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
@@ -108,7 +116,7 @@ export async function resolveEvidencePath(
   let found: string | undefined;
   for (const root of roots) {
     const value = path.join(root, ref);
-    if (!await exists(value)) {continue;}
+    if (!await exists(value, root)) {continue;}
     if (found) {return undefined;}
     found = value;
   }

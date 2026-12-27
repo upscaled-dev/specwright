@@ -22,6 +22,7 @@ import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../../../traceability/adapt
 import {
   TraceabilityAdapterRegistry,
 } from "../../../traceability/adapter-registry";
+import { runPublishFlow, type PublishFlowDeps } from "../../../traceability/publish-flow";
 
 // The control surface a provider binds to run the shared contract suite. The in-memory adapter
 // implements it directly; a future Xray binding implements it over a mocked transport + credential
@@ -670,17 +671,39 @@ export function runAdapterContractTests(makeHarness: () => AdapterContractHarnes
       expect(url).toContain(mappedKey);
     });
 
-    it("publishes an artifact and returns a listed execution ref", async () => {
+    it("publishes the eligible result and returns a listed execution ref", async () => {
       const harness = await activatedHarness(makeHarness);
       await harness.connect();
-      const publishing = harness.adapter.resultPublishing;
-      expect(publishing).toBeDefined();
+      const publishing = harness.adapter.resultPublishing!;
+      const artifact = harness.makeArtifact();
+      const first = artifact.results[0]!;
+      const scenario = { ...first.scenario, name: "Excluded contract scenario", line: first.scenario.line + 6 };
+      const testKey = harness.orphanKey;
+      const run: RunArtifact = {
+        ...artifact,
+        results: [...artifact.results, { ...first, scenario, testKey }],
+        preflight: [{ scenario, testKey, state: "duplicate-mapping", outcome: "exclude" }],
+      };
+      const reportSuccess = vi.fn<PublishFlowDeps["reportSuccess"]>();
+      const unused = () => undefined;
+      await runPublishFlow({
+        runs: () => [run], publishing, changedSinceRun: () => 0, defaultProjectKey: "",
+        priorEntryFor: unused, jiraSearchAvailable: false, knownProjectKeys: [],
+        attachments: () => Promise.resolve({ available: false, suggestions: [], uploadLimitBytes: 0, evidenceStream: "evidence" }),
+        presentDialog: () => Promise.resolve({ runId: run.id, request: harness.publishRequest, attachments: [] }),
+        presentRetry: () => Promise.resolve(undefined), sealAttachments: () => [], attachFiles: vi.fn(),
+        beginPublish: unused, recordPublish: unused, withdrawPublish: unused,
+        reportNoRuns: unused, reportSuccess, reportPartialAttachments: unused, reportCancelled: unused,
+        reportFailure: (error) => {throw error;}, site: "", account: "", now: () => 1,
+      });
 
-      const outcome = await publishing!.publish(harness.makeArtifact(), harness.publishRequest);
+      expect(reportSuccess).toHaveBeenCalledOnce();
+      const [outcome] = reportSuccess.mock.calls[0]!;
+      expect(outcome.imported).toBe(artifact.results.length);
       expect(outcome.ref.kind).toBe("execution");
       expect(outcome.ref.key).toBeTruthy();
 
-      const targets = await publishing!.searchTargets("execution", "");
+      const targets = await publishing.searchTargets("execution", "");
       expect(targets.some((t) => t.ref.key === outcome.ref.key)).toBe(true);
     });
 

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { BoundedOutputTail, EXECUTION_LIMITS, truncationNotice } from "./execution-limits";
 import { errMsg, plural } from "../utils/text";
+import { tokenizeExecutableCommand } from "../utils/shell";
 import type { Logger } from "../utils/logger";
 import type { TerminationLease } from "./execution-admission";
 import { playwrightCliInvocation, stopPlaywrightCli, PLAYWRIGHT_STOP_GRACE_MS } from "./playwright-cli-cancellation";
@@ -233,63 +234,7 @@ export function resolveExecutableCommand(
 
 /** Parse a configured command line without invoking a shell or expanding its syntax. */
 export function parseExecutableCommand(command: string): ExecutableCommand {
-  const args: string[] = [];
-  let token = "";
-  let quote: "'" | '"' | undefined;
-  let escaped = false;
-  let started = false;
-  const push = (): void => {
-    if (!started) {return;}
-    args.push(token);
-    token = "";
-    started = false;
-  };
-  const source = command.trim();
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source.charAt(index);
-    if (escaped) {
-      token += character;
-      escaped = false;
-      started = true;
-      continue;
-    }
-    if (character === "\\" && quote !== "'") {
-      const next = source[index + 1];
-      const escapable = quote === '"'
-        ? next !== undefined && ['"', "\\", "$", "`"].includes(next)
-        : next !== undefined && (/\s/u.test(next) || ['"', "'", "\\"].includes(next));
-      if (escapable) {
-        escaped = true;
-        started = true;
-        continue;
-      }
-      token += character;
-      started = true;
-      continue;
-    }
-    if (quote !== undefined) {
-      if (character === quote) {quote = undefined;}
-      else {token += character;}
-      started = true;
-      continue;
-    }
-    if (character === "'" || character === '"') {
-      quote = character;
-      started = true;
-      continue;
-    }
-    if (/\s/u.test(character)) {
-      push();
-      continue;
-    }
-    if ("&|;<>".includes(character)) {
-      throw new Error(`Shell operator '${character}' is not supported in executable commands.`);
-    }
-    token += character;
-    started = true;
-  }
-  if (escaped || quote !== undefined) {throw new Error("Command has an unfinished quote or escape.");}
-  push();
+  const args = tokenizeExecutableCommand(command).map(({ value }) => value);
   const [executable, ...parsedArgs] = args;
   if (!executable) {throw new Error("Command cannot be empty");}
   const safeArgs = /(^|[\\/])npx(?:\.cmd)?$/i.test(executable) && !parsedArgs.includes("--no-install")

@@ -104,7 +104,7 @@ export async function pruneAttachmentSpool(
   return spool.deleteCandidates(candidates);
 }
 
-/** Owns immutable attachment bytes below the extension global storage directory. */
+/** Owns immutable attachment bytes below the extension's workspace storage directory. */
 export class AttachmentSpool {
   private readonly directory: string;
 

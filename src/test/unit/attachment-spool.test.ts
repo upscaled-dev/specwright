@@ -397,6 +397,29 @@ describe("AttachmentSpool", () => {
     await expect(future.openSnapshot(snapshot!)).rejects.toThrow();
   });
 
+  it.each(["file count", "bytes"] as const)("applies the %s quota inside each workspace", async (quota) => {
+    const root = tempRoot();
+    const source = path.join(root, "report.zip");
+    fs.writeFileSync(source, "confirmed");
+    const first = supportedSpool(path.join(root, "workspace-a"));
+    const secondRoot = path.join(root, "workspace-b");
+    const second = supportedSpool(secondRoot);
+    const directory = path.join(secondRoot, "attachment-spool");
+    fs.mkdirSync(directory, { recursive: true });
+    const count = quota === "file count" ? 100 : 2;
+    for (let index = 0; index < count; index++) {
+      const file = path.join(directory, `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+      fs.writeFileSync(file, "");
+      if (quota === "bytes") {fs.truncateSync(file, JIRA_ATTACHMENT_MAX_BYTES);}
+    }
+
+    await expect(second.seal([source])).rejects.toThrow("Local attachment storage is full");
+    const [snapshot] = await first.seal([source]);
+    expect((await snapshotBytes(first, snapshot!)).toString()).toBe("confirmed");
+    expect(await first.cleanupCandidates()).toEqual([]);
+    expect(fs.readdirSync(directory)).toHaveLength(count);
+  });
+
   it("keeps candidate bytes retryable when durable reference removal fails", async () => {
     const root = tempRoot();
     const storage = path.join(root, "storage");

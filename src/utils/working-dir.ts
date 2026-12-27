@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { quoteExecutableArgument, tokenizeExecutableCommand } from "./shell";
 
 export const PLAYWRIGHT_CONFIG_NAMES = [
   "playwright.config.ts",
@@ -19,6 +20,20 @@ export function relativeChildPath(root: string, file: string, paths: path.Platfo
   const relative = paths.relative(root, file);
   return relative && relative !== ".." && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative)
     ? relative : undefined;
+}
+
+/** Resolve a file through its workspace root while rejecting links below that root. */
+export async function fileInFolder(
+  file: string, root: string | undefined, resolveRoot: (root: string) => Promise<string> = fs.promises.realpath,
+): Promise<string | undefined> {
+  if (!path.isAbsolute(file)) {return undefined;}
+  if (!root) {return file;}
+  const relative = relativeChildPath(root, file);
+  if (relative === undefined) {return undefined;}
+  const resolvedRoot = await resolveRoot(root);
+  const resolvedFile = await fs.promises.realpath(file);
+  const expected = path.join(resolvedRoot, relative);
+  return path.relative(expected, resolvedFile) === "" ? resolvedFile : undefined;
 }
 
 function comparable(p: string, caseInsensitive: boolean): string {
@@ -170,10 +185,12 @@ function anyOf(alternatives: readonly string[]): string {
 
 type PathSyntax = ReturnType<typeof pathSyntax>;
 
+const WINDOWS_PATH_SEPARATOR = String.raw`[/\\]`;
+
 /** The path's own shape decides, so Windows filters can be checked on any host. */
 function pathSyntax(values: readonly string[]) {
   return values.some((value) => path.win32.isAbsolute(value) && !path.posix.isAbsolute(value))
-    ? { windows: true, paths: path.win32, separator: String.raw`[/\\]`, nameCharacter: String.raw`[^/\\]` }
+    ? { windows: true, paths: path.win32, separator: WINDOWS_PATH_SEPARATOR, nameCharacter: String.raw`[^/\\]` }
     : { windows: false, paths: path.posix, separator: "/", nameCharacter: "[^/]" };
 }
 
@@ -183,6 +200,98 @@ function pathPattern(value: string, { paths, separator }: PathSyntax): string {
 
 function escapeRegex(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const PATH_OPTIONS = new Set([
+  "-c", "--config", "--tsconfig", "--output", "--last-failed-file", "--test-list", "--test-list-invert",
+]);
+const REPORTER_OPTIONS = new Set(["--reporter", "--add-reporter"]);
+const TEXT_OPTIONS = new Set(["-g", "--grep", "-G", "--grep-invert", "-e", "--eval", "-p", "--print"]);
+
+// A group or alternative can introduce an absolute path, optionally after a start anchor.
+const UNESCAPED = String.raw`(?<!\\)(?:\\\\)*`;
+const SELECTOR_BRANCH = String.raw`(?:^/\^?|${UNESCAPED}(?:(?:\((?:\?[:!=])?|\|)\^?|\.\*\?\^))`;
+const ENCODED_WINDOWS_SEPARATOR = escapeRegex(WINDOWS_PATH_SEPARATOR);
+const ABSOLUTE_SELECTOR_PATH = String.raw`(?:\\?/(?!\))|\\\\|[a-z]:(?:\\?/|\\\\|${ENCODED_WINDOWS_SEPARATOR})|${ENCODED_WINDOWS_SEPARATOR.repeat(2)})`;
+const SELECTOR_PATH_OR_CLASS = new RegExp(
+  String.raw`(${SELECTOR_BRANCH})${ABSOLUTE_SELECTOR_PATH}|${UNESCAPED}\[(?:\\.|[^\\\]])*(?:\]|$)`,
+  "gi"
+);
+
+/** Redact workspace paths in argv. A null physical root means workspace resolution failed. */
+export function redactWorkspaceCommand(command: string, root?: string, physicalRoot?: string | null): string {
+  let tokens: ReturnType<typeof tokenizeExecutableCommand>;
+  try {tokens = tokenizeExecutableCommand(command);}
+  catch {return "[Command unavailable]";}
+
+  const roots = new Set([root, physicalRoot].filter((value) => typeof value === "string"));
+  let end = 0;
+  let display = "";
+  let projects = false;
+  const argumentsInOrder = tokens.values();
+  for (const token of argumentsInOrder) {
+    const attachedConfig = token.value.startsWith("-c") && token.value.length > 2;
+    const equals = token.value.indexOf("=");
+    const option = attachedConfig ? "-c" : equals === -1 ? token.value : token.value.slice(0, equals);
+    const selector = token !== tokens[0] && /^\/.*\/[gi]*(?::\d+(?::\d*)?)?$/.test(token.value);
+    const generatedSelector = selector && (token.value.startsWith("/^") || token.value.startsWith("/(?:^|")) &&
+      token.value.includes(String.raw`\.feature\.spec\.`);
+    if (option.startsWith("-")) {projects = option === "--project" && equals === -1;}
+    else if (projects && !generatedSelector) {continue;}
+    if (TEXT_OPTIONS.has(option) && equals === -1) {argumentsInOrder.next(); continue;}
+    const isReporter = REPORTER_OPTIONS.has(option);
+    const isPathOption = PATH_OPTIONS.has(option) || isReporter;
+    const inline = isPathOption && (attachedConfig || equals !== -1);
+    const argument = isPathOption && !inline ? argumentsInOrder.next().value : token;
+    if (!argument || (!isPathOption && token.value.startsWith("-"))) {continue;}
+    if (generatedSelector && physicalRoot === null) {return "[Command unavailable]";}
+
+    const prefix = inline ? token.value.slice(0, attachedConfig ? 2 : equals + 1) : "";
+    const value = argument.value.slice(prefix.length);
+    const redacted = isReporter ? value.split(",").map((part) => {
+      const reporter = part.trim();
+      return part.replace(reporter, () => redactWorkspaceArgument(reporter, roots));
+    }).join(",") : selector && !isPathOption ? redactWorkspaceSelector(value, roots) : redactWorkspaceArgument(value, roots);
+    if (redacted === value) {continue;}
+    display += command.slice(end, argument.start) + prefix + quoteExecutableArgument(redacted);
+    end = argument.end;
+  }
+  return display + command.slice(end);
+}
+
+function redactWorkspaceSelector(value: string, roots: ReadonlySet<string>): string {
+  const prefixes = [...roots].map((root) => {
+    const syntax = pathSyntax([root]);
+    const canonical = canonicalCwd(root, syntax.windows);
+    return pathPattern(canonical, syntax) + (canonical.endsWith(syntax.paths.sep) ? "" : syntax.separator);
+  }).sort((left, right) => right.length - left.length);
+  let start = 0;
+  let display = "";
+  for (const branch of value.matchAll(SELECTOR_PATH_OR_CLASS)) {
+    const [, opening] = branch;
+    if (opening === undefined) {continue;}
+    const branchStart = branch.index + opening.length;
+    const prefix = prefixes.find((candidate) => value.startsWith(candidate, branchStart));
+    if (prefix === undefined) {return "[Path unavailable]";}
+    display += value.slice(start, branchStart);
+    start = branchStart + prefix.length;
+  }
+  return display + value.slice(start);
+}
+
+function redactWorkspaceArgument(value: string, roots: ReadonlySet<string>): string {
+  for (const root of roots) {
+    const { paths, windows } = pathSyntax([root]);
+    if (!paths.isAbsolute(value)) {continue;}
+    const canonical = canonicalCwd(root, windows);
+    const relative = relativeChildPath(canonical, value, paths);
+    if (relative !== undefined) {
+      return windows && value.includes("/") ? relative.replaceAll("\\", "/") : relative;
+    }
+    if (paths.relative(canonical, value) === "") {return ".";}
+  }
+  // A workspace link can change during the run. An unmatched absolute path might point to its old target.
+  return pathSyntax([value]).paths.isAbsolute(value) ? "[Path unavailable]" : value;
 }
 
 /**

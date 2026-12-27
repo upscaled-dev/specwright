@@ -1,7 +1,7 @@
 import { constants, promises as fs } from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { relativeChildPath } from "../utils/working-dir";
+import { fileInFolder, relativeChildPath } from "../utils/working-dir";
 import type { Logger } from "../utils/logger";
 import { fileVersion } from "../traceability/file-version";
 import { EVIDENCE_MAX_FILE_BYTES, nodeEvidenceFs } from "../traceability/evidence-resolution";
@@ -16,19 +16,6 @@ export interface DefectFile {
 
 export function inFolder(root: string, file: string): boolean {
   return relativeChildPath(root, file) !== undefined;
-}
-
-async function fileInFolder(
-  file: string, root: string | undefined, resolveRoot: (root: string) => Promise<string> = fs.realpath,
-): Promise<string | undefined> {
-  if (!path.isAbsolute(file)) {return undefined;}
-  if (!root) {return file;}
-  if (!inFolder(root, file)) {return undefined;}
-  const resolvedRoot = await resolveRoot(root);
-  const resolvedFile = await fs.realpath(file);
-  const expected = path.join(resolvedRoot, path.relative(root, file));
-  return inFolder(resolvedRoot, resolvedFile) && path.relative(expected, resolvedFile) === ""
-    ? resolvedFile : undefined;
 }
 
 async function inspectDefectFile(file: string): Promise<Pick<DefectFile, "version" | "size"> | undefined> {

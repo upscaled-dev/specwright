@@ -78,6 +78,8 @@ const PREFLIGHT_STATE_LABEL: Record<PreflightState, string> = {
   "not-in-target-plan": "not in the target plan",
 };
 
+const NO_ATTACHMENT_STORAGE = "Workspace attachment storage is unavailable. Attach the original files in Jira.";
+
 const NO_PUBLISHABLE_RUNS_MESSAGE = "No local runs to publish yet. Run mapped scenarios first.";
 
 class PublishSiteChangedError extends Error {
@@ -114,7 +116,7 @@ export interface TraceabilityPublishCommandDeps {
 }
 
 export class TraceabilityPublishCommands {
-  private readonly attachmentSpool: AttachmentSpool;
+  private readonly attachmentSpool: AttachmentSpool | undefined;
   private readonly retries = new Map<string, Promise<PendingAttachmentsResult>>();
   private publishInFlight: Promise<void> | undefined;
   // The open form is waiting on the user, so its publish has nothing sealed, sent, or recorded yet.
@@ -122,8 +124,7 @@ export class TraceabilityPublishCommands {
 
   constructor(private readonly logger: Logger, private readonly deps: TraceabilityPublishCommandDeps) {
     const root = deps.attachmentSpoolRoot();
-    if (root === undefined) {throw new Error("Attachment spool storage is unavailable.");}
-    this.attachmentSpool = new AttachmentSpool(root, logger);
+    this.attachmentSpool = root === undefined ? undefined : new AttachmentSpool(root, logger);
   }
 
   public async runAndPublish(...args: unknown[]): Promise<void> {
@@ -302,6 +303,7 @@ export class TraceabilityPublishCommands {
           })),
         sealAttachments: async (files, limit, signal, evidence) => {
           if (!files.length) {return [];}
+          if (this.attachmentSpool === undefined) {throw new Error(NO_ATTACHMENT_STORAGE);}
           cleanup ??= this.cleanupAttachmentSpool();
           await cleanup;
           return this.attachmentSpool.seal(files, limit, signal, (progress) => {
@@ -310,7 +312,7 @@ export class TraceabilityPublishCommands {
         },
         reportStatus: (text) => flow.setBusyText(text),
         discardAttachments: (files) =>
-          this.attachmentSpool.discard(files.filter(isAttachmentSnapshot)),
+          this.attachmentSpool?.discard(files.filter(isAttachmentSnapshot)),
         beginPublish: async (attempt) => {
           await requireLedger().begin(attempt);
           // Until the provider answers, this ID is all an interrupted publish has; tie it to the log.
@@ -318,7 +320,7 @@ export class TraceabilityPublishCommands {
         },
         recordPublish: async (entry) => {
           const evicted = await requireLedger().record(entry);
-          this.attachmentSpool.discard(evicted);
+          this.attachmentSpool?.discard(evicted);
           published = true;
         },
         withdrawPublish: async (attempt) => {
@@ -426,7 +428,7 @@ export class TraceabilityPublishCommands {
       ? await this.deps.publishLedger()?.clear()
       : undefined;
     const entries = cleared?.removed ?? 0;
-    if (cleared !== undefined) {this.attachmentSpool.discard(cleared.snapshots);}
+    if (cleared !== undefined) {this.attachmentSpool?.discard(cleared.snapshots);}
     vscode.window.showInformationMessage(clearedHistoryMessage(runs, entries));
     if (runs === 0 && entries === 0) {return;}
     await this.deps.rebuild("clearing run history");
@@ -467,7 +469,7 @@ export class TraceabilityPublishCommands {
     const identity = publicationIdentity(entry);
     const { remaining, uploaded, retryable, notes } = await retryPendingAttachments({
       entry, ledger,
-      discard: (files) => this.attachmentSpool.discard(files),
+      discard: (files) => this.attachmentSpool?.discard(files),
       upload: (files, reserveRetry) => this.attachFiles(site, execution, files, {
         operationId: entry.operationId, reserveRetry,
       }),
@@ -493,6 +495,7 @@ export class TraceabilityPublishCommands {
   }
 
   private async cleanupAttachmentSpool(): Promise<void> {
+    if (this.attachmentSpool === undefined) {return;}
     const ledger = this.deps.publishLedger();
     await pruneAttachmentSpool(
       this.attachmentSpool,
@@ -512,7 +515,8 @@ export class TraceabilityPublishCommands {
       reportGlobs: this.deps.config.xrayReportGlob,
       attachTo: this.deps.config.xrayAttachTo,
       jiraAvailable: credentials !== undefined,
-      sealingAvailable: this.attachmentSpool.supported,
+      sealingAvailable: this.attachmentSpool?.supported === true,
+      ...(this.attachmentSpool === undefined ? { sealingUnavailableReason: NO_ATTACHMENT_STORAGE } : {}),
       findFiles: async (glob) =>
         (await vscode.workspace.findFiles(glob, undefined, 50)).map((uri) => uri.fsPath),
       fileSize: (filePath) => this.fileSizeOrUndefined(filePath),
@@ -566,11 +570,12 @@ export class TraceabilityPublishCommands {
   ): Promise<AttachmentUploadResult> {
     return this.deps.workspaceTrust.run(async (trustedSignal) => {
       const isSiteCurrent = (): boolean => site === this.deps.siteUrl();
-      const blocked = (): AttachmentUploadResult => ({
+      const blocked = (reason = "Connect Jira access for the original site to upload these files."): AttachmentUploadResult => ({
         failed: [], cancelled: [],
-        blocked: files.map((file) => ({ file, reason: "Connect Jira access for the original site to upload these files." })),
+        blocked: files.map((file) => ({ file, reason })),
       });
       if (!isSiteCurrent()) {return blocked();}
+      if (this.attachmentSpool === undefined) {return blocked(NO_ATTACHMENT_STORAGE);}
       const credentials = await this.deps.jiraCredentials(site);
       if (credentials === undefined || !isSiteCurrent()) {
         return blocked();

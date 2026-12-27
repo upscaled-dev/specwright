@@ -188,7 +188,7 @@ export class CommandManager {
       this.clearCommands();
       // The only place the extension root reaches this class; the board's tab icon resolves against it.
       this.extensionUri = context.extensionUri;
-      this.attachmentSpoolRoot = context.globalStorageUri?.fsPath;
+      this.attachmentSpoolRoot = context.storageUri?.fsPath;
       this.diagnosticsCommands = new DiagnosticsCommands(this.logger, context);
 
       const commands: CommandOptions[] = [

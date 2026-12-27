@@ -257,7 +257,7 @@ Those modifiers work with the mouse too: Shift-click selects a range, and Cmd/Ct
 
 ### Evidence and report attachments
 
-Specwright can capture Playwright evidence such as screenshots, traces, and videos from the local run. `playwrightBddRunner.xray.attachTo` controls where per-test evidence goes:
+Specwright can capture Playwright evidence such as screenshots, traces, and videos from the local run. Per-test evidence must be a regular file under the workspace folder. A linked workspace folder is supported. Evidence paths that pass through links within the workspace are skipped. `playwrightBddRunner.xray.attachTo` controls where per-test evidence goes:
 
 - `evidence`: embed it in the Xray result payload.
 - `issue`: upload it to the execution's Jira issue.
@@ -269,7 +269,7 @@ Jira credentials are required for issue uploads. If `issue` or `both` is selecte
 
 Rename files that contain Jira's unsupported characters (`\`, `/`, `"`, `%`, `:`, `$`, `?`, and `*`) before attaching them. The dialog marks files it cannot attach. If an optional issue evidence file cannot be prepared for upload, publishing continues and reports the skipped evidence. Use the retry action for refused uploads. It checks the current Jira limit and uploads pending files without repeating the result import. If an upload outcome is unknown, check the Jira issue for the named file. The other pending files remain available to retry.
 
-Specwright keeps sealed attachment copies in local extension storage and prunes copies older than seven days during attachment operations. The local storage limit is 4 GiB across up to 100 files, including pending files. Each publish dialog accepts up to 64 choices.
+Specwright keeps sealed attachment copies in each workspace's extension storage and prunes copies older than seven days during attachment operations in that workspace. Each workspace can store up to 4 GiB across 100 files, including pending files. Each publish dialog accepts up to 64 choices. If workspace storage is unavailable, you can still publish results and attach the originals directly in Jira. Pending copies saved in global extension storage by an older version may need to be reattached from the originals.
 
 When Jira attachments upload, VS Code shows one cancellable notification for the batch. It names the active file, file number, transferred bytes, and overall progress. Specwright verifies each sealed copy before uploading it, then waits for Jira's response before marking the batch complete. The Publish tab mirrors preparation, import, and upload status while its form is busy. Retrying pending files shows the native notification only and never imports the results again.
 

@@ -21,6 +21,7 @@ import {
   canonicalCwd,
   findNearestPlaywrightConfigDir,
   isSameOrInsideDir,
+  redactWorkspaceCommand,
   toPathFilterRegex,
   workspaceFolderRootFor,
 } from "../utils/working-dir";
@@ -759,9 +760,9 @@ export class TestExecutor {
     progress: RunProgressObserver | undefined,
     allowSelectedBatchSplit = true
   ): Promise<ScenarioPlaywrightAttempt> {
-    const { reportCommand: command } = this.commandBuilder().buildScenarioCommandParts(options);
+    const { playwrightCommand: command, reportCommand } = this.commandBuilder().buildScenarioCommandParts(options);
 
-    if (options.sourceTargets !== undefined && selectedBatchCommandTooLarge(command)) {
+    if (options.sourceTargets !== undefined && selectedBatchCommandTooLarge(reportCommand)) {
       const result = infrastructureResult(
         start,
         "The exact selected-test command exceeds the safe cross-platform argument limit. " +
@@ -792,7 +793,7 @@ export class TestExecutor {
       let commandResult: CommandResult;
       try {
         commandResult = await this.shellRunner(
-          command,
+          reportCommand,
           workingDir,
           { PLAYWRIGHT_JSON_OUTPUT_NAME: report.jsonPath, ...(live?.env ?? {}) },
           signal,
@@ -1224,8 +1225,9 @@ export class TestExecutor {
 
     try {
       const playwright = "scopedPlaywright" in commands ? await commands.scopedPlaywright(workingDir) : commands;
-      command = playwright.reportCommand;
-      if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(command)) {
+      const { playwrightCommand, reportCommand } = playwright;
+      command = playwrightCommand;
+      if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(reportCommand)) {
         throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
       }
       report = this.createTemporaryReport();
@@ -1234,7 +1236,7 @@ export class TestExecutor {
       let commandResult: CommandResult;
       try {
         commandResult = await this.shellRunner(
-          command,
+          reportCommand,
           workingDir,
           { PLAYWRIGHT_JSON_OUTPUT_NAME: report.jsonPath, ...(live?.env ?? {}) },
           signal,
@@ -1401,15 +1403,20 @@ export class TestExecutor {
     else {shutdown.addEventListener("abort", stop, { once: true });}
     try {
       const workspaceRoot = this.workspaceRootFor(workingDir);
+      const physicalRoot = workspaceRoot && !shutdown.aborted
+        ? fs.promises.realpath(workspaceRoot).catch(() => null)
+        : undefined;
       const scoped = scopeArtifactDetails(details, artifactTarget, workingDir);
       const invocation = artifactTarget !== undefined && !Array.isArray(artifactTarget)
         ? artifactTarget as ArtifactCaptureTarget
         : undefined;
       const versions = shutdown.aborted ? undefined :
         await Promise.race([stopped, captureFileVersions(scoped, workspaceRoot, shutdown)]);
+      const alias = await Promise.race([stopped, physicalRoot]);
       const shard = {
         workingDir,
-        command: this.commandSummary(command, workspaceRoot),
+        command: workspaceRoot !== undefined && shutdown.aborted && alias === undefined
+          ? "[Command unavailable]" : redactWorkspaceCommand(command, workspaceRoot, alias),
         success,
         exitCode,
         details: scoped,
@@ -1436,16 +1443,6 @@ export class TestExecutor {
   private workspaceRootFor(workingDir: string): string | undefined {
     const folders = this.workspace.workspaceFolders;
     return (folders?.find((f) => isSameOrInsideDir(workingDir, f.uri.fsPath)) ?? folders?.[0])?.uri.fsPath;
-  }
-
-  // A publish-safe command summary: strip the JSON reporter we inject for result mapping, forward-
-  // slash separators, and relativize any absolute workspace path so shard info never leaks the tree.
-  private commandSummary(command: string, workspaceRoot: string | undefined): string {
-    let summary = command.replaceAll(" --reporter=json", "").split(path.sep).join("/");
-    if (workspaceRoot !== undefined) {
-      summary = summary.replaceAll(`${normalizePathKey(workspaceRoot)}/`, "");
-    }
-    return summary;
   }
 
   /** Parse the JSON report into a RunOutputResult and fire the matching success/failure event. */

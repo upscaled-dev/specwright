@@ -160,8 +160,15 @@ export async function captureFileVersions(
   details: readonly ScenarioResult[], root: string | undefined, signal?: AbortSignal
 ): Promise<Map<string, string>> {
   const versions = new Map<string, string>();
+  // A path can play both roles. Capture its source version first; evidence reads still use lstat.
+  for (const { featurePath } of details) {
+    if (signal?.aborted) {return versions;}
+    const key = normalizePathKey(featurePath);
+    if (versions.has(key) || evidenceRef(key, root) === undefined) {continue;}
+    versions.set(key, await readFileVersion(featurePath, "source") ?? "missing");
+  }
   for (const detail of details) {
-    for (const file of [detail.featurePath, ...detail.attachmentPaths ?? []]) {
+    for (const file of detail.attachmentPaths ?? []) {
       if (signal?.aborted) {return versions;}
       const key = normalizePathKey(file);
       if (versions.has(key) || evidenceRef(key, root) === undefined) {continue;}

@@ -7,8 +7,197 @@ import {
   findNearestPlaywrightConfigDir,
   generatedSpecFilter,
   isSameOrInsideDir,
+  redactWorkspaceCommand,
   toPathFilterRegex,
 } from "../../utils/working-dir";
+import { parseExecutableCommand } from "../../core/bounded-command-runner";
+import { quoteExecutableArgument } from "../../utils/shell";
+
+it("redacts a Windows workspace from a raw path and a generated selector without changing regex escapes", () => {
+  const workspace = String.raw`z:\shop (1)`;
+  const root = String.raw`Z:\shop (1)\.features-gen`;
+  const spec = path.win32.join(root, "pay.feature.spec.js");
+  const pattern = generatedSpecFilter(root, new Map([[spec, spec]]), "//");
+  const grep = String.raw`Pay \(card\)\s+--reporter=blob$`;
+  const command = [
+    "npx playwright test", quoteExecutableArgument(pattern), "--grep", quoteExecutableArgument(grep),
+    "--config", quoteExecutableArgument(String.raw`Z:\shop (1)\playwright.config.ts`),
+  ].join(" ");
+  const summary = redactWorkspaceCommand(command, workspace);
+  const args = parseExecutableCommand(summary).args;
+
+  expect(summary).not.toContain("shop");
+  expect(args[3]).toContain(String.raw`pay\.feature\.spec\.js`);
+  expect(args.slice(4)).toEqual(["--grep", grep, "--config", "playwright.config.ts"]);
+});
+
+it("redacts inline Windows path values and an exact workspace argument", () => {
+  const workspace = String.raw`c:\work`;
+  const command = `npx playwright test --config="c:/work/playwright.config.ts" --output ${quoteExecutableArgument(String.raw`C:\work`)}`;
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, workspace)).args).toEqual([
+    "--no-install", "playwright", "test", "--config=playwright.config.ts", "--output", ".",
+  ]);
+});
+
+it("redacts an inline tsconfig and attached short config argument", () => {
+  const command = 'npx playwright test --tsconfig="/app/ts config.json" -c"/app/playwright.config.cjs"';
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, "/app")).args.slice(3)).toEqual([
+    "--tsconfig=ts config.json", "-cplaywright.config.cjs",
+  ]);
+});
+
+it.each(["/app", "/app.v2"])("does not redact title filters rooted at %s", (workspace) => {
+  const grep = `/${workspace.slice(1).replace(".", "\\.")}/users/\\d+/`;
+  const command = [
+    "npx playwright test",
+    "--grep", quoteExecutableArgument(grep),
+    `--grep-invert=${quoteExecutableArgument(grep)}`,
+    "--config", `${workspace}/playwright.config.ts`,
+  ].join(" ");
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, workspace)).args.slice(3)).toEqual([
+    "--grep", grep, `--grep-invert=${grep}`, "--config", "playwright.config.ts",
+  ]);
+});
+
+it("preserves a positional Playwright regex with flags and still redacts path arguments", () => {
+  const filter = String.raw`/pay\.feature\.spec\.js$/gi`;
+  const locationFilter = String.raw`/pay\.feature\.spec\.js$/i:6:3`;
+  const absoluteFilter = String.raw`/^\/other\/pay\.feature\.spec\.js$/i`;
+  const command = [
+    "npx playwright test", quoteExecutableArgument(filter), quoteExecutableArgument(locationFilter),
+    quoteExecutableArgument(absoluteFilter),
+    "/app/pay.feature.spec.js", "--config", "/app/i",
+  ].join(" ");
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, "/app")).args.slice(3)).toEqual([
+    filter, locationFilter, "[Path unavailable]", "pay.feature.spec.js", "--config", "i",
+  ]);
+});
+
+it("redacts absolute branches in grouped positional selectors", () => {
+  const paths = [
+    String.raw`/(?:^/app/pay\.spec\.js$|^/app/refund\.spec\.js$)/i`,
+    String.raw`/(/app/pay\.spec\.js$)/i`,
+    String.raw`/(^/app/pay\.feature\.spec\.js$|^/private/outside/third\.spec\.js$)/i`,
+    String.raw`/(?:^/app/pay\.feature\.spec\.js$|^/private/outside/third\.spec\.js$)/i`,
+    String.raw`/pay[(/]card\.spec\.js$/i`,
+  ];
+  const command = ["npx playwright test", ...paths.map(quoteExecutableArgument)].join(" ");
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, "/app")).args.slice(3)).toEqual([
+    String.raw`/(?:^pay\.spec\.js$|^refund\.spec\.js$)/i`,
+    String.raw`/(pay\.spec\.js$)/i`,
+    "[Path unavailable]", "[Path unavailable]", paths[4],
+  ]);
+});
+
+it.each(["cd /app && false", 'npx playwright test --config "/app'])(
+  "uses a placeholder for a command without literal argv (%s)", (command) => {
+    expect(redactWorkspaceCommand(command, "/app")).toBe("[Command unavailable]");
+  }
+);
+
+it("redacts each reporter module path and the selector following an inline project", () => {
+  const root = "/app.v2";
+  const spec = `${root}/.features-gen/pay.feature.spec.js`;
+  const pattern = generatedSpecFilter(`${root}/.features-gen`, new Map([[spec, spec]]), "//");
+  const command = `npx playwright test --project=chromium ${quoteExecutableArgument(pattern)} --reporter=list,${root}/my.js,json`;
+  const args = parseExecutableCommand(redactWorkspaceCommand(command, root)).args;
+
+  expect(args[3]).toBe("--project=chromium");
+  expect(args[4]).not.toContain("app");
+  expect(args[4]).toContain(String.raw`pay\.feature\.spec\.js`);
+  expect(args[5]).toBe("--reporter=list,my.js,json");
+});
+
+it("redacts a generated selector after separate project names and preserves the names", () => {
+  const root = "/app.v2";
+  const spec = `${root}/.features-gen/pay.feature.spec.js`;
+  const pattern = generatedSpecFilter(`${root}/.features-gen`, new Map([[spec, spec]]), "//");
+  const command = `npx playwright test --project shop "${root}/team" ${quoteExecutableArgument(pattern)}`;
+  const args = parseExecutableCommand(redactWorkspaceCommand(command, root)).args;
+
+  expect(args.slice(3, 6)).toEqual(["--project", "shop", `${root}/team`]);
+  expect(args[6]).not.toContain("app");
+  expect(args[6]).toContain(String.raw`pay\.feature\.spec\.js`);
+});
+
+it.each([
+  ["/var/project", "/private/var/project", "/private/var/project", true],
+  ["/private/var/project", "/var/project", "/private/var/project", true],
+  ["/private/var/project", "/var/project", "/var/project", true],
+  ["/var/project", "/private/var/project", "/outside/private/var/project", false],
+] as const)("redacts selector roots with workspace %s and physical root %s (selector root %s)",
+  (workspace, physicalRoot, selectorRoot, verified) => {
+    const selector = (root: string): string => {
+      const spec = `${root}/pay.feature.spec.js`;
+      return generatedSpecFilter(root, new Map([[spec, spec]]), "//");
+    };
+    const command = `npx playwright test ${quoteExecutableArgument(selector(`${selectorRoot}/.features-gen`))}`;
+    const args = parseExecutableCommand(redactWorkspaceCommand(command, workspace, physicalRoot)).args;
+
+    expect(args[3]).toBe(verified ? selector(".features-gen") : "[Path unavailable]");
+  }
+);
+
+it("preserves workspace-shaped directories within selected spec paths and relative fallbacks", () => {
+  const workspace = "/app";
+  const elsewhere = toPathFilterRegex(workspace, "features/app/pay.feature");
+  const selector = (root: string): string => {
+    const spec = `${root}/shop/features/app/pay.feature.spec.js`;
+    return generatedSpecFilter(root, new Map([[spec, spec]]), elsewhere);
+  };
+  const command = `npx playwright test ${quoteExecutableArgument(selector(`${workspace}/.features-gen`))}`;
+
+  expect(parseExecutableCommand(redactWorkspaceCommand(command, workspace)).args[3]).toBe(selector(".features-gen"));
+});
+
+it.each(["Z:\\", String.raw`\\nas\shared`])("relativizes command paths from Windows volume %s", (workspace) => {
+  const root = path.win32.join(workspace, ".features-gen");
+  const spec = path.win32.join(root, "pay.feature.spec.js");
+  const selector = generatedSpecFilter(root, new Map([[spec, spec]]), "//");
+  const config = path.win32.join(workspace, "playwright.config.ts");
+  const command = `npx playwright test ${quoteExecutableArgument(selector)} --config ${quoteExecutableArgument(config)}`;
+  const args = parseExecutableCommand(redactWorkspaceCommand(command, workspace)).args;
+
+  expect(args.slice(3)).toEqual([
+    String.raw`/^(?:\.features-gen[/\\]pay\.feature\.spec\.js$|(?!\.features-gen[/\\])(?=.*\.feature\.spec\.[jt]s$).*?)/`,
+    "--config", "playwright.config.ts",
+  ]);
+});
+
+it.each([String.raw`C:\previous`, String.raw`\\server\share\previous`])(
+  "withholds unverified Windows path arguments from %s", (root) => {
+    const spec = path.win32.join(root, "pay.feature.spec.js");
+    const pattern = generatedSpecFilter(root, new Map([[spec, spec]]), "//");
+    const config = path.win32.join(root, "playwright.config.ts");
+    const reporter = path.win32.join(root, "my.js");
+    const command = [
+      "npx playwright test", quoteExecutableArgument(pattern), "--config", quoteExecutableArgument(config),
+      `--reporter=${quoteExecutableArgument(`list,${reporter}`)}`,
+    ].join(" ");
+    const args = parseExecutableCommand(redactWorkspaceCommand(command, String.raw`Z:\shop`)).args;
+
+    expect(args.slice(3)).toEqual([
+      "[Path unavailable]", "--config", "[Path unavailable]", "--reporter=list,[Path unavailable]",
+    ]);
+  }
+);
+
+it.each([String.raw`C:\shared\pay.feature`, String.raw`\\server\share\pay.feature`])(
+  "withholds the Windows path in a generated selector's fallback for %s", (source) => {
+    const workspace = String.raw`C:\project`;
+    const root = path.win32.join(workspace, ".features-gen");
+    const spec = path.win32.join(root, "pay.feature.spec.js");
+    const pattern = generatedSpecFilter(root, new Map([[spec, spec]]), toPathFilterRegex(workspace, source));
+    const command = `npx playwright test ${quoteExecutableArgument(pattern)}`;
+
+    expect(parseExecutableCommand(redactWorkspaceCommand(command, workspace)).args[3]).toBe("[Path unavailable]");
+  }
+);
 
 describe("generatedSpecFilter", () => {
   function matcher(root: string, scopes: Record<string, string | undefined>, elsewhere: string): RegExp {

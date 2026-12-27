@@ -44,3 +44,62 @@ function windowsQuote(value: string): string {
   escaped += "\\".repeat(backslashes * 2);
   return `"${escaped}"`;
 }
+
+/** Read literal argv with source spans for callers that need to preserve the original spelling. */
+export function tokenizeExecutableCommand(command: string): Array<{ value: string; start: number; end: number }> {
+  const tokens: Array<{ value: string; start: number; end: number }> = [];
+  const offset = command.length - command.trimStart().length;
+  let token = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  let start: number | undefined;
+  const push = (end: number): void => {
+    if (start === undefined) {return;}
+    tokens.push({ value: token, start: offset + start, end: offset + end });
+    token = "";
+    start = undefined;
+  };
+  const source = command.trim();
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source.charAt(index);
+    if (start === undefined && /\s/u.test(character)) {continue;}
+    start ??= index;
+    if (escaped) {
+      token += character;
+      escaped = false;
+      continue;
+    }
+    if (character === "\\" && quote !== "'") {
+      const next = source[index + 1];
+      const escapable = quote === '"'
+        ? next !== undefined && ['"', "\\", "$", "`"].includes(next)
+        : next !== undefined && (/\s/u.test(next) || ['"', "'", "\\"].includes(next));
+      if (escapable) {
+        escaped = true;
+        continue;
+      }
+      token += character;
+      continue;
+    }
+    if (quote !== undefined) {
+      if (character === quote) {quote = undefined;}
+      else {token += character;}
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      continue;
+    }
+    if (/\s/u.test(character)) {
+      push(index);
+      continue;
+    }
+    if ("&|;<>".includes(character)) {
+      throw new Error(`Shell operator '${character}' is not supported in executable commands.`);
+    }
+    token += character;
+  }
+  if (escaped || quote !== undefined) {throw new Error("Command has an unfinished quote or escape.");}
+  push(source.length);
+  return tokens;
+}

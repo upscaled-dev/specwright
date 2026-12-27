@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { makeFeatureStepResolver } from "../../xray/feature-step-resolver";
-import { RunArtifactStore } from "../../traceability/run-artifact-store";
+import { ArtifactBuilder, captureFileVersions, RunArtifactStore } from "../../traceability/run-artifact-store";
 import { fakeMemento } from "./helpers/test-provider-fixture";
 import {
   createXrayResultPublishing,
@@ -193,6 +193,71 @@ describe("createXrayResultPublishing: publish routing (pin: create vs append map
 });
 
 describe("createXrayResultPublishing: reconcile filter (cross-seam)", () => {
+  it.skipIf(process.platform === "win32").each([false, true])("imports a captured linked feature and skips linked evidence (source first: %s)", async (sourceFirst) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "linked-feature-publish-"));
+    try {
+      const target = path.join(root, "original.feature");
+      const alias = path.join(root, "linked.feature");
+      const sibling = path.join(root, "checkout.feature");
+      const linkedEvidence = path.join(root, "linked-evidence.txt");
+      const regularEvidence = path.join(root, "receipt.txt");
+      const feature = "Feature: Card payment\nScenario: Approve card\n Given a valid card\n";
+      fs.writeFileSync(target, feature);
+      fs.writeFileSync(sibling, "Feature: Checkout\nScenario: Verify receipt\n Given an order receipt\n");
+      fs.writeFileSync(regularEvidence, "approved receipt");
+      fs.symlinkSync(target, alias);
+      fs.symlinkSync(regularEvidence, linkedEvidence);
+      const kept = { featurePath: alias, lineNumber: 2, scenarioName: "Approve card", status: "passed" as const };
+      const other = { ...kept, featurePath: sibling, scenarioName: "Verify receipt", attachmentPaths: [alias, linkedEvidence, regularEvidence] };
+      const details = sourceFirst ? [kept, other] : [other, kept];
+      const builder = new ArtifactBuilder({ kind: "all-mapped" }, (scenario) => ({
+        scenario, testKey: scenario.name === kept.scenarioName ? "CALC-1" : "CALC-2",
+      }));
+      builder.addShard({ workingDir: root, workspaceRoot: root, details, command: "test", exitCode: 0, success: true,
+        fileVersions: await captureFileVersions(details, root) });
+      const run = builder.seal("complete");
+      expect(run.results.find((result) => result.testKey === "CALC-2")?.evidenceVersions?.["linked-evidence.txt"]).toBe("missing");
+      const t = spyTransport();
+      const publishing = createXrayResultPublishing(makeDeps({
+        transport: t.transport, workspaceRootFor: () => root, attachTo: () => "both",
+        jiraCredentials: () => Promise.resolve({ email: "a@b.c", token: "t" }),
+        resolveIssueType: () => Promise.resolve({ kind: "resolved", name: "Test Execution" }),
+        createStepResolver: () => makeFeatureStepResolver(FeatureParser.create()),
+      }));
+      const request = { mode: "create-new", project: "CALC", summary: "Card run" } as const;
+
+      await expect(publishing.publish(run, request)).resolves.toMatchObject({ imported: 2, issueEvidenceFiles: [regularEvidence] });
+      const initial = (t.postMultipart.mock.calls[0]![1] as { results: string }).results;
+      expect(JSON.parse(initial)).toContainEqual(expect.objectContaining({
+        uri: "linked.feature", name: "Card payment", elements: [expect.objectContaining({
+          name: "Approve card", tags: [{ name: "@TEST_CALC-1" }],
+          steps: [expect.objectContaining({ name: "a valid card" })],
+        })],
+      }));
+      expect(initial).toContain(Buffer.from("approved receipt").toString("base64"));
+      expect(initial).not.toContain(Buffer.from(feature).toString("base64"));
+
+      const assertWithoutLinkedFeature = async (): Promise<void> => {
+        await expect(publishing.publish(run, request)).resolves.toMatchObject({
+          imported: 1, warnings: expect.arrayContaining(["1 scenario(s) changed since the run and were not published."]),
+        });
+        const { results } = t.postMultipart.mock.calls.at(-1)![1] as { results: string };
+        expect(results).toContain("@TEST_CALC-2");
+        expect(results).not.toContain("@TEST_CALC-1");
+      };
+      fs.writeFileSync(target, feature.replace("a valid card", "an expired card"));
+      await assertWithoutLinkedFeature();
+      fs.unlinkSync(alias);
+      fs.writeFileSync(path.join(root, "replacement.feature"), feature);
+      fs.symlinkSync(path.join(root, "replacement.feature"), alias);
+      await assertWithoutLinkedFeature();
+      fs.unlinkSync(path.join(root, "replacement.feature"));
+      await assertWithoutLinkedFeature();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses edited steps on an older saved run while preserving append by test key", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-publish-"));
     try {
@@ -439,14 +504,14 @@ const APPEND = { mode: "append", executionKey: "XNP-1" } as const;
 
 describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
   const shotAbs = path.join("/ws", "test-results/shot.png");
-  const fs = fakeFs({ [shotAbs]: Buffer.from("PNG") });
+  const files = fakeFs({ [shotAbs]: Buffer.from("PNG") });
   const JIRA = { email: "a@b.c", token: "t" };
   const withShot = (): RunArtifactResult => mapped("a", "CALC-1", { evidenceRefs: ["test-results/shot.png"] });
   // Jira creds present; the issue stream needs a real upload destination.
   const deps = (attachTo: XrayResultPublishingDeps["attachTo"], t: ImportTransport): XrayResultPublishingDeps =>
     makeDeps({
       transport: t,
-      evidenceFs: fs,
+      evidenceFs: files,
       workspaceRootFor: () => "/ws",
       attachTo,
       resolveIssueType: () => Promise.resolve({ kind: "resolved", name: "Test Execution" }),
@@ -473,7 +538,7 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
   it("skips replaced files in both streams and reports the reason", async () => {
     const t = spyTransport();
     const publishing = createXrayResultPublishing({ ...deps(() => "both", t.transport),
-      evidenceFs: { ...fs, version: async () => "replacement" } });
+      evidenceFs: { ...files, version: async () => "replacement" } });
     const run = evidenceArtifact([{ ...withShot(), evidenceVersions: { "test-results/shot.png": "captured" } }], [shard("/ws")]);
     const outcome = await publishing.publish(run, APPEND);
     expect(JSON.stringify(t.postJson.mock.calls[0]![1])).not.toContain("shot.png");
@@ -506,9 +571,9 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
 
   it.each([true, false])("embeds only evidence owned by an example (row refs captured: %s)", async (hasRowRefs) => {
     const t = spyTransport();
-    const read = vi.fn(fs.read);
+    const read = vi.fn(files.read);
     const publishing = createXrayResultPublishing({ ...deps(() => "both", t.transport),
-      evidenceFs: { ...fs, read } });
+      evidenceFs: { ...files, read } });
     const row = { name: "second", outcome: "failed" as const, durationMs: 5, attempts: 1,
       steps: [{ status: "failed" as const, durationMs: 5 }] };
     const run = evidenceArtifact([{ ...withShot(), iterations: [
@@ -538,6 +603,48 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
     const body = t.postJson.mock.calls[0]![1] as { tests: Array<{ evidence?: unknown }> };
     expect(body.tests[0]!.evidence).toBeUndefined();
     expect(outcome.issueEvidenceFiles).toEqual([shotAbs]);
+  });
+
+  it.skipIf(process.platform === "win32")("embeds and routes regular saved evidence through a workspace root link while refusing descendant links", async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "linked-evidence-publish-"));
+    try {
+      const workspace = path.join(parent, "workspace");
+      const root = path.join(parent, "workspace-link");
+      const outside = path.join(parent, "outside");
+      const receipts = path.join(workspace, "receipts");
+      fs.mkdirSync(receipts, { recursive: true });
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(receipts, "approved.txt"), "approved receipt");
+      fs.writeFileSync(path.join(outside, "outside.txt"), "outside workspace content");
+      fs.symlinkSync(workspace, root, "dir");
+      fs.symlinkSync(receipts, path.join(workspace, "inside-link"), "dir");
+      fs.symlinkSync(outside, path.join(workspace, "outside-link"), "dir");
+      const regular = path.join(root, "receipts", "approved.txt");
+      const run = evidenceArtifact([mapped("Approve card", "CALC-1", {
+        scenario: { ...ref("Approve card"), filePath: path.join(root, "checkout.feature") },
+        sourceVersion: "unverified",
+        evidenceRefs: ["receipts/approved.txt", "inside-link/approved.txt", "outside-link/outside.txt"],
+      })], [shard(root)]);
+      const memento = fakeMemento();
+      await memento.update("specwright.runArtifacts", [run]);
+      const saved = new RunArtifactStore(memento, Logger.create()).latest()!;
+      const t = spyTransport();
+      const publishing = createXrayResultPublishing(makeDeps({
+        transport: t.transport, workspaceRootFor: () => root,
+        attachTo: () => "both", jiraCredentials: () => Promise.resolve(JIRA),
+      }));
+
+      const outcome = await publishing.publish(saved, APPEND);
+
+      expect(outcome).toMatchObject({ imported: 1, issueEvidenceFiles: [regular], warnings: ["Skipped 2 evidence files not found."] });
+      expect(outcome.issueEvidenceVersions?.get(regular)).toMatch(/^\d+\//u);
+      const payload = t.postJson.mock.calls[0]![1] as { tests: unknown[] };
+      expect(payload.tests).toEqual([{ testKey: "CALC-1", status: "PASSED", evidence: [{
+        filename: "approved.txt", contentType: "text/plain", data: Buffer.from("approved receipt").toString("base64"),
+      }] }]);
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
   });
 
   it("both mode embeds AND routes to the issue", async () => {
@@ -593,7 +700,7 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
     const publishing = createXrayResultPublishing(
       makeDeps({
         transport: t.transport,
-        evidenceFs: fs,
+        evidenceFs: files,
         workspaceRootFor: () => "/ws",
         attachTo: () => "issue",
         jiraCredentials: () => Promise.resolve(undefined),
@@ -611,7 +718,7 @@ describe("createXrayResultPublishing: evidence resolution + attachTo", () => {
     const publishing = createXrayResultPublishing(
       makeDeps({
         transport: t.transport,
-        evidenceFs: fs,
+        evidenceFs: files,
         workspaceRootFor: () => "/ws",
         attachTo: () => "both",
         jiraCredentials: () => Promise.resolve(undefined),

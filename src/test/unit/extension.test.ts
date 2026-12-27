@@ -59,6 +59,7 @@ interface StubContext {
   workspaceState: StubMemento;
   globalState: StubMemento;
   globalStorageUri: { fsPath: string };
+  storageUri?: { fsPath: string };
   extensionUri: { fsPath: string };
   secrets: {
     get: ReturnType<typeof vi.fn>;
@@ -190,6 +191,17 @@ describe("activate", () => {
     await activate(makeStubContext() as unknown as vscode.ExtensionContext);
 
     expect(discover).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("supplies workspace attachment storage on activation when available (%s)", async (hasWorkspaceStorage) => {
+    vi.spyOn(vscode.tests, "createTestController").mockReturnValue(new FakeTestController() as never);
+    const context = makeStubContext();
+    if (hasWorkspaceStorage) {context.storageUri = { fsPath: path.join(context.globalStorageUri.fsPath, "workspace") };}
+    const create = vi.spyOn(CommandManager, "create");
+
+    await activate(context as unknown as vscode.ExtensionContext);
+
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ attachmentSpoolRoot: context.storageUri?.fsPath }));
   });
 
   it("records activation duration as structured logger data", async () => {
@@ -545,13 +557,14 @@ describe("deactivate", () => {
   );
 
   it.skipIf(process.platform === "win32").each([
-    "before capture", "during metadata read", "during Defects capture",
+    "before capture", "during metadata read", "during Defects capture", "during workspace resolution",
     "while opening the suite report", "while reading the scenario report",
   ] as const)(
     "seals observed results and survivor leases when shutdown starts %s",
     async (phase) => {
       const context = makeStubContext();
       const duringDefects = phase === "during Defects capture";
+      const holdAlias = phase === "during workspace resolution";
       const holdOpen = phase === "while opening the suite report";
       const holdRead = phase === "while reading the scenario report";
       const duringReport = holdOpen || holdRead;
@@ -627,14 +640,22 @@ describe("deactivate", () => {
       let releaseRead!: () => void;
       const readEntered = new Promise<void>((resolve) => {enteredRead = resolve;});
       const readReleased = new Promise<void>((resolve) => {releaseRead = resolve;});
-      const lstat = fs.promises.lstat;
-      const reads = vi.spyOn(fs.promises, "lstat").mockImplementation(async (file, options) => {
-        if (!duringDefects && file === feature) {
+      const stat = fs.promises.stat;
+      const reads = vi.spyOn(fs.promises, "stat").mockImplementation(async (file, options) => {
+        if (!duringDefects && !holdAlias && file === feature) {
           enteredRead();
           await readReleased;
         }
-        return lstat(file, options);
+        return stat(file, options);
       });
+      const realpath = fs.promises.realpath;
+      const workspaceLookup = holdAlias ? vi.spyOn(fs.promises, "realpath").mockImplementation(async (...args) => {
+        if (args[0] === root) {
+          enteredRead();
+          await readReleased;
+        }
+        return realpath(...args);
+      }) : undefined;
       const defectCapture = vi.spyOn(DefectHistory.prototype, "addShard");
       if (duringDefects) {
         const read = defectEvidence.readDefectFile;
@@ -692,7 +713,10 @@ describe("deactivate", () => {
           results: [{ outcome: status, scenario: { filePath: feature, line: 3, name: "Pay for the order" } }],
         });
         const guardedReads = reads.mock.calls.findIndex(([file]) => file === feature);
-        if (!duringDefects) {
+        if (holdAlias) {
+          expect(artifact?.shards[0]?.command).toBe("[Command unavailable]");
+          expect(defectCapture).not.toHaveBeenCalled();
+        } else if (!duringDefects) {
           expect(artifact?.results[0]?.sourceVersion).toBe("unverified");
           expect(guardedReads >= 0).toBe(phase === "during metadata read");
           expect(defectCapture).not.toHaveBeenCalled();
@@ -705,6 +729,7 @@ describe("deactivate", () => {
         releaseRead();
         if (duringReport) {await expect(finalReport.mock.results[0]?.value).rejects.toMatchObject({ name: "AbortError" });}
         else if (duringDefects) {await defectCapture.mock.results[0]?.value;}
+        else if (workspaceLookup) {await workspaceLookup.mock.results[0]?.value;}
         else if (guardedReads >= 0) {await reads.mock.results[guardedReads]?.value;}
         expect(api.runArtifacts?.list()).toEqual([artifact]);
         expect(context.workspaceState.get(defectStateKey)).toEqual(priorHistory);

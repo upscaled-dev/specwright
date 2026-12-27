@@ -1764,8 +1764,9 @@ describe("traceability publishLastRun: Publish tab", () => {
   };
 
   it.each([
-    { replace: false, supported: true }, { replace: true, supported: true }, { replace: false, supported: false },
-  ])("routes only accepted evidence to Jira (replace during Xray import: $replace, supported: $supported)", async ({ replace, supported }) => {
+    { replace: false, storage: true, supported: true }, { replace: true, storage: true, supported: true },
+    { replace: false, storage: true, supported: false }, { replace: false, storage: false, supported: true },
+  ])("routes only accepted evidence to Jira (replace: $replace, workspace storage: $storage, supported: $supported)", async ({ replace, storage, supported }) => {
     if (!supported) {vi.spyOn(AttachmentSpool.prototype, "supported", "get").mockReturnValue(false);}
     const featurePath = writeTempFeature("Feature: Orders\nScenario: Confirm\n Given the order\n");
     const root = path.dirname(featurePath);
@@ -1805,6 +1806,10 @@ describe("traceability publishLastRun: Publish tab", () => {
     });
     const subsystem = connectedSubsystem();
     const manager = CommandManager.create(context);
+    manager.registerCommands({
+      subscriptions: [], extensionUri: vscode.Uri.file("/extension"), globalStorageUri: vscode.Uri.file(path.join(root, "global")),
+      storageUri: storage ? vscode.Uri.file(path.join(root, "storage")) : undefined,
+    } as unknown as vscode.ExtensionContext);
     manager.setPublishLedger(ledger);
     manager.setCredentialStore(credentials);
     manager.setTraceabilitySubsystem({ ...subsystem,
@@ -1816,18 +1821,19 @@ describe("traceability publishLastRun: Publish tab", () => {
     const uploaded: string[] = [];
     const checkpoints: unknown[] = [];
     const beforeCopy: unknown[] = [];
-    const seal = AttachmentSpool.prototype.seal;
-    vi.spyOn(AttachmentSpool.prototype, "seal").mockImplementation(function (this: AttachmentSpool, ...args) {
+    const realSeal = AttachmentSpool.prototype.seal;
+    const seal = vi.spyOn(AttachmentSpool.prototype, "seal").mockImplementation(function (this: AttachmentSpool, ...args) {
       beforeCopy.push(new PublishLedger(ledgerState, context.logger).find(run.id, site));
-      return seal.call(this, ...args);
+      return realSeal.call(this, ...args);
     });
-    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const jira = vi.fn(async (url: string, init: RequestInit) => {
       if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
       checkpoints.push(new PublishLedger(ledgerState, context.logger).find(run.id, site));
       const file = (await new Response(init.body, { headers: new Headers(init.headers) }).formData()).get("file") as File;
       uploaded.push(await file.text());
       return Response.json([{ id: "1", filename: file.name, size: file.size }]);
     });
+    vi.stubGlobal("fetch", jira);
     const operation = publishCommands(manager).runPublish();
     try {
       await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
@@ -1842,13 +1848,19 @@ describe("traceability publishLastRun: Publish tab", () => {
       expect(ledger.find(run.id, site)).toMatchObject({
         executionRef: "CALC-100", passed: 1, failed: 0, total: 1, pendingAttachments: [],
       });
-      if (supported && process.platform !== "win32") {
+      if (storage && supported && process.platform !== "win32") {
         expect(beforeCopy).toMatchObject([{ executionRef: "CALC-100", pendingAttachments: [], unpreparedEvidence: 1 }]);
         const after = new PublishLedger(ledgerState, context.logger).find(run.id, site);
         expect(after).toMatchObject({ unpreparedEvidence: replace ? 1 : 0, pendingAttachments: [] });
         if (!replace) {expect(after?.inFlightAttachments).toEqual([]);}
       }
-      if (!supported || process.platform === "win32") {
+      if (!storage) {
+        expect(jira).not.toHaveBeenCalled();
+        expect(seal).not.toHaveBeenCalled();
+        expect(info).toHaveBeenCalledWith(expect.stringContaining("Workspace attachment storage is unavailable"));
+        expect(info.mock.calls.flat().join(" ")).not.toContain("file attached");
+      }
+      if (!storage || !supported || process.platform === "win32") {
         expect(uploaded).toEqual([]);
       } else if (replace) {
         expect(uploaded).toEqual([]);
@@ -1861,6 +1873,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     } finally {
       win.__resetWebviewPanels();
       await operation;
+      manager.dispose();
       credentials.dispose();
       vi.unstubAllGlobals();
       fs.rmSync(root, { recursive: true, force: true });
@@ -3017,6 +3030,78 @@ describe("traceability pending attachments against a reference the response neve
     });
     return ledger;
   }
+
+  it.skipIf(process.platform === "win32")("expires only the registered workspace's pending copies and leaves global bytes untouched", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-attachment-storage-"));
+    const globalStorage = path.join(root, "global");
+    const workspaceA = path.join(root, "workspace-a");
+    const workspaceB = path.join(root, "workspace-b");
+    const { store: credentials } = mapCredentialStore();
+    const logger = Logger.create();
+    const makeWorkspace = (storage: string, ledger: PublishLedger): CommandManager => {
+      const manager = CommandManager.create(makeContext({
+        config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: globalStorage,
+      }));
+      manager.setCredentialStore(credentials);
+      manager.setPublishLedger(ledger);
+      manager.registerCommands({
+        subscriptions: [], extensionUri: vscode.Uri.file("/extension"), storageUri: vscode.Uri.file(storage),
+        globalStorageUri: vscode.Uri.file(globalStorage),
+      } as unknown as vscode.ExtensionContext);
+      return manager;
+    };
+    const ledgerA = new PublishLedger(memento(), logger);
+    const ledgerB = new PublishLedger(memento(), logger);
+    const managerA = makeWorkspace(workspaceA, ledgerA);
+    const managerB = makeWorkspace(workspaceB, ledgerB);
+    try {
+      await credentials.setJiraCredentials(SITE, "qa@example.com", "token");
+      const source = path.join(root, "receipt.txt");
+      fs.writeFileSync(source, "first workspace receipt");
+      const [pendingA] = await new AttachmentSpool(workspaceA, logger).seal([source]);
+      fs.writeFileSync(source, "second workspace receipt");
+      const [pendingB] = await new AttachmentSpool(workspaceB, logger).seal([source]);
+      fs.writeFileSync(source, "previous version receipt");
+      const [legacy] = await new AttachmentSpool(globalStorage, logger).seal([source]);
+      const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      const legacyPath = path.join(globalStorage, "attachment-spool", legacy!.ref);
+      const expiredPath = path.join(workspaceB, "attachment-spool", pendingB!.ref);
+      fs.utimesSync(expiredPath, old, old);
+      fs.utimesSync(legacyPath, old, old);
+      const publication = { artifactId: "run-1", site: SITE, account: "id", executionRef: "XNP-9", publishedAt: Date.now() };
+      await ledgerA.record({ ...publication, pendingAttachments: [pendingA!, legacy!] });
+      await ledgerB.record({ ...publication, pendingAttachments: [pendingB!] });
+      const uploaded: string[] = [];
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
+        expect(url).toBe(`https://${SITE}/rest/api/3/issue/XNP-9/attachments`);
+        const file = (await new Response(init.body, { headers: new Headers(init.headers) }).formData()).get("file") as File;
+        uploaded.push(await file.text());
+        return Response.json([{ id: "1", filename: file.name, size: file.size }]);
+      });
+      const warning = vi.spyOn(vscode.window, "showWarningMessage");
+      const info = vi.spyOn(vscode.window, "showInformationMessage");
+
+      await expect(publishCommands(managerB).publishDelegate().attachPending("run-1")).resolves.toEqual({ remaining: 0 });
+      expect(ledgerB.find("run-1", SITE)?.pendingAttachments).toEqual([]);
+      expect(fs.existsSync(expiredPath)).toBe(false);
+      expect(ledgerA.find("run-1", SITE)?.pendingAttachments).toEqual([pendingA, legacy]);
+      expect(uploaded).toEqual([]);
+
+      await expect(publishCommands(managerA).publishDelegate().attachPending("run-1")).resolves.toEqual({ remaining: 0 });
+      expect(uploaded).toEqual(["first workspace receipt"]);
+      expect(ledgerA.find("run-1", SITE)?.pendingAttachments).toEqual([]);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining("Local copy missing or corrupt"));
+      expect(info).not.toHaveBeenCalledWith(expect.stringContaining("pending attachment(s) uploaded"));
+      expect(fs.readFileSync(legacyPath, "utf8")).toBe("previous version receipt");
+    } finally {
+      managerA.dispose();
+      managerB.dispose();
+      credentials.dispose();
+      vi.unstubAllGlobals();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it.each(["before lookup", "during metadata"])("retains the original site's attachment on a switch %s", async (when) => {
     const values = { "xray.siteUrl": SITE };

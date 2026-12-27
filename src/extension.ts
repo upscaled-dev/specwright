@@ -445,7 +445,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     playwrightJsonParser: PlaywrightJsonParser.create(logger),
     commandBuilder,
     workspaceTrust,
-    attachmentSpoolRoot: context.globalStorageUri.fsPath,
+    attachmentSpoolRoot: context.storageUri?.fsPath,
     extensionUri: context.extensionUri,
     defects,
     testInsights: activeTestInsights,

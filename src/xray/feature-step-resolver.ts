@@ -1,6 +1,5 @@
-import * as fs from "node:fs";
 import { FeatureParser } from "../parsers/feature-parser";
-import { fileVersion } from "../traceability/file-version";
+import { sourceFileVersion } from "../traceability/file-version";
 import type { StepResolver } from "./execution-importers";
 import type { ParsedFeature, Scenario } from "../types";
 
@@ -50,13 +49,7 @@ export function makeFeatureStepResolver(parser: FeatureParser): StepResolver {
       const index = parsed && indexFeature(parsed);
       let version: string | undefined;
       resolve = (scenario, captured) => {
-        if (captured && !version) {
-          try {
-            version = fileVersion(fs.statSync(path, { bigint: true }));
-          } catch {
-            return undefined;
-          }
-        }
+        if (captured) {version ??= sourceFileVersion(path);}
         return captured && captured !== version ? undefined : index?.(scenario);
       };
       files.set(path, resolve);

@@ -443,6 +443,8 @@ async function confirmAndPublish(
       deps.reportFailure(new Error("That run is no longer in this workspace's run history, so it cannot be published."));
       return undefined;
     }
+    // Providers can consume their batch. The dialog and ledger still need the cached results.
+    const results = publishableResults(artifact).publishable.map((result) => ({ ...result }));
     const attempt = publishAttempt({
       artifactId: artifact.id, site: deps.site, account: deps.account, publishedAt: deps.now(), mode: dialog.request.mode,
     });
@@ -458,7 +460,7 @@ async function confirmAndPublish(
         dialog,
         attachments,
         publicationId: publicationIdentity(attempt),
-        outcome: await deps.publishing.publish(artifact, dialog.request, deps.signal),
+        outcome: await deps.publishing.publish({ ...artifact, results, preflight: [] }, dialog.request, deps.signal),
       };
     } catch (error) {
       if (attachments !== undefined) {deps.discardAttachments?.(attachments);}
