@@ -37,14 +37,21 @@ function describeFault(code: string | undefined, detail: string | undefined): st
   return detail === undefined ? code : `${code}: ${detail}`;
 }
 
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Escape a literal fragment before interpolating it in a regular expression. */
+export function escapeRegex(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 // undici hangs the real transport fault (ECONNREFUSED, a cert rejection, a proxy failure) off
 // `cause`, so a bare `message` reads "fetch failed" and names nothing.
 export function errMsg(error: unknown): string {
-  if (!(error instanceof Error)) {
-    return String(error);
-  }
-  const cause = describeCause(error.cause, CAUSE_DEPTH);
-  return cause === undefined ? error.message : `${error.message} (cause: ${cause})`;
+  const cause = error instanceof Error ? describeCause(error.cause, CAUSE_DEPTH) : undefined;
+  const message = errorMessage(error);
+  return cause === undefined ? message : `${message} (cause: ${cause})`;
 }
 
 // Anything shaped like a JWT (three consecutive long base64url segments) is masked before a

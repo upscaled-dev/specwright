@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as vscode from "vscode";
 import { BreakpointMirror, DEBUG_STOP_TIMEOUT_MS } from "../../core/breakpoint-mirror";
@@ -181,6 +184,63 @@ describe("BreakpointMirror", () => {
 
     debugApi.__fireTerminate(secondRoot);
     expect(mirroredLines()).toEqual([]);
+  });
+
+  it("resolves native aliases and shares the mirror for the same generated line", () => {
+    debugApi.breakpoints.push(featureBreakpoint(9));
+    const mirror = makeMirror();
+    const first = mirror.mirrorBreakpoints(FEATURE.replace("features/", "features/./"), SPEC);
+    expect(mirroredLines()).toEqual([11]);
+
+    const second = mirror.mirrorBreakpoints(FEATURE, SPEC.replace("/features/", "/features/./"));
+    expect(debugApi.breakpoints).toHaveLength(2);
+    mirror.release(first);
+    expect(mirroredLines()).toEqual([11]);
+    mirror.release(second);
+    expect(mirroredLines()).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("keeps sources and generated mirrors distinct across a symlink and parent segment", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-mirror-parent-"));
+    try {
+      const workspace = path.join(root, "workspace");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(path.join(outside, "nested"), { recursive: true });
+      fs.symlinkSync(path.join(outside, "nested"), path.join(workspace, "alias"), "dir");
+
+      const feature = path.join(workspace, "background.feature");
+      const foreignFeature = [workspace, "alias", "..", "background.feature"].join(path.sep);
+      fs.writeFileSync(feature, "Feature: Background\n");
+      fs.writeFileSync(path.join(outside, "background.feature"), "Feature: Other\n");
+      expect(fs.readFileSync(foreignFeature, "utf8")).toBe("Feature: Other\n");
+
+      const spec = path.join(workspace, "background.feature.spec.js");
+      const otherSpec = [workspace, "alias", "..", "background.feature.spec.js"].join(path.sep);
+      fs.writeFileSync(spec, specText);
+      fs.writeFileSync(path.join(outside, "background.feature.spec.js"), specText);
+      const breakpoint = (file: string, condition: string) =>
+        new vscode.SourceBreakpoint(new vscode.Location(vscode.Uri.file(file), new vscode.Position(8, 0)), true, condition);
+      debugApi.breakpoints.push(breakpoint(foreignFeature, "other value"), breakpoint(feature, "selected value"));
+
+      const mirror = BreakpointMirror.create();
+      try {
+        const first = mirror.mirrorBreakpoints(feature, spec);
+        const second = mirror.mirrorBreakpoints(feature, otherSpec);
+        expect(debugApi.breakpoints.slice(2)).toMatchObject([
+          { condition: "selected value", location: { uri: { fsPath: spec }, range: { start: { line: 11 } } } },
+          { condition: "selected value", location: { uri: { fsPath: otherSpec }, range: { start: { line: 11 } } } },
+        ]);
+        mirror.release(first);
+        expect(debugApi.breakpoints.slice(2)).toMatchObject([{ location: { uri: { fsPath: otherSpec } } }]);
+        mirror.release(second);
+        expect(debugApi.breakpoints).toHaveLength(2);
+      } finally {
+        mirror.dispose();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("ignores terminated sessions without the mirror id (node-terminal children)", () => {

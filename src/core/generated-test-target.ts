@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import * as path from "node:path";
+import { samePath } from "../utils/path-keys";
 import { generatedSpecFilter, isSameOrInsideDir, toPathFilterRegex } from "../utils/working-dir";
 import { listGeneratedSpecs } from "./generated-spec-freshness";
 import { duplicateTitleAdvice, inspectGeneratedTests } from "./generated-test-titles";
@@ -108,14 +109,6 @@ async function readGeneratedHeader(spec: string, buffer: Buffer, signal?: AbortS
   } finally {
     await handle.close();
   }
-}
-
-function samePath(first: string, second: string): boolean {
-  const normalize = (value: string): string => {
-    const resolved = path.resolve(value);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-  };
-  return normalize(first) === normalize(second);
 }
 
 interface VerifiedGeneratedSpec {

@@ -16,6 +16,7 @@ import { scenarioSelectionRefs, separatelyOwnedBlockLines } from "../traceabilit
 import type { RunArtifact, RunArtifactState } from "../traceability/contracts";
 import { normalizePath, refIdentity, type ScenarioRef } from "../traceability/scenario-ref";
 import type { RunArtifactStore } from "../traceability/run-artifact-store";
+import { errorMessage } from "../utils/text";
 import type { Logger } from "../utils/logger";
 import type { TestExecutor } from "../core/test-executor";
 import {
@@ -256,7 +257,7 @@ export class LegacyArtifactGateway implements ExecutionGateway {
       }
       return artifact.id;
     } catch (error) {
-      this.logger.warn(`Failed to seal the run artifact: ${error instanceof Error ? error.message : String(error)}`);
+      this.logger.warn(`Failed to seal the run artifact: ${errorMessage(error)}`);
       return undefined;
     }
   }

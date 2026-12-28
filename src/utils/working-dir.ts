@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { quoteExecutableArgument, tokenizeExecutableCommand } from "./shell";
+import { escapeRegex } from "./text";
 
 export const PLAYWRIGHT_CONFIG_NAMES = [
   "playwright.config.ts",
@@ -85,24 +86,54 @@ export function canonicalCwd(
   return normalized;
 }
 
-/** Root of the workspace folder containing the file (multi-root aware), or undefined. */
+function matchingWorkspaceRoot(
+  normalizedFile: string,
+  folders: readonly FolderLike[],
+  caseInsensitive: boolean,
+  includeRoot: boolean
+): string | undefined {
+  const file = caseInsensitive ? normalizedFile.toLowerCase() : normalizedFile;
+  for (const folder of folders) {
+    const root = path.normalize(folder.uri.fsPath);
+    const rootComparable = caseInsensitive ? root.toLowerCase() : root;
+    if ((includeRoot && file === rootComparable) || file.startsWith(`${rootComparable}${path.sep}`)) {
+      return root;
+    }
+  }
+  return undefined;
+}
+
+/** A run target can be a workspace root or a path inside the first matching folder. */
 export function workspaceFolderRootFor(
   filePath: string,
   folders: readonly FolderLike[] | undefined,
   caseInsensitive: boolean = process.platform === "win32"
 ): string | undefined {
-  if (!folders) {return undefined;}
-  const file = comparable(filePath, caseInsensitive);
-  for (const folder of folders) {
-    const root = path.normalize(folder.uri.fsPath);
-    const rootComparable = comparable(root, caseInsensitive);
-    // A target that IS a workspace folder root belongs to that root, not to whichever folder
-    // happens to be listed first.
-    if (file === rootComparable || file.startsWith(`${rootComparable}${path.sep}`)) {
-      return root;
+  return folders && matchingWorkspaceRoot(path.normalize(filePath), folders, caseInsensitive, true);
+}
+
+/** Display the native path below the first workspace folder that strictly contains the file. */
+export function workspaceRelativePath(
+  filePath: string,
+  folders: readonly FolderLike[] | undefined,
+  caseInsensitive: boolean
+): string {
+  if (!folders) {return filePath;}
+  const file = path.normalize(filePath);
+  const root = matchingWorkspaceRoot(file, folders, caseInsensitive, false);
+  return root === undefined ? filePath : file.slice(root.length + 1);
+}
+
+/** Display the shortest workspace-relative path with forward slashes. */
+export function shortestWorkspaceRelativePath(filePath: string, roots: readonly string[]): string {
+  let best: string | undefined;
+  for (const root of roots) {
+    const relative = relativeChildPath(root, filePath);
+    if (relative !== undefined && !relative.startsWith("..") && (best === undefined || relative.length < best.length)) {
+      best = relative;
     }
   }
-  return undefined;
+  return (best ?? filePath).replaceAll("\\", "/");
 }
 
 /** An explicit Playwright regex keeps path selection case-sensitive. */
@@ -196,10 +227,6 @@ function pathSyntax(values: readonly string[]) {
 
 function pathPattern(value: string, { paths, separator }: PathSyntax): string {
   return value.split(paths.sep).map(escapeRegex).join(separator);
-}
-
-function escapeRegex(value: string): string {
-  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const PATH_OPTIONS = new Set([

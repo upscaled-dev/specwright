@@ -5,7 +5,7 @@ import { scenarioCaseId, scenarioExampleId } from "../defects/execution-case";
 import { OUTLINE_PLACEHOLDER_RE } from "../parsers/outline-values";
 import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { OutlineExampleRow, Scenario } from "../types";
-import { replaceBounded } from "../utils/text";
+import { escapeRegex, replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { pathTags, type FrameworkStepDefinition, type StepRegistration } from "./matching";
 import { MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
@@ -77,7 +77,7 @@ function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly stri
   const tooManySecrets = secrets.size > MAX_SECRET_PATTERNS || patternLength > MAX_STEP_TEXT;
   const literal = !tooManySecrets && secrets.size
     ? new RegExp(String.raw`\[redacted\]|` + [...secrets].sort((a, b) => b.length - a.length)
-      .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g")
+      .map(escapeRegex).join("|"), "g")
     : undefined;
 
   return {

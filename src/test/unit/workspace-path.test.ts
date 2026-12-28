@@ -53,6 +53,13 @@ describe("toWorkspaceRelative", () => {
     expect(toWorkspaceRelative(differentCase, false)).toBe(differentCase);
   });
 
+  it("keeps the first containing root when a more specific root is also configured", () => {
+    const first = path.join(path.sep, "repo");
+    const nested = path.join(first, "app");
+    setWorkspaceFolders([{ uri: { fsPath: first } }, { uri: { fsPath: nested } }]);
+    expect(toWorkspaceRelative(path.join(nested, "payment.feature"))).toBe(path.join("app", "payment.feature"));
+  });
+
   it("returns the first matching workspace folder when multiple are configured", () => {
     const first = path.join(path.sep, "a");
     const second = path.join(path.sep, "b");

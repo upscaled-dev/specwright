@@ -3,6 +3,7 @@ import { TestExecutionOptions } from "../types";
 import { ExtensionConfig } from "./extension-config";
 import { resolveWorkerCount } from "../commands/prompt-worker-count";
 import { quoteExecutableArgument } from "../utils/shell";
+import { escapeRegex } from "../utils/text";
 import { Logger } from "../utils/logger";
 
 // Callers sometimes pass "" for an unknown scenario/outline name; treating it as a real name
@@ -241,8 +242,7 @@ export class CommandBuilder {
     // on Windows and made the run find no tests at all. Wildcarding both fixes the match and drops
     // the shell-hostile characters. Order matters: escape first (placeholder names rarely contain
     // specials, but the surrounding text may), then substitute the (unescaped) `<...>` tokens.
-    return base
-      .replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    return escapeRegex(base)
       .replaceAll(OUTLINE_GREP_PLACEHOLDER_RE, ".*");
   }
 

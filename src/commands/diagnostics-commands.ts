@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { errorMessage } from "../utils/text";
 import type { Logger } from "../utils/logger";
 
 export class DiagnosticsCommands {
@@ -16,9 +17,9 @@ export class DiagnosticsCommands {
       await vscode.window.showTextDocument(document, { preview: true });
       if (await vscode.window.showInformationMessage("Support snapshot preview opened.", "Copy Snapshot") !== "Copy Snapshot") { return; }
       try { await vscode.env.clipboard.writeText(content); }
-      catch (error) { this.logger.warn("Could not copy support snapshot", { error: error instanceof Error ? error.message : String(error) }); }
+      catch (error) { this.logger.warn("Could not copy support snapshot", { error: errorMessage(error) }); }
     } catch (error) {
-      this.logger.warn("Could not open support snapshot", { error: error instanceof Error ? error.message : String(error) });
+      this.logger.warn("Could not open support snapshot", { error: errorMessage(error) });
     }
   }
 }

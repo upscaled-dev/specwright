@@ -26,6 +26,7 @@ import type { ArtifactCaptureTarget } from "../traceability/run-artifact-store";
 import type { RunArtifactState } from "../traceability/contracts";
 import type { OutlineExampleRow } from "../types";
 import { normalizePath, refIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
+import { errorMessage } from "../utils/text";
 import type { ScenarioResult } from "../utils/playwright-json-parser";
 import { BoundedCommandOutput } from "./bounded-command-runner";
 import { ExecutionAdmission } from "./execution-admission";
@@ -110,10 +111,6 @@ function retainCase(
       ...(detail.steps ? { steps: Object.freeze([...detail.steps]) } : {}),
     }),
   };
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /** Only the final child of every dispatch scope can finish the enclosing run. */

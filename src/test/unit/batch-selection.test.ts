@@ -81,6 +81,18 @@ describe("resolveBatchSelection", () => {
     expect(resolved.invocations).toEqual([{ kind: "path-filter", target: "/ws/features/a.feature" }]);
   });
 
+  it("matches a portable Windows feature path while keeping path-component case", () => {
+    const payment = ref({ filePath: "C:/repo/features/payment.feature", name: "Pay" });
+    const other = ref({ filePath: "C:/repo/Features/payment.feature", name: "Other payment" });
+    const snapshot = { ...SNAP, links: [link(payment, "CALC-1"), link(other, "CALC-2")] };
+
+    const selectedPath = String.raw`c:\repo\features\payment.feature`;
+    const selection = resolveBatchSelection({ kind: "feature", filePath: selectedPath }, snapshot);
+
+    expect(selection.scenarios).toEqual([payment]);
+    expect(selection.invocations).toEqual([{ kind: "path-filter", target: selectedPath }]);
+  });
+
   it("folder → every scenario under the folder and one path-filter invocation", () => {
     const resolved = resolveBatchSelection({ kind: "folder", folderPath: "/ws/features/sub" }, SNAP);
     expect(resolved.scenarios).toEqual([B1]);

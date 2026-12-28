@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
 import * as fs from "node:fs";
+import { errorMessage } from "../utils/text";
+import { nativePathCaseKey } from "../utils/path-keys";
 import { BddFileData, parseBddFileData } from "../parsers/bdd-file-data-parser";
 
 type ReadFileText = (fsPath: string) => string | undefined;
@@ -12,13 +14,10 @@ function defaultReadFileText(fsPath: string): string | undefined {
   }
 }
 
-function normalizePath(fsPath: string): string {
-  // Windows paths are case-insensitive; comparing verbatim would miss drive-letter casing.
-  return process.platform === "win32" ? fsPath.toLowerCase() : fsPath;
-}
-
-function samePath(a: string, b: string): boolean {
-  return normalizePath(a) === normalizePath(b);
+function breakpointPathKey(file: string): string {
+  // A parent segment after a symlink can lead to a different file. Drop only directory self-references.
+  const parts = file.split(process.platform === "win32" ? /[/\\]/ : "/");
+  return nativePathCaseKey(parts.filter((part, index) => part !== "." || index === parts.length - 1).join("/"));
 }
 
 interface SharedBreakpoint {
@@ -186,8 +185,10 @@ export class BreakpointMirror {
     const sourceBreakpoints = this.debugApi.breakpoints.filter(
       (bp): bp is vscode.SourceBreakpoint => bp instanceof vscode.SourceBreakpoint
     );
+    const featureKey = breakpointPathKey(featureFsPath);
+    const specKey = breakpointPathKey(specFsPath);
     const featureBreakpoints = sourceBreakpoints.filter((bp) =>
-      samePath(bp.location.uri.fsPath, featureFsPath)
+      breakpointPathKey(bp.location.uri.fsPath) === featureKey
     );
     // A breakpoint the user placed in the generated spec already serves the line, so we skip it,
     // but our own mirrors from concurrent sessions must not count as occupied: those are
@@ -197,7 +198,7 @@ export class BreakpointMirror {
     );
     const userOccupiedLines = new Set(
       sourceBreakpoints
-        .filter((bp) => samePath(bp.location.uri.fsPath, specFsPath) && !mirrorOwned.has(bp))
+        .filter((bp) => breakpointPathKey(bp.location.uri.fsPath) === specKey && !mirrorOwned.has(bp))
         .map((bp) => bp.location.range.start.line)
     );
 
@@ -208,7 +209,7 @@ export class BreakpointMirror {
       const targets = targetSpecLines(data, bp.location.range.start.line + 1);
       for (const pwLine of targets) {
         const specLine = pwLine - 1;
-        const key = `${normalizePath(specFsPath)}:${specLine}`;
+        const key = `${specKey}:${specLine}`;
         if (userOccupiedLines.has(specLine) || claimedKeys.includes(key)) {
           continue;
         }
@@ -295,14 +296,14 @@ export class BreakpointMirror {
     } catch (error) {
       return {
         confirmed: false,
-        failure: `Debug-session termination failed: ${error instanceof Error ? error.message : String(error)}`,
+        failure: `Debug-session termination failed: ${errorMessage(error)}`,
       };
     }
     const rejected = stop.then<never, DebugTerminationResult>(
       () => new Promise<never>(() => { /* wait for the root termination event */ }),
       (error: unknown) => ({
         confirmed: false,
-        failure: `Debug-session termination failed: ${error instanceof Error ? error.message : String(error)}`,
+        failure: `Debug-session termination failed: ${errorMessage(error)}`,
       })
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -332,7 +333,7 @@ export class BreakpointMirror {
         }
       },
       (error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = errorMessage(error);
         this.complete(mirrorId, {
           confirmed: false,
           failure: `Debug-session termination failed: ${message}`,

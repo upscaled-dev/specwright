@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { Logger } from "./logger";
+import { normalizePathKey } from "./path-keys";
 import { bddOutlineName, parseBddSourceData, type BddSourceData } from "../parsers/bdd-file-data-parser";
 import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { resolveTestStatus, scenarioTitleKey } from "../core/test-result-status";
@@ -10,6 +11,8 @@ import {
   parsePlaywrightReportText,
   readPlaywrightReport,
 } from "./playwright-report-reader";
+
+export { normalizePathKey } from "./path-keys";
 
 /**
  * Status as exposed to consumers. Playwright also reports `timedOut` and `interrupted`,
@@ -213,22 +216,6 @@ function detailedOutcome(rawStatus: string | undefined): ScenarioOutcome {
   if (status === "interrupted") {return "interrupted";}
   if (status === "skipped") {return "skipped";}
   return "passed";
-}
-
-/**
- * Canonical form for status-map keys: forward slashes on every platform, so keys built from
- * Windows fsPaths (backslashes) and the Playwright JSON report (forward slashes) always agree.
- * Consumers must normalize their lookups the same way.
- */
-export function normalizePathKey(p: string): string {
-  const slashed = p.replaceAll("\\", "/");
-  // VS Code's uri.fsPath lowercases the Windows drive letter (`c:/repo`) while Playwright's
-  // JSON report keeps it uppercase (`C:/repo`). Canonicalize the drive so keys/comparisons
-  // built from either source agree; otherwise every Windows lookup misses and scenarios
-  // show as skipped (and the "outside features scope" warning fires falsely).
-  return /^[a-z]:\//.test(slashed)
-    ? slashed.charAt(0).toUpperCase() + slashed.slice(1)
-    : slashed;
 }
 
 // path.posix.isAbsolute alone misses normalized win32 drive paths like `C:/repo`.

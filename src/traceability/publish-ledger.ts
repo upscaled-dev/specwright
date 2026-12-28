@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Memento } from "vscode";
+import { errorMessage } from "../utils/text";
 import { Logger } from "../utils/logger";
 import { isBareSiteHost, normalizeSiteUrl } from "../utils/site-url";
 import { isAttachmentSnapshot, type AttachmentSnapshot } from "./attachment-spool";
@@ -498,7 +499,7 @@ export class PublishLedger {
 
 export class PublishLedgerPersistenceError extends Error {
   constructor(cause: unknown) {
-    super(`Publish recovery state could not be saved: ${cause instanceof Error ? cause.message : String(cause)}`);
+    super(`Publish recovery state could not be saved: ${errorMessage(cause)}`);
     this.name = "PublishLedgerPersistenceError";
   }
 }

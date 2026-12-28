@@ -1,4 +1,4 @@
-import * as path from "node:path";
+import { shortestWorkspaceRelativePath } from "../utils/working-dir";
 import type { ExecutionActivityRow, ExecutionRow, UnknownExecutionRow } from "../webview/protocol";
 import type { KeyGrammar, SyncProgressEvent } from "./contracts";
 import { compareIssueKeys } from "./link-scenario";
@@ -120,20 +120,6 @@ export function syncProgressText(event: SyncProgressEvent): string {
 // itself clears it.
 export const RENDERING_PROGRESS = "Rendering…";
 
-// Best-fit workspace-relative path with forward slashes (a Playwright grep/path regex never sees a
-// backslash; see the regex-path gotcha). Picks the root that contains the file; falls back to the
-// absolute path forward-slashed when the file sits outside every root.
-function toWorkspaceRelative(filePath: string, roots: readonly string[]): string {
-  let best: string | undefined;
-  for (const root of roots) {
-    const rel = path.relative(root, filePath);
-    if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel) && (best === undefined || rel.length < best.length)) {
-      best = rel;
-    }
-  }
-  return (best ?? filePath).replaceAll("\\", "/");
-}
-
 function countLabel(count: number, word: string): string {
   return count === 1 ? `1 ${word}` : `${count} ${word}s`;
 }
@@ -161,7 +147,7 @@ export function scenarioDropId(scenario: ScenarioRef): string {
 // The display "path:line" a scenario shows: its workspace-relative path with the 1-based line. Repeats
 // across roots (unlike `scenarioDropId`), so it is for display and search only, never identity.
 function scenarioLocation(scenario: ScenarioRef, roots: readonly string[]): string {
-  return `${toWorkspaceRelative(scenario.filePath, roots)}:${scenario.line}`;
+  return `${shortestWorkspaceRelativePath(scenario.filePath, roots)}:${scenario.line}`;
 }
 
 function scenarioCard(item: UntracedScenario, roots: readonly string[]): BoardScenarioCard {
@@ -277,7 +263,7 @@ function matrixRows(
       scenario: link.scenario.name,
       tag: `@${testTagPrefix}${link.testKey}`,
       result: linkResult(link),
-      file: toWorkspaceRelative(link.scenario.filePath, roots),
+      file: shortestWorkspaceRelativePath(link.scenario.filePath, roots),
       projects: rowProjects(projectOf, link.testKey, link.reqKeys),
     });
   }
@@ -288,7 +274,7 @@ function matrixRows(
       scenario: item.scenario.name,
       tag: "",
       result: "no run",
-      file: toWorkspaceRelative(item.scenario.filePath, roots),
+      file: shortestWorkspaceRelativePath(item.scenario.filePath, roots),
       projects: rowProjects(projectOf, "", item.reqKeys),
     });
   }

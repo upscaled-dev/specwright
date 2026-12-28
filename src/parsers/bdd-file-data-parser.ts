@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { hasOutlinePlaceholder } from "./outline-values";
+import { nativePathCaseKey } from "../utils/path-keys";
 
 const START_MARKER = "// bdd-data-start";
 const END_MARKER = "// bdd-data-end";
@@ -255,9 +256,7 @@ export function resolveGeneratedSpecPaths(
     for (let i = 0; i < segments.length; i++) {
       const match = newestGeneratedSpecPath(path.join(root, segments.slice(i).join(path.sep)));
       if (!match) {continue;}
-      const identity = process.platform === "win32"
-        ? match.toLowerCase()
-        : match;
+      const identity = nativePathCaseKey(match);
       if (!seen.has(identity)) {
         seen.add(identity);
         matches.push(match);

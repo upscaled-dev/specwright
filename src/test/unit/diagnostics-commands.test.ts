@@ -13,7 +13,7 @@ function command(packageJSON: unknown = { version: "1.2.3", contributes: { confi
 }
 
 describe("DiagnosticsCommands", () => {
-  it.each(["preview", "clipboard"] as const)("contains a non-Error %s failure and reports its cause", async stage => {
+  it.each(["preview", "clipboard"] as const)("contains the %s failure and reports its message", async stage => {
     const warn = vi.spyOn(Logger.prototype, "warn");
     vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async () => {
       if (stage === "preview") {throw "document unavailable";}
@@ -21,7 +21,7 @@ describe("DiagnosticsCommands", () => {
     });
     vi.spyOn(vscode.window, "showTextDocument").mockResolvedValue({} as vscode.TextEditor);
     vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue("Copy Snapshot" as never);
-    const copy = vi.spyOn(vscode.env.clipboard, "writeText").mockRejectedValue("clipboard unavailable");
+    const copy = vi.spyOn(vscode.env.clipboard, "writeText").mockRejectedValue(new Error("clipboard unavailable", { cause: "details from the host" }));
     try {
       await expect(command().openSupportSnapshot()).resolves.toBeUndefined();
       expect(warn).toHaveBeenCalledWith(stage === "preview" ? "Could not open support snapshot" : "Could not copy support snapshot", {

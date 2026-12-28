@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as fs from "node:fs";
+import { errorMessage } from "../utils/text";
 import { relativeChildPath } from "../utils/working-dir";
 import { Logger } from "../utils/logger";
 import {
@@ -260,7 +261,7 @@ export class StepResolver implements vscode.Disposable {
     } catch (error) {
       onIncomplete?.();
       this.logger.warn(`Could not read step file: ${filePath}`, {
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return [];
     }
@@ -307,7 +308,7 @@ export class StepResolver implements vscode.Disposable {
     } catch (error) {
       onIncomplete?.();
       this.logger.warn("Failed to find step files", {
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return [];
     }

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "../utils/logger";
-import { plural } from "../utils/text";
+import { errorMessage, plural } from "../utils/text";
 import { isCanonicalBootId, systemBootId } from "./system-boot-id";
 import {
   readProcessTable,
@@ -500,8 +500,4 @@ export class ExecutionAdmission {
     const answer = await processTable();
     return "rows" in answer && survivingMembers(answer.rows, lease.survivors).length === 0;
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

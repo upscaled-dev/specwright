@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
 import { ExtensionConfig } from "../core/extension-config";
+import { errorMessage } from "../utils/text";
 import { Logger } from "../utils/logger";
 import { ParsedStepDefWithFile, StepResolver } from "./step-resolver";
 import { computeSkipRanges } from "./feature-skip-ranges";
@@ -116,7 +117,7 @@ export class StepDiagnosticsProvider implements vscode.Disposable {
       defs = await this.resolver.loadAllStepDefs([...this.currentGlobs]);
     } catch (error) {
       this.logger.warn("StepDiagnosticsProvider: failed to load step defs", {
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return;
     }
