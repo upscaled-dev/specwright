@@ -200,7 +200,7 @@ function subtract(a: readonly string[], b: readonly string[]): string[] {
   return a.filter((tag) => !b.includes(tag));
 }
 
-// The feature+outline tags common to every row of an outline (independent of Examples block).
+// The inherited and outline tags common to every row of an outline (independent of Examples block).
 function outlineTagsFor(rows: readonly OutlineExampleRow[]): string[] {
   const first = rows[0];
   if (!first) {return [];}
@@ -313,7 +313,7 @@ export function buildTraceabilitySnapshot(
       outlineName,
     };
 
-    // Feature+outline tags are shared by every row regardless of Examples block. With ≥2 blocks,
+    // Inherited and outline tags are shared by every row regardless of Examples block. With ≥2 blocks,
     // intersecting one representative row's merged tags per block cancels the block-specific tags
     // (and keeps a tag that sits on both the outline and a block). With a single block there's
     // nothing to intersect against, so fall back to subtracting that block's tags.

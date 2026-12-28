@@ -81,6 +81,26 @@ function link(links: TraceLink[], testKey: string): TraceLink {
 }
 
 describe("buildTraceabilitySnapshot", () => {
+  it("maps inherited Rule tags to its scenarios while an Examples test tag owns its block", () => {
+    const input = parse([
+      "@REQ_CALC-1", "Feature: Checkout", "@TEST_CALC-2 @REQ_CALC-3", "Rule: Web",
+      "  Background:", "    Given a browser", "  Scenario: Browse", "    Given a basket",
+      "  Scenario Outline: Pay with <card>", "    Given a <card>", "    Examples: Default",
+      "      | card |", "      | Visa |", "    @TEST_CALC-4", "    Examples: Alternate", "      | card |", "      | Amex |",
+      "Rule: Retail", "  Scenario: Visit the store", "    Given a basket",
+    ].join("\n"));
+    const snapshot = buildTraceabilitySnapshot([input], {}, GRAMMAR);
+    expect(snapshot.links.map(({ testKey, scenario, reqKeys, resultLines }) => [
+      testKey, scenario.name, scenario.line, reqKeys, resultLines,
+    ])).toEqual([
+      ["CALC-2", "Browse", 7, ["CALC-1", "CALC-3"], undefined],
+      ["CALC-2", "Pay with <card>", 9, ["CALC-1", "CALC-3"], [13]],
+      ["CALC-4", "Pay with <card> · Alternate", 15, ["CALC-1", "CALC-3"], [17]],
+    ]);
+    expect(snapshot.untraced.map(({ scenario, reqKeys }) => [scenario.name, reqKeys]))
+      .toEqual([["Visit the store", ["CALC-1"]]]);
+  });
+
   it("never badges an identically titled Rule sibling from a line or ambiguous title", () => {
     const feature = parse([
       "Feature: Login", "Rule: Staff", "@TEST_CALC-1", "Scenario: Log in", "  Given a badge",

@@ -1,6 +1,6 @@
 import { readJira, type JiraConnection } from "../xray/jira-request";
 import { defectIssueKey, jiraCloudSite, jiraIssueId } from "../defects/jira-defects";
-import { STEP_KEYWORDS } from "../providers/step-keywords";
+import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { record } from "../webview/protocol-validation";
 import { criterionDefinition } from "./criterion-id";
 

@@ -130,7 +130,7 @@ describe("findTableBlocks", () => {
       "  | 3 | 4 |",
       "  Scenario: s",
     ];
-    expect(findTableBlocks(lines, new Set())).toEqual([
+    expect(findTableBlocks(lines, [])).toEqual([
       { start: 1, end: 3 },
     ]);
   });
@@ -143,7 +143,7 @@ describe("findTableBlocks", () => {
       "  | b |",
       "  | 2 |",
     ];
-    expect(findTableBlocks(lines, new Set())).toEqual([
+    expect(findTableBlocks(lines, [])).toEqual([
       { start: 0, end: 1 },
       { start: 3, end: 4 },
     ]);
@@ -157,7 +157,7 @@ describe("findTableBlocks", () => {
       "  | b |",
       "  | 2 |",
     ];
-    expect(findTableBlocks(lines, new Set())).toEqual([
+    expect(findTableBlocks(lines, [])).toEqual([
       { start: 0, end: 1 },
       { start: 3, end: 4 },
     ]);
@@ -172,7 +172,7 @@ describe("findTableBlocks", () => {
       `  """`,
       "  | b |",
     ];
-    const skip = new Set([2, 3, 4]);
+    const skip = [false, false, true, true, true];
     expect(findTableBlocks(lines, skip)).toEqual([
       { start: 0, end: 1 },
       { start: 5, end: 5 },
@@ -181,11 +181,11 @@ describe("findTableBlocks", () => {
 
   it("returns an empty list when no table rows are present", () => {
     const lines = ["Feature: x", "  Scenario: s", "    Given step"];
-    expect(findTableBlocks(lines, new Set())).toEqual([]);
+    expect(findTableBlocks(lines, [])).toEqual([]);
   });
 
   it("closes a block that runs to the last line of the file", () => {
     const lines = ["  | a |", "  | 1 |"];
-    expect(findTableBlocks(lines, new Set())).toEqual([{ start: 0, end: 1 }]);
+    expect(findTableBlocks(lines, [])).toEqual([{ start: 0, end: 1 }]);
   });
 });

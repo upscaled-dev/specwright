@@ -2,18 +2,18 @@ import * as fs from "fs";
 import * as vscode from "vscode";
 import { OutlineExampleRow, OutlineStub, ParsedFeature, RegularScenario, Scenario } from "../types/index";
 import { Logger } from "../utils/logger";
-import { parseRow } from "../providers/feature-table-formatter-helpers";
-import { STEP_KEYWORDS } from "../providers/step-keywords";
 import {
   docStringMask,
-  EXAMPLES_KEYWORDS,
-  SCENARIO_KEYWORDS,
   scenarioGherkinSlice,
   scenarioOutlineLines,
   scenarioScope,
 } from "./gherkin-slice";
-import { tagLineContent, tagTokens } from "./tag-regex";
-import { substituteOutlineValues, unescapeTableCell } from "./outline-values";
+import {
+  BACKGROUND_KEYWORD, EXAMPLES_KEYWORDS, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_KEYWORDS, STEP_KEYWORDS,
+} from "./gherkin-keywords";
+import { collectTagNames, tagTokens } from "./tag-regex";
+import { hasOutlinePlaceholder, substituteOutlineValues } from "./outline-values";
+import { parseRow, unescapeTableCell } from "./table-cells";
 import { isOutlineExampleRow } from "./scenario-display";
 
 export { isOutlineExampleRow, scenarioDisplayName } from "./scenario-display";
@@ -111,9 +111,9 @@ export class FeatureParser {
       const line = lines[i];
       if (line) {
         const trimmed = line.trim();
-        if (trimmed.startsWith("Feature:")) {
+        if (trimmed.startsWith(FEATURE_KEYWORD)) {
           return {
-            name: trimmed.substring(8).trim(),
+            name: trimmed.slice(FEATURE_KEYWORD.length).trim(),
             lineNumber: i + 1, // 1-based line number
           };
         }
@@ -226,37 +226,29 @@ export class FeatureParser {
       }
 
       if (trimmed.startsWith("@")) {
-        const tokens = options?.playwrightBddTags ? tagLineContent(trimmed).matchAll(/@[^@\s]+/g) : tagTokens(trimmed);
-        for (const m of tokens) {
+        for (const m of tagTokens(trimmed, options?.playwrightBddTags)) {
           pendingTags.push(m[0]);
         }
         continue;
       }
 
-      if (trimmed.startsWith("Feature:")) {
+      if (trimmed.startsWith(FEATURE_KEYWORD)) {
         featureTags = consumeTags();
         continue;
       }
 
-      if (trimmed.startsWith("Rule:")) {
+      if (trimmed.startsWith(RULE_KEYWORD)) {
         flushCurrentScenario();
         insideRule = true;
-        currentRuleName = trimmed.substring(5).trim() || undefined;
+        currentRuleName = trimmed.slice(RULE_KEYWORD.length).trim() || undefined;
         ruleBackgroundSteps = [];
         ruleBackgroundLines.length = 0;
         backgroundTarget = null;
-        if (options?.playwrightBddTags) {
-          ruleTags = consumeTags();
-        } else if (pendingTags.length > 0) {
-          this.logger.warn(
-            `Tags ${pendingTags.join(" ")} above 'Rule:' on line ${lineNumber} were dropped; rule-level tags don't auto-propagate to child scenarios. Apply them on the scenario or examples block where you want them to take effect.`
-          );
-        }
-        pendingTags = [];
+        ruleTags = consumeTags();
         continue;
       }
 
-      if (trimmed.startsWith("Background:")) {
+      if (trimmed.startsWith(BACKGROUND_KEYWORD)) {
         flushCurrentScenario();
         backgroundTarget = insideRule ? "rule" : "feature";
         if (backgroundTarget === "feature") {
@@ -425,7 +417,7 @@ export class FeatureParser {
       // outline title whenever that title carries `<placeholder>` tokens (only placeholder-free
       // titles produce the "Example #N" shape). Capture the substituted title so run reports
       // keyed by it can be mapped back onto this row.
-      const titleHasPlaceholders = /<[^>]+>/.test(outline.scenario.name);
+      const titleHasPlaceholders = hasOutlinePlaceholder(outline.scenario.name);
 
       let exampleIndex = 0;
       for (const block of outline.examplesBlocks) {
@@ -492,28 +484,6 @@ export class FeatureParser {
   }
 
   /**
-   * Extract all unique tags from a feature file
-   * @param lines - Feature file lines
-   * @param fenced - Lines occupied by doc strings
-   * @returns Array of unique tags
-   */
-  private extractTags(lines: readonly string[], fenced: readonly boolean[]): string[] {
-    const tags = new Set<string>();
-
-    for (const [index, line] of lines.entries()) {
-      if (fenced[index]) {continue;}
-      const trimmed = line.trim();
-      if (trimmed.startsWith("@")) {
-        for (const m of tagTokens(trimmed)) {
-          tags.add(m[0]);
-        }
-      }
-    }
-
-    return Array.from(tags).sort();
-  }
-
-  /**
    * The range a scenario spans, anchored on its keyword line (where its CodeLens appears) and ending
    * at the last line of its block.
    * @param lines - Array of file lines
@@ -547,7 +517,7 @@ export class FeatureParser {
 
     // A `Scenario:` or tag inside a doc string is text, not Gherkin syntax.
     const fenced = docStringMask(lines);
-    const allTags = this.extractTags(lines, fenced);
+    const allTags = collectTagNames(lines, fenced);
     const outlineLines = scenarioOutlineLines(lines, fenced);
 
     // Parse scenarios to get scenario outline examples
@@ -558,8 +528,6 @@ export class FeatureParser {
     for (const line of lines) {
       const trimmed = line.trim();
 
-      // SCENARIO_KEYWORDS is ordered longest-prefix first, so "Scenario Outline:" wins over
-      // "Scenario:" and the synonyms ("Scenario Template:", "Example:") get lenses too.
       const scenarioKeyword = fenced[lineNumber - 1]
         ? undefined
         : SCENARIO_KEYWORDS.find((k) => trimmed.startsWith(k));
@@ -630,7 +598,7 @@ export class FeatureParser {
       let featureLineIndex = -1;
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        if (typeof line === "string" && line.trim().startsWith("Feature:")) {
+        if (typeof line === "string" && line.trim().startsWith(FEATURE_KEYWORD)) {
           featureLineIndex = i;
           break;
         }
@@ -643,8 +611,8 @@ export class FeatureParser {
           const line = lines[i]?.trim() ?? "";
           if (
             SCENARIO_KEYWORDS.some((k) => line.startsWith(k)) ||
-            line.startsWith("Rule:") ||
-            line.startsWith("Feature:")
+            line.startsWith(RULE_KEYWORD) ||
+            line.startsWith(FEATURE_KEYWORD)
           ) {
             break;
           }
@@ -661,7 +629,7 @@ export class FeatureParser {
           })
         );
 
-        if (allTags.length > 0) {
+        if (allTags.size > 0) {
           codeLenses.push(
             new vscode.CodeLens(featureRange, {
               title: "🏷️ Run by tag…",

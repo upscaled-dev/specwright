@@ -4,7 +4,8 @@ import { ExtensionConfig } from "../core/extension-config";
 import { Logger } from "../utils/logger";
 import { ParsedStepDefWithFile, StepResolver } from "./step-resolver";
 import { computeSkipRanges } from "./feature-skip-ranges";
-import { collectOutlines, OutlineBlock, OutlineExamplesBlock, PLACEHOLDER_RE } from "./outline-blocks";
+import { DIAGNOSTIC_PLACEHOLDER_RE } from "../parsers/outline-values";
+import { collectOutlines, OutlineBlock, OutlineExamplesBlock } from "./outline-blocks";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 
 const DEBOUNCE_MS = 300;
@@ -323,7 +324,7 @@ function emitUndeclaredForStep(
   out: vscode.Diagnostic[]
 ): void {
   const seen = new Set<string>();
-  for (const m of lineText.matchAll(PLACEHOLDER_RE)) {
+  for (const m of lineText.matchAll(DIAGNOSTIC_PLACEHOLDER_RE)) {
     const name = m[1];
     if (!name) {continue;}
     used.add(name);

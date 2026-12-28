@@ -2,7 +2,11 @@ import * as vscode from "vscode";
 import { KeyGrammar } from "./contracts";
 import { extractKeys, stateless } from "./tag-extraction";
 import { tagTokens } from "../parsers/tag-regex";
-import { docStringMask, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS, scenarioOutlineLines } from "../parsers/gherkin-slice";
+import { parseRow } from "../parsers/table-cells";
+import { docStringMask, scenarioOutlineLines } from "../parsers/gherkin-slice";
+import {
+  BACKGROUND_KEYWORD, EXAMPLES_KEYWORDS, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_KEYWORDS,
+} from "../parsers/gherkin-keywords";
 
 export type TagDiagnosticSeverity = "warning" | "information";
 
@@ -26,9 +30,10 @@ interface SuggestionRef extends TagRef {
 }
 
 interface ExecutableUnit {
-  readonly id: number;
   readonly kind: "scenario" | "outline" | "examplesBlock";
   readonly ownTestTags: TagRef[];
+  readonly ruleTestTags: TagRef[];
+  effective: boolean;
 }
 
 /** Equal or prefix-overlapping test/req prefixes make tag classification ambiguous, a config error. */
@@ -104,9 +109,8 @@ function separatorTypoSuggestion(
   return undefined;
 }
 
-// Feature-level test tags inherit to every scenario (mirrors the parser's `[...featureTags, ...]`
-// merge); Rule-/Background-level tags do not (the parser drops them). Examples-block test tags split
-// that block into its own executable unit per §2.
+// A populated Examples block maps through its own test tag or through the outline. An outline with
+// no rows maps as a stub. The first data row is enough to choose the mapping for a whole block.
 function scanUnits(
   text: string,
   grammar: KeyGrammar
@@ -115,12 +119,11 @@ function scanUnits(
   let pending: TagRef[] = [];
   let pendingSuggestions: SuggestionRef[] = [];
   let featureTestTags: TagRef[] = [];
+  let ruleTestTags: TagRef[] = [];
   const units: ExecutableUnit[] = [];
-  // Bare key-shaped tags that attached to a Feature/Scenario/Outline/Examples block (same scope the
-  // test tags inherit through; Rule-/Background-level tags are dropped by the parser and here too).
   const suggestions: SuggestionRef[] = [];
-  let nextId = 0;
-  let inOutline = false;
+  let outline: { unit: ExecutableUnit; hasRows: boolean } | undefined;
+  let examples: { unit: ExecutableUnit; hasHeader: boolean } | undefined;
   const fenced = docStringMask(lines);
   const outlineLines = scenarioOutlineLines(lines, fenced);
 
@@ -137,36 +140,65 @@ function scanUnits(
       pendingSuggestions.push(...collectSuggestionTags(raw, i, grammar));
       continue;
     }
-    if (trimmed.startsWith("Feature:")) {
+    if (trimmed.startsWith(FEATURE_KEYWORD)) {
       featureTestTags = pending;
       suggestions.push(...pendingSuggestions);
       pending = [];
       pendingSuggestions = [];
       continue;
     }
-    if (trimmed.startsWith("Rule:") || trimmed.startsWith("Background:")) {
+    if (trimmed.startsWith(RULE_KEYWORD)) {
+      ruleTestTags = pending;
+      suggestions.push(...pendingSuggestions);
       pending = [];
       pendingSuggestions = [];
-      inOutline = false;
+      outline = undefined;
+      examples = undefined;
       continue;
     }
-    const scenarioKeyword = SCENARIO_KEYWORDS.find((k) => trimmed.startsWith(k));
-    if (scenarioKeyword) {
-      inOutline = outlineLines.has(i);
-      units.push({ id: nextId++, kind: inOutline ? "outline" : "scenario", ownTestTags: pending });
+    if (trimmed.startsWith(BACKGROUND_KEYWORD)) {
+      pending = [];
+      pendingSuggestions = [];
+      outline = undefined;
+      examples = undefined;
+      continue;
+    }
+    if (SCENARIO_KEYWORDS.some((k) => trimmed.startsWith(k))) {
+      const kind = outlineLines.has(i) ? "outline" : "scenario";
+      const unit: ExecutableUnit = { kind, ownTestTags: pending, ruleTestTags, effective: true };
+      units.push(unit);
+      outline = kind === "outline" ? { unit, hasRows: false } : undefined;
+      examples = undefined;
       suggestions.push(...pendingSuggestions);
       pending = [];
       pendingSuggestions = [];
       continue;
     }
-    if (inOutline && EXAMPLES_KEYWORDS.some((keyword) => trimmed.startsWith(keyword))) {
-      if (pending.length > 0) {
-        units.push({ id: nextId++, kind: "examplesBlock", ownTestTags: pending });
+    if (EXAMPLES_KEYWORDS.some((keyword) => trimmed.startsWith(keyword))) {
+      if (outline) {
+        const unit: ExecutableUnit = {
+          kind: "examplesBlock", ownTestTags: pending, ruleTestTags: [], effective: false,
+        };
+        if (pending.length > 0) {units.push(unit);}
+        examples = { unit, hasHeader: false };
+        suggestions.push(...pendingSuggestions);
       }
-      suggestions.push(...pendingSuggestions);
       pending = [];
       pendingSuggestions = [];
       continue;
+    }
+    if (outline && examples && trimmed.startsWith("|") && parseRow(trimmed).length > 0) {
+      if (!examples.hasHeader) {
+        examples.hasHeader = true;
+        continue;
+      }
+      if (!outline.hasRows) {
+        outline.unit.effective = false;
+        outline.hasRows = true;
+      }
+      if (examples.unit.ownTestTags.length > 0) {examples.unit.effective = true;}
+      else {outline.unit.effective = true;}
+      examples = undefined;
     }
   }
 
@@ -190,50 +222,51 @@ export function computeTagDiagnostics(text: string, grammar: KeyGrammar): TagDia
   const { featureTestTags, units, suggestions } = scanUnits(text, grammar);
   const diagnostics: TagDiagnostic[] = [];
 
-  for (const unit of units) {
-    if (unit.ownTestTags.length > 1) {
-      for (const tag of unit.ownTestTags) {
-        diagnostics.push({ ...toRange(tag), message: tooManyTagsMessage(unit.kind), severity: "warning" });
-      }
-    }
-  }
-
-  // Rule 2 + Rule 5: the same test key reaching two or more independent units (whether by an own
-  // tag on each or by a feature-level tag inherited across scenarios) is unsupported.
-  const unitsForKey = new Map<string, Set<number>>();
-  const addUnit = (key: string, unitId: number): void => {
-    const set = unitsForKey.get(key) ?? new Set<number>();
-    set.add(unitId);
-    unitsForKey.set(key, set);
+  const warnings = new Map<TagRef, Set<string>>();
+  const warn = (tag: TagRef, message: string): void => {
+    const messages = warnings.get(tag) ?? new Set<string>();
+    messages.add(message);
+    warnings.set(tag, messages);
   };
-  const featureKeys = new Set(featureTestTags.map((t) => t.key));
+
+  const inheritedTags = (unit: ExecutableUnit): TagRef[] =>
+    (unit.kind === "examplesBlock" ? [] : [...featureTestTags, ...unit.ruleTestTags]);
+  const keysByUnit = new Map<ExecutableUnit, Set<string>>();
+  const unitsForKey = new Map<string, number>();
   for (const unit of units) {
-    for (const tag of unit.ownTestTags) {
-      addUnit(tag.key, unit.id);
-    }
-    for (const key of featureKeys) {
-      addUnit(key, unit.id);
+    if (!unit.effective) {continue;}
+    const keys = new Set([...inheritedTags(unit), ...unit.ownTestTags].map(({ key }) => key));
+    keysByUnit.set(unit, keys);
+    for (const key of keys) {
+      unitsForKey.set(key, (unitsForKey.get(key) ?? 0) + 1);
     }
   }
 
   for (const unit of units) {
+    const keys = keysByUnit.get(unit);
     for (const tag of unit.ownTestTags) {
-      if ((unitsForKey.get(tag.key)?.size ?? 0) > 1) {
-        diagnostics.push({
-          ...toRange(tag),
-          message: `Test ${tag.key} is mapped on more than one scenario; no provider supports fanning one test across scenarios.`,
-          severity: "warning",
-        });
+      if (unit.ownTestTags.length > 1 || (keys && keys.size > 1 && keys.has(tag.key))) {
+        warn(tag, tooManyTagsMessage(unit.kind));
+      }
+      if (keys?.has(tag.key) && (unitsForKey.get(tag.key) ?? 0) > 1) {
+        warn(tag, `Test ${tag.key} is mapped on more than one scenario; no provider supports fanning one test across scenarios.`);
+      }
+    }
+    if (!keys) {continue;}
+    for (const tag of inheritedTags(unit)) {
+      if (!keys.has(tag.key)) {continue;}
+      if (keys.size > 1) {warn(tag, tooManyTagsMessage(unit.kind));}
+      if ((unitsForKey.get(tag.key) ?? 0) > 1) {
+        warn(tag, featureTestTags.includes(tag)
+          ? `Feature-level test ${tag.key} is inherited by multiple scenarios; a test maps to exactly one scenario.`
+          : `Rule-level test ${tag.key} is mapped on more than one scenario; a test maps to exactly one scenario.`);
       }
     }
   }
-  for (const tag of featureTestTags) {
-    if ((unitsForKey.get(tag.key)?.size ?? 0) > 1) {
-      diagnostics.push({
-        ...toRange(tag),
-        message: `Feature-level test ${tag.key} is inherited by multiple scenarios; a test maps to exactly one scenario.`,
-        severity: "warning",
-      });
+
+  for (const [tag, messages] of warnings) {
+    for (const message of messages) {
+      diagnostics.push({ ...toRange(tag), message, severity: "warning" });
     }
   }
 

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { hasOutlinePlaceholder } from "./outline-values";
 
 const START_MARKER = "// bdd-data-start";
 const END_MARKER = "// bdd-data-end";
@@ -59,7 +60,7 @@ export function bddOutlineName(
   line: number | undefined
 ): string | undefined {
   if (!enclosing) {return undefined;}
-  if (bddExampleOutlineName(title, enclosing) || /<[^>]+>/.test(enclosing)) {return enclosing;}
+  if (bddExampleOutlineName(title, enclosing) || hasOutlinePlaceholder(enclosing)) {return enclosing;}
   return line !== undefined && source?.isExampleRow(line) ? enclosing : undefined;
 }
 

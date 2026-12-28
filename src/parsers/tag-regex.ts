@@ -10,6 +10,20 @@ export function tagLineContent(line: string): string {
   return comment < 0 ? line : line.slice(0, comment);
 }
 
-export function tagTokens(line: string) {
-  return tagLineContent(line).matchAll(new RegExp(TAG_TOKEN_PATTERN, "g"));
+const DEFAULT_TAG_TOKEN_RE = new RegExp(TAG_TOKEN_PATTERN, "g");
+const PLAYWRIGHT_BDD_TAG_TOKEN_RE = /@[^@\s]+/g;
+
+export function tagTokens(line: string, playwrightBddTags = false) {
+  return tagLineContent(line).matchAll(playwrightBddTags ? PLAYWRIGHT_BDD_TAG_TOKEN_RE : DEFAULT_TAG_TOKEN_RE);
+}
+
+export function collectTagNames(lines: readonly string[], skip?: readonly boolean[]): Set<string> {
+  const tags = new Set<string>();
+  for (const [index, line] of lines.entries()) {
+    if (skip?.[index]) {continue;}
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("@")) {continue;}
+    for (const match of tagTokens(trimmed)) {tags.add(match[0]);}
+  }
+  return tags;
 }

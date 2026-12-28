@@ -1,5 +1,5 @@
 import { selectWords, wordGroups } from "../framework-map/search";
-import { STEP_KEYWORDS } from "../providers/step-keywords";
+import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { exceptionIn } from "./rule-comparison";
 

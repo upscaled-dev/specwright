@@ -8,7 +8,7 @@ import {
   extractStepDefsFromSource,
   patternToRegexSource,
 } from "../../providers/step-definition-provider";
-import { STEP_KEYWORDS } from "../../providers/step-keywords";
+import { STEP_KEYWORDS } from "../../parsers/gherkin-keywords";
 import { fakeDoc } from "./helpers/command-manager-harness";
 import { FEATURE, STEPS, stepWorkspace } from "./helpers/step-workspace";
 

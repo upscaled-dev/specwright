@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { Logger } from "./logger";
 import { bddOutlineName, parseBddSourceData, type BddSourceData } from "../parsers/bdd-file-data-parser";
+import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { resolveTestStatus, scenarioTitleKey } from "../core/test-result-status";
 import {
   collectPlaywrightAttachmentPaths,
@@ -202,7 +203,7 @@ interface RawTest {
 }
 
 /** Matches a Gherkin step title so hook/fixture steps in the report can be filtered out. */
-const GHERKIN_STEP = /^(Given|When|Then|And|But|\*)\s/;
+const GHERKIN_STEP = new RegExp(String.raw`^(?:${STEP_KEYWORDS})\s`);
 
 /** Map a raw Playwright last-attempt status onto the finer-grained {@link ScenarioOutcome}. */
 function detailedOutcome(rawStatus: string | undefined): ScenarioOutcome {

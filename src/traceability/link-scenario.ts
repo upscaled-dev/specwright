@@ -1,6 +1,7 @@
 import { AuthoredTest, KeyGrammar, NewTestSpec, RemoteMetadataSnapshot } from "./contracts";
 import { keyForPrefix, stateless } from "./tag-extraction";
-import { docStringMask, EXAMPLES_KEYWORDS, SCENARIO_KEYWORDS, stripCr } from "../parsers/gherkin-slice";
+import { docStringMask, stripCr } from "../parsers/gherkin-slice";
+import { EXAMPLES_KEYWORDS, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_BLOCK_KEYWORDS } from "../parsers/gherkin-keywords";
 import { tagLineContent, tagTokens } from "../parsers/tag-regex";
 import { providerWarnings } from "./provider-warnings";
 
@@ -34,7 +35,7 @@ export type LinkEdit =
   | { kind: "replaceLine"; line: number; lastLine?: number | undefined; text: string }
   | { kind: "insertLine"; line: number; text: string };
 
-const TAG_CLAIMING_KEYWORDS = ["Feature:", "Rule:", "Background:", ...SCENARIO_KEYWORDS, ...EXAMPLES_KEYWORDS];
+const TAG_CLAIMING_KEYWORDS = [...SCENARIO_BLOCK_KEYWORDS, ...EXAMPLES_KEYWORDS];
 
 // The 0-based tag lines the parser gives to the block opening at `blockLine` (1-based), top to bottom.
 // It holds tags until a keyword line claims them, whatever sits between, so every tag edit looks as far.
@@ -73,9 +74,43 @@ function tagsAbove(lines: readonly string[], blockLine: number, prefix: string, 
   );
 }
 
-// The key of each test tag on the scenario's own lines, repeats included; a Feature's tags are not its own.
+// The key of each test tag on the scenario's own lines, repeats included.
 export function ownTestKeys(lines: readonly string[], scenarioLine: number, grammar: KeyGrammar): string[] {
   return tagsAbove(lines, scenarioLine, grammar.testPrefix, grammar).map((tag) => tag.key);
+}
+
+function inheritedKeys(
+  lines: readonly string[], line: number, prefix: string, grammar: KeyGrammar, includeFeature = true
+): string[] {
+  const target = lines[line - 1]?.trimStart() ?? "";
+  if (prefix === grammar.testPrefix && EXAMPLES_KEYWORDS.some((keyword) => target.startsWith(keyword))) {
+    return [];
+  }
+  const fenced = docStringMask(lines);
+  let featureLine = 0;
+  let ruleLine = 0;
+  for (let i = 0; i < line - 1; i++) {
+    if (fenced[i]) {continue;}
+    const trimmed = lines[i]?.trimStart() ?? "";
+    if (includeFeature && trimmed.startsWith(FEATURE_KEYWORD)) {featureLine = i + 1;}
+    if (trimmed.startsWith(RULE_KEYWORD)) {ruleLine = i + 1;}
+  }
+  return [...new Set([featureLine, ruleLine].flatMap((header) =>
+    tagsAbove(lines, header, prefix, grammar).map(({ key }) => key)
+  ))];
+}
+
+export function inheritedTestRefusal(
+  lines: readonly string[], line: number, grammar: KeyGrammar, requestedKey?: string
+): string | undefined {
+  // An existing scenario tag can still be remapped beneath a Feature tag.
+  const includeFeature = requestedKey === undefined || ownTestKeys(lines, line, grammar).length === 0;
+  const keys = inheritedKeys(lines, line, grammar.testPrefix, grammar, includeFeature);
+  const requested = requestedKey === undefined ? undefined : grammar.canonicalizeKey(requestedKey);
+  if (keys.some((key) => key !== requested)) {
+    return `This scenario inherits test ${keys.join(", ")}. Edit the test tag on its Feature or Rule before changing this mapping.`;
+  }
+  return undefined;
 }
 
 function leadingWhitespace(line: string): string {
@@ -121,9 +156,7 @@ export function computeLinkEdit(
     return { kind: "replaceLine", line: first.line, lastLine, text };
   }
 
-  // Every scenario inherits the Feature's tags, so a key placed there is already linked.
-  const featureLine = lines.findIndex((line) => line.trim().startsWith("Feature:")) + 1;
-  if (tagsAbove(lines, featureLine, prefix, grammar).some((tag) => tag.key === newKey)) {
+  if (inheritedKeys(lines, scenarioLine, prefix, grammar).includes(newKey)) {
     return { kind: "unchanged" };
   }
 

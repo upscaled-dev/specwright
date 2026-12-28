@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { EventEmitter, type Memento } from "vscode";
 import type { FeatureParser } from "../parsers/feature-parser";
-import { substituteOutlineValues } from "../parsers/outline-values";
+import { hasOutlinePlaceholder, substituteOutlineValues } from "../parsers/outline-values";
 import type { RunArtifact } from "../traceability/contracts";
 import { runCaptureTitle, type ShardCapture } from "../traceability/run-artifact-store";
 import type { ParsedFeature } from "../types";
@@ -442,7 +442,7 @@ export class DefectHistory {
       return root && version ? captureDefectFile(attachment, root, version) : undefined;
     }));
     const name = result.outlineName && scenario?.isScenarioOutline
-      ? example && /<[^>]+>/.test(scenario.outlineName)
+      ? example && hasOutlinePlaceholder(scenario.outlineName)
         ? substituteOutlineValues(scenario.outlineName, example.headers, example.values, DEFECT_SUMMARY_LIMIT)
         : scenario.name
       : result.outlineName ? `${result.outlineName} (${result.scenarioName})` : result.scenarioName;

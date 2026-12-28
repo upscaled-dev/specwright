@@ -1,9 +1,11 @@
 import * as vscode from "vscode";
 import { computeSkipRanges } from "./feature-skip-ranges";
-import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
+import {
+  BACKGROUND_KEYWORD, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_BLOCK_KEYWORDS,
+} from "../parsers/gherkin-keywords";
 import { tagTokens } from "../parsers/tag-regex";
 
-type BlockKind = "feature" | "rule" | "background" | "scenario" | "scenarioOutline" | "scenarioTemplate" | "example";
+type BlockKind = typeof SCENARIO_BLOCK_KEYWORDS[number];
 
 interface RawBlock {
   kind: BlockKind;
@@ -13,40 +15,11 @@ interface RawBlock {
   endLine: number;
 }
 
-const KEYWORD_TABLE: ReadonlyArray<{ keyword: string; kind: BlockKind }> = [
-  { keyword: "Feature:", kind: "feature" },
-  { keyword: "Rule:", kind: "rule" },
-  { keyword: "Background:", kind: "background" },
-  { keyword: "Scenario Outline:", kind: "scenarioOutline" },
-  { keyword: "Scenario Template:", kind: "scenarioTemplate" },
-  { keyword: "Scenario:", kind: "scenario" },
-  { keyword: "Example:", kind: "example" },
-];
-
 function kindToSymbol(kind: BlockKind): vscode.SymbolKind {
-  if (kind === "feature") {return vscode.SymbolKind.Class;}
-  if (kind === "rule") {return vscode.SymbolKind.Namespace;}
-  if (kind === "background") {return vscode.SymbolKind.Constructor;}
+  if (kind === FEATURE_KEYWORD) {return vscode.SymbolKind.Class;}
+  if (kind === RULE_KEYWORD) {return vscode.SymbolKind.Namespace;}
+  if (kind === BACKGROUND_KEYWORD) {return vscode.SymbolKind.Constructor;}
   return vscode.SymbolKind.Method;
-}
-
-const DEFAULT_NAMES: Record<BlockKind, string> = {
-  feature: "Feature",
-  rule: "Rule",
-  background: "Background",
-  scenario: "Scenario",
-  scenarioOutline: "Scenario Outline",
-  scenarioTemplate: "Scenario Template",
-  example: "Example",
-};
-
-function classify(trimmed: string): { kind: BlockKind; name: string } | undefined {
-  for (const { keyword, kind } of KEYWORD_TABLE) {
-    if (trimmed.startsWith(keyword)) {
-      return { kind, name: trimmed.substring(keyword.length).trim() };
-    }
-  }
-  return undefined;
 }
 
 function parseTags(trimmed: string): string[] {
@@ -91,20 +64,15 @@ function collectBlocks(lines: string[], skipLines: Set<number>): RawBlock[] {
       continue;
     }
 
-    if (!SCENARIO_BOUNDARY_RE.test(rawLine)) {
-      pendingTags = [];
-      continue;
-    }
-
-    const c = classify(trimmed);
-    if (!c) {
+    const kind = SCENARIO_BLOCK_KEYWORDS.find((keyword) => trimmed.startsWith(keyword));
+    if (!kind) {
       pendingTags = [];
       continue;
     }
     blocks.push({
-      kind: c.kind,
-      name: c.name,
-      tags: c.kind === "background" ? [] : pendingTags,
+      kind,
+      name: trimmed.slice(kind.length).trim(),
+      tags: kind === BACKGROUND_KEYWORD ? [] : pendingTags,
       startLine: i,
       endLine: i,
     });
@@ -119,11 +87,11 @@ function computeEndLines(blocks: RawBlock[], totalLines: number): void {
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     if (!b) {continue;}
-    if (b.kind === "feature") {
+    if (b.kind === FEATURE_KEYWORD) {
       b.endLine = lastLine;
       continue;
     }
-    b.endLine = b.kind === "rule"
+    b.endLine = b.kind === RULE_KEYWORD
       ? findRuleEndLine(blocks, i, lastLine)
       : findChildEndLine(blocks, i, lastLine);
   }
@@ -134,7 +102,7 @@ function findRuleEndLine(blocks: RawBlock[], i: number, lastLine: number): numbe
   for (let j = i + 1; j < blocks.length; j++) {
     const next = blocks[j];
     if (!next) {continue;}
-    if (next.kind === "rule" || next.kind === "feature") {
+    if (next.kind === RULE_KEYWORD || next.kind === FEATURE_KEYWORD) {
       return Math.max(start, next.startLine - 1);
     }
   }
@@ -149,7 +117,7 @@ function findChildEndLine(blocks: RawBlock[], i: number, lastLine: number): numb
 }
 
 function assembleSymbols(blocks: RawBlock[]): vscode.DocumentSymbol[] {
-  const featureBlock = blocks.find((b) => b.kind === "feature");
+  const featureBlock = blocks.find((b) => b.kind === FEATURE_KEYWORD);
   if (!featureBlock) {return [];}
 
   const featureSymbol = makeSymbol(featureBlock);
@@ -159,7 +127,7 @@ function assembleSymbols(blocks: RawBlock[]): vscode.DocumentSymbol[] {
   for (const block of blocks) {
     if (block === featureBlock) {continue;}
     const symbol = makeSymbol(block);
-    if (block.kind === "rule") {
+    if (block.kind === RULE_KEYWORD) {
       currentRuleBlock = block;
       currentRuleSymbol = symbol;
       featureSymbol.children.push(symbol);
@@ -192,7 +160,7 @@ function makeSymbol(block: RawBlock): vscode.DocumentSymbol {
   const safeEnd = Math.max(block.endLine, block.startLine);
   const range = new vscode.Range(block.startLine, 0, safeEnd, 0);
   const selectionRange = new vscode.Range(block.startLine, 0, block.startLine, 0);
-  const name = block.name.length > 0 ? block.name : DEFAULT_NAMES[block.kind];
+  const name = block.name.length > 0 ? block.name : block.kind.slice(0, -1);
   const detail = block.tags.length > 0 ? block.tags.join(" ") : "";
   return new vscode.DocumentSymbol(name, detail, kindToSymbol(block.kind), range, selectionRange);
 }

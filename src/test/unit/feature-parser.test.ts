@@ -382,7 +382,7 @@ describe("FeatureParser.parseFeatureContent: Tag inheritance (positive)", () => 
 });
 
 describe("FeatureParser.parseFeatureContent: Tag inheritance", () => {
-  it("propagates feature-level tags but NOT rule-level tags onto scenario.tags", () => {
+  it("propagates feature-level and Rule-level tags onto scenario.tags", () => {
     const parser = FeatureParser.create();
     const content = lines(
       "@featureLevel",
@@ -398,8 +398,8 @@ describe("FeatureParser.parseFeatureContent: Tag inheritance", () => {
     expect(parsed).not.toBeNull();
     expect(parsed!.scenarios).toHaveLength(1);
     const s = parsed!.scenarios[0]!;
-    expect(s.tags).toEqual(["@featureLevel"]);
-    expect(s.tags).not.toContain("@ruleLevel");
+    expect(s.tags).toEqual(["@featureLevel", "@ruleLevel"]);
+    expect(s.scenarioTags).toBeUndefined();
   });
 
   it("applies feature-level tags to every scenario, before the scenario's own tags", () => {
@@ -684,8 +684,8 @@ describe("FeatureParser tag regex: rejects punctuation", () => {
   });
 });
 
-describe("FeatureParser.parseFeatureContent tags above Rule: are dropped with a warning", () => {
-  it("does not propagate dropped tags to child scenarios and logs a warning", () => {
+describe("FeatureParser.parseFeatureContent: Rule tags", () => {
+  it("inherits Rule tags without reporting a dropped tag", () => {
     const logger = makeLoggerMock();
     const parser = FeatureParser.create(logger);
     const content = lines(
@@ -700,11 +700,8 @@ describe("FeatureParser.parseFeatureContent tags above Rule: are dropped with a 
     const parsed = parser.parseFeatureContent(content);
     expect(parsed).not.toBeNull();
     expect(parsed!.scenarios).toHaveLength(1);
-    expect(parsed!.scenarios[0]!.tags).toEqual([]);
-
-    expect(logger.warn).toHaveBeenCalled();
-    const warnMessages = (logger.warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
-    expect(warnMessages.some((m) => m.includes("@ruleLevelA") && m.includes("@ruleLevelB"))).toBe(true);
+    expect(parsed!.scenarios[0]!.tags).toEqual(["@ruleLevelA", "@ruleLevelB"]);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 });
 

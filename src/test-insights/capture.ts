@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as path from "node:path";
 import type { CapturedFailure, DefectRun } from "../defects/defect-history";
 import { defectIssueKey } from "../defects/jira-defects";
+import { hasOutlinePlaceholder } from "../parsers/outline-values";
 import type { RunArtifact } from "../traceability/contracts";
 import { runCaptureTitle, type RunCaptureObserver, type ShardCapture } from "../traceability/run-artifact-store";
 import { isAbsolutePathKey, normalizePathKey, scenarioReportContext, type ScenarioResult } from "../utils/playwright-json-parser";
@@ -51,7 +52,7 @@ function rowFor(shard: ShardCapture, detail: ScenarioResult, fallbackEnvironment
   const project = detail.multipleProjects ? "Multiple projects" : detail.projectName?.slice(0, 160) ?? "";
   const environment = detail.environment ?? fallbackEnvironment;
   const name = detail.outlineName && detail.outlineName !== detail.scenarioName
-    && !/<[^>]+>/.test(detail.outlineName)
+    && !hasOutlinePlaceholder(detail.outlineName)
     ? `${detail.outlineName} / ${detail.scenarioName}` : detail.scenarioName;
   const context = [path.posix.basename(root), relative(root, cwd), config && (relative(root, config) ?? path.posix.basename(config))]
     .filter(Boolean).join(" / ");

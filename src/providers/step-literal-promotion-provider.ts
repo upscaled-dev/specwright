@@ -8,7 +8,7 @@ import type { StepRegistration } from "../framework-map/matching";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { StepResolver, ParsedStepDefWithFile, ParsedFeatureStep } from "./step-resolver";
-import { STEP_KEYWORDS } from "./step-keywords";
+import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import {
   captureCount,
   findLiteralCandidates,

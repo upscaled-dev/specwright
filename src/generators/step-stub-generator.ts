@@ -1,3 +1,5 @@
+import { LEGACY_OUTLINE_PLACEHOLDER_RE } from "../parsers/outline-values";
+
 export type InferredCucumberType = "{string}" | "{int}" | "{float}" | "{}";
 export type InferredTsType = "string" | "number";
 
@@ -23,7 +25,6 @@ interface RawMatch {
 const QUOTED_RE = /"[^"]*"|'[^']*'/g;
 const FLOAT_RE = /-?\d+\.\d+/g;
 const INT_RE = /-?\d+/g;
-const PLACEHOLDER_RE = /<([^>]+)>/g;
 const VALID_KEYWORDS = new Set(["Given", "When", "Then"]);
 
 export function inferParameters(stepText: string): InferredStep {
@@ -76,7 +77,7 @@ function collectQuoted(stepText: string, claimed: boolean[], matches: RawMatch[]
 }
 
 function collectPlaceholders(stepText: string, claimed: boolean[], matches: RawMatch[]): void {
-  for (const m of stepText.matchAll(PLACEHOLDER_RE)) {
+  for (const m of stepText.matchAll(LEGACY_OUTLINE_PLACEHOLDER_RE)) {
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (rangeOverlapsClaimed(claimed, start, end)) {continue;}

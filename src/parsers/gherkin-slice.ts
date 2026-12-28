@@ -1,17 +1,11 @@
-// "Example:" and "Scenario Template:" are standard Gherkin synonyms; keep in
-// sync with SCENARIO_BOUNDARY_RE in providers/scenario-boundary.ts.
-export const SCENARIO_KEYWORDS = [
-  "Scenario Outline:",
-  "Scenario Template:",
-  "Scenario:",
-  "Example:",
-] as const;
-export const EXAMPLES_KEYWORDS = ["Examples:", "Scenarios:"] as const;
-
-// `Example` is a scenario keyword the parser accepts, so a slice must stop at one or it would run to
-// the end of the file. The colon is part of the keyword: it keeps `Examples:` out of this set, so an
-// outline's tables stay inside their outline, and it lets a description line start with "Background".
-const NEXT_SCENARIO_BLOCK = /^(Feature|Rule|Background|Scenario Outline|Scenario Template|Scenario|Example):/;
+import {
+  BACKGROUND_KEYWORD,
+  EXAMPLES_KEYWORDS,
+  OUTLINE_KEYWORDS,
+  RULE_KEYWORD,
+  SCENARIO_BOUNDARY_RE,
+  SCENARIO_KEYWORDS,
+} from "./gherkin-keywords";
 
 // A line split off a CRLF document keeps its trailing "\r"; every caller that compares or rewrites
 // such a line wants it gone first.
@@ -85,7 +79,7 @@ function findSliceEnd(lines: readonly string[], start: number): { end: number; o
     if (trimmed.startsWith("@") && tagsLeadIntoExamples(lines, i)) {
       continue;
     }
-    if (trimmed.startsWith("@") || NEXT_SCENARIO_BLOCK.test(trimmed)) {
+    if (trimmed.startsWith("@") || SCENARIO_BOUNDARY_RE.test(trimmed)) {
       return { end: i, openFence: false };
     }
   }
@@ -116,7 +110,7 @@ function blockEnd(lines: readonly string[], start: number): { end: number; openF
 // scenarios below it also claim.
 function unfencedBlockStart(lines: readonly string[], from: number): number {
   for (let index = from + 1; index < lines.length; index++) {
-    if (NEXT_SCENARIO_BLOCK.test(stripCr(lines[index] ?? "").trim())) {
+    if (SCENARIO_BOUNDARY_RE.test(stripCr(lines[index] ?? "").trim())) {
       return leadingTagStart(lines, index);
     }
   }
@@ -195,8 +189,8 @@ export function scenarioOutlineLines(lines: readonly string[], fenced: readonly 
     const keyword = SCENARIO_KEYWORDS.find((candidate) => trimmed.startsWith(candidate));
     if (keyword) {
       scenarioLine = index;
-      if (keyword === "Scenario Outline:" || keyword === "Scenario Template:") {outlineLines.add(index);}
-    } else if (trimmed.startsWith("Rule:") || trimmed.startsWith("Background:")) {
+      if (OUTLINE_KEYWORDS.some((outline) => outline === keyword)) {outlineLines.add(index);}
+    } else if (trimmed.startsWith(RULE_KEYWORD) || trimmed.startsWith(BACKGROUND_KEYWORD)) {
       scenarioLine = undefined;
     } else if (scenarioLine !== undefined && EXAMPLES_KEYWORDS.some((candidate) => trimmed.startsWith(candidate))) {
       outlineLines.add(scenarioLine);

@@ -87,7 +87,7 @@ Put one test tag directly on the `Scenario`, `Scenario Outline`, or `Examples` b
 
 A scenario carries one test tag. To use its test in several plans or sets, add the test to a Test Plan or Test Set in Xray instead of adding a second tag. The [Test Set and Test Plan actions](#create-tests-and-containers) on the board can do this too.
 
-Feature-level test tags are inherited by every scenario in the feature. Avoid them unless the feature contains exactly one executable unit. Tags on `Rule:` and `Background:` are not used for traceability; place the tag on the scenario or Examples block instead.
+Scenarios inherit tags from their Feature and Rule. Use a test tag at either scope only when it maps to one executable unit. Place test tags directly on the scenarios or Examples blocks they represent when a Feature or Rule contains several units. Background blocks have no tag scope. To change or remove an inherited mapping, edit the tag on its Feature or Rule.
 
 For a Scenario Outline, an outline-level test tag maps the whole outline to one Xray test. A test tag on a particular `Examples:` block maps that block separately. Specwright does not create one Xray test per example row. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for how an outline is created, pushed, and published.
 
@@ -374,7 +374,7 @@ must not be used for managed execution hosts or delegated bridge adapters.
 | Connection test fails | Check the Xray client ID, client secret, site host, and `xray.apiRegion`. Use **Test Xray Connection** and open the **Specwright** output channel for the safe diagnostic details. |
 | Jira projects do not appear | Add both a Jira email and API token in Xray setup, then confirm the token can list projects on that site. This does not prevent Xray-only sync. |
 | No available Xray tests appear | Set a default or sync project, select that project in the Coverage Board, and run Sync. Available tests appear only after a complete catalogue sync for that project. |
-| A tag does not map a scenario | Check the prefix, Jira-key shape, and tag location. Put it on the scenario, outline, or Examples block, not on a Rule or Background. The Problems panel flags duplicate mappings and can suggest a missing prefix; Traceability preflight identifies invalid test tags. |
+| A tag does not map a scenario | Check the prefix, Jira-key shape, and tag location. Put it directly on the scenario, outline, or Examples block it represents. The Problems panel flags duplicate mappings and can suggest a missing prefix; Traceability preflight identifies invalid test tags. |
 | A mapped test says it is not found remotely | The key may be mistyped, belong to a different project or site, or name an issue that is not an Xray test. Sync again after correcting the tag or connection. |
 | Preflight reports a duplicate or incompatible mapping | Use one test tag per scenario unit and one scenario unit per test. For publishing or Push, link a Gherkin-compatible Xray test. |
 | Push is blocked by drift | Another person may have changed the remote Gherkin since the last sync. Sync, review the intended overwrite, then try again. Examples-block mappings cannot be pushed. |

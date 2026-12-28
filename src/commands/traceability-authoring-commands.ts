@@ -643,9 +643,9 @@ export class TraceabilityAuthoringCommands {
 
   // Read under the tag write's own guard just before the create, because lines move: nothing is created
   // that could not be tagged. A refusal is shown once per file and reason, not per scenario.
-  private async readSource({ ref }: BulkCreateScenario, shown: Set<string>): Promise<string> {
+  private async readSource({ ref }: BulkCreateScenario, grammar: KeyGrammar, shown: Set<string>): Promise<string> {
     try {
-      return (await readCreateSource(ref)).gherkin;
+      return (await readCreateSource(ref, grammar)).gherkin;
     } catch (error) {
       const message = `No test was created for some scenarios in ${vscode.workspace.asRelativePath(vscode.Uri.file(ref.filePath))}: ${errMsg(error)}`;
       if (!shown.has(message)) {vscode.window.showErrorMessage(message);}
@@ -693,7 +693,7 @@ export class TraceabilityAuthoringCommands {
           scenarios,
           project,
           {
-            readSource: (scenario) => this.readSource(scenario, refusals),
+            readSource: (scenario) => this.readSource(scenario, adapter.keyGrammar, refusals),
             createTest: (spec, signal) => {
               requireConnection();
               return authoring.createTest(spec, signal);

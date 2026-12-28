@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
 import { opensScenario, scenarioGherkinSlice, stripCr } from "../parsers/gherkin-slice";
 import { KeyGrammar } from "./contracts";
-import { appendTags, computeLinkEdit, computeUnlinkEdit, type LinkEdit } from "./link-scenario";
+import { appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, type LinkEdit } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 import type { Logger } from "../utils/logger";
@@ -43,13 +43,13 @@ export function titleRefusal(doc: vscode.TextDocument, scenario: ScenarioRef): s
 }
 
 /** What a remote create may send: text from a read the guard has checked. Throws the reason when there is none. */
-export async function readCreateSource(scenario: ScenarioRef): Promise<{ doc: vscode.TextDocument; gherkin: string }> {
+export async function readCreateSource(scenario: ScenarioRef, grammar: KeyGrammar): Promise<{ doc: vscode.TextDocument; gherkin: string }> {
   const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
   const target = tagTarget(doc, scenario);
   if ("error" in target) {throw new Error(target.error);}
   if (scenario.kind === "examplesBlock") {throw new Error("Create the test from the scenario outline.");}
-  const untitled = titleRefusal(doc, scenario);
-  if (untitled) {throw new Error(untitled);}
+  const refusal = titleRefusal(doc, scenario) ?? inheritedTestRefusal(target.lines, scenario.line, grammar);
+  if (refusal) {throw new Error(refusal);}
   return { doc, gherkin: scenarioGherkinSlice(target.lines, scenario.line) };
 }
 
@@ -140,6 +140,11 @@ export function applyTagInsert(
 ): Promise<TagWrite<"inserted">> {
   return insertTags(scenario, workspaceTrust, (lines) => {
     if (sourceCurrent && !sourceCurrent()) {return "rejected";}
+    const refusal = inheritedTestRefusal(lines, scenario.line, grammar, key);
+    if (refusal) {
+      options.onRefused?.(refusal);
+      return "rejected";
+    }
     return computeLinkEdit(lines, scenario.line, key, grammar, grammar.testPrefix, override);
   }, options);
 }

@@ -4,10 +4,12 @@ import * as path from "node:path";
 import { serialize } from "node:v8";
 import { build } from "esbuild";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { LegacyExecutionDiscovery } from "../../core/legacy-discovery";
+import type { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { frameworkSourceInspector } from "../../framework-map/calls";
 import { sourceSnippet } from "../../framework-map/scan";
 import { graphInWorker, matchingDefinitionSize, matchingInput } from "../../framework-map/worker-client";
-import { FeatureParser } from "../../parsers/feature-parser";
+import { FeatureParser, scenarioDisplayName } from "../../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
 import { PLAYWRIGHT_CONFIG_NAMES } from "../../utils/working-dir";
 
@@ -47,6 +49,67 @@ describe("framework-map matching worker", () => {
     expect(graph.edges).toEqual([
       { from: graph.nodes[0]!.id, to: graph.nodes[1]!.id },
       { from: graph.nodes[1]!.id, to: graph.nodes[2]!.id },
+    ]);
+  });
+
+  it.each([undefined, true] as const)("agrees with discovery on Rule-scoped matches (BDD tags %s)", async (playwrightBddTags) => {
+    const file = "rule-tags.feature";
+    const filePath = path.join(temporary, file);
+    const content = [
+      "@checkout", "Feature: Checkout", "  @web @mode!",
+      "  Rule: Web", "    Example: Browse", "      Given I check out",
+      "    Scenario Template: Pay with <method name>", "      Given I check out",
+      "      @cards", "      Scenarios: Cards", "        | method name |",
+      String.raw`        | Visa\|Debit   |`, "        | Amex        |",
+      "  Rule: Retail", "    Scenario: Visit the store", "      Given I check out",
+    ].join("\n");
+    await fs.writeFile(filePath, content);
+    const parser = FeatureParser.create();
+    const files = { discoverTestFiles: async () => [filePath] } as TestDiscoveryManager;
+    const { cases, diagnostics } = await new LegacyExecutionDiscovery(files, parser).discover();
+    expect(diagnostics).toEqual([]);
+    const discovered = cases.map(({ name, parameterized, source, suites, tags }) => [
+      parameterized?.substitutedName ?? name, source.line, suites[1]?.name, tags,
+    ]);
+    expect(discovered).toEqual([
+      ["Browse", 5, "Web", ["@checkout", "@web", "@mode"]],
+      ["Visit the store", 15, "Retail", ["@checkout"]],
+      ["Pay with Visa|Debit", 12, "Web", ["@checkout", "@web", "@mode", "@cards"]],
+      ["Pay with Amex", 13, "Web", ["@checkout", "@web", "@mode", "@cards"]],
+    ]);
+
+    const parsed = parser.parseFeatureContent(content, {
+      captureStepLocations: true, deferExampleSubstitution: true, ...(playwrightBddTags ? { playwrightBddTags } : {}),
+    })!;
+    const scenarios = parsed.scenarios.map((scenario) => ({ ...scenario, filePath }));
+    expect(scenarios.find((scenario) => scenarioDisplayName(scenario) === "Browse")?.tags)
+      .toEqual(["@checkout", "@web", playwrightBddTags ? "@mode!" : "@mode"]);
+
+    const stepFile = "rule-tags.steps.ts";
+    const source = [
+      "import { createBdd } from 'playwright-bdd';",
+      "const { Given } = createBdd();",
+      "Given('I check out', { tags: '@web and @checkout' }, () => {});",
+      "Given('I check out', { tags: '@cards' }, () => {});",
+      "Given('I check out', () => {});",
+    ].join("\n");
+    const code = frameworkSourceInspector(async () => source);
+    const definitions = (await code.registrations(stepFile, extractStepDefsFromSource(source)))
+      .map((definition) => ({ ...definition, filePath: path.join(temporary, stepFile) }));
+    const graph = await graphInWorker({ root: temporary, scenarios, definitions }, new AbortController().signal, worker);
+    const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+    const targets = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
+    const mapped = graph.nodes.filter(({ type }) => type === "Scenario" || type === "Example");
+    expect(mapped.map(({ title, file: sourceFile, line }) => [title, sourceFile, line])).toEqual([
+      ["Browse", file, 5], ["Pay with Visa|Debit", file, 12], ["Pay with Amex", file, 13], ["Visit the store", file, 15],
+    ]);
+    expect(mapped.map(({ id }) => targets(id).map((step) => [
+      step.file, step.line, targets(step.id).map(({ file: definitionFile, line }) => [definitionFile, line]),
+    ]))).toEqual([
+      [[file, 6, [[stepFile, 3]]]],
+      [[file, 8, [[stepFile, 3], [stepFile, 4]]]],
+      [[file, 8, [[stepFile, 3], [stepFile, 4]]]],
+      [[file, 16, [[stepFile, 5]]]],
     ]);
   });
 

@@ -12,6 +12,7 @@ import {
   authorScenarioTest,
   AuthorScenarioTestUi,
   buildTestTag,
+  inheritedTestRefusal,
   linkScenarioPicks,
   ownTestKeys,
 } from "../traceability/link-scenario";
@@ -35,7 +36,7 @@ import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssocia
 
 const REJECTED_WRITE = "the feature file edit was not applied";
 const TAG_NOT_ON_SCENARIO =
-  "its tag is not directly above this scenario. A tag above Feature: applies to every scenario in the file, so remove it by hand";
+  "its tag is not directly above this scenario. If the scenario inherits a tag above Feature: or Rule:, edit that tag by hand";
 
 // Carries its own toast text out of the create flow. The remote test exists, so the generic create
 // failure wording would invite a duplicate-creating retry.
@@ -229,7 +230,9 @@ export class TraceabilityLinkCommands {
     // A scenario the guard turns down has nothing to ask about; the write below reports why.
     const target = tagTarget(doc, scenario);
     const keys = "lines" in target ? ownTestKeys(target.lines, scenario.line, adapter.keyGrammar) : [];
-    const override = keys.length > 1;
+    const conflictingInheritance = "lines" in target &&
+      inheritedTestRefusal(target.lines, scenario.line, adapter.keyGrammar, key);
+    const override = keys.length > 1 && !conflictingInheritance;
     if (override && !(await this.confirmOverride(keys, adapter.keyGrammar.canonicalizeKey(key)))) {return;}
     const { outcome, refusal } = await withRefusal((onRefused) =>
       this.applyTagInsert(scenario, key, adapter.keyGrammar, { ...(override ? { sourceCurrent, override } : {}), ownsConnection: connectionCurrent, onRefused }));
@@ -310,7 +313,7 @@ export class TraceabilityLinkCommands {
     if (!authoring) {return;}
     const providerLabel = adapter.label;
     // Asked before the prompts, whose answers can trigger remote lookups, and again for the text itself.
-    const refusal = await readCreateSource(scenario).then(() => undefined, errMsg);
+    const refusal = await readCreateSource(scenario, adapter.keyGrammar).then(() => undefined, errMsg);
     if (refusal !== undefined) {
       this.logger.error("Create test from scenario failed", { error: refusal });
       vscode.window.showErrorMessage(`Could not create the ${providerLabel} test: ${refusal}`);
@@ -341,7 +344,7 @@ export class TraceabilityLinkCommands {
     let authored: AuthoredTest | undefined;
     let failure: string | undefined;
     try {
-      const { doc, gherkin } = await readCreateSource(scenario);
+      const { doc, gherkin } = await readCreateSource(scenario, adapter.keyGrammar);
       const sourceCurrent = unchangedSince(doc);
       const spec: NewTestSpec = {
         project,

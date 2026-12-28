@@ -137,7 +137,7 @@ function rig(options: RigOptions = {}): Rig {
   const adapter = {
     label: "Xray",
     keyGrammar: {
-      testPrefix: "TEST_", canonicalizeKey: (key: string) => key.toUpperCase(),
+      testPrefix: "TEST_", reqPrefix: "REQ_", canonicalizeKey: (key: string) => key.toUpperCase(),
       keyShape: /^[A-Z][A-Z0-9_]*-\d+$/, projectOf: (key: string) => key.replace(/-\d+$/, ""),
     },
     ...(options.authoring === false
@@ -181,6 +181,39 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 
 describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("rechecks for an inherited Rule mapping after confirming bulk creation", async () => {
+    const source = ["Feature: Accounts", "@smoke", "Rule: Administrators", "  Scenario: Edit an account"].join("\n");
+    const editor = fakeWorkspace({ [FEATURE]: source });
+    const parser = FeatureParser.create();
+    const grammar = {
+      testPrefix: "TEST_", reqPrefix: "REQ_", keyShape: /^[A-Z]+-\d+$/,
+      canonicalizeKey: (key: string) => key.toUpperCase(),
+    };
+    const live = () => buildTraceabilitySnapshot(
+      [{ filePath: FEATURE, scenarios: parser.parseFeatureContent(editor.text())!.scenarios }], {}, grammar,
+    );
+    const inherited = source.replace("@smoke", "@TEST_CALC-17");
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async (message) => {
+      if (String(message).startsWith("Create 1 new")) {editor.edit(inherited, FEATURE, false);}
+      return "Create tests" as never;
+    });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const selectedSnapshot = live();
+    const { commands, specs } = rig({
+      selected: [scenarioDropId(selectedSnapshot.untraced[0]!.scenario)],
+      snapshot: selectedSnapshot,
+    });
+
+    await commands.bulkCreateTests();
+
+    expect(specs).toEqual([]);
+    expect(editor.applied).toEqual([]);
+    expect(editor.text()).toBe(inherited);
+    expect(live().links.map(({ testKey, scenario }) => [testKey, scenario.name]))
+      .toEqual([["CALC-17", "Edit an account"]]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("inherits test CALC-17"));
+  });
 
   it("points at the board and creates nothing when nothing is selected", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");

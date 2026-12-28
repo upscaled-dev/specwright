@@ -1,3 +1,4 @@
+import { BACKGROUND_KEYWORD, EXAMPLES_KEYWORD, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_KEYWORD, STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { docStringFenceState } from "../parsers/gherkin-slice";
 
 export function computeSkipRanges(text: string): Set<number> {
@@ -33,14 +34,14 @@ export function computeSkipRanges(text: string): Set<number> {
       continue;
     }
 
-    if (/^Examples\s*:/.test(trimmed)) {
+    if (EXAMPLES_HEADER_RE.test(trimmed)) {
       skip.add(i);
       inExamplesBlock = true;
       continue;
     }
 
     if (inExamplesBlock) {
-      if (isGherkinSectionKeyword(trimmed)) {
+      if (SECTION_KEYWORDS_RE.test(trimmed)) {
         inExamplesBlock = false;
       } else {
         skip.add(i);
@@ -52,9 +53,10 @@ export function computeSkipRanges(text: string): Set<number> {
   return skip;
 }
 
-const SECTION_KEYWORDS_RE =
-  /^(Feature|Scenario Outline|Scenario Template|Scenario|Background|Rule|Given|When|Then|And|But|\*|@)/;
-
-function isGherkinSectionKeyword(trimmed: string): boolean {
-  return SECTION_KEYWORDS_RE.test(trimmed);
-}
+// The editor accepts incomplete section prefixes while typing and keeps the existing Examples-only
+// skip policy. The structural parser uses full headers and supports both Examples keywords.
+const examples = EXAMPLES_KEYWORD.slice(0, -1);
+const EXAMPLES_HEADER_RE = new RegExp(String.raw`^${examples}\s*:`);
+const sectionPrefixes = [FEATURE_KEYWORD, SCENARIO_KEYWORD, BACKGROUND_KEYWORD, RULE_KEYWORD]
+  .map((keyword) => keyword.slice(0, -1));
+const SECTION_KEYWORDS_RE = new RegExp(`^(?:${sectionPrefixes.join("|")}|${STEP_KEYWORDS}|@)`);

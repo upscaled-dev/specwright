@@ -6,8 +6,7 @@ import {
   extractStepDefsFromSource,
   ParsedStepDef,
 } from "./step-definition-provider";
-import { STEP_KEYWORDS } from "./step-keywords";
-import { FEATURE_LINE_RE, SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
+import { FEATURE_LINE_RE, RULE_LINE_RE, SCENARIO_BOUNDARY_RE, STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { buildExcludeGlob, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
 import { toWorkspaceRelative } from "../utils/workspace-path";
@@ -31,7 +30,6 @@ export interface ParsedStepDefWithFile extends ParsedStepDef {
   filePath: string;
 }
 
-const RULE_HEADING_RE = /^\s*Rule:/;
 const STEP_LINE_WITH_KEYWORD_RE = new RegExp(`^\\s*(${STEP_KEYWORDS})\\s+(.+?)\\s*$`);
 
 const CONFIG_NAMESPACE = "playwrightBddRunner";
@@ -366,7 +364,7 @@ export class StepResolver implements vscode.Disposable {
       }
       if (SCENARIO_BOUNDARY_RE.test(raw)) {
         lastConcreteKeyword = "Given";
-        inDescription = RULE_HEADING_RE.test(raw);
+        inDescription = RULE_LINE_RE.test(raw);
         continue;
       }
       if (inDescription) {continue;}

@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { ExtensionConfig } from "../core/extension-config";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
-import { tagTokens } from "../parsers/tag-regex";
+import { collectTagNames } from "../parsers/tag-regex";
 import {
   isUnderExcludedDir,
   workspaceExcludeFragments,
@@ -98,7 +98,7 @@ export class TagIndex implements vscode.Disposable {
     }
     if (this.disposed) {return;}
     const content = Buffer.from(bytes).toString("utf-8");
-    const tags = extractTagsFromContent(content);
+    const tags = collectTagNames(content.split("\n"));
     this.tagsByFile.set(uri.fsPath, tags);
     this.flattenedMemo = undefined;
   }
@@ -107,17 +107,4 @@ export class TagIndex implements vscode.Disposable {
     const raw = this.config.testFilePattern;
     return raw && raw.trim() !== "" ? raw : DEFAULT_FEATURE_PATTERN;
   }
-}
-
-function extractTagsFromContent(content: string): Set<string> {
-  const tags = new Set<string>();
-  const lines = content.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("@")) {continue;}
-    for (const m of tagTokens(trimmed)) {
-      tags.add(m[0]);
-    }
-  }
-  return tags;
 }

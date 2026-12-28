@@ -2,6 +2,7 @@ import { CucumberExpression, ParameterTypeRegistry } from "@cucumber/cucumber-ex
 import { parse as parseTags } from "@cucumber/tag-expressions";
 import * as path from "node:path";
 import { scenarioCaseId, scenarioExampleId } from "../defects/execution-case";
+import { OUTLINE_PLACEHOLDER_RE } from "../parsers/outline-values";
 import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { OutlineExampleRow, Scenario } from "../types";
 import { replaceBounded } from "../utils/text";
@@ -80,7 +81,7 @@ function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly stri
     : undefined;
 
   return {
-    substitute: (text: string, display = false) => replaceBounded(text, /<([^<>]+)>/g, MAX_STEP_TEXT + 1, (token) => {
+    substitute: (text: string, display = false) => replaceBounded(text, OUTLINE_PLACEHOLDER_RE, MAX_STEP_TEXT + 1, (token) => {
       const column = index.columns.get(token[1] ?? "");
       if (column === undefined) {return token[0];}
       if (display && index.secrets.has(column)) {return REDACTED;}

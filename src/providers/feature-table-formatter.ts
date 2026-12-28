@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { docStringFenceState } from "../parsers/gherkin-slice";
+import { docStringMask } from "../parsers/gherkin-slice";
 import { findTableBlocks, formatTableBlock } from "./feature-table-formatter-helpers";
 
 export class FeatureTableFormatter implements vscode.DocumentFormattingEditProvider {
@@ -7,8 +7,7 @@ export class FeatureTableFormatter implements vscode.DocumentFormattingEditProvi
     const text = document.getText();
     const newline = text.includes("\r\n") ? "\r\n" : "\n";
     const lines = text.split(/\r?\n/);
-    const docStringSkip = computeDocStringSkip(text);
-    const blocks = findTableBlocks(lines, docStringSkip);
+    const blocks = findTableBlocks(lines, docStringMask(lines));
 
     const edits: vscode.TextEdit[] = [];
     for (const block of blocks) {
@@ -20,19 +19,4 @@ export class FeatureTableFormatter implements vscode.DocumentFormattingEditProvi
     }
     return edits;
   }
-}
-
-// computeSkipRanges in feature-skip-ranges.ts adds table rows to its skip set, which
-// would mask every table we want to format. We only need doc-string suppression here.
-function computeDocStringSkip(text: string): Set<number> {
-  const skip = new Set<number>();
-  const lines = text.split(/\r?\n/);
-  let docStringDelimiter: string | undefined;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = (lines[i] ?? "").trim();
-    const fence = docStringFenceState(docStringDelimiter, trimmed);
-    docStringDelimiter = fence.fence;
-    if (fence.inString) {skip.add(i);}
-  }
-  return skip;
 }

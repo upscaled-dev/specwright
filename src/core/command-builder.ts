@@ -1,3 +1,4 @@
+import { OUTLINE_GREP_PLACEHOLDER_RE } from "../parsers/outline-values";
 import { TestExecutionOptions } from "../types";
 import { ExtensionConfig } from "./extension-config";
 import { resolveWorkerCount } from "../commands/prompt-worker-count";
@@ -242,7 +243,7 @@ export class CommandBuilder {
     // specials, but the surrounding text may), then substitute the (unescaped) `<...>` tokens.
     return base
       .replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      .replaceAll(/<[^>]*>/g, ".*");
+      .replaceAll(OUTLINE_GREP_PLACEHOLDER_RE, ".*");
   }
 
   /**

@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { StepResolver, ParsedStepDefWithFile, ParsedFeatureStep } from "./step-resolver";
-import { STEP_KEYWORDS } from "./step-keywords";
+import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 

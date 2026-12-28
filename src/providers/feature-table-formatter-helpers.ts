@@ -1,14 +1,16 @@
+import { parseRow } from "../parsers/table-cells";
+
 const NUMERIC_RE = /^-?\d+(\.\d+)?$/;
 
 export function findTableBlocks(
   lines: string[],
-  skipLines: Set<number>
+  fenced: readonly boolean[]
 ): Array<{ start: number; end: number }> {
   const blocks: Array<{ start: number; end: number }> = [];
   let blockStart = -1;
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i] ?? "";
-    if (!skipLines.has(i) && isTableLine(raw)) {
+    if (!fenced[i] && isTableLine(raw)) {
       if (blockStart === -1) {blockStart = i;}
       continue;
     }
@@ -69,27 +71,4 @@ function isTableLine(raw: string): boolean {
 function leadingIndent(raw: string): string {
   const m = /^[\t ]*/.exec(raw);
   return m ? m[0] : "";
-}
-
-/** Split a row at unescaped pipes. Cells keep their escapes for formatting. */
-export function parseRow(row: string): string[] {
-  const trimmed = row.trimStart();
-  const cells: string[] = [];
-  let buf = "";
-  // The opening pipe starts the first cell. Text after the last separator doesn't form a cell.
-  for (let i = 1; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === "\\" && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\")) {
-      buf += trimmed.slice(i, i + 2);
-      i++;
-      continue;
-    }
-    if (ch === "|") {
-      cells.push(buf.trim());
-      buf = "";
-      continue;
-    }
-    buf += ch;
-  }
-  return cells;
 }

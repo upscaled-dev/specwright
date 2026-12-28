@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import * as tableCells from "../../parsers/table-cells";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { buildTraceabilitySnapshot } from "../../traceability/traceability-model";
 import { computeTagDiagnostics, prefixesOverlap } from "../../traceability/tag-diagnostics";
 import { JIRA_KEY_SHAPE, projectFromKey } from "../../xray/xray-adapter";
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
@@ -91,10 +94,106 @@ describe("computeTagDiagnostics rule 2/5: a test key across independent units", 
 });
 
 describe("computeTagDiagnostics: Gherkin inheritance semantics", () => {
-  it("does not inherit a tag placed directly above a Rule (parser drops it)", () => {
-    const feature =
-      "Feature: F\n\n@TEST_CALC-9\nRule: R1\n\n  Scenario: A\n    Given x\n\n  Scenario: B\n    Given y\n";
+  it("warns on a Rule tag inherited by two scenarios", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario: Browse", "    Given a browser",
+      "  Scenario: Pay", "    Given a basket", "Rule: Retail", "  Scenario: Shop", "    Given a shop",
+    ].join("\n");
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([{
+      line: 1, startCol: 0, endCol: 12, severity: "warning",
+      message: "Rule-level test CALC-9 is mapped on more than one scenario; a test maps to exactly one scenario.",
+    }]);
+  });
+
+  it("keeps a Rule test tag within its own scope and honours a block-specific test tag", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario Outline: Pay with <card>",
+      "    Given a <card>", "    Examples: Default", "      | card |", "      | Visa |",
+      "    @TEST_CALC-10", "    Examples: Alternate", "      | card |", "      | Amex |",
+      "Rule: Retail", "  Scenario: Shop", "    Given a shop",
+    ].join("\n");
     expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([]);
+  });
+
+  it("flags both sources of conflicting test keys on the same scenario", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  @TEST_CALC-10", "  Scenario: Shop",
+    ].join("\n");
+    const parsed = FeatureParser.create().parseFeatureContent(feature)!;
+    const snapshot = buildTraceabilitySnapshot([parsed], {}, GRAMMAR);
+    expect(snapshot.links.map(({ testKey, scenario }) => [testKey, scenario.name]))
+      .toEqual([["CALC-9", "Shop"], ["CALC-10", "Shop"]]);
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([
+      expect.objectContaining({ line: 1, startCol: 0, message: expect.stringContaining("more than one test tag") }),
+      expect.objectContaining({ line: 3, startCol: 2, message: expect.stringContaining("more than one test tag") }),
+    ]);
+  });
+
+  it("uses the Examples block mapping when every outline row has a block test key", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario: Browse", "    Given a browser",
+      "  Scenario Outline: Pay with <card>", "    Given a <card>", "    @TEST_CALC-10", "    Examples: Cards",
+      "      | card |", "      | Visa |",
+    ].join("\n");
+    const parsed = FeatureParser.create().parseFeatureContent(feature)!;
+    const snapshot = buildTraceabilitySnapshot([parsed], {}, GRAMMAR);
+    expect(snapshot.links.map(({ testKey, scenario }) => [testKey, scenario.kind, scenario.line]))
+      .toEqual([["CALC-9", "scenario", 4], ["CALC-10", "examplesBlock", 9]]);
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([]);
+  });
+
+  it("warns on the inherited outline mapping when only some rows are mapped by a block", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario: Browse", "    Given a browser",
+      "  Scenario Outline: Pay with <card>", "    Given a <card>", "    @TEST_CALC-10", "    Examples: Cards",
+      "      | card |", "      | Visa |", "    Scenarios: Default", "      | card |", "      | Debit |",
+    ].join("\n");
+    const parsed = FeatureParser.create().parseFeatureContent(feature)!;
+    const snapshot = buildTraceabilitySnapshot([parsed], {}, GRAMMAR);
+    expect(snapshot.links.map(({ testKey, scenario }) => [testKey, scenario.kind, scenario.line])).toEqual([
+      ["CALC-9", "scenario", 4], ["CALC-9", "outline", 6], ["CALC-10", "examplesBlock", 9],
+    ]);
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([
+      expect.objectContaining({ line: 1, message: expect.stringContaining("mapped on more than one scenario") }),
+    ]);
+  });
+
+  it("uses the outline mapping when tagged Examples has no valid data row", () => {
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario: Browse", "  Scenario Outline: Pay",
+      "    @TEST_CALC-10", "    Examples: Cards", "      | card |", String.raw`      | incomplete\|`,
+    ].join("\n");
+    const parsed = FeatureParser.create().parseFeatureContent(feature)!;
+    const snapshot = buildTraceabilitySnapshot([parsed], {}, GRAMMAR);
+    expect(snapshot.links.map(({ testKey, scenario }) => [testKey, scenario.kind, scenario.line]))
+      .toEqual([["CALC-9", "scenario", 4], ["CALC-9", "outline", 5]]);
+    expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([
+      expect.objectContaining({ line: 1, message: expect.stringContaining("mapped on more than one scenario") }),
+    ]);
+  });
+
+  it("reads only the header and first data row per populated Examples block", () => {
+    const header = "      | " + "card".repeat(2625) + " |";
+    const feature = [
+      "Feature: Checkout", "@TEST_CALC-9", "Rule: Web", "  Scenario: Browse",
+      "  Scenario Outline: Pay", "    @TEST_CALC-10", "    Examples: Cards", header,
+      ...Array.from({ length: 3000 }, (_, index) => `      | ${index} |`),
+      "    Examples: Default", "      | card |", "      | Visa |",
+    ].join("\n");
+    const parseFeature = vi.spyOn(FeatureParser.prototype, "parseFeatureContent");
+    const parseRow = vi.spyOn(tableCells, "parseRow");
+    try {
+      expect(computeTagDiagnostics(feature, GRAMMAR)).toEqual([
+        expect.objectContaining({ line: 1, message: expect.stringContaining("mapped on more than one scenario") }),
+      ]);
+      expect(parseFeature).not.toHaveBeenCalled();
+      expect(parseRow.mock.calls).toEqual([
+        [header.trim()], ["| 0 |"], ["| card |"], ["| Visa |"],
+      ]);
+    } finally {
+      parseRow.mockRestore();
+      parseFeature.mockRestore();
+    }
   });
 
   it("still inherits feature-level tags into scenarios nested under a Rule", () => {
@@ -198,9 +297,11 @@ describe("computeTagDiagnostics: prefix suggestion (F5 finding #4)", () => {
     expect(diags[0]!.message).toBe("Did you mean @xt-APEX-5? Tags link to tests only with the xt- prefix.");
   });
 
-  it("drops a bare key-shaped tag placed directly above a Rule or Background (no suggestion)", () => {
+  it("suggests prefixes for Rule tags and ignores Background tags", () => {
     const aboveRule = "Feature: F\n\n@APEX-5\nRule: R1\n\n  Scenario: A\n    Given x\n";
-    expect(computeTagDiagnostics(aboveRule, GRAMMAR)).toEqual([]);
+    expect(computeTagDiagnostics(aboveRule, GRAMMAR)).toEqual([expect.objectContaining({
+      line: 2, startCol: 0, message: expect.stringContaining("Did you mean @TEST_APEX-5?"),
+    })]);
     const aboveBackground = "Feature: F\n\n@APEX-5\nBackground:\n  Given x\n\nScenario: A\n  Given y\n";
     expect(computeTagDiagnostics(aboveBackground, GRAMMAR)).toEqual([]);
   });

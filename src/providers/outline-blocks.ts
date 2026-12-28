@@ -1,12 +1,9 @@
-import { docStringMask, EXAMPLES_KEYWORDS, scenarioOutlineLines } from "../parsers/gherkin-slice";
-import { substituteOutlineValues, unescapeTableCell } from "../parsers/outline-values";
-import { parseRow } from "./feature-table-formatter-helpers";
-import { FEATURE_LINE_RE, SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
+import { docStringMask, scenarioOutlineLines } from "../parsers/gherkin-slice";
+import { EXAMPLES_KEYWORDS, FEATURE_LINE_RE, SCENARIO_BOUNDARY_RE, STEP_KEYWORDS } from "../parsers/gherkin-keywords";
+import { DIAGNOSTIC_PLACEHOLDER_RE, substituteOutlineValues } from "../parsers/outline-values";
+import { parseRow, unescapeTableCell } from "../parsers/table-cells";
 
-export const PLACEHOLDER_RE = /<([^<>\s]+)>/g;
-// PLACEHOLDER_RE is global (stateful lastIndex); .test needs a flagless twin.
-const HAS_PLACEHOLDER_RE = new RegExp(PLACEHOLDER_RE.source);
-const STEP_KEYWORD_RE = /^\s*(Given|When|Then|And|But|\*)\s+/;
+const STEP_KEYWORD_RE = new RegExp(String.raw`^\s*(?:${STEP_KEYWORDS})\s+`);
 
 export interface OutlineExamplesBlock {
   headerLine: number;
@@ -46,7 +43,7 @@ function substituteOutlineStep(template: string, outline: OutlineBlock): string[
 export function stepCandidates(stepText: string, outline: OutlineBlock | undefined): string[] {
   if (!outline) {return [stepText];}
   const candidates = [...new Set(substituteOutlineStep(stepText, outline))];
-  if (candidates.length === 0 && !HAS_PLACEHOLDER_RE.test(stepText)) {return [stepText];}
+  if (candidates.length === 0 && stepText.search(DIAGNOSTIC_PLACEHOLDER_RE) < 0) {return [stepText];}
   return candidates;
 }
 
@@ -110,7 +107,7 @@ function handleOutlineLine(
 
 function collectAttachmentPlaceholders(raw: string, outline: OutlineBlock): void {
   if (raw.trim().startsWith("#")) {return;}
-  for (const m of raw.matchAll(PLACEHOLDER_RE)) {
+  for (const m of raw.matchAll(DIAGNOSTIC_PLACEHOLDER_RE)) {
     const name = m[1];
     if (name) {outline.attachmentPlaceholders.add(name);}
   }

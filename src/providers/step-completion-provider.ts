@@ -3,13 +3,12 @@ import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { StepResolver, ParsedStepDefWithFile } from "./step-resolver";
 import { humanizeRegexSource, patternToSnippet } from "./pattern-humanizer";
-import { STEP_KEYWORDS } from "./step-keywords";
+import { PRIMARY_STEP_KEYWORDS, SCENARIO_BOUNDARY_RE, STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { computeSkipRanges } from "./feature-skip-ranges";
-import { SCENARIO_BOUNDARY_RE } from "./scenario-boundary";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 
 const STEP_LINE_RE = new RegExp(String.raw`^(\s*)(${STEP_KEYWORDS})\s+(.*)$`);
-const CONCRETE_STEP_LINE_RE = /^\s*(Given|When|Then)\s+/;
+const CONCRETE_STEP_LINE_RE = new RegExp(String.raw`^\s*(${PRIMARY_STEP_KEYWORDS.join("|")})\s+`);
 
 type ConcreteKeyword = "Given" | "When" | "Then";
 
