@@ -705,12 +705,13 @@ test("release arguments refuse every known flag that npm kept for itself", () =>
 test("a failed release restores the version bump only in an unchanged checkout", () => {
   const before = Object.fromEntries(["package.json", "package-lock.json", "CHANGELOG.md"]
     .map((file) => [file, readFileSync(resolve(REPO_ROOT, file), "utf8")]));
+  const stagedDiff = `git diff --cached --name-status --no-renames -- ${Object.keys(before).join(" ")}`;
   const unchanged = {
     "git rev-parse HEAD": "parent-sha",
     "git symbolic-ref HEAD": "refs/heads/main",
     "git write-tree": "staged-tree",
     "git diff --name-only": "",
-    "git diff --cached --name-only": Object.keys(before).join("\n"),
+    [stagedDiff]: Object.keys(before).map((file) => `M\t${file}`).join("\n"),
   };
   const rollback = (changes, { tree } = { tree: "staged-tree" }) => {
     const prepared = { parent: "parent-sha", branch: "refs/heads/main", tree, before, bumped: before };
@@ -731,13 +732,13 @@ test("a failed release restores the version bump only in an unchanged checkout",
   ]) {
     assert.deepEqual(rollback(change), [], JSON.stringify(change));
   }
-  const beforeStaging = (changes) => rollback({ "git diff --cached --name-only": "", ...changes }, {});
+  const beforeStaging = (changes) => rollback({ [stagedDiff]: "", ...changes }, {});
   assert.equal(beforeStaging({}).length, 1);
   for (const change of [
     { "git rev-parse HEAD": "other-sha" },
     { "git symbolic-ref HEAD": "refs/heads/other" },
     { "git diff --name-only": undefined },
-    { "git diff --cached --name-only": undefined },
+    { [stagedDiff]: undefined },
   ]) {
     assert.deepEqual(beforeStaging(change), [], `before staging: ${JSON.stringify(change)}`);
   }
@@ -851,11 +852,14 @@ test("release gates preserve concurrent edits and commits and tag only the teste
   for (const file of files) {
     for (const step of ["bump", "add", "tree"]) edits[`unstaged ${file} edit, then ${step} fails`] = { file, mode: "unstaged", step, when: "npm version" };
     for (const mode of ["staged", "index only"]) edits[`${mode} ${file} edit, then bump fails`] = { file, mode, step: "bump", when: "npm version" };
+    edits[`${file} removed from the index, then bump fails`] = { file, mode: "index removal", step: "bump", when: "after npm version" };
     for (const mode of ["unstaged", "staged", "index only"]) edits[`${mode} ${file} edit during npm version is not released`] = { file, mode, step: "none", when: "npm version" };
     edits[`${file} edit during git add is not released`] = { file, mode: "unstaged", step: "none", when: "git add" };
     edits[`${file} put back before git add is not released`] = { file, mode: "put back", step: "none", when: "git add" };
     edits[`${file} deleted during npm version is named`] = { file, mode: "deleted", step: "none", when: "npm version" };
   }
+  edits["updated CHANGELOG.md removed from the index, then add fails"] = { file: "CHANGELOG.md", mode: "index removal", step: "add", when: "git add" };
+  edits["CHANGELOG.md renamed in the index, then bump fails"] = { file: "CHANGELOG.md", mode: "index removal", movedTo: "old-changelog.md", step: "bump", when: "after npm version" };
   edits["package.json edit staged right after git add is not released"] = { file: "package.json", mode: "index only", step: "none", when: "git write-tree" };
   edits["package-lock.json cut short during git add is named"] = { file: "package-lock.json", mode: "cut short", step: "none", when: "git add" };
   edits["another file staged during npm version is not released"] = { file: "notes", mode: "staged", step: "none", when: "npm version" };
@@ -879,6 +883,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
         if (cmd.startsWith("npm version")) {
           saveEdit(cmd);
           execSync(cmd, { cwd: REPO_ROOT, stdio: "ignore" });
+          saveEdit("after npm version");
           if ("${step}" === "bump") throw new Error("npm version failed");
         }
         if (cmd.startsWith("git add package.json")) saveEdit(cmd);
@@ -916,6 +921,16 @@ test("release gates preserve concurrent edits and commits and tag only the teste
           if (!edit || process.env.FIXTURE_RETRY || !cmd.startsWith(edit.when)) return;
           const path = resolve(REPO_ROOT, edit.file);
           const before = readFileSync(path, "utf8");
+          if (edit.mode === "index removal") {
+            if (edit.movedTo) {
+              execSync("git mv -- " + edit.file + " " + edit.movedTo, { cwd: REPO_ROOT });
+              writeFileSync(path, before);
+            } else {
+              execSync("git rm --cached -- " + edit.file, { cwd: REPO_ROOT });
+            }
+            writeFileSync(resolve(REPO_ROOT, ".git", "file-before-rollback"), before);
+            return;
+          }
           if (edit.mode === "deleted") return unlinkSync(path);
           if (edit.mode === "put back") return writeFileSync(path, execSync("git show HEAD:" + edit.file));
           if (edit.mode === "cut short") return writeFileSync(path, before.slice(0, 40));
@@ -953,6 +968,13 @@ test("release gates preserve concurrent edits and commits and tag only the teste
         env: change === "npm-kept-upper" ? { ...process.env, NPM_CONFIG_DRY_RUN: "true" } : process.env,
       });
       if (edits[change]) {
+        if (edit.mode === "index removal") {
+          assert.equal(result.status, 1, result.stderr);
+          const staged = edit.movedTo ? `R100\t${edit.file}\t${edit.movedTo}` : `D\t${edit.file}`;
+          assert.equal(git("diff", "--cached", "--name-status", "--find-renames"), staged);
+          assert.equal(readFileSync(resolve(cwd, edit.file), "utf8"), readFileSync(resolve(cwd, ".git", "file-before-rollback"), "utf8"));
+          assert.match(result.stderr, /Nothing was restored\./u);
+        }
         const stagedFirst = edit.step === "none" && edit.when === "npm version" && ["staged", "index only"].includes(edit.mode);
         assert.notEqual(result.status, 0);
         assert.match(result.stderr, stagedFirst ? /✗ Index changed during version bump\./u : new RegExp(`Other changes in [^\\n]*${escapeRegex(edit.file)}`, "u"));
@@ -960,6 +982,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
         assert.doesNotMatch(result.stderr, /^\s+at /mu);
         assert.equal(git("rev-parse", "HEAD"), parent);
         assert.equal(git("tag"), "");
+        if (edit.mode === "index removal") return;
         if (edit.step === "none") {
           // npm itself fails without a package.json; every other case is stopped by the script.
           assert.equal(result.status, edit.mode === "deleted" && edit.file === "package.json" ? 1 : 2, result.stderr);

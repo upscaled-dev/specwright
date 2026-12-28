@@ -219,13 +219,18 @@ function holds(file, expected) {
 
 // To be restored, a file may hold its original content or this run's: neither is anyone's edit.
 function filesWithOtherEdits({ before, bumped }, read) {
-  const [staged, unstaged] = ["git diff --cached --name-only", "git diff --name-only"]
-    .map((command) => read(command)?.split("\n"));
+  const [staged, unstaged] = [
+    `git diff --cached --name-status --no-renames -- ${RELEASE_FILES.join(" ")}`,
+    "git diff --name-only",
+  ].map((command) => read(command)?.split("\n"));
   // When git cannot answer, treat every file as edited.
   if (!staged || !unstaged) return RELEASE_FILES;
-  return RELEASE_FILES.filter((file) => !(holds(file, before) || holds(file, bumped))
-    // Staged text that matches neither HEAD nor the file on disk is somebody else's.
-    || (staged.includes(file) && unstaged.includes(file)));
+  return RELEASE_FILES.filter((file) => {
+    if (!holds(file, before) && !holds(file, bumped)) return true;
+    const change = staged.find((entry) => entry.endsWith(`\t${file}`));
+    // The release only stages modifications that match the files on disk.
+    return change !== undefined && (change !== `M\t${file}` || unstaged.includes(file));
+  });
 }
 
 // To be committed, a file must hold this run's version, on disk and staged, and nothing else may be staged.
