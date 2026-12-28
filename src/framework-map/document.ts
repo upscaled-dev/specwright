@@ -21,7 +21,7 @@ body{display:flex;flex-direction:column;min-height:100dvh}
 #controls #example{display:grid;text-align:left;min-width:150px;max-width:min(340px,100%)}
 #example span,#example small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 small,.muted{font-size:12px;color:var(--muted)}
-#flow[aria-pressed=true],#usage[aria-pressed=true],#steps button[aria-pressed=true]{background:var(--vscode-list-activeSelectionBackground,#214d74);color:var(--vscode-list-activeSelectionForeground,#fff)}
+#flow[aria-pressed=true],#usage[aria-pressed=true],#steps button[aria-pressed=true],#setup button[aria-pressed=true]{background:var(--vscode-list-activeSelectionBackground,#214d74);color:var(--vscode-list-activeSelectionForeground,#fff)}
 #notice,#banner{margin:0;padding:8px 18px;overflow-wrap:anywhere;background:var(--panel);color:var(--warning-text)}
 #notice:empty,#banner:empty{display:none}
 #board{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,26%);flex:1}
@@ -42,8 +42,8 @@ small,.muted{font-size:12px;color:var(--muted)}
 #kind{text-transform:uppercase;letter-spacing:1px;font-size:11px;color:var(--blue);font-weight:600;margin-bottom:8px}
 #source{color:var(--vscode-textLink-foreground,var(--blue));padding:3px 0;text-align:left;background:none;border:0;overflow-wrap:anywhere}
 #snippet{padding:10px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);border-radius:6px}
-#related button,#steps button,#results button,.snapshot-row{display:grid;gap:3px;width:100%;margin:5px 0;text-align:left;padding:8px 10px;overflow-wrap:anywhere}
-#related,#steps{max-height:42vh;overflow:auto}
+#related button,#steps button,#setup button,#results button,.snapshot-row{display:grid;gap:3px;width:100%;margin:5px 0;text-align:left;padding:8px 10px;overflow-wrap:anywhere}
+#related,#steps,#setup{max-height:42vh;overflow:auto}
 #find{margin-left:auto}
 #root{max-width:min(300px,100%)}
 #empty{margin:25px auto;padding:18px;max-width:600px}
@@ -86,9 +86,12 @@ ${renderWorkspaceHeader("Specwright", "Automation / Framework Map", '<select id=
   </section>
   <aside id="inspector">
     <div id="kind"></div><h2 id="title"></h2>
-    <button id="source"></button><pre id="snippet"></pre>
+    <button id="source"></button><p id="source-unavailable" class="muted" hidden></p><pre id="snippet"></pre>
     <div id="related"></div><button id="all-related" hidden>Browse all connections</button>
     <h3>Gherkin → Code</h3><div id="steps"></div><button id="all-steps" hidden>Browse all steps</button>
+    <section id="scenario-setup" hidden><h3>Hooks and fixtures</h3>
+      <div id="setup"></div><button id="all-setup" hidden>Browse all setup</button>
+    </section>
     <p class="muted">Static matches in saved files. Dynamic calls may be missing.</p>
   </aside>
 </main>

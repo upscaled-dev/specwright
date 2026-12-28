@@ -28,10 +28,18 @@ it("validates immutable pilot metadata, case order, and editable judgments", () 
   });
   for (const invalid of [
     null, { ...form, snapshot: "old" }, { ...form, predictionFingerprint: "old" }, { ...form, warnings: [] },
-    { ...form, changedFiles: [] }, { ...form, changedFiles: ["different.ts"] }, { ...form, warningRules: null },
+    { ...form, changedFiles: [] }, { ...form, changedFiles: ["different.ts"] }, { ...form, warningRules: null }, { ...form, warningRules: [] },
     { ...form, warningRules: [...form.warningRules].reverse() }, { ...form, revision: { base: "a", head: "b" } },
   ]) {
     expect(() => score(invalid)).toThrow(/same graph, change and predictions/);
+  }
+  const earlier = [
+    "file-removed", "unsupported-file", "parse-before", "parse-after", "code-removed",
+    "registration-tags-changed", "ambiguous-node", "unmapped-source", "comparison-failed",
+  ];
+  expect(score({ ...form, warningRules: earlier })).toMatchObject({ snapshot: form.snapshot, shortlist: { unreviewed: 3, precision: null } });
+  for (const warningRules of [[...earlier].reverse(), [...earlier, "unknown-rule"], [...earlier, "comparison-failed"]]) {
+    expect(() => score({ ...form, warningRules })).toThrow(/same graph, change and predictions/);
   }
   const first = form.cases[0];
   const rest = form.cases.slice(1);

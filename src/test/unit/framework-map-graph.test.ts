@@ -221,6 +221,39 @@ it("rejects extremely broad generated matching work before returning a partial m
   expect(() => buildFrameworkGraph(root, scenarios, definitions)).toThrow("step matching limit");
 });
 
+it("matches a repeated step once when every scenario has its own tag", async () => {
+  const count = 1200;
+  const scenarios = parse(["Feature: Checkout", ...Array.from({ length: count }, (_, index) => [
+    `@case-${index} ${index % 2 ? "@web" : "@mobile"}`, `Scenario: Pay ${index}`,
+    ...Array.from({ length: 5 }, (_step, step) => `  Given setup ${step}`),
+  ]).flat()]);
+  const defs = await definitions([
+    "Given('setup {int}', { tags: '@web' }, () => {});",
+    "Given('setup {int}', () => {});",
+    ...Array.from({ length: 998 }, (_, index) => `Given('unrelated ${index}', () => {});`),
+  ]);
+  const graph = buildFrameworkGraph(root, scenarios, defs);
+  const lines = graph.nodes.filter(({ type }) => type === "Scenario").slice(0, 2)
+    .map(node => outgoing(graph, node).map(step => outgoing(graph, step).map(({ line }) => line)));
+  expect(lines).toEqual([Array(5).fill([2]), Array(5).fill([1])]);
+  expect(graph.edges).toHaveLength(count * 10);
+});
+
+it("charges every match it filters again for a new tag set", async () => {
+  // Each scenario costs 5,000 matches plus 11 characters of tag expression.
+  const passing = 997;
+  const scenarios = parse(["Feature: Checkout", ...Array.from({ length: passing + 1 }, (_, index) => [
+    `@case-${index}`, `Scenario: Pay ${index}`, "  Given a card",
+  ]).flat()]);
+  const [tagged] = await definitions(["Given('a card', { tags: 'not @none' }, () => {});"]);
+  const untagged = Array.from({ length: 4999 }, (_, index) => ({
+    line: index + 1, keyword: "Given" as const, pattern: "a card", isRegex: false, filePath: tagged!.filePath,
+  }));
+  const defs = [tagged!, ...untagged];
+  expect(buildFrameworkGraph(root, scenarios.slice(0, passing), defs).edges).toHaveLength(passing * 2);
+  expect(() => buildFrameworkGraph(root, scenarios, defs)).toThrow("step matching limit");
+});
+
 it("keeps source locations when placeholder values are absent and bounds a long scenario label", async () => {
   const cases = parse([
     "Feature: Checkout", "Scenario Outline: Pay with <card>", "  When I pay with <unlisted>", "Examples:",

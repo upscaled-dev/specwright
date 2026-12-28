@@ -1,13 +1,14 @@
 import type * as t from "@babel/types";
-import { syntax } from "./handlers";
+import { namedImport, syntax, type namedStepHandlers } from "./handlers";
 
 export type InlineHandler = t.ArrowFunctionExpression | t.FunctionExpression;
+export type SourceCallable = InlineHandler | t.FunctionDeclaration | t.ObjectMethod;
 type Binding =
   | { kind: "class"; declaration: t.ClassDeclaration }
   | { kind: "instance"; initializer: t.NewExpression }
   | { kind: "import"; source: string; name: string }
   | { kind: "step"; keyword: string; defaultTags: string | null | undefined }
-  | { kind: "request" }
+  | { kind: "request" | "fixture use" }
   | null;
 export type Bindings = Map<string, Binding>;
 export type SourceBindings = { bindings: Bindings; writes: BodyWrites };
@@ -21,11 +22,34 @@ export function inCurrentBody(node: t.Node): boolean {
   }
 }
 
+export function isInvocation(node: t.Node) {
+  return node.type === "CallExpression" || node.type === "OptionalCallExpression"
+    || node.type === "NewExpression" || node.type === "TaggedTemplateExpression";
+}
+
+export function constructionMayInvoke(declaration: t.ClassDeclaration) {
+  if (declaration.superClass) {return true;}
+  function mayInvoke(root: t.Node): boolean {
+    for (const node of syntax(root, inCurrentBody)) {
+      if (isInvocation(node) || node.type === "ClassDeclaration" || node.type === "ClassExpression"
+        || node.type === "WithStatement" || node.type === "TSModuleDeclaration") {return true;}
+    }
+    return false;
+  }
+  return declaration.body.body.some(item => {
+    if (item.type === "ClassMethod" && item.kind === "constructor") {
+      return item.params.some(mayInvoke) || mayInvoke(item.body);
+    }
+    return (item.type === "ClassProperty" || item.type === "ClassPrivateProperty" || item.type === "ClassAccessorProperty")
+      && !item.static && !!item.value && mayInvoke(item.value);
+  });
+}
+
 export function bind(bindings: Bindings, name: string, binding: Binding): void {
   bindings.set(name, bindings.has(name) ? null : binding);
 }
 
-function bareTarget(node: t.Node): t.Node {
+export function bareTarget(node: t.Node): t.Node {
   switch (node.type) {
     case "ParenthesizedExpression": case "TSAsExpression": case "TSNonNullExpression": case "TSSatisfiesExpression": case "TSTypeAssertion":
       return bareTarget(node.expression);
@@ -53,12 +77,16 @@ function* patternTargets(input: t.Node): Iterable<t.Identifier | t.MemberExpress
   }
 }
 
-function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false): void {
+function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false): string[] {
+  const names: string[] = [];
+  const input = pattern.type === "AssignmentPattern" ? pattern.left : pattern;
   let requests: Set<t.Identifier> | undefined;
-  if (fixtures && pattern.type === "ObjectPattern") {
-    for (const prop of pattern.properties) {
-      if (prop.type === "ObjectProperty" && !prop.computed && prop.key.type === "Identifier"
-        && prop.key.name === "request" && prop.value.type === "Identifier") {
+  if (fixtures && input.type === "ObjectPattern") {
+    for (const prop of input.properties) {
+      if (prop.type !== "ObjectProperty" || prop.computed) {continue;}
+      const name = prop.key.type === "Identifier" ? prop.key.name : prop.key.type === "StringLiteral" ? prop.key.value : undefined;
+      if (name !== undefined) {names.push(name);}
+      if (pattern === input && name === "request" && prop.key.type === "Identifier" && prop.value.type === "Identifier") {
         (requests ??= new Set()).add(prop.value);
       }
     }
@@ -66,6 +94,7 @@ function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false): vo
   for (const target of patternTargets(pattern)) {
     if (target.type === "Identifier") {bind(bindings, target.name, requests?.has(target) ? { kind: "request" } : null);}
   }
+  return names;
 }
 
 export function bindDeclaration(bindings: Bindings, statement: t.Node): void {
@@ -86,9 +115,101 @@ export function bindDeclaration(bindings: Bindings, statement: t.Node): void {
   }
 }
 
-export function handlerBindings(handler: InlineHandler | t.FunctionDeclaration): Bindings {
+export function fixtureNames({ params }: SourceCallable) {
+  const first = params[0];
+  return first ? blockPattern(new Map(), first, true) : [];
+}
+
+function constantDeclarations(statement: t.Statement) {
+  const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
+  return declaration?.type === "VariableDeclaration" && declaration.kind === "const" ? declaration.declarations : [];
+}
+
+export function moduleInitializers({ program, writes }: { program: t.Program; writes: BodyWrites }) {
+  const names = new Map<string, t.Node>();
+  const offsets = new Map<number, t.Node>();
+  for (const statement of program.body) {
+    for (const { id, init } of constantDeclarations(statement)) {
+      if (id.type !== "Identifier" || !init || writes.hasName(id.name)) {continue;}
+      names.set(id.name, init);
+      if (typeof init.start === "number") {offsets.set(init.start, init);}
+    }
+  }
+  return { names, offsets };
+}
+
+export function constantValue(names: ReadonlyMap<string, t.Node>, value: t.Node): t.Node {
+  let node = bareTarget(value);
+  const seen = new Set<string>();
+  while (node.type === "Identifier" && seen.size < 32 && !seen.has(node.name)) {
+    const initializer = names.get(node.name);
+    if (!initializer) {break;}
+    seen.add(node.name);
+    node = bareTarget(initializer);
+  }
+  return node;
+}
+
+type ModuleExports = ReturnType<typeof namedStepHandlers>["exports"];
+
+export function moduleScope(program: t.Program): { bindings: Bindings; exports: ModuleExports } {
   const bindings: Bindings = new Map();
-  for (const [index, param] of handler.params.entries()) {blockPattern(bindings, param, index === 0);}
+  const exports: ModuleExports = new Map();
+  const localExports = new Map<string, string>();
+  const constants = new Map<string, t.Node>();
+  for (const statement of program.body) {
+    for (const { id, init } of constantDeclarations(statement)) {
+      const entries = id.type === "Identifier" && init ? [[id, init] as const]
+        : id.type === "ObjectPattern" ? id.properties.flatMap(item =>
+          (item.type === "ObjectProperty" && item.value.type === "Identifier" ? [[item.value, item.value] as const] : [])) : [];
+      for (const [local, site] of entries) {
+        constants.set(local.name, site);
+        if (statement.type === "ExportNamedDeclaration") {localExports.set(local.name, local.name);}
+      }
+    }
+    if (statement.type === "ImportDeclaration") {
+      for (const specifier of statement.specifiers) {
+        const imported = namedImport(statement, specifier);
+        bind(bindings, specifier.local.name, imported ? { kind: "import", ...imported } : null);
+      }
+    } else if (statement.type === "ExportNamedDeclaration" && statement.exportKind !== "type") {
+      const declaration = statement.declaration;
+      if (declaration) {bindDeclaration(bindings, declaration);}
+      if (declaration?.type === "ClassDeclaration" && declaration.id) {
+        localExports.set(declaration.id.name, declaration.id.name);
+      }
+      for (const specifier of statement.specifiers) {
+        if (specifier.type === "ExportSpecifier" && specifier.exportKind !== "type" && specifier.exported.type === "Identifier") {
+          const { exported, local } = specifier;
+          if (statement.source) {exports.set(exported.name, { source: statement.source.value, name: local.name });}
+          else {localExports.set(exported.name, local.name);}
+        }
+      }
+    } else if (statement.type === "ExportDefaultDeclaration") {
+      bindDeclaration(bindings, statement.declaration);
+    } else {
+      bindDeclaration(bindings, statement);
+    }
+  }
+  for (const [name, local] of localExports) {
+    const binding = bindings.get(local);
+    if (binding?.kind === "import") {exports.set(name, binding);}
+    const declaration = binding?.kind === "class" ? binding.declaration : constants.get(local);
+    if (!declaration) {continue;}
+    const { start, end, loc } = declaration;
+    if (typeof start !== "number" || typeof end !== "number" || !loc) {continue;}
+    const { line, column } = loc.start;
+    exports.set(name, { name: local, line, column, span: { start, end, line, column } });
+  }
+  return { bindings, exports };
+}
+
+export function handlerBindings(handler: SourceCallable, fixture = false) {
+  const bindings: Bindings = new Map();
+  const fixtures = handler.params.flatMap((param, index) => {
+    if (fixture && index === 1 && param.type === "Identifier") {bind(bindings, param.name, { kind: "fixture use" }); return [];}
+    return blockPattern(bindings, param, index === 0);
+  });
   if (handler.type === "FunctionExpression" && handler.id) {bind(bindings, handler.id.name, null);}
   const direct = new Set<t.Node>(handler.body.type === "BlockStatement" ? handler.body.body : []);
   // Nested block bindings can shadow a direct receiver. Leave that name unresolved.
@@ -105,7 +226,7 @@ export function handlerBindings(handler: InlineHandler | t.FunctionDeclaration):
       bindDeclaration(bindings, node);
     }
   }
-  return bindings;
+  return { bindings, fixtures };
 }
 
 export function newReceiver(

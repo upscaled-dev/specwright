@@ -53,7 +53,7 @@ function browse(value: Filter): void {
   filter = value;
   element("picker-title").textContent = value === "scenarios" ? "Choose a scenario or example"
     : value === "usage" ? "Scenarios using this node" : value === "steps" ? "Scenario steps"
-      : value === "related" ? "Connections" : "Find a node";
+      : value === "setup" ? "Hooks and fixtures" : value === "related" ? "Connections" : "Find a node";
   element("evidence-options").hidden = value !== "nodes";
   evidence.checked = false;
   element("evidence-info").hidden = exportEvidence.hidden = element("search-summary").hidden = true;
@@ -140,6 +140,7 @@ button("out").onclick = () => {zoom = Math.max(scale - 0.2, 0.15); sizeDiagram()
 button("example").onclick = () => browse("scenarios");
 button("find").onclick = () => browse("nodes");
 button("all-steps").onclick = () => browse("steps");
+button("all-setup").onclick = () => browse("setup");
 button("all-related").onclick = () => browse("related");
 button("all-usage").onclick = () => browse("usage");
 button("toggle").onclick = () => showInspector(element("board").classList.contains("collapsed"));
@@ -187,7 +188,8 @@ function availability(): void {
   root.disabled = button("refresh").disabled = busy;
   button("storage-open").disabled = busy || !view || view.index < 0;
   button("save").disabled = busy || blocked || !(view?.snapshot === "absent" || (view?.snapshot === "different" && replace.checked));
-  button("source").disabled = button("export").disabled = button("export-save").disabled = blocked;
+  button("source").disabled = blocked || !!view?.diagram?.sourceUnavailable;
+  button("export").disabled = button("export-save").disabled = blocked;
   if (blocked) {exportEvidence.disabled = true;}
   cache.disabled = !view?.cached && blocked;
 }
@@ -218,7 +220,7 @@ function render(state: View): void {
   element("empty").hidden = !!diagram;
   availability();
   if (!diagram) {return;}
-  const { scenario, selected, steps, related, usage, svg } = diagram;
+  const { scenario, selected, steps, setup, related, usage, svg } = diagram;
   element("heading").textContent = diagram.heading;
   element("summary").textContent = diagram.summary;
   element("scope").textContent = `${diagram.heading} · ${diagram.summary}`;
@@ -241,6 +243,9 @@ function render(state: View): void {
   element("kind").textContent = selected.type;
   element("title").textContent = selected.title;
   button("source").textContent = location(selected);
+  const sourceUnavailable = element("source-unavailable");
+  sourceUnavailable.textContent = diagram.sourceUnavailable ?? "";
+  sourceUnavailable.hidden = !diagram.sourceUnavailable;
   element("snippet").textContent = diagram.snippet;
   element("snippet").hidden = !diagram.snippet;
   const links = element("related");
@@ -254,6 +259,13 @@ function render(state: View): void {
     for (const node of related) {links.append(nodeButton(node, location(node)));}
   }
   button("all-related").hidden = diagram.relatedCount <= related.length || selected.type === "Example" || selected.type === "Scenario";
+  element("scenario-setup").hidden = !setup.length;
+  button("all-setup").hidden = diagram.setupCount <= setup.length;
+  element("setup").replaceChildren(...setup.map((node) => {
+    const item = nodeButton(node, location(node));
+    item.setAttribute("aria-pressed", String(node.id === selected.id));
+    return item;
+  }));
   button("all-steps").hidden = diagram.stepCount <= steps.length;
   element("steps").replaceChildren(...steps.map(({ step, count, target }) => {
     const item = nodeButton(step, target ? location(target) : count ? `${count} matching definitions` : "Missing definition");

@@ -1,5 +1,8 @@
 import * as path from "node:path";
 
+export const MAX_ONE_SHOT_GLOBS = 64;
+export const MAX_ONE_SHOT_GLOB_LENGTH = 2048;
+
 /**
  * Canonical form for status-map keys: forward slashes on every platform, so keys built from
  * Windows fsPaths (backslashes) and the Playwright JSON report (forward slashes) always agree.

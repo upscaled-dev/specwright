@@ -7,7 +7,7 @@ import type { WorkspaceTrust } from "../core/workspace-trust";
 import { excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
 import { usableDefectFile } from "../defects/defect-evidence";
 import type { FeatureParser } from "../parsers/feature-parser";
-import { mapAction, type MapAction, type MapMessage } from "../webview/framework-map-protocol";
+import { mapAction, type MapAction, type MapMessage, type MapNode } from "../webview/framework-map-protocol";
 import { MapBrowser, diagramSvg } from "./browser";
 import { mapDocument } from "./document";
 import { scanFramework, sourceSnippet, type FrameworkScan } from "./scan";
@@ -17,6 +17,9 @@ const unavailable: Snapshot = { status: "unavailable" };
 const folders = () => vscode.workspace.workspaceFolders?.filter((folder) => folder.uri.scheme === "file") ?? [];
 // The workspace folder may be opened through a link. Storage refuses links from there down.
 const realRoot = (root: string) => fs.realpath(root).catch(() => root);
+
+const sourceMissing = (node: MapNode) => (node.type === "Hook" || node.type === "Fixture")
+  && node.id.endsWith(":unread");
 
 export class FrameworkMapPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel | undefined;
@@ -238,6 +241,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
       case "source": {
         const node = browser.selected;
         const source = node && scan.sources.get(node.file);
+        if (node && !source && sourceMissing(node)) {return;}
         if (!node || !source || !await usableDefectFile(source.ref)) {this.invalidate(); return;}
         const document = await vscode.workspace.openTextDocument(vscode.Uri.file(source.ref.file));
         signal.throwIfAborted();
@@ -311,15 +315,18 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const selected = slice?.selected;
     const source = selected && !this.saved && !this.stale ? scan?.sources.get(selected.file) : undefined;
     const snippet = source && selected ? sourceSnippet(source.text, selected.line,
-      selected.type === "Step definition" || selected.type === "Handler" || selected.type === "Method" ? 5 : 1) : "";
+      selected.type === "Step definition" || selected.type === "Handler" || selected.type === "Method"
+        || selected.type === "Hook" || selected.type === "Fixture" ? 5 : 1) : "";
     const roots = folders();
     this.send({
       type: "view", roots: roots.map((root) => root.name), index: roots.findIndex((root) => root.uri.fsPath === folder?.uri.fsPath),
       notice, snapshot: snapshot.status, saved: this.saved, cached: this.cached, stale: this.stale,
       total: browser?.scenarios.length ?? 0, nodes: browser?.graph.nodes.length ?? 0, edges: browser?.graph.edges.length ?? 0,
-      ...(slice ? { diagram: { svg: diagramSvg(slice, true), heading: slice.heading, summary: slice.summary,
+      ...(slice ? { diagram: { ...(selected && !this.saved && !this.stale && !source && sourceMissing(selected)
+          && { sourceUnavailable: "Source was unavailable during the scan." }),
+        svg: diagramSvg(slice, true), heading: slice.heading, summary: slice.summary,
         usage: slice.usage, selected: slice.selected, scenario: slice.scenario, snippet, steps: slice.steps, stepCount: slice.stepCount,
-        related: slice.related, relatedCount: slice.relatedCount } } : {}),
+        setup: slice.setup, setupCount: slice.setupCount, related: slice.related, relatedCount: slice.relatedCount } } : {}),
     });
   }
 }

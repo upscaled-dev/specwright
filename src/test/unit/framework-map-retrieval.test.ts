@@ -3,6 +3,7 @@ import { MapBrowser } from "../../framework-map/browser";
 import { redactFrameworkMapText } from "../../framework-map/presentation";
 import { FrameworkRetrieval } from "../../framework-map/retrieval";
 import { TitleSearch } from "../../framework-map/search";
+import { serializeGraph } from "../../framework-map/storage";
 import type { MapGraph, MapNode } from "../../webview/framework-map-protocol";
 
 const node = (id: string, title: string, type: MapNode["type"] = "Scenario", line = 1, file = "features/pay.feature"): MapNode =>
@@ -105,26 +106,32 @@ describe("graph-assisted evidence", () => {
     expect(engine.retrieve("POST /payments", 1).results).toHaveLength(2);
     expect(engine.retrieve("POST /payments", 0).results).toHaveLength(1);
     expect(() => engine.retrieve("POST", -1)).toThrow(RangeError);
-    expect(() => engine.retrieve("POST", 6)).toThrow(RangeError);
+    expect(() => engine.retrieve("POST", 7)).toThrow(RangeError);
     expect(engine.retrieve("POST /payments")).toEqual(reverse);
     expect(engine.retrieve("  ").results).toEqual([]);
     expect(engine.retrieve("When I pay").edges).toContainEqual({ from: "a", to: "def" });
   });
 
-  it("reaches unambiguous callers five links from an exact API request", () => {
+  it("reaches an unambiguous caller six links from an exact API request", () => {
     const handler = node("handler", "pay", "Handler", 8, "pay.ts");
+    const fixture = node("fixture", "seeded checkout", "Fixture", 4, "fixtures.ts");
     const other = node("other", "Another matching definition", "Step definition", 9, "steps.ts");
-    const engine = new FrameworkRetrieval({
+    const full: MapGraph = {
       ...checkout,
-      nodes: [...checkout.nodes, handler, other],
+      schemaVersion: 2,
+      nodes: [...checkout.nodes, handler, fixture, other],
       edges: [...checkout.edges.filter(({ from }) => from !== "def"),
-        { from: "def", to: "handler" }, { from: "handler", to: "submit" }, { from: "b", to: "other" }],
-    });
+        { from: "def", to: "handler" }, { from: "handler", to: "fixture" }, { from: "fixture", to: "submit" },
+        { from: "b", to: "other" }],
+    };
+    const engine = new FrameworkRetrieval(JSON.parse(serializeGraph(full)) as MapGraph);
     const evidence = engine.retrieve("POST /payments");
-    expect(evidence).toMatchObject({ ambiguous: true, truncated: false, depth: 5, totalMatches: 1 });
-    expect(evidence.results.map(({ node }) => node.id)).toEqual(["api", "submit", "handler", "def", "a", "web"]);
-    expect(evidence.results.at(-1)).toMatchObject({ node: { title: "Web checkout" }, match: "caller", distance: 5,
-      score: evidence.results[0]!.score / 32, path: ["api", "submit", "handler", "def", "a", "web"] });
+    expect(evidence).toMatchObject({ ambiguous: true, truncated: false, depth: 6, totalMatches: 1 });
+    expect(evidence.results.map(({ node }) => node.id)).toEqual(["api", "submit", "fixture", "handler", "def", "a", "web"]);
+    expect(evidence.results.at(-1)).toMatchObject({ node: { title: "Web checkout" }, match: "caller", distance: 6,
+      score: evidence.results[0]!.score / 64, path: ["api", "submit", "fixture", "handler", "def", "a", "web"] });
+    expect(engine.retrieve("POST /payments", 5).results.map(({ node }) => node.id))
+      .toEqual(["api", "submit", "fixture", "handler", "def", "a"]);
   });
 
   it("keeps the complete path when two direct hits reach the same definition from opposite directions", () => {

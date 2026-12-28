@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep scenarios in caller reviews when a Playwright BDD hook or fixture still reaches the reviewed code. Framework Map shows the setup path and names setup it could not read.
 - Match Scenario Outline steps through their Examples values in Go to Definition, hover, Find All References and usage counts. Step definitions written with escaped characters, such as `'I\'m logged in'`, now match, and regular expressions without `^` or `$` match anywhere in the step, as Cucumber does.
 - Generate step definitions that match steps containing slashes, parentheses or backslashes. An unquoted `<placeholder>` becomes `{}`, so it accepts any Examples value.
 - Keep usage counts and unused-step warnings on the right definitions while a step file has unsaved edits. Accepting a step suggestion replaces the text you typed after the keyword.

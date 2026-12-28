@@ -9,6 +9,7 @@ import { escapeRegex, replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { pathTags, type FrameworkStepDefinition, type StepRegistration } from "./matching";
 import { MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import type { HookSite } from "./setup";
 import { portablePath } from "./storage";
 
 const MAX_MATCH_CHECKS = 5_000_000;
@@ -17,15 +18,33 @@ const MAX_DEFINITIONS = 50_000;
 
 const parameters = new ParameterTypeRegistry();
 
+type TagOptions = { tags?: string | undefined; defaultTags?: string | undefined };
+
+function tagParts(file: string, { tags, defaultTags }: TagOptions) {
+  return [...new Set([...pathTags(file), defaultTags, tags].filter((tag): tag is string => !!tag))];
+}
+
+function compileTags(file: string, options: TagOptions) {
+  const expression = tagParts(file, options).map((tag) => `(${tag})`).join(" and ");
+  return { tags: expression ? parseTags(expression) : undefined, tagChecks: expression.length };
+}
+
+function compileHook(hook: HookSite) {
+  const expressions = hook.gap ? [] : tagParts(hook.node.file, hook);
+  const tags = expressions.flatMap(expression => {
+    try {return [parseTags(expression)];}
+    catch {return [];}
+  });
+  return { node: hook.node, tags, tagChecks: expressions.reduce((sum, tag) => sum + tag.length, 0) };
+}
+
 function compileRegistration(registration: StepRegistration, file: string) {
   try {
     const regex = registration.isRegex ? new RegExp(registration.pattern, registration.flags) : undefined;
     // Stateful literals depend on the runner's matching sequence.
     if (regex?.global || regex?.sticky) {return undefined;}
     const pattern = regex ?? new CucumberExpression(registration.pattern, parameters).regexp;
-    const tags = [...new Set([...pathTags(file), registration.defaultTags, registration.tags].filter(Boolean))];
-    const tagExpression = tags.map((tag) => `(${tag})`).join(" and ");
-    return { pattern, tags: tagExpression ? parseTags(tagExpression) : undefined, tagChecks: tagExpression.length };
+    return { pattern, ...compileTags(file, registration) };
   } catch {
     // Invalid patterns and parameter types supplied by workspace code are unresolved.
     return undefined;
@@ -99,9 +118,9 @@ export function buildFrameworkGraph(
   root: string,
   scenarios: readonly Scenario[],
   definitions: readonly FrameworkStepDefinition[],
-  { matchKeywords = false }: { matchKeywords?: boolean | undefined } = {},
+  { matchKeywords = false, hooks = [] }: { matchKeywords?: boolean | undefined; hooks?: readonly HookSite[] } = {},
 ): MapGraph {
-  const graph: MapGraph = { schemaVersion: 1, scope: "full", nodes: [], edges: [] };
+  const graph: MapGraph = { schemaVersion: 2, scope: "full", nodes: [], edges: [] };
   type Candidate = FrameworkStepDefinition & { id: string; file: string; matcher: NonNullable<ReturnType<typeof compileRegistration>> };
   const byLocation = new Map<string, Candidate>();
   for (const definition of definitions) {
@@ -114,7 +133,11 @@ export function buildFrameworkGraph(
     if (matcher) {byLocation.set(id, { ...definition, id, file, matcher });}
   }
   const candidates = Array.from(byLocation.values()).sort(sourceOrder);
-  const requiresTags = candidates.some(({ matcher }) => matcher.tags);
+  const compiledHooks = [...hooks].sort((a, b) => sourceOrder(a.node, b.node)).map(compileHook);
+  const requiresTags = compiledHooks.some(hook => hook.tags.length) || candidates.some(({ matcher }) => matcher.tags);
+  const matchedHooks = new Map<string, MapNode[]>();
+  const emittedHooks = new Set<string>();
+  const matchedByText = new Map<string, Candidate[]>();
   const matchedByTags = new Map<string, Map<string, Candidate[]>>();
   let checks = 0;
   const chargeChecks = (count: number) => {
@@ -153,6 +176,21 @@ export function buildFrameworkGraph(
 
     const tags = requiresTags ? [...new Set([...pathTags(file), ...(scenario.tags ?? [])])].sort() : [];
     const tagKey = JSON.stringify(tags);
+    let attached = matchedHooks.get(tagKey);
+    if (!attached && compiledHooks.length) {
+      chargeChecks(compiledHooks.length);
+      attached = compiledHooks.filter(({ tags: expression, tagChecks }) => {
+        chargeChecks(tagChecks * tags.length);
+        return expression.every(tag => tag.evaluate(tags));
+      }).map(({ node }) => node);
+      matchedHooks.set(tagKey, attached);
+    }
+    for (const hook of attached ?? []) {
+      const fresh = !emittedHooks.has(hook.id);
+      ensureFrameworkGraphRoom(graph, fresh ? 1 : 0, 1);
+      if (fresh) {graph.nodes.push(hook); emittedHooks.add(hook.id);}
+      graph.edges.push({ from: id, to: hook.id });
+    }
     const cached = matchedByTags.get(tagKey);
     const cache = cached ?? new Map<string, Candidate[]>();
     if (!cached) {
@@ -163,9 +201,15 @@ export function buildFrameworkGraph(
       const key = `${keyword}\0${text}`;
       const known = cache.get(key);
       if (known) {return known;}
-      chargeChecks(candidates.length);
-      const matches = candidates.filter(({ keyword: definedKeyword, matcher }) =>
-        (!keyword || definedKeyword === "Step" || definedKeyword === keyword) && matcher.pattern.test(text));
+      let matches = matchedByText.get(key);
+      if (matches) {
+        chargeChecks(matches.length);
+      } else {
+        chargeChecks(candidates.length);
+        matches = candidates.filter(({ keyword: definedKeyword, matcher }) =>
+          (!keyword || definedKeyword === "Step" || definedKeyword === keyword) && matcher.pattern.test(text));
+        matchedByText.set(key, matches);
+      }
       const tagged = tags.length ? matches.filter(({ matcher }) => {
         if (!matcher.tags) {return false;}
         chargeChecks(matcher.tagChecks * tags.length);

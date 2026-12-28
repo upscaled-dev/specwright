@@ -55,7 +55,7 @@ export function impactGraph(graph: MapGraph) {
   const incompleteBodies: MapNode[] = [];
   const counts = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 0 };
   for (const node of graph.nodes) {
-    const gaps = node.callGaps;
+    const gaps = graph.schemaVersion === 2 ? node.callGaps : undefined;
     if (gaps) {
       incompleteBodies.push(node);
       for (const field of CALL_GAP_FIELDS) {counts[field] += gaps[field];}

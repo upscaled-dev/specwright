@@ -4,12 +4,14 @@ import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { Scenario } from "../types";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import type { FrameworkStepDefinition } from "./matching";
+import type { HookSite } from "./setup";
 
 export interface GraphJob {
   root: string;
   scenarios: readonly Scenario[];
   definitions: readonly FrameworkStepDefinition[];
   matchKeywords?: boolean;
+  hooks?: readonly HookSite[];
 }
 
 export type GraphResult = { graph: MapGraph } | { error: string };
@@ -36,6 +38,10 @@ export function matchingInput(job: GraphJob): GraphJob {
     remaining -= length;
     if (remaining < 0) {throw new Error("Framework Map exceeds the matching input limit.");}
   };
+  if (job.hooks && job.hooks.length > 50_000) {throw new Error("Framework Map exceeds the node limit.");}
+  for (const { node, tags, defaultTags } of job.hooks ?? []) {
+    charge(node.id.length + node.file.length + node.title.length + (tags?.length ?? 0) + (defaultTags?.length ?? 0));
+  }
   const chargeTags = (tags: string[]) => {
     charge(tags.length * 8);
     for (const tag of tags) {charge(tag.length);}

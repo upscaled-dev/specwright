@@ -70,7 +70,7 @@ describe("addFrameworkCalls", () => {
     expect(JSON.stringify(graph)).not.toMatch(/customer:password|service\.test|abc123|test-key/);
   });
 
-  it("skips ambiguous imports, shadowed receivers, and dynamic routes", async () => {
+  it("skips ambiguous imports and shadowed receivers and marks the dynamic part of a route", async () => {
     const steps = [
       "import { Checkout } from '../pages/checkout';",
       "import { Outside } from '../../../outside';",
@@ -101,6 +101,7 @@ describe("addFrameworkCalls", () => {
     await addFrameworkCalls(graph, read);
     expect(graph.nodes.filter(({ type }) => type === "Method")).toEqual([]);
     expect(graph.nodes.filter(({ type }) => type === "API request")).toMatchObject([
+      { title: "GET /orders/[...]", file: stepsFile, line: 13 },
       { title: "GET /token/[redacted]/verify", file: stepsFile, line: 14 },
     ]);
     expect(read.mock.calls.some(([file]) => file.includes("outside"))).toBe(false);
@@ -125,8 +126,8 @@ describe("addFrameworkCalls", () => {
 
   it("distinguishes absent keyword settings from a config that failed to parse", async () => {
     const names = ["playwright.config.ts"];
-    await expect(frameworkSourceInspector(async () => undefined).matchKeywords(names)).resolves.toBe(false);
-    await expect(frameworkSourceInspector(async () => "const broken = ;").matchKeywords(names)).rejects.toThrow("Playwright config");
+    await expect(frameworkSourceInspector(async () => undefined).setupSources(names, async () => [])).resolves.toMatchObject({ matchKeywords: false });
+    await expect(frameworkSourceInspector(async () => "const broken = ;").setupSources(names, async () => [])).rejects.toThrow("Playwright config");
   });
 
   it("rejects a partial graph when a required registration file cannot be parsed", async () => {
@@ -420,8 +421,8 @@ it("honors config precedence and rejects required registration files above the i
     ["playwright.config.js", "import { defineBddConfig } from 'playwright-bdd'; defineBddConfig({ matchKeywords: false });"],
   ]);
   const inspector = frameworkSourceInspector(async (file) => files.get(file));
-  expect(await inspector.matchKeywords(["playwright.config.ts", "playwright.config.js"])).toBe(true);
-  expect(await inspector.matchKeywords(["playwright.config.js", "playwright.config.ts"])).toBe(false);
+  expect((await inspector.setupSources(["playwright.config.ts", "playwright.config.js"], async () => [])).matchKeywords).toBe(true);
+  expect((await inspector.setupSources(["playwright.config.js", "playwright.config.ts"], async () => [])).matchKeywords).toBe(false);
   expect(await inspector.registrations("missing.ts", [])).toEqual([]);
 
   const large = "Given('a basket', () => {});" + " ".repeat(8 * 1024 * 1024);

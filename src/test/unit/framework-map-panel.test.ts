@@ -11,8 +11,9 @@ import { FrameworkMapPanel } from "../../framework-map/panel";
 import { scanFramework } from "../../framework-map/scan";
 import { graphPath } from "../../framework-map/storage";
 import type { GraphJob } from "../../framework-map/worker-client";
+import { analyzeImpact, bindImpactGraph, reviewCallers } from "../../impact-analysis/index";
 import { FeatureParser } from "../../parsers/feature-parser";
-import type { MapAction, MapMessage } from "../../webview/framework-map-protocol";
+import type { MapAction, MapGraph, MapMessage } from "../../webview/framework-map-protocol";
 import { __fireFileWatcher, __resetFileWatchers, window as hostWindow, workspace as hostWorkspace } from "../__mocks__/vscode";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
@@ -21,7 +22,7 @@ vi.mock(import("../../framework-map/worker-client"), async (original) => ({
   ...await original(),
   graphInWorker: async (job: GraphJob, signal: AbortSignal) => {
     signal.throwIfAborted();
-    return buildFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords });
+    return buildFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
   },
 }));
 
@@ -64,6 +65,7 @@ beforeEach(async () => {
     fs.writeFile(path.join(project, "pay.feature"), scenario("Pay by card")),
     fs.writeFile(path.join(project, "refund.feature"), scenario("Refund a payment")),
     fs.writeFile(path.join(project, "checkout.steps.ts"), registration),
+    fs.writeFile(path.join(project, "playwright.config.ts"), configSource("'**/*.steps.ts'")),
     fs.writeFile(path.join(project, "checkout.page.ts"), page),
     fs.writeFile(path.join(sibling, "return.feature"), scenario("Return an order")),
   ]);
@@ -119,6 +121,471 @@ it("treats candidate probes below a regular file as absent", async () => {
   expect(graph.nodes.filter(({ type }) => type === "Handler")).toMatchObject([
     { title: "pay", file: "payment.ts", line: 1 },
   ]);
+});
+
+const configSource = (steps = "['checkout.steps.ts', 'support']") =>
+  `import { defineBddConfig } from 'playwright-bdd';
+defineBddConfig({ features: '*.feature', steps: ${steps} });`;
+const tracked = `Feature: Audit
+  @SW_CASE_pay @checkout
+  Scenario: Card audit
+    Given I pay
+`;
+const auditCall = "async ({ request }) => { await request.post('/audit'); }";
+
+async function setupFiles(files: Record<string, string>) {
+  vi.mocked(vscode.workspace.findFiles).mockImplementation(async (glob) => {
+    if (typeof glob === "string") {throw new Error("Expected a workspace-relative glob.");}
+    const found: vscode.Uri[] = [];
+    for await (const file of fs.glob(glob.pattern, { cwd: glob.baseUri.fsPath })) {
+      found.push(vscode.Uri.file(path.join(glob.baseUri.fsPath, file)));
+    }
+    return found;
+  });
+  await fs.rm(path.join(project, "refund.feature"));
+  for (const [name, source] of Object.entries({ "pay.feature": tracked, ...files })) {
+    const file = path.join(project, name);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, source);
+  }
+}
+
+async function scanRevision(revision: string) {
+  const { json } = await scanFramework(folder(project, 0), config, FeatureParser.create(), new AbortController().signal);
+  return bindImpactGraph(JSON.parse(json) as MapGraph, "checkout", revision.repeat(40));
+}
+
+function reviewAudit(before: Awaited<ReturnType<typeof scanRevision>>, after: Awaited<ReturnType<typeof scanRevision>>) {
+  const reviewed = ({ source, graph }: typeof before) => ({
+    source, nodeIds: graph.nodes.flatMap(node => node.type === "API request" && node.title === "POST /audit" ? [node.id] : []),
+  });
+  return reviewCallers(before, after, { before: reviewed(before), after: reviewed(after) });
+}
+
+it.each([
+  ["aliased factory and result member", "import { createBdd as make } from 'playwright-bdd';\nconst bdd = make();", "bdd.Before"],
+  ["relative registrar alias", "import { Before as Setup } from './registrars';", "Setup"],
+  ["CommonJS factory", "const { createBdd: make } = require('playwright-bdd');\nconst { Before: Setup } = make();", "Setup"],
+  ["CommonJS registrar", "const { Before: Setup } = require('./registrars');", "Setup"],
+  ["locally re-exported factory", "import { make } from './factory';\nconst { Before: Setup } = make();", "Setup"],
+])("keeps callers reached by a config-listed hook using %s", async (_name, preamble, registrar) => {
+  const hook = `${preamble}
+${registrar}({ tags: '@checkout', name: 'Audit' }, ${auditCall});`;
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": `Given('I pay', ${auditCall});\nGiven('I other', () => {});`,
+    "other.feature": tracked.replaceAll("pay", "other").replace("@checkout", "@other").replace("Card audit", "Other audit"),
+    "support/hooks.ts": hook,
+    "support/registrars.ts": "import { createBdd } from 'playwright-bdd';\nexport const { Before } = createBdd();",
+    "support/factory.ts": "export { createBdd as make } from 'playwright-bdd';",
+  });
+  const before = await scanRevision("a");
+  await fs.writeFile(path.join(project, "checkout.steps.ts"), "Given('I pay', () => {});\nGiven('I other', () => {});");
+  const after = await scanRevision("b");
+  expect(reviewAudit(before, after)).toMatchObject({
+    status: "complete", reasons: [], unresolved: [], removed: [],
+    current: [{ caller: { title: "Card audit" }, path: [
+      "scenario:pay.feature:3", `hook:support/hooks.ts:${preamble.split("\n").length + 1}:0`,
+      `request:support/hooks.ts:${preamble.split("\n").length + 1}:${hook.split("\n").at(-1)?.indexOf("request.post")}`,
+    ] }],
+  });
+});
+
+it.each([
+  ["a separately exported registrar", "import { Before as Setup } from '../lib/registrars';", "Setup",
+    "const { Before } = createBdd();\nexport { Before };", "lib/registrars.ts", 3, true],
+  ["an exported createBdd result", "import { bdd } from '../lib/registrars';", "bdd.Before",
+    "export const bdd = createBdd();", "lib/registrars.ts", 2, false],
+  ["a namespace registrar", "import * as fixtures from '../lib/registrars';", "fixtures.Before",
+    "export const { Before } = createBdd();", "support/hooks.ts", 2, false],
+  ["an unread registrar alias", "import { Setup } from '../lib/registrars';", "Setup",
+    "export const { Before: Setup } = createBdd();" + " ".repeat(1024 * 1024), "support/hooks.ts", 1, false],
+  ["a known registrar through a wildcard export", "import { Before as Setup } from '../lib/registrars';", "Setup",
+    "export * from './origin';", "support/hooks.ts", 1, false],
+  ["a namespace alias through a wildcard export", "import * as fixtures from '../lib/registrars';", "fixtures.Setup",
+    "export * from './origin';", "support/hooks.ts", 2, false],
+  ["an alias re-exported from a wildcard barrel", "import { Setup } from '../lib/registrars';", "Setup",
+    "export { Setup } from './barrel';", "support/hooks.ts", 1, false],
+  ["a CommonJS namespace registrar", "const fixtures = require('../lib/registrars');", "fixtures.Before",
+    "export const { Before } = createBdd();", "support/hooks.ts", 2, false],
+  ["a factory called on a CommonJS namespace", "const bdd = require('playwright-bdd');\nconst { Before } = bdd.createBdd();", "Before",
+    "", "support/hooks.ts", 2, false],
+  ["a factory read from a CommonJS namespace", "const make = require('playwright-bdd').createBdd;\nconst { Before } = make();", "Before",
+    "", "support/hooks.ts", 1, false],
+  ["a factory required through a static template", "const { Before } = require(`playwright-bdd`).createBdd();", "Before",
+    "", "support/hooks.ts", 1, false],
+  ["a zero-argument factory through a wildcard export", "import { createBdd } from '../lib/registrars';\nconst { Before } = createBdd();", "Before",
+    "export * from 'playwright-bdd';", "support/hooks.ts", 1, false],
+  ["an aliased factory with a hook result member", "import { createBdd as make } from '../lib/registrars';\nconst bdd = make();", "bdd.Before",
+    "export * from 'playwright-bdd';", "support/hooks.ts", 1, false],
+  ["a namespace factory with a direct hook result member", "import * as bdd from '../lib/registrars';", "bdd.createBdd().Before",
+    "export * from 'playwright-bdd';", "support/hooks.ts", 2, false],
+])("protects a surviving caller through %s", async (_name, preamble, registrar, owner, file, line, mapped) => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": `Given('I pay', ${auditCall});`,
+    "support/hooks.ts": "",
+    "lib/registrars.ts": "import { createBdd } from 'playwright-bdd';\n" + owner,
+    "lib/barrel.ts": "export * from './origin';",
+    "lib/origin.ts": "import { createBdd } from 'playwright-bdd';\nexport const { Before, BeforeScenario: Setup } = createBdd();",
+  });
+  const before = await scanRevision("a");
+  await Promise.all([
+    fs.writeFile(path.join(project, "checkout.steps.ts"), "Given('I pay', () => {});"),
+    fs.writeFile(path.join(project, "support/hooks.ts"), `${preamble}\n${registrar}(${auditCall});`),
+  ]);
+  const after = await scanRevision("b");
+  expect(after.graph.nodes).toContainEqual(expect.objectContaining({
+    type: "Hook", title: "Hooks not read", file, line,
+  }));
+  const report = reviewAudit(before, after);
+  expect(report).toMatchObject({ status: "incomplete", removed: [] });
+  expect(mapped ? report.current : report.unresolved).toMatchObject([{ caller: { title: "Card audit" } }]);
+});
+
+it.each([
+  ["a nested BDD project", [
+    "import { defineBddProject } from 'playwright-bdd';",
+    "const smoke = defineBddProject({ name: 'smoke', features: '*.feature', steps: 'checkout.steps.ts' });",
+    "const cards = () => defineBddProject({ name: 'cards', features: '*.feature', steps: 'support' });",
+    "export default { projects: [smoke, cards()] };",
+  ].join("\n"), "support/hooks.ts", ""],
+  ["importTestFrom", configSource("'checkout.steps.ts'").replace("steps:", "importTestFrom: './lib/fixtures', steps:"),
+    "lib/fixtures.ts", ""],
+  ["a CommonJS side-effect import", configSource("'support/load.ts'"), "lib/fixtures.ts", "require('../lib/fixtures');"],
+])("reads hooks loaded through %s", async (_name, config, hookFile, loader) => {
+  await setupFiles({
+    "playwright.config.ts": config,
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/load.ts": loader,
+    [hookFile]: [
+      "import { createBdd, test as base } from 'playwright-bdd';",
+      "export const test = base.extend({});",
+      "const { Before } = createBdd(test);",
+      `Before(${auditCall});`,
+    ].join("\n"),
+  });
+  const after = await scanRevision("b");
+  expect(reviewAudit(after, after)).toMatchObject({
+    status: "complete", reasons: [], current: [{ caller: { title: "Card audit" }, path: [
+      "scenario:pay.feature:3", `hook:${hookFile}:4:0`, `request:${hookFile}:4:38`,
+    ] }],
+  });
+});
+
+it("warns when a hook is restricted to fewer scenarios", async () => {
+  const header = "import { createBdd } from 'playwright-bdd';\nconst { Before } = createBdd();\n";
+  const before = `${header}Before(${auditCall});`;
+  const after = `${header}Before('@checkout', ${auditCall});`;
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/hooks.ts": after,
+    "other.feature": tracked.replace("@checkout", "@other").replace("Card audit", "Other audit").replace("@SW_CASE_pay", "@SW_CASE_other"),
+  });
+  expect(analyzeImpact(await scanRevision("b"), { changes: [{ file: "support/hooks.ts", before, after }] })).toMatchObject({
+    mapped: 1, results: [{ scenario: { title: "Card audit" } }],
+    warnings: ["Registration tags changed in support/hooks.ts. The after graph may omit former callers."],
+  });
+});
+
+it("reports a real removal alongside one mapped hook and a thousand definitions", async () => {
+  const steps = (handler: string) => [
+    `Given('I pay', ${handler});`,
+    ...Array.from({ length: 999 }, (_, index) => `Given('Other step ${index}', () => {});`),
+  ].join("\n");
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": steps(auditCall),
+    "support/hooks.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { decorate } from '../lib/widgets';",
+      "const { Before } = createBdd();",
+      "Before(async ({ request }) => { await request.post('/seed'); });",
+      "decorate(() => {});",
+    ].join("\n"),
+    "lib/widgets.ts": "export function decorate(callback) { return callback(); }",
+  });
+  const before = await scanRevision("a");
+  await fs.writeFile(path.join(project, "checkout.steps.ts"), steps("() => {}"));
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.filter(({ type }) => type === "Hook")).toMatchObject([{ title: "Before", file: "support/hooks.ts", line: 4 }]);
+  expect(reviewAudit(before, after)).toMatchObject({
+    status: "complete", reasons: [], current: [], unresolved: [], removed: [{ caller: { title: "Card audit" } }],
+  });
+});
+
+it("maps a change in the named body of an imported hook registrar", async () => {
+  const source = [
+    "import { Before as Setup } from './registrars';",
+    "async function seed({ request }) { await request.post('/audit'); }",
+    "Setup(seed);",
+  ].join("\n");
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/registrars.ts": "import { createBdd } from 'playwright-bdd';\nexport const { Before } = createBdd();",
+    "support/hooks.ts": source,
+  });
+  const after = await scanRevision("b");
+  expect(reviewAudit(after, after).current).toMatchObject([{ caller: { title: "Card audit" } }]);
+  expect(analyzeImpact(after, { changes: [{
+    file: "support/hooks.ts", before: source.replace("/audit", "/seed"), after: source,
+  }] })).toMatchObject({ mapped: 1, warnings: [], results: [{ scenario: { title: "Card audit" } }] });
+});
+
+it("follows side-effect imports, default and path tags, and maps changed hook bodies to callers", async () => {
+  const header = "import { createBdd } from 'playwright-bdd';\nconst { Before } = createBdd(undefined, { tags: '@checkout' });";
+  const hook = `${header}
+Before(
+  async ({ request }) => {
+    await request.post('/audit');
+  },
+);`;
+  await setupFiles({
+    "playwright.config.ts": configSource("'support/load.ts'"),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/load.ts": "import '../@mobile/hook';",
+    "@mobile/hook.ts": hook,
+    "other.feature": tracked.replace("@checkout", "@mobile").replace("@SW_CASE_pay", "@SW_CASE_other").replace("Card audit", "Other audit"),
+    "browser.feature": tracked.replace("@SW_CASE_pay", "@SW_CASE_browser").replace("Card audit", "Browser audit"),
+    "@mobile/pay.feature": tracked,
+  });
+  const after = await scanRevision("b");
+  expect(reviewAudit(after, after).current.map(({ caller }) => caller.file)).toEqual(["@mobile/pay.feature"]);
+  expect(analyzeImpact(after, { changes: [{ file: "@mobile/hook.ts", before: hook.replace("/audit", "/seed"), after: hook }] })).toMatchObject({
+    mapped: 1, results: [{ scenario: { file: "@mobile/pay.feature", line: 3 } }], warnings: [],
+  });
+});
+
+it.each([
+  ["a registrar escape", configSource(), "import { createBdd } from 'playwright-bdd';\nconst { Before } = createBdd();\nconsume(Before);", "support/hooks.ts", 3],
+  ["dynamic steps", configSource("process.env.STEPS"), "", "playwright.config.ts", 2],
+  ["an unparseable setup file", configSource(), "const broken = ;", "support/hooks.ts", 1],
+])("records an actionable gap for %s", async (_name, bddConfig, source, file, line) => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": `Given('I pay', ${auditCall});`,
+    "support/hooks.ts": "",
+  });
+  const before = await scanRevision("a");
+  await Promise.all([
+    fs.writeFile(path.join(project, "playwright.config.ts"), bddConfig),
+    fs.writeFile(path.join(project, "checkout.steps.ts"), "Given('I pay', () => {});"),
+    fs.writeFile(path.join(project, "support/hooks.ts"), source),
+  ]);
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.find(({ type }) => type === "Hook")).toMatchObject({
+    title: "Hooks not read", file, line, callGaps: { uninspectedBodies: 1 },
+  });
+  expect(reviewAudit(before, after)).toMatchObject({
+    status: "incomplete", current: [], removed: [], unresolved: [{ caller: { title: "Card audit" }, reason: "unresolved-path" }],
+  });
+});
+
+it("keeps an auto fixture caller only in the feature using its extended instance", async () => {
+  const steps = (handler: string) => [
+    "import { createBdd } from 'playwright-bdd';",
+    "import { test } from './support/fixtures';",
+    "const { Given } = createBdd(test);",
+    `Given('I pay', ${handler});`,
+  ].join("\n");
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": steps(auditCall),
+    "base.steps.ts": [
+      "import { createBdd, test } from 'playwright-bdd';",
+      "const { Given } = createBdd(test);",
+      `Given('I use the base', ${auditCall});`,
+    ].join("\n"),
+    "base.feature": tracked.replace("Card audit", "Base audit").replace("@SW_CASE_pay", "@SW_CASE_base").replace("I pay", "I use the base"),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "const shared = base.extend({ audit: [async ({}, use) => { await use(true); }, { auto: true }] });",
+      "export const test = shared.extend({",
+      "  audit: async ({request}, use) => { await request.post('/audit'); await use(true); },",
+      "});",
+    ].join("\n"),
+  });
+  const before = await scanRevision("a");
+  await Promise.all([
+    fs.writeFile(path.join(project, "checkout.steps.ts"), steps("() => {}")),
+    fs.writeFile(path.join(project, "base.steps.ts"), "Given('I use the base', () => {});"),
+  ]);
+  const after = await scanRevision("b");
+  expect(reviewAudit(before, after)).toMatchObject({
+    status: "complete", reasons: [], unresolved: [], removed: [{ caller: { title: "Base audit" } }],
+    current: [{ caller: { title: "Card audit" }, path: [
+      "scenario:pay.feature:3", "fixture:support/fixtures.ts:4:2", "request:support/fixtures.ts:4:43",
+    ] }],
+  });
+});
+
+it("attaches inherited auto fixtures only along the feature's active instance ancestry", async () => {
+  const vars = Array.from({ length: 512 }, (_, index) => `  auto${index}: [async ({}, use) => use(true), { auto: true }],`);
+  const siblings = Array.from({ length: 512 }, (_, index) => `export const unused${index} = shared.extend({});`);
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { used } from './support/deep';",
+      "const { Given } = createBdd(used);",
+      "Given('I pay', () => {});",
+    ].join("\n"),
+    "base.steps.ts": "Given('I browse', () => {});",
+    "base.feature": tracked.replace("Card audit", "Base audit").replace("@SW_CASE_pay", "@SW_CASE_base").replace("I pay", "I browse"),
+    "support/deep.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "const shared = base.extend({",
+      ...vars,
+      "});",
+      ...siblings,
+      "const middle = shared.extend({});",
+      "export const used = middle.extend({",
+      "  auto0: async ({ request }, use) => { await request.post('/audit'); await use(true); },",
+      "});",
+      "export const sibling = shared.extend({",
+      "  auto0: async ({ request }, use) => { await request.post('/different'); await use(true); },",
+      "});",
+    ].join("\n"),
+  });
+  const result = await scanRevision("b");
+  expect(result.graph.nodes.filter(({ type }) => type === "Fixture")).toHaveLength(513);
+  expect(result.graph.nodes.some(({ title }) => title === "POST /different")).toBe(false);
+  expect(reviewAudit(result, result)).toMatchObject({ status: "complete", current: [{ caller: { title: "Card audit" } }] });
+});
+
+it("links a named step handler to each requested fixture and maps changes to the fixture property", async () => {
+  const fixtures = [
+    "import { test as base } from 'playwright-bdd';",
+    "import { mergeTests } from '@playwright/test';",
+    "import { Cart } from './cart';",
+    "const loadSession = async ({ request }, use) => { await request.get('/session'); await use(true); };",
+    "const defaults = base.extend({ api: loadSession } as any);",
+    "const populate = async ({ api }, next) => { await next(new Cart(api)); };",
+    "export const test = mergeTests(base, defaults).extend({ cart: populate });",
+  ].join("\n");
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/export';",
+      "import { pay } from './support/pay';",
+      "const { Given } = createBdd(test);",
+      "Given('I pay', pay);",
+    ].join("\n"),
+    "support/export.ts": "export { test } from './fixtures';",
+    "support/fixtures.ts": fixtures,
+    "support/cart.ts": "export class Cart { constructor(api: unknown) { this.api = api; } }",
+    "support/pay.ts": "export const pay = ({ cart }) => {};",
+  });
+  const after = await scanRevision("b");
+  const target = after.graph.nodes.find(node => node.title === "GET /session")!;
+  const request = { source: after.source, nodeIds: [target.id] };
+  expect(reviewCallers(after, after, { before: request, after: request })).toMatchObject({
+    status: "complete", reasons: [], current: [{ caller: { title: "Card audit" }, path: [
+      "scenario:pay.feature:3", "step:pay.feature:3:4", "definition:checkout.steps.ts:5", "handler:support/pay.ts:1:13",
+      expect.stringMatching(/^fixture:support\/fixtures\.ts:5:/), target.id,
+    ] }],
+  });
+  expect(after.graph.nodes.filter(node => node.type === "Fixture").map(({ title, callGaps }) => [title, callGaps])).toEqual([
+    ["cart", undefined], ["api", undefined],
+  ]);
+  expect(analyzeImpact(after, { changes: [{
+    file: "support/fixtures.ts", before: fixtures.replace("/session", "/login"), after: fixtures,
+  }] })).toMatchObject({ mapped: 1, warnings: [], results: [{ scenario: { title: "Card audit" } }] });
+});
+
+it("keeps same-line fixture bodies distinct and excludes fixture names from IDs", async () => {
+  const secret = "password=exampleOnly";
+  const oversized = "x".repeat(4097);
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/fixtures';",
+      "const { Given } = createBdd(test);",
+      "Given('I pay', ({ seed }) => {});",
+    ].join("\n"),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "const first = base.extend({ seed: async ({request}, use) => { await request.get('/first'); await use(true); } }); export const test = first.extend({ seed: async ({request}, use) => { await request.get('/second'); await use(true); } });",
+      `export const extras = test.extend({ '${secret}': [async ({}, use) => use(true), { auto: 'all-hooks-included' }], '${oversized}': [async ({}, use) => use(true), { auto: true }] });`,
+    ].join("\n"),
+  });
+  const configFile = path.join(project, "playwright.config.ts");
+  await fs.writeFile(configFile, configSource().replace("steps:", "importTestFrom: { file: './support/fixtures', varName: 'extras' }, steps:"));
+  const after = await scanRevision("b");
+  const defined = after.graph.nodes.filter(node => node.type === "Fixture");
+  expect(defined).toHaveLength(4);
+  expect(defined.every(node => /^fixture:support\/fixtures\.ts:\d+:\d+$/.test(node.id))).toBe(true);
+  expect(JSON.stringify(after.graph)).not.toContain("exampleOnly");
+  for (const title of ["GET /first", "GET /second"]) {
+    const target = after.graph.nodes.find(node => node.title === title)!;
+    const request = { source: after.source, nodeIds: [target.id] };
+    expect(reviewCallers(after, after, { before: request, after: request }).current.map(({ caller }) => caller.title)).toEqual(["Card audit"]);
+  }
+});
+
+it.each(["'world' as const", "worldName"])("includes world fixture %s and reports a reassigned continuation", async world => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/fixtures';",
+      "const worldName = 'world';",
+      `const { Given } = createBdd(test, { worldFixture: ${world} });`,
+      "Given('I pay', function () {});",
+    ].join("\n"),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({",
+      "  world: async ({ request }, next) => { await request.post('/audit'); next = () => {}; await next(true); },",
+      "});",
+    ].join("\n"),
+  });
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.find(node => node.type === "Fixture")).toMatchObject({
+    title: "world", callGaps: { unclassifiedCalls: 1, skippedBodies: 1, uninspectedBodies: 0 },
+  });
+  expect(reviewAudit(after, after)).toMatchObject({
+    status: "incomplete", current: [{ caller: { title: "Card audit" }, path: [
+      "scenario:pay.feature:3", "step:pay.feature:3:4", "definition:checkout.steps.ts:5", "fixture:support/fixtures.ts:3:2",
+      expect.stringMatching(/^request:support\/fixtures\.ts:3:/),
+    ] }],
+  });
+});
+
+it.each([
+  ["a spread", "export const test = base.extend({ ...dynamic });", "", "support/fixtures.ts", 2],
+  ["an unresolvable importTestFrom", "export const test = base;", "importTestFrom: './missing', ", "playwright.config.ts", 2],
+  ["a fixture module over the read budget", "export { test } from '../fixture-modules/oversized';", "", "checkout.steps.ts", 3],
+  ["a dynamic world fixture", "export const test = base;", "", "checkout.steps.ts", 3, ", { worldFixture: fromEnvironment }"],
+])("records an actionable fixture gap for %s", async (_name, fixtures, extraConfig, file, line, options = "") => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": `Given('I pay', ${auditCall});`,
+    "support/fixtures.ts": "import { test as base } from 'playwright-bdd';\n" + fixtures,
+    "fixture-modules/oversized.ts": "export const test = {};" + " ".repeat(1024 * 1024),
+  });
+  const steps = [
+    "import { createBdd } from 'playwright-bdd';",
+    "import { test } from './support/fixtures';",
+    `const { Given } = createBdd(test${options});`,
+    "Given('I pay', () => {});",
+  ].join("\n");
+  const before = await scanRevision("a");
+  await Promise.all([
+    fs.writeFile(path.join(project, "playwright.config.ts"), configSource().replace("steps:", extraConfig + "steps:")),
+    fs.writeFile(path.join(project, "checkout.steps.ts"), steps),
+  ]);
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.find(({ type }) => type === "Fixture")).toMatchObject({
+    title: "Fixtures not read", file, line, callGaps: { uninspectedBodies: 1 },
+  });
+  expect(reviewAudit(before, after)).toMatchObject({
+    status: "incomplete", current: [], removed: [], unresolved: [{ caller: { title: "Card audit" }, reason: "unresolved-path" }],
+  });
 });
 
 afterEach(async () => {
@@ -180,6 +647,77 @@ async function mount(host: ReturnType<typeof open>["host"]) {
   await settle();
   return { click, find, settle, window: browser.window };
 }
+
+it("lists mapped setup separately, pages it, and opens a hook at its source line", async () => {
+  const hooks = [
+    "import { createBdd } from 'playwright-bdd';",
+    "const { Before } = createBdd();",
+    `Before({ name: 'Audit', tags: '@checkout' }, ${auditCall});`,
+    ...Array.from({ length: 25 }, (_, index) => `Before({ name: 'Check ${index + 1}', tags: '@checkout' }, () => {});`),
+  ].join("\n");
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/fixtures';",
+      "const { Given } = createBdd(test);",
+      "Given('I pay', () => {});",
+      "Given('I browse', () => {});",
+    ].join("\n"),
+    "support/hooks.ts": hooks,
+    "other.feature": tracked.replace("Card audit", "Browsing").replace("@checkout", "@other")
+      .replace("@SW_CASE_pay", "@SW_CASE_browse").replace("I pay", "I browse"),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({ audit: [async ({}, run) => run(true), { auto: true }] });",
+    ].join("\n"),
+  });
+  const host = open();
+  const ui = await mount(host.host);
+  await host.send({ type: "select", id: "scenario:pay.feature:3" });
+  expect(ui.find("#steps").textContent).toBe("Given I paycheckout.steps.ts:4");
+  expect(ui.find("#scenario-setup h3").textContent).toBe("Hooks and fixtures");
+  expect(ui.find("#setup button").textContent).toBe("Before Auditsupport/hooks.ts:3");
+  expect(ui.window.document.querySelectorAll("#setup button")).toHaveLength(25);
+  await ui.click("#all-setup");
+  await ui.click("#next");
+  expect(ui.find("#results").textContent).toContain("Check 25");
+  expect(ui.find("#page").textContent).toBe("27 matches · Page 2 of 2");
+  await ui.click("#picker-close");
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("Before Audit");
+  expect(ui.find("#related").textContent).toBe("POST /auditsupport/hooks.ts:3");
+  const range = new vscode.Range(2, 0, 2, hooks.split("\n")[2]!.length);
+  const document = { uri: uri("support/hooks.ts"), isDirty: false, lineCount: 28, lineAt: () => ({ range }) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: path.join(project, "support/hooks.ts") }));
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toBe("Card auditScenario · pay.feature:3");
+});
+
+it("disables navigation for an absent gap file and keeps the live map usable", async () => {
+  await fs.rm(path.join(project, "playwright.config.ts"));
+  const host = open();
+  const ui = await mount(host.host);
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("Hooks not read");
+  expect(ui.find("#source").disabled).toBe(true);
+  expect(ui.find("#source-unavailable").textContent).toBe("Source was unavailable during the scan.");
+  await host.send({ type: "source" });
+  expect(host.view()).toMatchObject({ stale: false });
+  expect(ui.find("#export").disabled).toBe(false);
+
+  await fs.writeFile(path.join(project, "playwright.config.ts"), configSource("dynamic"));
+  await ui.click("#refresh");
+  await ui.click("#setup button");
+  expect(ui.find("#source").disabled).toBe(false);
+  expect(ui.find("#source").textContent).toBe("playwright.config.ts:2");
+  expect(ui.find("#snippet").textContent).toContain("steps: dynamic");
+});
 
 it("opens mapped source at the exact line, saves the live graph, and browses the verified snapshot read-only", async () => {
   const capabilities = path.join(project, ".specwright", "capabilities.json");
@@ -488,6 +1026,7 @@ it("requires a trusted local folder and keeps initial failures from exposing a p
   expect(h.view()).toMatchObject({ total: 0, notice: "Framework Map exceeds the source file or size limit." });
   await fs.writeFile(feature, scenario("Pay by card"));
   const configPath = path.join(project, "playwright.config.ts");
+  await fs.rm(configPath);
   await fs.mkdir(configPath);
   await h.send({ type: "refresh" });
   expect(h.view()).toMatchObject({ total: 0, notice: "Framework Map could not read the root Playwright config." });

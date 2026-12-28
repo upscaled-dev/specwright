@@ -10,6 +10,7 @@ import {
 import { FEATURE_LINE_RE, RULE_LINE_RE, SCENARIO_BOUNDARY_RE, STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { computeSkipRanges } from "./feature-skip-ranges";
 import { buildExcludeGlob, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
+import { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../utils/path-keys";
 import { toWorkspaceRelative } from "../utils/workspace-path";
 import { findStepMatches } from "./match-step-definitions";
 import { collectOutlines, OutlineBlock, indexOutlinesByStepLine, stepCandidates } from "./outline-blocks";
@@ -36,8 +37,6 @@ const STEP_LINE_WITH_KEYWORD_RE = new RegExp(`^\\s*(${STEP_KEYWORDS})\\s+(.+?)\\
 const CONFIG_NAMESPACE = "playwrightBddRunner";
 const STEP_PATHS_KEY = "stepDefinitionPaths";
 const STEP_EXCLUDE_PATHS_KEY = "stepDefinitionExcludePaths";
-const MAX_ONE_SHOT_GLOBS = 64;
-const MAX_ONE_SHOT_GLOB_LENGTH = 2048;
 
 interface DiscoveryTarget {
   folder: vscode.WorkspaceFolder | undefined;

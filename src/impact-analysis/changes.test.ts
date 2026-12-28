@@ -19,7 +19,7 @@ const steps = [
   "Given('I get a refund', () => new Payments().refund());",
 ].join("\n");
 
-async function produce(newMethods = methods, newSteps = steps): Promise<MapGraph> {
+async function produce(newMethods = methods, newSteps = steps, otherFiles: Record<string, string> = {}): Promise<MapGraph> {
   const feature = FeatureParser.create().parseFeatureContent([
     "Feature: Payments",
     "  @card",
@@ -32,7 +32,7 @@ async function produce(newMethods = methods, newSteps = steps): Promise<MapGraph
     "    Given I get a refund",
   ].join("\n"), { captureStepLocations: true })!;
   const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "payments.feature") }));
-  const files: Record<string, string> = { [stepsFile]: newSteps, [methodsFile]: newMethods };
+  const files: Record<string, string> = { [stepsFile]: newSteps, [methodsFile]: newMethods, ...otherFiles };
   const inspector = frameworkSourceInspector(async (file) => files[file]);
   const definitions = [];
   for (const [file, source] of Object.entries(files)) {
@@ -86,7 +86,7 @@ describe("changedNodes", () => {
     const refund = "\nGiven('I get a refund', () => 2);";
     const after = before.replace("1", "3") + refund;
     const report = analyzeImpact(await produce(methods, after), { changes: [{ file: stepsFile, before: before + refund, after }] });
-    expect(report.changed).toEqual([{ id: `definition:${stepsFile}:${line}`, type: "Step definition", title, file: stepsFile, line }]);
+    expect(report.changed).toMatchObject([{ id: `definition:${stepsFile}:${line}`, type: "Step definition", title, file: stepsFile, line }]);
     expect(report.results.map(({ scenario, mapped }) => [scenario.title, mapped])).toEqual([
       ["Pay by card", true], ["Pay on mobile", true],
     ]);
@@ -489,7 +489,7 @@ describe("changedNodes", () => {
     expect(report.results.map(({ scenario, changePath }) => [scenario.title, changePath?.at(-1)?.id])).toEqual([
       ["Pay on mobile", definitionId],
     ]);
-    expect(report.warnings).toContain(`Step registration tags changed in ${stepsFile}. The after graph may omit former callers.`);
+    expect(report.warnings).toContain(`Registration tags changed in ${stepsFile}. The after graph may omit former callers.`);
   });
 
   it("keeps a tagged override separate from its fallback when the method changes", async () => {
@@ -541,8 +541,8 @@ describe("changedNodes", () => {
       ids: [`definition:${stepsFile}:4`, `definition:${stepsFile}:5`],
       unresolvedChangedFiles: 1,
       warnings: [
+        `Registration tags changed in ${stepsFile}. The after graph may omit former callers.`,
         `Some changed source in ${stepsFile} could not be mapped to the after graph.`,
-        `Step registration tags changed in ${stepsFile}. The after graph may omit former callers.`,
       ],
     });
   });
@@ -555,5 +555,209 @@ describe("changedNodes", () => {
       ids: [], warnings: [`Changed source in ${stepsFile} could not be attributed to a unique graph node.`],
       unresolvedChangedFiles: 1,
     });
+  });
+});
+
+describe("callers found through module boundaries", () => {
+  it.each([
+    ["a named re-export", { "pages/index.ts": "export { Payments } from './payments';" }],
+    ["an aliased chain", {
+      "pages/index.ts": "export { Client as Payments } from './clients';",
+      "pages/clients.ts": "import { Payments as Local } from './payments';\nexport { Local as Client };",
+    }],
+  ])("traces a method edit to callers importing its class through %s", async (_name, barrels) => {
+    const after = methods.replace("return 1", "return 3");
+    const graph = await produce(after, steps.replace("../pages/payments", "../pages"), barrels);
+    const report = analyzeImpact(graph, { changes: [{ file: methodsFile, before: methods, after }] });
+    expect(report.changed).toMatchObject([{ type: "Method", title: "Payments.pay", file: methodsFile, line: 1 }]);
+    expect(report.results.map(({ scenario }) => scenario.title)).toEqual(["Pay by card", "Pay on mobile"]);
+    expect(report.unresolvedCalls).toBeUndefined();
+  });
+
+  it("does not follow a cyclic class re-export", async () => {
+    const graph = await produce(methods, steps.replace("../pages/payments", "../pages"), {
+      "pages/index.ts": "export { Payments } from './other';", "pages/other.ts": "export { Payments } from './index';",
+    });
+    expect(graph.nodes.filter(({ type }) => type === "Method")).toEqual([]);
+    expect(analyzeImpact(graph, { changes: [] }).unresolvedCalls).toMatchObject({ unclassifiedCalls: 4 });
+  });
+
+  it.each([
+    ["re-exported by name", "export { createBdd } from 'playwright-bdd';", "createBdd"],
+    ["imported and exported with an alias", "import { createBdd } from 'playwright-bdd';\nexport { createBdd as bdd };", "bdd"],
+    ["exported from a module that imports the step file", [
+      "import { other } from '../steps/payments';", "const { When } = other();", "export { createBdd } from 'playwright-bdd';",
+    ].join("\n"), "createBdd"],
+  ])("keeps the tags and named handler of a registration whose factory is %s", async (_name, shared, factory) => {
+    const before = [
+      `import { ${factory} } from '../support/bdd';`,
+      "import { Payments } from '../pages/payments';",
+      `const { Given } = ${factory}(test, { tags: '@mobile' });`,
+      "function pay() { new Payments().pay(); }",
+      "Given('I pay', pay);",
+    ].join("\n");
+    const after = methods.replace("return 1", "return 3");
+    const report = analyzeImpact(await produce(after, before, { "support/bdd.ts": shared }), {
+      changes: [{ file: methodsFile, before: methods, after }],
+    });
+    expect(report.results.map(({ scenario, changePath }) => [scenario.title, changePath?.map(({ type }) => type)])).toEqual([
+      ["Pay on mobile", ["Scenario", "Step", "Step definition", "Handler", "Method"]],
+    ]);
+  });
+
+  it.each([
+    ["a decorator after export", "export @sealed class Payments { pay() { return 1; } refund() { return 2; } }"],
+    ["an accessor field", "export class Payments { accessor total = 0; pay() { return 1; } refund() { return 2; } }"],
+  ])("maps a class and registrations in a file with %s", async (_name, source) => {
+    const before = `${source}\nGiven('I pay', () => new Payments().pay());`;
+    const after = before.replace("return 1", "return 3");
+    const report = analyzeImpact(await produce(after, "Given('I get a refund', () => 2);"), {
+      changes: [{ file: methodsFile, before, after }],
+    });
+    expect(report.changed).toMatchObject([{ title: "Payments.pay", file: methodsFile, line: 1 }]);
+    expect(report.results.map(({ scenario }) => scenario.title)).toEqual(["Pay by card", "Pay on mobile"]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("maps an interpolated request with a static prefix and counts one without", async () => {
+    const source = [
+      "Given('I pay', async ({ request }) => {",
+      "  await request.get(`/orders/${orderId}/items?expand=${fields}`);",
+      "  await request.get(`https://shop.test/orders/order-${orderId}`);",
+      "  await request.post(`/token/${secret}/verify`);",
+      "  await request.get(`${base}/orders`);",
+      "  await request.get(`https://${host}/orders`);",
+      "});",
+    ].join("\n");
+    const graph = await produce(methods, source);
+    const requests = graph.nodes.filter(({ type }) => type === "API request");
+    expect(requests.map(({ title, line }) => [title, line])).toEqual([
+      ["GET /orders/[...]/items", 2], ["GET /orders/[...]", 3], ["POST /token/[redacted]/verify", 4],
+    ]);
+    const bound = bindImpactGraph(graph, "payments", "a".repeat(40));
+    const report = analyzeImpact(bound, { source: bound.source, changedNodeIds: [requests[0]!.id] });
+    expect(report.results.map(({ scenario }) => scenario.title)).toEqual(["Pay by card", "Pay on mobile"]);
+    expect(report.unresolvedCalls).toEqual({ unclassifiedCalls: 2, skippedBodies: 0, uninspectedBodies: 0 });
+    const search = (text: string) => analyzeImpact(graph, { requirements: [{ id: "AC", text }] }).results.length;
+    expect(search("Dynamic pricing must apply to the basket")).toBe(0);
+    expect(search("List the items in all orders")).toBe(2);
+  });
+
+  it("maps a step file that fits the budget after a large shared factory module", async () => {
+    const padding = " ".repeat(5 * 1024 * 1024);
+    const small = "import { bdd } from '../support/bdd';\nconst { Given } = bdd();\nGiven('I get a refund', () => {});";
+    const graph = await produce(methods, small, {
+      "steps/large.ts": `import { Payments } from '../pages/payments';\nGiven('I pay', () => new Payments().pay());${padding}`,
+      "support/bdd.ts": `export { createBdd as bdd } from 'playwright-bdd';${padding}`,
+    });
+    expect(graph.nodes.filter(({ type }) => type === "Method").map(({ title }) => title)).toEqual(["Payments.pay"]);
+  });
+
+  it("counts the calls lost when a page object is past the parse budget", async () => {
+    const oversized = methods + " ".repeat(8 * 1024 * 1024);
+    const report = analyzeImpact(await produce(oversized), { changes: [] });
+    // Each of the two definitions constructs the class and calls it.
+    expect(report.unresolvedCalls).toMatchObject({ unclassifiedCalls: 4, skippedBodies: 0 });
+  });
+});
+
+describe("source edits outside a mapped region", () => {
+  const selfCall = "export class Payments { pay() { return 1; } refund() { return this.pay(); } }";
+
+  it("warns when a sibling method reaches the changed method through this", async () => {
+    const after = selfCall.replace("return 1", "return 3");
+    const report = analyzeImpact(await produce(after), { changes: [{ file: methodsFile, before: selfCall, after }] });
+    expect(report.results.map(({ scenario }) => scenario.title)).toEqual(["Pay by card", "Pay on mobile"]);
+    expect(report.warnings).toEqual([
+      `A changed method in ${methodsFile} is also used through this in its class. Callers of the methods using it may be missing.`,
+    ]);
+  });
+
+  it.each([
+    ["only the changed method refers to itself", "refund() { return 2; }"],
+    ["this belongs to a nested function", "refund() { return function () { return this.pay(); }; }"],
+    ["this belongs to a nested object or class", "refund() { return [{ run() { return this.pay(); } }, class { run() { return this.pay(); } }]; }"],
+    ["this is the class itself", "static create() { return this.pay(); } refund() {}"],
+  ])("does not warn when %s", async (_name, sibling) => {
+    const before = `export class Payments { pay() { return this.pay; } ${sibling} }`;
+    const after = before.replace("return this.pay", "return !this.pay");
+    const report = analyzeImpact(await produce(after), { changes: [{ file: methodsFile, before, after }] });
+    expect(report.changed).toMatchObject([{ title: "Payments.pay" }]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("selects every scenario in an edited feature file", async () => {
+    const report = analyzeImpact(await produce(), {
+      changes: [{ file: "payments.feature", before: "Feature: Old", after: "Feature: Payments" }],
+    });
+    expect(report.results.map(({ scenario, mapped, changePath }) => [scenario.title, mapped, changePath?.map(({ id }) => id)])).toEqual([
+      ["Pay by card", true, ["scenario:payments.feature:3"]],
+      ["Pay on mobile", true, ["scenario:payments.feature:6"]],
+      ["Refund", true, ["scenario:payments.feature:8"]],
+    ]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("gives one warning when changed paths and map paths have different roots", async () => {
+    const afterMethods = methods.replace("return 1", "return 3");
+    const afterSteps = steps.replace("new Payments().refund()", "new Payments().refund() + 1");
+    const graph = await produce(afterMethods, afterSteps);
+    const changes = (prefix: string) => ({ changes: [
+      { file: `${prefix}${methodsFile}`, before: methods, after: afterMethods },
+      { file: `${prefix}${stepsFile}`, before: steps, after: afterSteps },
+    ] });
+    const basis = (warnings: string[]) => warnings.filter(warning => warning.includes("same folder"));
+    expect(basis(analyzeImpact(graph, changes("e2e/")).warnings)).toEqual([
+      `No changed path matches the map, but e2e/${methodsFile} overlaps a mapped path. Use paths relative to the same folder.`,
+    ]);
+    expect(basis(analyzeImpact(graph, changes("")).warnings)).toEqual([]);
+    expect(basis(analyzeImpact(graph, { changes: [{ file: "README.md", before: "a", after: "b" }] }).warnings)).toEqual([]);
+    const app = "\nexport class Payments { settle() { return 1; } }";
+    expect(basis(analyzeImpact(graph, { changes: [
+      { file: `src/${methodsFile}`, before: app, after: app.replace("return 1", "return 2") },
+    ] }).warnings)).toEqual([]);
+  });
+
+  const imports = "import { fee, tax } from './fees';\nimport { audit } from './audit';";
+  const unmapped = `Some changed source in ${methodsFile} could not be mapped to the after graph.`;
+
+  it.each([
+    ["methods", methods, "export class Payments { refund() { return 2; } pay() { return 1; } }"],
+    ["registrations", `${methods}\nGiven('one', () => 1);\nGiven('two', () => 2);`, `${methods}\nGiven('two', () => 2);\nGiven('one', () => 1);`],
+    ["imports around a side-effect import", `import './env';\n${imports}\n${methods}`,
+      `import './env';\n${imports.split("\n").reverse().join("\n")}\n${methods}`],
+    ["imports", `${imports}\n${methods}`, `import { audit } from './audit';\nimport { tax, fee } from './fees';\n${methods}`],
+  ])("ignores a pure reorder of %s", async (_name, before, after) => {
+    const report = analyzeImpact(await produce(after), { changes: [{ file: methodsFile, before, after }] });
+    expect(report.changed).toEqual([]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it.each(["import type { Fee } from './fees';", "import { type Fee } from './fees';"])("ignores the added import `%s`", async (added) => {
+    const after = `${added}\n${methods}`;
+    const report = analyzeImpact(await produce(after), { changes: [{ file: methodsFile, before: methods, after }] });
+    expect(report.warnings).toEqual([]);
+  });
+
+  it("maps only the edited method when the class is also reordered", async () => {
+    const after = "export class Payments { refund() { return 2; } pay() { return 3; } }";
+    const report = analyzeImpact(await produce(after), { changes: [{ file: methodsFile, before: methods, after }] });
+    expect(report.changed).toMatchObject([{ title: "Payments.pay" }]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it.each([
+    ["an import source", imports, imports.replace("./fees", "./old-fees")],
+    ["an imported name", imports, imports.replace("fee,", "fees as fee,")],
+    ["the number of imports", imports, imports.split("\n")[0]!],
+    ["a side-effect import that moves past another import", "import 'dotenv/config';\nimport { config } from './config';",
+      "import { config } from './config';\nimport 'dotenv/config';"],
+    ["the order of side-effect imports", "import './one';\nimport './two';", "import './two';\nimport './one';"],
+    ["the order of other statements", "start();\nstop();", "stop();\nstart();"],
+  ])("still warns about a change to %s", async (_name, before, after) => {
+    const report = analyzeImpact(await produce(`${after}\n${methods}`), {
+      changes: [{ file: methodsFile, before: `${before}\n${methods}`, after: `${after}\n${methods}` }],
+    });
+    expect(report.warnings).toEqual([unmapped]);
   });
 });

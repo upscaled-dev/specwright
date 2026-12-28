@@ -1,4 +1,4 @@
-import { MAP_TYPES, type MapGraph, type MapNode } from "../webview/framework-map-protocol";
+import { type MapGraph, type MapNode } from "../webview/framework-map-protocol";
 import { TitleSearch, type SearchHit } from "./search";
 
 function append(index: Map<string, MapNode[]>, id: string, node: MapNode): void {
@@ -16,7 +16,7 @@ type Connection = {
 
 const maxMatches = 8;
 const perDirection = 5;
-export const maxEvidenceDepth = MAP_TYPES.length - 2; // Scenario and Example share the first level.
+export const maxEvidenceDepth = 6;
 
 /** One local graph, shared by the diagram, scoped pickers and evidence export. */
 export class FrameworkRetrieval {

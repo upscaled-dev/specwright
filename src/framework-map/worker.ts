@@ -4,10 +4,10 @@ import { serializeGraph } from "./storage";
 import type { GraphJob, GraphResult } from "./worker-client";
 
 if (parentPort) {
-  const { root, scenarios, definitions, matchKeywords } = workerData as GraphJob;
+  const { root, scenarios, definitions, matchKeywords, hooks } = workerData as GraphJob;
   let result: GraphResult;
   try {
-    const graph = buildFrameworkGraph(root, scenarios, definitions, { matchKeywords });
+    const graph = buildFrameworkGraph(root, scenarios, definitions, { matchKeywords, ...(hooks && { hooks }) });
     serializeGraph(graph);
     result = { graph };
   } catch (error) {

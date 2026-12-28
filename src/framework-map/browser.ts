@@ -72,6 +72,11 @@ export class MapBrowser {
 
   public get evidence() {return this.previousSearch?.evidence;}
 
+  private scenarioItems(filter: "steps" | "setup") {
+    return (this.retrieval.forward.get(this.scenario?.id ?? "") ?? []).filter((node) =>
+      (filter === "steps" ? node.type === "Step" : node.type === "Hook" || node.type === "Fixture"));
+  }
+
   private find(key: string, filter: Search["filter"], query: string) {
     const { retrieval } = this;
     if (filter === "evidence") {
@@ -97,7 +102,7 @@ export class MapBrowser {
       return { key, rows, evidence, summary };
     }
     const candidates = filter === "nodes" ? this.graph.nodes : filter === "usage" ? this.callers
-      : filter === "steps" ? retrieval.forward.get(this.scenario?.id ?? "") ?? []
+      : filter === "steps" || filter === "setup" ? this.scenarioItems(filter)
       : filter === "related" ? retrieval.forward.get(this.selected?.id ?? "") ?? [] : this.scenarios;
     if (!query.trim()) {return { key, rows: candidates, summary: "" };}
     const rows = retrieval.titles.rank(query, candidates).map((hit) => hit.node);
@@ -145,7 +150,8 @@ export class MapBrowser {
     const heading = anchor ? `Used by · ${anchor.title}` : scenario.title;
     const usage = anchor ? `Showing ${roots.length} of ${this.callers.length.toLocaleString("en-US")} scenarios · ` : "";
     const summary = `${usage}${nodes.length}${partial ? ` of ${visible.size}` : ""} nodes · ${edges.length} edges`;
-    const scenarioSteps = this.retrieval.forward.get(scenario.id) ?? [];
+    const scenarioSteps = this.scenarioItems("steps");
+    const scenarioSetup = this.scenarioItems("setup");
     const steps = scenarioSteps.slice(0, pageSize).map((step) => {
       const matches = this.retrieval.forward.get(step.id) ?? [];
       return { step, count: matches.length, ...(matches.length === 1 && matches[0] ? { target: matches[0] } : {}) };
@@ -154,6 +160,7 @@ export class MapBrowser {
     const matchCounts = new Map(nodes.filter((node) => node.type === "Step")
       .map((node) => [node, this.retrieval.forward.get(node.id)?.length ?? 0]));
     return { view, matchCounts, heading, summary, scenario, selected, steps, stepCount: scenarioSteps.length,
+      setup: scenarioSetup.slice(0, pageSize), setupCount: scenarioSetup.length,
       related: related.slice(0, pageSize), relatedCount: related.length, usage: !!anchor };
   }
 }
@@ -161,7 +168,7 @@ export class MapBrowser {
 type Slice = NonNullable<ReturnType<MapBrowser["slice"]>>;
 const colors: Record<MapNode["type"], string> = {
   Scenario: "#63dfbd", Example: "#63dfbd", Step: "#c3a1ff", "Step definition": "#86bcff",
-  Handler: "#d1a9f2", Method: "#82dbea", "API request": "#f8c473",
+  Hook: "#f5acbf", Handler: "#d1a9f2", Fixture: "#b4de8a", Method: "#82dbea", "API request": "#f8c473",
 };
 
 export function diagramSvg(slice: Slice, interactive: boolean): string {

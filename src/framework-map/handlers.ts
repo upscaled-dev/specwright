@@ -1,6 +1,27 @@
+import { posix } from "node:path";
 import type * as t from "@babel/types";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { frameworkMapLabel } from "./presentation";
+import { maxPortablePathLength, portablePath } from "./storage";
+
+const SCRIPT_SUFFIXES = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
+const TYPESCRIPT_SUFFIX = new Map([[".js", ".ts"], [".mjs", ".mts"], [".cjs", ".cts"]]);
+
+export function relativeModulePath(source: string, from: string): string | undefined {
+  if (source.length > maxPortablePathLength || !/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
+  const base = posix.join(posix.dirname(from), source).replace(/\/$/, "");
+  return base === "." || portablePath(base) ? base : undefined;
+}
+
+export function relativeModuleCandidates(base: string, directoryOnly = false): string[] {
+  const index = base === "." ? "index" : `${base}/index`;
+  if (directoryOnly || base === ".") {return SCRIPT_SUFFIXES.map((ext) => `${index}${ext}`);}
+  const suffix = posix.extname(base);
+  const typescript = TYPESCRIPT_SUFFIX.get(suffix);
+  if (typescript) {return [base, `${base.slice(0, -suffix.length)}${typescript}`];}
+  if (SCRIPT_SUFFIXES.includes(suffix)) {return [base];}
+  return SCRIPT_SUFFIXES.flatMap((ext) => [`${base}${ext}`, `${index}${ext}`]);
+}
 
 type NamedImport = { source: string; name: string };
 type HandlerSite = { name: string; line: number; column: number };
@@ -38,7 +59,7 @@ export function* syntax(root: t.Node, descend: (node: t.Node) => boolean): Itera
   }
 }
 
-function staticKey(node: t.Node): t.Node | undefined {
+export function staticKey(node: t.Node): t.Node | undefined {
   if ((node.type === "MemberExpression" || node.type === "OptionalMemberExpression") && !node.computed) {
     return node.property;
   }
@@ -60,6 +81,7 @@ export function namedStepHandlers(
   program: t.Program,
   registrations: ReadonlyMap<t.Node, unknown>,
   importedRegistration: (call: t.CallExpression) => boolean,
+  setupBodies: ReadonlyMap<t.Identifier, t.Node> = new Map(),
 ) {
   const declarations = new Map<string, NamedHandler>();
   const imported = new Map<string, ImportedHandler>();
@@ -140,7 +162,8 @@ export function namedStepHandlers(
     }
   }
 
-  if (uses.size || importUses.size || exportNames.size) {
+  for (const argument of setupBodies.keys()) {references.add(argument);}
+  if (uses.size || importUses.size || exportNames.size || setupBodies.size) {
     verifyReferences(program, declarations, imported, references);
   }
   const exports = new Map<string, ExportTarget>();
@@ -163,7 +186,17 @@ export function namedStepHandlers(
     }
   }
   const imports = new Map([...importUses].filter(([, binding]) => binding.verified));
-  return { declarations, uses, imports, exports, exportedDeclarations };
+  const bodies = new Map<t.Identifier, NamedHandler | NamedImport>();
+  for (const [argument, site] of setupBodies) {
+    const handler = declarations.get(argument.name);
+    const binding = imported.get(argument.name);
+    if (handler?.verified && (handler.declaration.type !== "VariableDeclarator" || (handler.declaration.end ?? Infinity) < (site.start ?? 0))) {
+      bodies.set(argument, handler);
+    } else if (binding?.verified) {
+      bodies.set(argument, binding);
+    }
+  }
+  return { declarations, uses, imports, exports, exportedDeclarations, bodies };
 }
 
 function verifyReferences(
@@ -195,36 +228,43 @@ export function handlerNode(file: string, { name, line, column }: HandlerSite): 
 export function importedHandlerResolver(
   loadExports: (file: string) => Promise<ReadonlyMap<string, ExportTarget> | undefined>,
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
+  hasStarExports?: (file: string) => boolean,
 ) {
   type Match = { node: MapNode; span: HandlerSpan };
-  const bindings = new WeakMap<NamedImport, Match | undefined>();
-  const modules = new Map<string, Map<string, Match | undefined>>();
-  const resolve = async (origin: string, name: string): Promise<Match | undefined> => {
+  // null marks an unread part of a relative import chain; undefined is a readable miss.
+  type Lookup = Match | null | undefined;
+  const bindings = new WeakMap<NamedImport, Lookup>();
+  const modules = new Map<string, Map<string, Lookup>>();
+  const resolve = async (origin: string, name: string): Promise<Lookup> => {
     const seen = new Set<NamedImport>();
     let file = origin;
     for (let depth = 0; depth < 32; depth++) {
-      const target = (await loadExports(file))?.get(name);
-      if (!target) {return undefined;}
+      const exports = await loadExports(file);
+      if (!exports) {return null;}
+      const target = exports.get(name);
+      if (!target) {return hasStarExports?.(file) ? null : undefined;}
       if ("span" in target) {return { node: handlerNode(file, target), span: target.span };}
-      if (seen.has(target)) {return undefined;}
+      if (seen.has(target)) {return null;}
       seen.add(target);
       const next = await resolveFile(target.source, file);
-      if (!next) {return undefined;}
+      if (!next) {return /^\.{1,2}\//.test(target.source) ? null : undefined;}
       file = next;
       name = target.name;
     }
-    return undefined;
+    return null;
   };
-  const resolveBinding = async (binding: NamedImport, from: string): Promise<Match | undefined> => {
+  const resolveBinding = async (binding: NamedImport, from: string): Promise<Lookup> => {
     const file = await resolveFile(binding.source, from);
-    if (!file) {return undefined;}
-    const names = modules.get(file) ?? new Map<string, Match | undefined>();
+    if (!file) {return /^\.{1,2}\//.test(binding.source) ? null : undefined;}
+    const names = modules.get(file) ?? new Map<string, Lookup>();
     modules.set(file, names);
     if (!names.has(binding.name)) {names.set(binding.name, await resolve(file, binding.name));}
     return names.get(binding.name);
   };
-  return async (binding: NamedImport, from: string): Promise<Match | undefined> => {
+  const probe = async (binding: NamedImport, from: string): Promise<Lookup> => {
     if (!bindings.has(binding)) {bindings.set(binding, await resolveBinding(binding, from));}
     return bindings.get(binding);
   };
+  const match = async (binding: NamedImport, from: string): Promise<Match | undefined> => (await probe(binding, from)) ?? undefined;
+  return Object.assign(match, { probe });
 }

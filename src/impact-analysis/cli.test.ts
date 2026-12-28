@@ -620,6 +620,20 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     const unchanged = run("--git", head, head);
     expect(unchanged.status).toBe(0);
     expect(JSON.parse(unchanged.stdout)).toMatchObject({ total: 0, results: [], warnings: [] });
+    const commitTree = (entry: string) => git(["commit-tree", git(["mktree"], entry), "-m", "fixture"]);
+    const commitFeature = (text: string) =>
+      commitTree(`100644 blob ${git(["hash-object", "-w", "--stdin"], text)}\tcheckout.feature\n`);
+    const feature = run("--git", commitFeature("Feature: Old"), commitFeature("Feature: Checkout"));
+    expect(feature).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(feature.stdout)).toMatchObject({
+      warnings: [], mapped: 3, changed: [{ id: visa }, { id: amex }, { id: refund }],
+    });
+    const nest = (commitId: string) => commitTree(`040000 tree ${git(["rev-parse", `${commitId}^{tree}`])}\te2e\n`);
+    const nested = run("--git", nest(base), nest(head));
+    expect(nested).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(nested.stdout).warnings).toContain(
+      "No changed path matches the map, but e2e/checkout.ts overlaps a mapped path. Use paths relative to the same folder.",
+    );
     expect(run("--git", "--help", head)).toMatchObject({ status: 1, stdout: "" });
     writeFileSync(input, JSON.stringify(request));
     expect(run("--git", base, head)).toMatchObject({ status: 1, stdout: "" });
@@ -1149,7 +1163,7 @@ it("reviews emitted and silent warnings by rule and keeps notifications disabled
     });
     const blankQuality = JSON.parse(invoke()).benchmark.warningQuality;
     expect(blankQuality.notifications).toBe("disabled");
-    expect(blankQuality.rules).toHaveLength(9);
+    expect(blankQuality.rules).toHaveLength(11);
     for (const row of blankQuality.rules) {
       expect(row).toMatchObject({
         thresholds: null, actionable: 0, falseWarnings: 0, unknown: 0, missed: 0, actionableFraction: null,
@@ -1209,7 +1223,7 @@ it("reviews emitted and silent warnings by rule and keeps notifications disabled
     for (const invalid of [null, {}, { thresholds: [], unknown: true }]) {
       expect(() => readReview(invalid)).toThrow(/warning review judgments or thresholds/);
     }
-    for (const judgments of [null, Array(46).fill(judgment)]) {
+    for (const judgments of [null, Array(56).fill(judgment)]) {
       expect(() => readReview({ judgments })).toThrow(/judgments within the changed source scope/);
     }
     for (const invalid of [null, { ...judgment, description: "too much text" }]) {
@@ -1223,7 +1237,7 @@ it("reviews emitted and silent warnings by rule and keeps notifications disabled
     }
     expect(() => readReview({ judgments: [judgment, judgment] })).toThrow(/unique warning judgment/);
     expect(() => readReview({ judgments: [judgment, { ...judgment, actionable: false }] })).toThrow(/unique warning judgment/);
-    for (const thresholds of [null, Array(10).fill(threshold)]) {
+    for (const thresholds of [null, Array(12).fill(threshold)]) {
       expect(() => readReview({ thresholds })).toThrow(/thresholds within the source warning rule set/);
     }
     for (const invalid of [null, { ...threshold, private: true }]) {

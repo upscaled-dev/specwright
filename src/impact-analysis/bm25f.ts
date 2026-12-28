@@ -5,7 +5,7 @@ import { fieldGroups, fieldTerms } from "./search-lexicon";
 import { isContentTerm } from "./terms";
 
 const weights = {
-  title: 4, Step: 3, "Step definition": 2.5, Handler: 2.5, Method: 2.5, "API request": 3,
+  title: 4, Step: 3, "Step definition": 2.5, Hook: 2.5, Handler: 2.5, Fixture: 2.5, Method: 2.5, "API request": 3,
 };
 type Field = keyof typeof weights;
 type Witness = { field: Field; terms: string[]; file: string; line: number };

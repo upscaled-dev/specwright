@@ -1,8 +1,10 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { expect, it } from "vitest";
 import { addFrameworkCalls } from "../framework-map/calls";
 import { buildFrameworkGraph } from "../framework-map/graph";
-import { graphJson, maxGraphBytes, serializeGraph } from "../framework-map/storage";
+import { graphJson, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../framework-map/storage";
 import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
 import type { MapGraph } from "../webview/framework-map-protocol";
@@ -39,9 +41,9 @@ function snapshot(lines: readonly string[], revision = "a", {
 
 const directCharge = "() => new Checkout().charge()";
 
-async function callSnapshot(revision: string, handler: string, setup = "", standard = directCharge) {
+async function callSnapshot(revision: string, handler: string, setup = "", standard = directCharge, members = "class Checkout {") {
   const registrations = [
-    "class Checkout { charge() {} delegatedCharge() { this.charge(); } }",
+    members + " charge() {} delegatedCharge() { this.charge(); } }",
     setup,
     `Given('a standard payment', ${standard});`,
     `Given('a delegated payment', ${handler});`,
@@ -115,6 +117,13 @@ it("reports missing call mappings independently of resolved Gherkin steps in imp
     unresolvedCalls: { unclassifiedCalls: 1, skippedBodies: 1, uninspectedBodies: 0 },
     mapped: 1, results: [{ scenario: { title: "standard payment", file: "checkout.feature", line: 3 } }],
   });
+  const previous = bindImpactGraph({ ...bound.graph, schemaVersion: 1 }, "checkout", "b".repeat(40));
+  expect(analyzeImpact(previous, { source: previous.source, changedNodeIds: reviewed.nodeIds })).not.toHaveProperty("unresolvedCalls");
+  const before = await callSnapshot("a", directCharge);
+  const report = reviewCallers(before.bound, previous, { before: before.reviewed, after: { ...reviewed, source: previous.source } });
+  expect(report.reasons).toEqual(["unknown-after-calls", "unresolved-callers"]);
+  expect(report.removed).toEqual([]);
+  expect(report).not.toHaveProperty("unresolvedCalls");
 });
 
 it("does not treat an unsupported call as a gap on paths to a reviewed step definition", async () => {
@@ -245,6 +254,93 @@ it("allows known local removals when an unrelated row lacks tracking", () => {
   expect(reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed })).toMatchObject({
     status: "complete", unresolved: [], removed: [{ caller: { title: "Charge Visa using [redacted]" } }],
   });
+});
+
+it.each([
+  ["a getter on a shared instance", "const shared = new Checkout();", "() => { const due = shared.total; }"],
+  ["a getter after a mapped call", "", "() => { const page = new Checkout(); page.open(); return page.total; }"],
+  ["a getter on a fixture", "", "({ checkout }) => checkout.total"],
+  ["a destructured getter", "const shared = new Checkout();", "() => { const { total } = shared; }"],
+  ["a getter read by a method", "", "() => new Checkout().summary()"],
+])("does not report a removal when the call moved into %s", async (_name, setup, handler) => {
+  const members = "class Checkout { get total() { return this.charge(); } open() {} summary() { return this.total; }";
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", handler, setup, directCharge, members);
+  const report = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+  expect(report.status).toBe("incomplete");
+  expect(report.reasons).toContain("unresolved-after-calls");
+  expect(report.unresolved).toMatchObject(expect.arrayContaining([
+    expect.objectContaining({ caller: expect.objectContaining({ title: "delegated payment" }), reason: "unresolved-path" }),
+  ]));
+  expect(report.removed.map(({ caller }) => caller.title)).not.toContain("delegated payment");
+});
+
+it("keeps a removal when unrelated library setup and plain class fields remain", async () => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", "() => new Checkout().summary()", "dayjs.extend(utc);", directCharge,
+    "class Checkout { due = 1; summary() { return this.due; }");
+  const report = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+  expect(report.removed.map(({ caller }) => caller.title)).toEqual(["delegated payment", "deferred payment"]);
+});
+
+type CallSnapshot = Awaited<ReturnType<typeof callSnapshot>>;
+
+async function storedReview(before: CallSnapshot, after: CallSnapshot, olderSides: readonly ("before" | "after")[]) {
+  const stored = async (side: "before" | "after", { bound, reviewed }: CallSnapshot) => {
+    // Older exports have version 1 and no gap counts.
+    const graph: MapGraph = olderSides.includes(side) ? { ...bound.graph, schemaVersion: 1,
+      nodes: bound.graph.nodes.map(({ callGaps: _, ...node }) => node) } : bound.graph;
+    const directory = await mkdtemp(path.join(tmpdir(), "caller-review-"));
+    try {
+      await saveSnapshot(directory, serializeGraph(graph), await inspectSnapshot(directory, ""), false);
+      const loaded = await inspectSnapshot(directory, "");
+      expect(loaded).toMatchObject({ status: "different", graph: { schemaVersion: olderSides.includes(side) ? 1 : 2 } });
+      const rebound = bindImpactGraph(loaded.graph!, "checkout", bound.source.revision);
+      return { bound: rebound, reviewed: { ...reviewed, source: rebound.source } };
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+  const old = await stored("before", before);
+  const current = await stored("after", after);
+  return reviewCallers(old.bound, current.bound, { before: old.reviewed, after: current.reviewed });
+}
+
+it("ends complete for stored exports that recorded no call gaps", async () => {
+  const report = await storedReview(await callSnapshot("a", directCharge), await callSnapshot("b", "() => {}"), []);
+  expect(report).toMatchObject({ status: "complete", reasons: [], unresolved: [],
+    removed: [{ caller: { title: "delegated payment" } }, { caller: { title: "deferred payment" } }] });
+});
+
+it("does not call a removal proven when the stored before export never counted calls", async () => {
+  const report = await storedReview(await callSnapshot("a", directCharge), await callSnapshot("b", "() => {}"), ["before"]);
+  expect(report).toMatchObject({ status: "incomplete", reasons: ["unknown-before-calls"] });
+});
+
+it("leaves former callers unresolved when the stored after export never counted calls", async () => {
+  const after = await callSnapshot("b", "() => test.step('charge', () => new Checkout().charge())");
+  expect(await storedReview(await callSnapshot("a", directCharge), after, ["after"])).toMatchObject({
+    status: "incomplete", reasons: ["unknown-after-calls", "unresolved-callers"], removed: [],
+    unresolved: [
+      { caller: { title: "delegated payment" }, side: "after", reason: "unresolved-path" },
+      { caller: { title: "deferred payment" }, side: "after", reason: "unresolved-path" },
+    ],
+  });
+});
+
+it("leaves a caller unresolved when its case changes between a scenario and an outline", () => {
+  const scenario = ["@SW_CASE_cards", "  Scenario: Charge a card", "    Given a Visa payment using cash"];
+  const single = snapshot(scenario);
+  const rows = snapshot(outline([visa, amex]), "b");
+  for (const [before, after, titles] of [
+    [single, rows, ["Charge a card"]],
+    [rows, single, ["Charge Visa using [redacted]", "Charge Amex using [redacted]"]],
+  ] as const) {
+    const report = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+    expect(report).toMatchObject({ status: "incomplete", reasons: ["unresolved-callers"], removed: [] });
+    expect(report.unresolved.map(({ caller, side, reason }) => [caller.title, side, reason]))
+      .toEqual(titles.map(title => [title, "after", "identity-not-found"]));
+  }
 });
 
 it("rejects invalid requests, unrelated repositories, altered snapshots and unknown targets", () => {

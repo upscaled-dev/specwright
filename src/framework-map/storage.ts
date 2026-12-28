@@ -18,11 +18,13 @@ export const maxGraphBytes = 16 * 1024 * 1024;
 export const maxPortablePathLength = 2048;
 
 const allowedTargets: Record<MapNode["type"], readonly MapNode["type"][]> = {
-  Scenario: ["Step"],
-  Example: ["Step"],
+  Scenario: ["Step", "Hook", "Fixture"],
+  Example: ["Step", "Hook", "Fixture"],
   Step: ["Step definition"],
-  "Step definition": ["Handler", "Method", "API request"],
-  Handler: ["Method", "API request"],
+  "Step definition": ["Handler", "Fixture", "Method", "API request"],
+  Hook: ["Fixture", "Method", "API request"],
+  Handler: ["Fixture", "Method", "API request"],
+  Fixture: ["Method", "API request"],
   Method: ["API request"],
   "API request": [],
 };
@@ -63,7 +65,7 @@ function validCaseIdentity(value: unknown, type: MapNode["type"], line: number):
 }
 
 function validCallGaps(value: unknown, type: MapNode["type"]): boolean {
-  if (type !== "Step definition" && type !== "Handler" && type !== "Method") {return false;}
+  if (type !== "Step definition" && type !== "Handler" && type !== "Method" && type !== "Hook" && type !== "Fixture") {return false;}
   if (!record(value) || !exact(value, CALL_GAP_FIELDS)) {return false;}
   return CALL_GAP_FIELDS.every(key => {
     const count = value[key];
@@ -74,7 +76,7 @@ function validCallGaps(value: unknown, type: MapNode["type"]): boolean {
 
 function validGraph(value: unknown): value is MapGraph {
   if (!record(value) || !exact(value, ["schemaVersion", "scope", "nodes", "edges"])
-    || value["schemaVersion"] !== 1 || value["scope"] !== "full") {return false;}
+    || (value["schemaVersion"] !== 1 && value["schemaVersion"] !== 2) || value["scope"] !== "full") {return false;}
   const nodes = value["nodes"];
   const edges = value["edges"];
   if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > 50000 || edges.length > 100000) {return false;}
@@ -90,7 +92,7 @@ function validGraph(value: unknown): value is MapGraph {
     const file = node["file"];
     const line = node["line"];
     const type = MAP_TYPES.find((kind) => kind === node["type"]);
-    if (!type || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
+    if (!type || (value["schemaVersion"] === 1 && (type === "Hook" || type === "Fixture")) || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
       || typeof file !== "string" || !portablePath(file) || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
       || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)
       || (hasIdentity && !validCaseIdentity(node["caseIdentity"], type, line))

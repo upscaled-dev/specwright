@@ -195,7 +195,7 @@ describe("framework-map matching worker", () => {
     const code = frameworkSourceInspector(async (file) => files.get(file));
     const definitions = (await code.registrations(stepsFile, extractStepDefsFromSource(source)))
       .map((definition) => ({ ...definition, filePath: path.join(root, stepsFile) }));
-    const matchKeywords = await code.matchKeywords(PLAYWRIGHT_CONFIG_NAMES);
+    const { matchKeywords } = await code.setupSources(PLAYWRIGHT_CONFIG_NAMES, async () => []);
     const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords }, new AbortController().signal, worker);
     const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
     const targets = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);

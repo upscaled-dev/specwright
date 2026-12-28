@@ -85,6 +85,23 @@ describe("Framework Map repository storage", () => {
     return { reached, resume };
   };
 
+  it("saves and reopens hooks and fixtures with call gaps and rejects illegal setup edges", async () => {
+    const full: MapGraph = { ...graph("Pay"), schemaVersion: 2 };
+    full.nodes.push(
+      { id: "hook", type: "Hook", title: "Before", file: "hooks.ts", line: 3 },
+      { id: "fixture", type: "Fixture", title: "catalog (auto)", file: "fixtures.ts", line: 5,
+        callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 } },
+    );
+    full.edges.push({ from: full.nodes[0]!.id, to: "hook" }, { from: "hook", to: "fixture" });
+    const json = serializeGraph(full);
+    await saveSnapshot(root, json, { status: "absent" }, false);
+    expect((await inspectSnapshot(root, old)).graph).toEqual(full);
+    for (const edge of [{ from: "hook", to: full.nodes[1]!.id }, { from: "fixture", to: "fixture" }]) {
+      expect(() => serializeGraph({ ...full, edges: [...full.edges, edge] })).toThrow("Invalid framework map.");
+    }
+    expect(() => serializeGraph({ ...full, schemaVersion: 1 })).toThrow("Invalid framework map.");
+  });
+
   it("checks without creating a directory, publishes a complete file and only replaces the approved version", async () => {
     const checked = await inspectSnapshot(root, current);
     expect(checked.status).toBe("absent");
@@ -306,7 +323,7 @@ describe("Framework Map repository storage", () => {
 
   it("protects partial, malformed, foreign, linked and out-of-root snapshots", async () => {
     await fs.mkdir(path.dirname(file));
-    for (const text of ["", "{", old.replace('"full"', '"scenario-flow"'), old.replace('"schemaVersion": 1', '"schemaVersion": 2'),
+    for (const text of ["", "{", old.replace('"full"', '"scenario-flow"'), old.replace('"schemaVersion": 1', '"schemaVersion": 3'),
       old.replace('"file": "pay.feature"', '"file": "../pay.feature"'), old.replace('"from": "scenario', '"from": "other'),
       old.replace('"title": "Pay"', '"title": "Pay", "code": "secret"')]) {
       await fs.writeFile(file, text);

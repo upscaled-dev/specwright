@@ -114,8 +114,23 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
       JSON.stringify([pathTags(relative(file)), defs.map(({ line, keyword, pattern, isRegex, flags, tags, defaultTags }) =>
         [line, keyword, pattern, isRegex, flags, tags, defaultTags])]));
     const definitions = uniqueFiles.flatMap(({ defs }) => defs);
-    const matchKeywords = await code.matchKeywords(PLAYWRIGHT_CONFIG_NAMES);
-    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords }, signal);
+    let remainingSetupMatches = maxFiles;
+    const { matchKeywords, hooks } = await code.setupSources(PLAYWRIGHT_CONFIG_NAMES, async (pattern) => {
+      const local = path.isAbsolute(pattern) ? relative(pattern) : pattern.replace(/^\.\//, "");
+      if (remainingSetupMatches < 0 || !local || local.split("/").includes("..")) {return undefined;}
+      try {
+        const matches = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, local),
+          "**/node_modules/**", remainingSetupMatches + 1, cancellation.token);
+        signal.throwIfAborted();
+        remainingSetupMatches -= matches.length;
+        if (remainingSetupMatches < 0 || matches.some(uri => uri.scheme !== "file" || !own(uri.fsPath))) {return undefined;}
+        return matches.map((uri) => relative(uri.fsPath)).sort();
+      } catch {
+        signal.throwIfAborted();
+        return undefined;
+      }
+    });
+    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords, hooks }, signal);
     await code.addCalls(graph);
     signal.throwIfAborted();
     return { root, graph, sources, json: serializeGraph(graph) };

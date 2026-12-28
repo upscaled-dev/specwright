@@ -437,11 +437,14 @@ function sameRevision(actual: unknown, expected: ImpactRevision | undefined) {
 }
 
 function pilotReview(form: unknown, template: ReturnType<typeof pilotTemplate>) {
+  const warningRules = record(form) ? form["warningRules"] : undefined;
   if (!record(form) || !exact(form, Object.keys(template))
     || form["snapshot"] !== template.snapshot || form["predictionFingerprint"] !== template.predictionFingerprint
     || form["asOf"] !== template.asOf || !sameRevision(form["revision"], template.revision)
     || (template.source && !sameImpactSource(form["source"], template.source))
-    || !sameStrings(form["changedFiles"], template.changedFiles) || !sameStrings(form["warningRules"], template.warningRules)) {
+    || !sameStrings(form["changedFiles"], template.changedFiles) || !Array.isArray(warningRules) || !warningRules.length
+    // A form saved before a rule was added lists the rules known at the time.
+    || !sameStrings(warningRules, template.warningRules.filter(rule => warningRules.includes(rule)))) {
     throw new Error("Expected a pilot form for the same graph, change and predictions.");
   }
   const cases = form["cases"];

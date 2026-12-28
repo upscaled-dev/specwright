@@ -1,152 +1,50 @@
-import { posix } from "node:path";
 import type { ParserOptions } from "@babel/parser";
 import type * as t from "@babel/types";
 import type { ParsedStepDef } from "../providers/step-definition-provider";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { bind, bindDeclaration, bodyWrites, classWrites, handlerBindings, importedClassBinding, inCurrentBody, newReceiver,
-  type Bindings, type InlineHandler, type SourceBindings } from "./bindings";
-import { handlerNode, importedHandlerResolver, namedImport, namedStepHandlers, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
+import { bodyWrites, classWrites, constructionMayInvoke, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
+  type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope } from "./bindings";
+import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import { BDD_PACKAGE, HOOKS, REGISTRATIONS, bddCallName, bindBddFactories, destructuredCalls, hookOptions, setupRegistrations, member, registration, staticProperty,
+  type RegistrationCall } from "./registrations";
+import { requestNode } from "./requests";
 import type { StepRegistration } from "./matching";
-import { maxPortablePathLength, portablePath } from "./storage";
+import { portablePath } from "./storage";
+import { PLAYWRIGHT_PACKAGE, fixtureEntry, fixtureProperties, frameworkSetup, hookSite } from "./setup";
+
+type ModuleExports = ReturnType<typeof namedStepHandlers>["exports"];
 
 interface ModuleSource extends SourceBindings {
-  exports: Map<string, string>;
   handlers: Map<number, InlineHandler | null>;
   namedHandlers: Pick<ReturnType<typeof namedStepHandlers>, "imports" | "exports">;
   localHandlers: Map<number, NamedHandler>;
   registrations: Map<number, RegistrationCall[]>;
   matchKeywords: boolean;
+  configs: t.CallExpression[];
+  program: t.Program;
+  definitions: ReadonlyMap<t.Node, StepRegistration>;
 }
 
-interface RegistrationCall {
-  rawPattern: string;
-  definition: StepRegistration;
-}
-
-const SCRIPT_SUFFIXES = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"];
-const TYPESCRIPT_SUFFIX = new Map([[".js", ".ts"], [".mjs", ".mts"], [".cjs", ".cts"]]);
-const REGISTRATIONS = new Set(["Given", "When", "Then", "Step"]);
-const REQUEST_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const MAX_CODE_READS = 12_000;
 const MAX_PARSED_CHARACTERS = 8 * 1024 * 1024;
+// Factory modules have their own allowance so they never displace a step file or page object.
+const MAX_FACTORY_CHARACTERS = 1024 * 1024;
 export const parserOptions: ParserOptions = { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false };
+const standardDecorators: ParserOptions = { ...parserOptions, plugins: ["typescript", "decorators", "decoratorAutoAccessors"] };
 
-function staticProperty(object: t.ObjectExpression, name: string): t.Node | null | undefined {
-  for (let index = object.properties.length - 1; index >= 0; index--) {
-    const property = object.properties[index];
-    if (!property || property.type === "SpreadElement" || property.computed) {return null;}
-    const key = property.key.type === "Identifier" ? property.key.name
-      : property.key.type === "StringLiteral" ? property.key.value : undefined;
-    if (key === name) {return property.type === "ObjectProperty" ? property.value : null;}
-  }
-  return undefined;
-}
-
-function literalString(node: t.Node | null | undefined): string | undefined {
-  if (node?.type === "StringLiteral") {return node.value;}
-  if (node?.type === "TemplateLiteral" && !node.expressions.length) {return node.quasis[0]?.value.cooked ?? undefined;}
-  return undefined;
-}
-
-function bddCallName(call: t.CallExpression, bindings: Bindings): string | undefined {
-  const binding = call.callee.type === "Identifier" ? bindings.get(call.callee.name) : undefined;
-  return binding?.kind === "import" && binding.source === "playwright-bdd" ? binding.name : undefined;
-}
-
-function bindBddFactories(program: t.Program, bindings: Bindings): void {
-  const destructuring = program.body.flatMap((statement) => {
-    const declaration = statement.type === "ExportNamedDeclaration" ? statement.declaration : statement;
-    if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const") {return [];}
-    return declaration.declarations.flatMap(({ id, init }) =>
-      (id.type === "ObjectPattern" && init?.type === "CallExpression" ? [{ pattern: id, call: init }] : []));
-  });
-  for (const { pattern, call } of destructuring) {
-    const [source] = call.arguments;
-    if (call.callee.type !== "Identifier" || call.callee.name !== "require" || bindings.has("require")
-      || call.arguments.length !== 1 || source?.type !== "StringLiteral" || source.value !== "playwright-bdd") {continue;}
-    for (const property of pattern.properties) {
-      if (property.type === "ObjectProperty" && !property.computed && property.key.type === "Identifier"
-        && property.value.type === "Identifier") {
-        bindings.set(property.value.name, { kind: "import", source: source.value, name: property.key.name });
-      }
-    }
-  }
-  for (const { pattern, call } of destructuring) {
-    if (bddCallName(call, bindings) !== "createBdd") {continue;}
-    const [test, options] = call.arguments;
-    const tagValue = test?.type === "SpreadElement" ? null
-      : options?.type === "ObjectExpression" ? staticProperty(options, "tags")
-        : options === undefined || options.type === "NullLiteral" ? undefined : null;
-    const defaultTags = tagValue === undefined ? undefined : literalString(tagValue) ?? null;
-    for (const property of pattern.properties) {
-      if (property.type === "ObjectProperty" && !property.computed && property.key.type === "Identifier"
-        && REGISTRATIONS.has(property.key.name) && property.value.type === "Identifier") {
-        bindings.set(property.value.name, { kind: "step", keyword: property.key.name, defaultTags });
-      }
-    }
-  }
-}
-
-function registration(call: t.CallExpression, source: string, bindings: Bindings): RegistrationCall | undefined {
-  if (call.callee.type !== "Identifier" || !REGISTRATIONS.has(call.callee.name)) {return undefined;}
-  const [first, second, third] = call.arguments;
-  const line = call.callee.loc?.start.line;
-  const handler = third ?? second;
-  if (line === undefined || call.arguments.length > 3 || !handler || handler.type === "SpreadElement"
-    || handler.type === "NullLiteral" || (handler.type === "Identifier" && handler.name === "undefined")) {return undefined;}
-  const keyword = call.callee.name as StepRegistration["keyword"];
-  const binding = bindings.get(keyword);
-  if (binding?.kind === "step" && binding.keyword !== keyword) {return undefined;}
-  const defaultTags = binding?.kind === "step" ? binding.defaultTags : undefined;
-  if (defaultTags === null) {return undefined;}
-  const option = third ? (second?.type === "ObjectExpression" ? staticProperty(second, "tags") : null) : undefined;
-  const tags = literalString(option);
-  if (option !== undefined && tags === undefined) {return undefined;}
-  const fields = { keyword, line: line - 1, ...(tags === undefined ? {} : { tags }), ...(defaultTags ? { defaultTags } : {}) };
-  if (first?.type === "RegExpLiteral") {
-    return { rawPattern: first.pattern, definition: { ...fields, pattern: first.pattern, isRegex: true, flags: first.flags } };
-  }
-  const pattern = literalString(first);
-  if (pattern !== undefined && typeof first?.start === "number" && typeof first.end === "number") {
-    return { rawPattern: source.slice(first.start + 1, first.end - 1), definition: { ...fields, pattern, isRegex: false } };
-  }
-  return undefined;
-}
-
-export function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers" | "localHandlers"> {
-  const bindings: Bindings = new Map();
-  const exports = new Map<string, string>();
+export function inspectModule(
+  program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>, { bindings } = moduleScope(program),
+): Omit<ModuleSource, "namedHandlers" | "localHandlers"> {
   const handlers: ModuleSource["handlers"] = new Map();
   const registrations: ModuleSource["registrations"] = new Map();
   const keywordOptions: boolean[] = [];
-  for (const statement of program.body) {
-    if (statement.type === "ImportDeclaration") {
-      for (const specifier of statement.specifiers) {
-        const imported = namedImport(statement, specifier);
-        bind(bindings, specifier.local.name, imported ? { kind: "import", ...imported } : null);
-      }
-    } else if (statement.type === "ExportNamedDeclaration" && !statement.source && statement.exportKind !== "type") {
-      const declaration = statement.declaration;
-      if (declaration) {bindDeclaration(bindings, declaration);}
-      if (declaration?.type === "ClassDeclaration" && declaration.id) {
-        exports.set(declaration.id.name, declaration.id.name);
-      }
-      for (const specifier of statement.specifiers) {
-        if (specifier.type === "ExportSpecifier" && specifier.exportKind !== "type" && specifier.exported.type === "Identifier") {
-          exports.set(specifier.exported.name, specifier.local.name);
-        }
-      }
-    } else if (statement.type === "ExportDefaultDeclaration") {
-      bindDeclaration(bindings, statement.declaration);
-    } else {
-      bindDeclaration(bindings, statement);
-    }
-  }
+  const configs: t.CallExpression[] = [];
   bindBddFactories(program, bindings);
   for (const node of syntax(program, (item) => item.type !== "BlockStatement" && inCurrentBody(item))) {
     if (node.type !== "CallExpression") {continue;}
-    if (bddCallName(node, bindings) === "defineBddConfig") {
+    const kind = bddCallName(node, bindings);
+    if (kind === "defineBddConfig") {
       const option = node.arguments[0];
       const value = option?.type === "ObjectExpression" ? staticProperty(option, "matchKeywords") : undefined;
       keywordOptions.push(value?.type === "BooleanLiteral" && value.value);
@@ -161,6 +59,8 @@ export function inspectModule(program: t.Program, source: string, definitions: M
   }
   for (const node of syntax(program, () => true)) {
     if (node.type !== "CallExpression") {continue;}
+    const kind = bddCallName(node, bindings);
+    if (kind === "defineBddConfig" || kind === "defineBddProject") {configs.push(node);}
     const found = registration(node, source, bindings);
     const line = node.callee.loc?.start.line;
     if (!found || line === undefined) {continue;}
@@ -169,8 +69,8 @@ export function inspectModule(program: t.Program, source: string, definitions: M
     else {registrations.set(line, [found]);}
     definitions.set(node, found.definition);
   }
-  return { bindings, writes: bodyWrites(program), exports, handlers, registrations,
-    matchKeywords: keywordOptions.length > 0 && keywordOptions.every(Boolean) };
+  return { bindings, writes: bodyWrites(program), handlers, registrations,
+    matchKeywords: keywordOptions.length > 0 && keywordOptions.every(Boolean), program, definitions, configs };
 }
 
 function verifiedRegistration({ callee }: t.CallExpression, { bindings, writes }: SourceBindings): boolean {
@@ -178,42 +78,47 @@ function verifiedRegistration({ callee }: t.CallExpression, { bindings, writes }
     && !writes.hasName(callee.name);
 }
 
-function moduleNamedHandlers(program: t.Program, definitions: ReadonlyMap<t.Node, StepRegistration>, module: SourceBindings) {
-  return namedStepHandlers(program, definitions, call => verifiedRegistration(call, module));
+function moduleNamedHandlers(
+  program: t.Program, definitions: ReadonlyMap<t.Node, StepRegistration>, module: SourceBindings, setupBodies?: ReadonlyMap<t.Identifier, t.Node>,
+) {
+  return namedStepHandlers(program, definitions, call => verifiedRegistration(call, module), setupBodies);
 }
 
-function isInvocation(node: t.Node) {
-  return node.type === "CallExpression" || node.type === "OptionalCallExpression"
-    || node.type === "NewExpression" || node.type === "TaggedTemplateExpression";
-}
-
-function constructionMayInvoke(declaration: t.ClassDeclaration) {
-  if (declaration.superClass) {return true;}
-  function mayInvoke(root: t.Node): boolean {
-    for (const node of syntax(root, inCurrentBody)) {
-      if (isInvocation(node) || node.type === "ClassDeclaration" || node.type === "ClassExpression"
-        || node.type === "WithStatement" || node.type === "TSModuleDeclaration") {return true;}
-    }
-    return false;
+// A pattern can run a getter. Patterns on a call or construction already count as that call.
+function destructuresValue(node: t.Node): boolean {
+  switch (node.type) {
+    case "VariableDeclarator": return node.id.type === "ObjectPattern" && !!node.init && readsStoredValue(node.init);
+    case "AssignmentExpression": return node.left.type === "ObjectPattern" && readsStoredValue(node.right);
+    case "ObjectProperty": return node.value.type === "ObjectPattern";
+    default: return false;
   }
-  return declaration.body.body.some(item => {
-    if (item.type === "ClassMethod" && item.kind === "constructor") {
-      return item.params.some(mayInvoke) || mayInvoke(item.body);
-    }
-    return (item.type === "ClassProperty" || item.type === "ClassPrivateProperty" || item.type === "ClassAccessorProperty")
-      && !item.static && !!item.value && mayInvoke(item.value);
-  });
 }
 
-function callSites({ body, params }: NamedHandler["callable"] | t.ClassMethod) {
+function readsStoredValue(node: t.Node): boolean {
+  return !isInvocation(node.type === "AwaitExpression" ? node.argument : node) && node.type !== "MemberExpression";
+}
+
+// Reading or writing a plain field of the same class runs no code.
+function isPlainField({ object, property, computed }: t.MemberExpression | t.OptionalMemberExpression, declaration: t.ClassDeclaration) {
+  return object.type === "ThisExpression" && !computed && property.type === "Identifier" && !declaration.superClass
+    && !declaration.body.body.some(item => item.type === "ClassMethod" && (item.kind === "get" || item.kind === "set")
+      && (item.computed || item.key.type !== "Identifier" || item.key.name === property.name));
+}
+
+function callSites({ body, params }: SourceCallable | t.ClassMethod) {
   const calls: (t.CallExpression | t.OptionalCallExpression)[] = [];
   const constructors = new Set<t.NewExpression>();
   let unclassifiedCalls = 0;
   let skippedBodies = 0;
+  const callees = new Set<t.Node>();
+  const reads: (t.MemberExpression | t.OptionalMemberExpression)[] = [];
   for (const root of [...params, body]) {
     for (const node of syntax(root, inCurrentBody)) {
+      if ((node.type === "MemberExpression" || node.type === "OptionalMemberExpression") && !callees.has(node)) {reads.push(node);}
+      if (destructuresValue(node)) {unclassifiedCalls++;}
       // Parameter expressions run before body bindings are available.
       if (isInvocation(node)) {
+        callees.add(node.type === "TaggedTemplateExpression" ? node.tag : node.callee);
         if (node.type === "NewExpression") {constructors.add(node);}
         else if (root !== body || node.type === "TaggedTemplateExpression") {unclassifiedCalls++;}
         else {calls.push(node);}
@@ -222,49 +127,7 @@ function callSites({ body, params }: NamedHandler["callable"] | t.ClassMethod) {
     }
   }
   calls.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
-  return { calls, constructors, unclassifiedCalls, skippedBodies };
-}
-
-function member(call: t.CallExpression): { object: t.Expression; name: string } | undefined {
-  const { callee } = call;
-  if (callee.type === "MemberExpression" && !callee.computed && callee.property.type === "Identifier") {
-    return { object: callee.object, name: callee.property.name };
-  }
-  return undefined;
-}
-
-function requestNode(file: string, call: t.CallExpression, local?: SourceBindings, classScope?: SourceBindings["writes"]): MapNode | undefined {
-  const target = member(call);
-  const loc = call.loc?.start;
-  if (!loc || !target || !REQUEST_METHODS.has(target.name)) {return undefined;}
-  const object = target.object;
-  const fixture = object.type === "Identifier" && local?.bindings.get(object.name)?.kind === "request"
-    && !local.writes.hasMember(object.name, target.name);
-  const property = !local && object.type === "MemberExpression" && !object.computed && object.object.type === "ThisExpression"
-    && object.property.type === "Identifier" && object.property.name === "request"
-    && !classScope?.hasMember("this", "request") && !classScope?.hasMember("this.request", target.name);
-  if (!fixture && !property) {return undefined;}
-  const argument = call.arguments[0];
-  const input = argument?.type === "StringLiteral" ? argument.value
-    : argument?.type === "TemplateLiteral" && argument.expressions.length === 0 ? argument.quasis[0]?.value.cooked : undefined;
-  if (!input || input.length > 2048) {return undefined;}
-  try {
-    const url = new URL(input, "https://specwright.invalid");
-    if (url.protocol !== "http:" && url.protocol !== "https:") {return undefined;}
-    const parts = url.pathname.split("/").map(decodeURIComponent);
-    const route = parts.map((part, index) => {
-      const previous = parts[index - 1] ?? "";
-      if (/^(?:(?:access|refresh)[-_]?)?token$|^(?:(?:client[-_]?)?secret|password|api[-_]?key)$/i.test(previous)
-        || /^[A-Za-z\d_~.-]{24,}$/.test(part)) {
-        return "[redacted]";
-      }
-      return /^[A-Za-z\d_.~-]*$/.test(part) ? part : "[redacted]";
-    }).join("/");
-    const title = frameworkMapLabel(`${target.name.toUpperCase()} ${route}`);
-    return { type: "API request", id: `request:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
-  } catch {
-    return undefined;
-  }
+  return { calls, constructors, reads, unclassifiedCalls, skippedBodies };
 }
 
 function indexMethods(declaration: t.ClassDeclaration): Map<string, t.ClassMethod | undefined> {
@@ -288,7 +151,8 @@ function methodNode(file: string, className: string | undefined, name: string, m
 }
 
 export function parseProgram(text: string, parse: typeof import("@babel/parser").parse): t.Program {
-  return parse(text, parserOptions).program;
+  try {return parse(text, parserOptions).program;}
+  catch {return parse(text, standardDecorators).program;}
 }
 
 export function frameworkSourceRegions(
@@ -296,11 +160,43 @@ export function frameworkSourceRegions(
   text: string,
   parse: typeof import("@babel/parser").parse,
   exportedHandlerFilter?: ((site: MapNode) => boolean) | ReadonlySet<string>,
+  hookFilter?: ((id: string) => MapNode | undefined) | ReadonlySet<string>,
 ) {
   const program = parseProgram(text, parse);
   const definitions = new Map<t.Node, StepRegistration>();
   const module = inspectModule(program, text, definitions);
-  const { declarations, uses, exportedDeclarations } = moduleNamedHandlers(program, definitions, module);
+  const { hooks: recognized } = setupRegistrations(file, program, module.bindings);
+  const hooks = [];
+  const setupBodies = new Map<t.Identifier, t.Node>();
+  const fixtures = [];
+  for (const node of syntax(program, () => true)) {
+    if (node.type !== "CallExpression" || !node.callee.loc) {continue;}
+    const target = member(node);
+    const argument = target?.name === "extend" && node.arguments[0] ? bareTarget(node.arguments[0]) : undefined;
+    if (argument?.type === "ObjectExpression") {
+      for (const fixture of fixtureProperties(file, argument)) {
+        const body = fixtureEntry(fixture)[0]?.body;
+        if (body?.type === "Identifier") {setupBodies.set(body, fixture.property);}
+        fixtures.push({ ...fixture, body });
+      }
+    }
+    const callee = node.callee.type === "Identifier" ? node.callee.name
+      : target?.object.type === "Identifier" ? `${target.object.name}.${target.name}` : undefined;
+    if (!callee) {continue;}
+    const { line, column } = node.callee.loc.start;
+    const id = `hook:${file}:${line}:${column}`;
+    const hook = recognized.get(node);
+    const mapped = typeof hookFilter === "function" ? hookFilter(id) : undefined;
+    const site = mapped ?? (hook && hookSite(file, hook)?.node)
+      ?? (typeof hookFilter !== "function" && hookFilter?.has(callee) ? { id, file, line, type: "Hook" as const, title: callee } : undefined);
+    if (!site) {continue;}
+    const { body, tags } = hook ?? hookOptions(node);
+    if (body?.type === "Identifier") {setupBodies.set(body, node);}
+    hooks.push({ node, site, callee, body, tags, defaultTags: hook?.defaultTags });
+  }
+  hooks.sort((a, b) => (a.node.start ?? 0) - (b.node.start ?? 0));
+  fixtures.sort((a, b) => (a.property.start ?? 0) - (b.property.start ?? 0));
+  const { declarations, uses, exportedDeclarations, bodies } = moduleNamedHandlers(program, definitions, module, setupBodies);
   const methods = sourceMethods(file, module.bindings);
   // Nested registrations are part of the enclosing region's syntax.
   const methodNodes = new Set<t.Node>(methods.map(({ method }) => method));
@@ -314,7 +210,7 @@ export function frameworkSourceRegions(
       if (!handler) {continue;}
       const site = handlerNode(file, handler);
       if (current && !exportedHandlerFilter(site)) {continue;}
-      const methods = sourceMethods(file, handlerBindings(handler.callable));
+      const methods = sourceMethods(file, handlerBindings(handler.callable).bindings);
       exportedHandlers.push({ handler, site, methods });
       handlerNodes.add(handler.declaration);
     }
@@ -329,7 +225,11 @@ export function frameworkSourceRegions(
       steps.push({ call: node, definition, namedHandler, uniqueAtLine: module.registrations.get(definition.line + 1)?.length === 1 });
     }
   }
-  return { program, methods, steps, declarations, exportedHandlers };
+  function withHandler<T extends { body: t.Node | undefined }>({ body, ...region }: T) {
+    const found = body?.type === "Identifier" ? bodies.get(body) : undefined;
+    return { ...region, namedHandler: found && "callable" in found ? found : undefined };
+  }
+  return { program, methods, steps, declarations, exportedHandlers, fixtures: fixtures.map(withHandler), hooks: hooks.map(withHandler) };
 }
 
 function sourceMethods(file: string, bindings: Bindings) {
@@ -340,7 +240,7 @@ function sourceMethods(file: string, bindings: Bindings) {
     for (const [name, method] of indexMethods(binding.declaration)) {
       if (!method) {continue;}
       const site = methodNode(file, className, name, method);
-      if (site) {methods.push({ name, className, method, site });}
+      if (site) {methods.push({ name, className, declaration: binding.declaration, method, site });}
     }
   }
   return methods;
@@ -349,31 +249,27 @@ function sourceMethods(file: string, bindings: Bindings) {
 // Undefined marks an absent candidate. Null marks a candidate that cannot be inspected safely.
 type ReadSource = (file: string) => Promise<string | null | undefined>;
 
-export function relativeModulePath(source: string, from: string): string | undefined {
-  if (source.length > maxPortablePathLength || !/^\.{1,2}\//.test(source) || /[?#]/.test(source)) {return undefined;}
-  const base = posix.join(posix.dirname(from), source).replace(/\/$/, "");
-  return base === "." || portablePath(base) ? base : undefined;
-}
-
-export function relativeModuleCandidates(base: string, directoryOnly = false): string[] {
-  const index = base === "." ? "index" : `${base}/index`;
-  if (directoryOnly || base === ".") {return SCRIPT_SUFFIXES.map((ext) => `${index}${ext}`);}
-  const suffix = posix.extname(base);
-  const typescript = TYPESCRIPT_SUFFIX.get(suffix);
-  if (typescript) {return [base, `${base.slice(0, -suffix.length)}${typescript}`];}
-  if (SCRIPT_SUFFIXES.includes(suffix)) {return [base];}
-  return SCRIPT_SUFFIXES.flatMap((ext) => [`${base}${ext}`, `${index}${ext}`]);
-}
+export { relativeModuleCandidates, relativeModulePath } from "./handlers";
 
 export function frameworkSourceInspector(read: ReadSource) {
   let parser: Promise<typeof import("@babel/parser")> | undefined;
   const modules = new Map<string, ModuleSource | undefined>();
+  const packageExports = (names: string[]): ModuleExports => new Map(names.map(name => [
+    name, { name, line: 1, column: 0, span: { start: 0, end: 0, line: 1, column: 0 } },
+  ]));
+  const exportsByFile = new Map<string, ModuleExports>([
+    [BDD_PACKAGE, packageExports(["createBdd", "test", "mergeTests"])],
+    [PLAYWRIGHT_PACKAGE, packageExports(["test", "mergeTests"])],
+  ]);
+  const starExports = new Set<string>();
   const sources = new Map<string, string | null | undefined>();
   const resolutions = new Map<string, string | undefined>();
-  let parsedCharacters = 0;
-  const reserveParse = (length: number): boolean => {
-    if (parsedCharacters + length > MAX_PARSED_CHARACTERS) {return false;}
-    parsedCharacters += length;
+  const stepFiles = new Set<string>();
+  const inspection = { remaining: MAX_PARSED_CHARACTERS };
+  const factories = { remaining: MAX_FACTORY_CHARACTERS };
+  const reserveParse = (length: number, budget = inspection): boolean => {
+    if (length > budget.remaining) {return false;}
+    budget.remaining -= length;
     return true;
   };
 
@@ -385,20 +281,32 @@ export function frameworkSourceInspector(read: ReadSource) {
     sources.set(file, text);
     return text;
   };
-  const load = async (file: string, required = false): Promise<ModuleSource | undefined> => {
+  const load = async (file: string, required = false, budget = inspection): Promise<ModuleSource | undefined> => {
     if (modules.has(file)) {return modules.get(file);}
     const text = await sourceFor(file);
     let result: ModuleSource | undefined;
     if (typeof text === "string") {
-      if (!reserveParse(text.length)) {
+      if (!reserveParse(text.length, budget)) {
         if (required) {throw new Error("Framework Map exceeds the code inspection limit.");}
         return undefined;
       }
       const { parse } = await (parser ??= import("@babel/parser"));
+      let program: t.Program | undefined;
       try {
-        const program = parseProgram(text, parse);
+        program = parseProgram(text, parse);
+      } catch {
+        // An unparseable module supplies no verified registrations or call sites.
+      }
+      if (program) {
+        const scope = moduleScope(program);
+        // Exports are published before following imports, which can lead back to this file.
+        exportsByFile.set(file, scope.exports);
+        if (program.body.some(statement => statement.type === "ExportAllDeclaration" && statement.exportKind !== "type")) {
+          starExports.add(file);
+        }
+        await bindSharedFactories(program, scope.bindings, file);
         const definitions = new Map<t.Node, StepRegistration>();
-        const module = inspectModule(program, text, definitions);
+        const module = inspectModule(program, text, definitions, scope);
         const { imports, exports, uses } = moduleNamedHandlers(program, definitions, module);
         const localHandlers = new Map<number, NamedHandler>();
         for (const [call, handler] of uses) {
@@ -406,8 +314,6 @@ export function frameworkSourceInspector(read: ReadSource) {
           if (line !== undefined && handler.verified && verifiedRegistration(call, module)) {localHandlers.set(line, handler);}
         }
         result = { ...module, namedHandlers: { imports, exports }, localHandlers };
-      } catch {
-        // An unparseable module supplies no verified registrations or call sites.
       }
     }
     modules.set(file, result);
@@ -443,8 +349,26 @@ export function frameworkSourceInspector(read: ReadSource) {
     resolutions.set(base, resolved);
     return resolved;
   };
+  const exportResolver = (budget: typeof inspection) => importedHandlerResolver(async (file) => {
+    if (!exportsByFile.has(file)) {await load(file, false, budget);}
+    return exportsByFile.get(file);
+  }, async (source, from) => (source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE ? source : resolveFile(source, from)),
+  file => starExports.has(file));
+  const resolveFactory = exportResolver(factories);
+  const bindSharedFactories = async (program: t.Program, bindings: Bindings, file: string): Promise<void> => {
+    for (const { pattern, call: { callee } } of destructuredCalls(program)) {
+      const binding = callee.type === "Identifier" ? bindings.get(callee.name) : undefined;
+      if (callee.type !== "Identifier" || binding?.kind !== "import" || !pattern.properties.some((property) =>
+        property.type === "ObjectProperty" && property.key.type === "Identifier" && (REGISTRATIONS.has(property.key.name) || HOOKS.has(property.key.name)))) {continue;}
+      const found = await resolveFactory(binding, file);
+      if (found?.node.file === BDD_PACKAGE && found.node.title === "createBdd") {bindings.set(callee.name, { kind: "import", source: BDD_PACKAGE, name: "createBdd" });}
+    }
+  };
+  const setup = frameworkSetup((file) => load(file, false, factories), resolveFile, resolveFactory);
+  let configured = false;
   return {
     async registrations(file: string, definitions: readonly ParsedStepDef[]): Promise<StepRegistration[]> {
+      stepFiles.add(file);
       if (!definitions.length) {return [];}
       const module = await load(file, true);
       if (!module) {throw new Error("Framework Map could not parse a step definition file.");}
@@ -454,16 +378,24 @@ export function frameworkSourceInspector(read: ReadSource) {
         return found?.length === 1 && found[0] ? [found[0].definition] : [];
       });
     },
-    async matchKeywords(files: readonly string[]): Promise<boolean> {
-      for (const file of files) {
-        if (await sourceFor(file) === undefined) {continue;}
+    async setupSources(files: readonly string[], find: (pattern: string) => Promise<readonly string[] | undefined>) {
+      configured = true;
+      return setup.sources(files, stepFiles, async (file) => {
+        if (await sourceFor(file) === undefined) {return undefined;}
         const config = await load(file, true);
         if (!config) {throw new Error("Framework Map could not read the root Playwright config.");}
-        return config.matchKeywords;
-      }
-      return false;
+        return config;
+      }, find);
     },
-    addCalls: (graph: MapGraph) => enrichGraph(graph, load, resolveFile, loadHandler),
+    async addCalls(graph: MapGraph): Promise<void> {
+      if (!configured) {
+        for (const node of graph.nodes) {
+          if (node.type === "Step definition") {stepFiles.add(node.file);}
+        }
+        await setup.read(stepFiles);
+      }
+      await enrichGraph(graph, load, resolveFile, loadHandler, exportResolver(inspection), setup);
+    },
   };
 }
 
@@ -482,9 +414,10 @@ async function enrichGraph(
   load: (file: string) => Promise<ModuleSource | undefined>,
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
   loadHandler: (file: string, span: HandlerSpan) => Promise<InlineHandler | undefined>,
+  resolveExport: ReturnType<typeof importedHandlerResolver>,
+  setup: ReturnType<typeof frameworkSetup>,
 ): Promise<void> {
   const definitions = graph.nodes.filter((node) => node.type === "Step definition");
-  if (!definitions.length) {return;}
   const resolveHandler = importedHandlerResolver(async (file) => (await load(file))?.namedHandlers.exports, resolveFile);
   const classes = new WeakMap<t.ClassDeclaration, {
     methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites>; constructionMayInvoke: boolean;
@@ -502,28 +435,45 @@ async function enrichGraph(
     links.add(link);
     graph.edges.push({ from: from.id, to: node.id });
   };
-  const addBodyCalls = async (from: MapNode, handler: NamedHandler["callable"], module: SourceBindings): Promise<void> => {
-    const local = { bindings: handlerBindings(handler), writes: bodyWrites(handler.body) };
-    const { calls, constructors, unclassifiedCalls, skippedBodies } = callSites(handler);
+  async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, name: string) {
+    if (binding?.kind !== "import") {return { binding, file };}
+    const imported = await resolveExport(binding, file);
+    if (!imported) {return { binding: null, file };}
+    ({ file } = imported.node);
+    const owner = await load(file);
+    // A class is the only declaration at its offset in the imported module.
+    const local = [...owner?.bindings ?? []].find(([, item]) =>
+      item?.kind === "class" && item.declaration.start === imported.span.start)?.[0];
+    return { binding: owner && local !== undefined ? importedClassBinding(owner, local, name) : null, file };
+  }
+  const fixtureRequests = new Map<MapNode, string[]>();
+  const addBodyCalls = async (from: MapNode, handler: SourceCallable, module: SourceBindings, bodyFile = from.file): Promise<void> => {
+    const { bindings, fixtures } = handlerBindings(handler, from.type === "Fixture");
+    const local = { bindings, writes: bodyWrites(handler.body) };
+    if (fixtures.length && from.type !== "Fixture") {fixtureRequests.set(from, fixtures);}
+    const { calls, constructors, reads, unclassifiedCalls, skippedBodies } = callSites(handler);
     let resolved = 0;
     for (const call of calls) {
       if (call.type !== "CallExpression") {continue;}
-      const request = requestNode(from.file, call, local);
-      if (request) {append(from, request); resolved++; continue;}
+      if (call.callee.type === "Identifier" && bindings.get(call.callee.name)?.kind === "fixture use"
+        && !local.writes.hasName(call.callee.name)) {
+        resolved++;
+        for (const arg of call.arguments) {
+          if (arg.type !== "NewExpression" || arg.callee.type !== "Identifier") {continue;}
+          const name = arg.callee.name;
+          const owner = bindings.has(name) ? local : module;
+          const { binding } = await localClass(importedClassBinding(owner, name, "constructor"), bodyFile, "constructor");
+          if (binding?.kind === "class" && !constructionMayInvoke(binding.declaration)) {constructors.delete(arg);}
+        }
+        continue;
+      }
       const target = member(call);
       if (!target) {continue;}
+      const request = requestNode(bodyFile, call, target, local);
+      if (request) {append(from, request); resolved++; continue;}
       const receiver = newReceiver(target.object, target.name, local, module, call);
       if (!receiver) {continue;}
-      let { binding } = receiver;
-      let file = from.file;
-      if (binding?.kind === "import") {
-        const importedFile = await resolveFile(binding.source, file);
-        if (!importedFile) {continue;}
-        const imported = await load(importedFile);
-        const name = imported?.exports.get(binding.name);
-        binding = imported && name ? importedClassBinding(imported, name, target.name) : null;
-        file = importedFile;
-      }
+      const { binding, file } = await localClass(receiver.binding, bodyFile, target.name);
       if (binding?.kind !== "class") {continue;}
       const { declaration } = binding;
       let info = classes.get(declaration);
@@ -545,13 +495,26 @@ async function enrichGraph(
       let requests = 0;
       for (const call of sites.calls) {
         if (call.type !== "CallExpression") {continue;}
-        const request = requestNode(node.file, call, undefined, info.writes);
+        const target = member(call);
+        const request = target && requestNode(node.file, call, target, undefined, info.writes);
         if (request) {append(node, request); requests++;}
       }
-      recordCallGaps(node, sites.unclassifiedCalls + sites.constructors.size + sites.calls.length - requests, sites.skippedBodies);
+      const reads = sites.reads.filter((read) => !isPlainField(read, declaration)).length;
+      recordCallGaps(node, sites.unclassifiedCalls + reads + sites.constructors.size + sites.calls.length - requests, sites.skippedBodies);
     }
-    recordCallGaps(from, unclassifiedCalls + constructors.size + calls.length - resolved, skippedBodies);
+    recordCallGaps(from, unclassifiedCalls + reads.length + constructors.size + calls.length - resolved, skippedBodies);
   };
+
+  const setupCalls = await setup.attach(graph, append, (site, module) => namedStepHandlers(
+    module.program, module.definitions, call => verifiedRegistration(call, module), site).bodies, async (node, file, body, owner) => {
+    if (body && owner) {await addBodyCalls(node, body, owner, file);}
+    else {recordCallGaps(node, 0, 0, 1);}
+  }, async (binding, from) => {
+    const imported = await resolveHandler(binding, from);
+    const owner = imported && await load(imported.node.file);
+    const body = owner && await loadHandler(imported.node.file, imported.span);
+    return owner && body ? { owner, body, file: imported.node.file } : undefined;
+  });
 
   for (const definition of definitions) {
     const module = await load(definition.file);
@@ -591,4 +554,6 @@ async function enrichGraph(
     if (handler) {await addBodyCalls(definition, handler, module);}
     else {recordCallGaps(definition, 0, 0, 1);}
   }
+  for (const [node, names] of fixtureRequests) {setupCalls.request(node, names);}
+  await setupCalls.finish();
 }
