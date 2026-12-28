@@ -219,7 +219,7 @@ const LINK_PANE = `<h1 id="link-title"></h1>
       <div id="link-linked-section" hidden>
         <h2 class="section-title">Linked</h2>
         <ul id="link-linked" class="linked-list"></ul>
-        <h2 class="section-title spaced">Link another test</h2>
+        <h2 class="section-title spaced">Link to test</h2>
       </div>
       <input id="link-search" type="text" maxlength="${WEBVIEW_TEXT_LIMIT}" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="link-results" spellcheck="false" autocomplete="off" placeholder="">
       <ul id="link-results" class="results" role="listbox"></ul>

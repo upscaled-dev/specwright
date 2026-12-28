@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Write a line to the Specwright log when a background process left by `playwrightBddRunner.preRunCommand` is stopped on macOS or Linux. If your tests need that process, start it outside the hook, for example with Playwright's `webServer`.
 - Replay and pilot forms from an earlier build must be generated again if their Git comparison includes an unsupported file, even one that was deleted or only changed its executable bit.
 - **Convert … to … parameter** is no longer offered where its edit could be wrong: for optional text or an alternative in the pattern, directly after `$` in a template literal, in a definition file that does not parse, or for a handler it cannot extend safely.
+- Rename the link picker's "Link another test" heading to "Link to test". Picking a test for a scenario that has one replaces that link.
 
 ### Fixed
 
@@ -78,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Create bug** can be chosen again when the request never reached Jira, for example with no network connection. Before, the failure stayed locked as an uncertain result although no bug could exist.
 - Defects: when Jira does not confirm a **Create bug** request and shows no bug, **Release this failure…** unlocks Create for that failure after you confirm that you checked Jira. Before, Create stayed locked for good.
 - Promoting a literal from a Gherkin step (**Convert … to … parameter**) no longer rewrites the feature step to the placeholder text, which left the step without a match. It edits the pattern and handler of the matching definition, and the step keeps its literal.
+- Ask before linking a scenario that has more than one test tag. Specwright names the tags and, if you agree, keeps only the picked one. It previously kept an extra tag or wrote the same tag twice.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

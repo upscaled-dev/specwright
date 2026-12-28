@@ -85,6 +85,8 @@ The prefixes are case-insensitive and keys are normalized to uppercase. A valid 
 
 Put one test tag directly on the `Scenario`, `Scenario Outline`, or `Examples` block it represents. Specwright warns when one unit has multiple test tags, or when the same test tag is applied to more than one unit. Those mappings are ambiguous for publishing.
 
+A scenario carries one test tag. To use its test in several plans or sets, add the test to a Test Plan or Test Set in Xray instead of adding a second tag. The [Test Set and Test Plan actions](#create-tests-and-containers) on the board can do this too.
+
 Feature-level test tags are inherited by every scenario in the feature. Avoid them unless the feature contains exactly one executable unit. Tags on `Rule:` and `Background:` are not used for traceability; place the tag on the scenario or Examples block instead.
 
 For a Scenario Outline, an outline-level test tag maps the whole outline to one Xray test. A test tag on a particular `Examples:` block maps that block separately. Specwright does not create one Xray test per example row. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for how an outline is created, pushed, and published.
@@ -164,7 +166,7 @@ There are two local-linking workflows:
 
 The picker shows a limited set of suggestions when many tests match. Search by test key or summary to find a specific test, including synced tests outside the initial list. Entering the full issue key puts that match first among the tests, whether it comes from the last sync or a live search.
 
-Confirming an existing test inserts its `@TEST_…` tag into the local feature file. **Unlink** removes only that local test tag, including one separated from the scenario by blank or comment lines. It never removes a tag above `Feature:`, because every scenario in the file inherits it; Specwright reports that and you remove the tag by hand. Neither action edits the remote Xray test.
+Confirming an existing test inserts its `@TEST_…` tag into the local feature file. Linking a scenario that already has a test replaces that link. When the scenario carries more than one test tag, Specwright names them and asks before it removes the others; cancelling leaves the file unchanged. A tag above `Feature:` stays. **Unlink** removes only that local test tag, including one separated from the scenario by blank or comment lines. It never removes a tag above `Feature:`, because every scenario in the file inherits it; Specwright reports that and you remove the tag by hand. Neither action edits the remote Xray test.
 
 Save pending feature edits before linking, unlinking, creating tests or pushing text; Specwright refuses each of these while the file has unsaved changes. If the declaration moved, reopen the picker or repeat the drag from the current scenario row. Creating a test needs a scenario title, because the title names the test. To create a test for a scenario with Examples, start from the outline. The Examples row supports links to existing tests. If Xray created a test and the local link failed, use the reported key to link that test.
 

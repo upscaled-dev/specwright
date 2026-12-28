@@ -53,7 +53,7 @@ beforeEach(() => {
   vi.spyOn(vscode.workspace, "applyEdit").mockImplementation(async (edit) => {
     const entries = (edit as unknown as { __entries: (EditEntry & { uri: vscode.Uri })[] }).__entries;
     for (const entry of entries) {
-      fs.writeFileSync(entry.uri.fsPath, applyWsEdit(fs.readFileSync(entry.uri.fsPath, "utf-8"), [entry]));
+      fs.writeFileSync(entry.uri.fsPath, applyWsEdit(fs.readFileSync(entry.uri.fsPath, "utf-8"), entries.filter(({ uri }) => uri.fsPath === entry.uri.fsPath)));
     }
     return true;
   });

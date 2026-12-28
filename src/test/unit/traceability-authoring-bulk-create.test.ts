@@ -285,6 +285,17 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(String(info.mock.calls.at(-1)?.[0])).toBe("Created 2 Xray tests.");
   });
 
+  it("keeps the second test tag of a scenario tagged since the board was painted", async () => {
+    const tagged = (tags: string): string => `Feature: F\n${tags}\nScenario: Log in\n  Given a user\n`;
+    const workspace = fakeWorkspace({ [FEATURE]: tagged("@TEST_CALC-5 @TEST_CALC-7") });
+    acceptConfirm();
+    const { commands } = rig({ selected: [scenarioDropId(LOGIN)] });
+
+    await commands.bulkCreateTests();
+
+    expect(workspace.text()).toBe(tagged("@TEST_CALC-1 @TEST_CALC-7"));
+  });
+
   it("lands all three tags on their own scenarios when the board is checked top-down", async () => {
     const workspace = fakeWorkspace();
     acceptConfirm();

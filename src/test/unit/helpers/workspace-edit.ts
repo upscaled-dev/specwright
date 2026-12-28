@@ -1,29 +1,36 @@
 import * as vscode from "vscode";
 import { vi } from "vitest";
+import { stripCr } from "../../../parsers/gherkin-slice";
+
+interface EditPosition {
+  line: number;
+  character: number;
+}
 
 export interface EditEntry {
   op: string;
-  range?: { start: { line: number }; end?: { line: number } };
-  position?: { line: number };
+  range?: { start: EditPosition; end: EditPosition };
+  position?: EditPosition;
   text: string;
 }
 
-// Replays the entries a stubbed WorkspaceEdit recorded so a test can assert the resulting file
+// Clamped to the line and the document, as an editor does.
+function offsetAt(text: string, { line, character }: EditPosition): number {
+  const lines = text.split("\n");
+  if (line >= lines.length) {return text.length;}
+  const before = lines.slice(0, line).reduce((total, each) => total + each.length + 1, 0);
+  return before + Math.min(character, stripCr(lines[line] ?? "").length);
+}
+
+// Replays the entry a stubbed WorkspaceEdit recorded for one file so a test can assert the resulting file
 // byte-exactly, EOLs included, rather than the shape of the edit.
 export function applyWsEdit(text: string, entries: EditEntry[]): string {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const parts = text.split(eol);
-  for (const e of entries) {
-    if (e.op === "insert" && e.position) {
-      const content = e.text.endsWith(eol) ? e.text.slice(0, -eol.length) : e.text;
-      parts.splice(e.position.line, 0, content);
-    } else if (e.op === "replace" && e.range) {
-      parts[e.range.start.line] = e.text;
-    } else if (e.op === "delete" && e.range?.end) {
-      parts.splice(e.range.start.line, e.range.end.line - e.range.start.line);
-    }
-  }
-  return parts.join(eol);
+  // VS Code reads every entry against the original text, which this replay does not model.
+  if (entries.length > 1) {throw new Error("applyWsEdit replays one entry per file");}
+  const [entry] = entries;
+  const start = entry?.range?.start ?? entry?.position;
+  if (!entry || !start) {return text;}
+  return text.slice(0, offsetAt(text, start)) + entry.text + text.slice(offsetAt(text, entry.range?.end ?? start));
 }
 
 export function editableDocument(initial: string, filePath = "/ws/a.feature") {

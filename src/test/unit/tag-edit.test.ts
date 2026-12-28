@@ -50,6 +50,49 @@ describe("tag-edit", () => {
     }
   });
 
+  it.each(["\n", "\r\n"])("restores every replaced tag line when the site changes, with %j line endings", async (eol) => {
+    const original = "Feature: F\n\n@TC-1 @smoke\n# note\n@TC-2\nScenario: A\n  Given x\n".replaceAll("\n", eol);
+    const { doc, apply, applyEdit } = stubEditableDocument(original);
+    let current = true;
+    let linked = "";
+    apply.mockImplementationOnce(async (edit) => {
+      applyEdit(edit);
+      linked = doc.getText();
+      current = false;
+      return true;
+    });
+
+    await expect(applyTagInsert(scenarioAt(6), "2", GRAMMAR, trustedWorkspace(), { override: true, ownsConnection: () => current }))
+      .resolves.toBe("rejected");
+    expect(linked).toBe(original.replace("@TC-1", "@TC-2").replace(`# note${eol}@TC-2`, "# note"));
+    expect(apply).toHaveBeenCalledTimes(2);
+    const range = (apply.mock.calls[1]?.[0] as unknown as { __entries: EditEntry[] }).__entries[0]?.range;
+    expect(range).toMatchObject({ start: { line: 2, character: 0 }, end: { line: 3, character: "# note".length } });
+    expect(doc.getText()).toBe(original);
+  });
+
+  it.each(["formatting", "replaced tag"] as const)("checks the moved declaration after a tag line is removed and %s changed the version", async (change) => {
+    const { doc, setText } = stubEditableDocument("Feature: F\n\n@TC-1\n@TC-2\nScenario: A\n  Given x\n");
+    doc.save.mockImplementationOnce(async () => {
+      setText(change === "formatting" ? doc.getText().replace("  Given x", "    Given x") : doc.getText().replace("@TC-2", "@TC-9"));
+      doc.isDirty = false;
+      return true;
+    });
+    await expect(applyTagInsert(scenarioAt(5), "2", GRAMMAR, trustedWorkspace(), { override: true }))
+      .resolves.toBe(change === "formatting" ? "inserted" : "rejected");
+  });
+
+  it("rejects a link when saving changed a later line of the replaced tags", async () => {
+    const { doc, setText } = stubEditableDocument("Feature: F\n\n@TC-1\n@smoke @TC-2\nScenario: A\n  Given x\n");
+    doc.save.mockImplementationOnce(async () => {
+      expect(doc.getText()).toContain("@TC-2\n@smoke\nScenario: A");
+      setText(doc.getText().replace("@smoke", "@smoke @TC-9"));
+      doc.isDirty = false;
+      return true;
+    });
+    await expect(applyTagInsert(scenarioAt(5), "2", GRAMMAR, trustedWorkspace(), { override: true })).resolves.toBe("rejected");
+  });
+
   it.each(["refusal", "error"] as const)("preserves the same tag inserted by another command after an edit %s", async (failure) => {
     const { doc, apply, applyEdit } = stubEditableDocument(UNTAGGED);
     let current = true;

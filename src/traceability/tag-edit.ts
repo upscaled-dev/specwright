@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
-import { opensScenario, scenarioGherkinSlice } from "../parsers/gherkin-slice";
+import { opensScenario, scenarioGherkinSlice, stripCr } from "../parsers/gherkin-slice";
 import { KeyGrammar } from "./contracts";
 import { appendTags, computeLinkEdit, computeUnlinkEdit, type LinkEdit } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
@@ -136,11 +136,11 @@ export function applyTagInsert(
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  { sourceCurrent, ...options }: { readonly sourceCurrent?: () => boolean } & Omit<TagWriteOptions, "reviewCurrent"> = {}
+  { sourceCurrent, override, ...options }: { readonly sourceCurrent?: () => boolean; readonly override?: boolean } & Omit<TagWriteOptions, "reviewCurrent"> = {}
 ): Promise<TagWrite<"inserted">> {
   return insertTags(scenario, workspaceTrust, (lines) => {
     if (sourceCurrent && !sourceCurrent()) {return "rejected";}
-    return computeLinkEdit(lines, scenario.line, key, grammar);
+    return computeLinkEdit(lines, scenario.line, key, grammar, grammar.testPrefix, override);
   }, options);
 }
 
@@ -162,34 +162,39 @@ function insertTags(
       return undefined;
     }
     const wsEdit = new vscode.WorkspaceEdit();
-    const line = doc.lineAt(edit.line);
+    const written = edit.text.split("\n");
+    let shift = 1;
     if (edit.kind === "insertLine") {
       const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
       wsEdit.insert(uri, new vscode.Position(edit.line, 0), `${edit.text}${eol}`);
     } else {
       // Range from the document's own line length (EOL-excluded), never the "\n"-split string, so a
       // CRLF line's trailing "\r" is never dragged into the replacement.
-      wsEdit.replace(uri, new vscode.Range(edit.line, 0, edit.line, line.text.length), edit.text);
+      const lastLine = edit.lastLine ?? edit.line;
+      wsEdit.replace(uri, new vscode.Range(edit.line, 0, lastLine, doc.lineAt(lastLine).text.length), edit.text);
+      shift = written.length - (lastLine - edit.line + 1);
     }
-    const restore = options.ownsConnection ? prepareTagRestore(uri, lines, edit, line.text, doc.eol) : undefined;
+    const restore = options.ownsConnection ? prepareTagRestore(uri, lines, edit, doc.eol) : undefined;
     return {
       edit: wsEdit,
-      next: edit.kind === "insertLine" ? { ...scenario, line: scenario.line + 1 } : scenario,
-      stillApplied: (saved) => saved[edit.line]?.trim() === edit.text.trim(),
+      next: { ...scenario, line: scenario.line + shift },
+      stillApplied: (saved) => written.every((text, i) => saved[edit.line + i]?.trim() === text.trim()),
       ...(restore ? { restore } : {}),
     };
   }, workspaceTrust, options);
 }
 
-function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Exclude<LinkEdit, { kind: "unchanged" }>, originalLine: string, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
+function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Exclude<LinkEdit, { kind: "unchanged" }>, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
   const edit = new vscode.WorkspaceEdit();
   const applied = [...lines];
   if (change.kind === "insertLine") {
     edit.delete(uri, new vscode.Range(change.line, 0, change.line + 1, 0));
     applied.splice(change.line, 0, change.text + (documentEol === vscode.EndOfLine.CRLF ? "\r" : ""));
   } else {
-    edit.replace(uri, new vscode.Range(change.line, 0, change.line, change.text.length), originalLine);
-    applied[change.line] = change.text + (lines[change.line]?.endsWith("\r") ? "\r" : "");
+    const original = lines.slice(change.line, (change.lastLine ?? change.line) + 1);
+    const written = change.text.split("\n");
+    edit.replace(uri, new vscode.Range(change.line, 0, change.line + written.length - 1, written.at(-1)?.length ?? 0), stripCr(original.join("\n")));
+    applied.splice(change.line, original.length, change.text + (original.at(-1)?.endsWith("\r") ? "\r" : ""));
   }
   return { original: lines.join("\n"), applied: applied.join("\n"), edit };
 }

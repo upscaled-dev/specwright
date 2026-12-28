@@ -28,9 +28,10 @@ export function linkScenarioPicks(snapshot: RemoteMetadataSnapshot): LinkScenari
     .sort((a, b) => compareIssueKeys(a.key, b.key));
 }
 
+// `lastLine` closes a replacement that spans lines; its `text` may hold fewer lines than it replaces.
 export type LinkEdit =
   | { kind: "unchanged" }
-  | { kind: "replaceLine"; line: number; text: string }
+  | { kind: "replaceLine"; line: number; lastLine?: number | undefined; text: string }
   | { kind: "insertLine"; line: number; text: string };
 
 const TAG_CLAIMING_KEYWORDS = ["Feature:", "Rule:", "Background:", ...SCENARIO_KEYWORDS, ...EXAMPLES_KEYWORDS];
@@ -72,37 +73,52 @@ function tagsAbove(lines: readonly string[], blockLine: number, prefix: string, 
   );
 }
 
+// The key of each test tag on the scenario's own lines, repeats included; a Feature's tags are not its own.
+export function ownTestKeys(lines: readonly string[], scenarioLine: number, grammar: KeyGrammar): string[] {
+  return tagsAbove(lines, scenarioLine, grammar.testPrefix, grammar).map((tag) => tag.key);
+}
+
 function leadingWhitespace(line: string): string {
   return /^\s*/.exec(line)?.[0] ?? "";
 }
 
 /**
  * Idempotent placement of a provider tag above a scenario's keyword line. Re-running with the same
- * key is a no-op; a different key replaces the existing tag of that prefix in place (re-map); a
+ * key is a no-op; a different key replaces the first existing tag of that prefix in place (re-map); a
  * scenario with no such tag gets the tag appended to its nearest tag line, or a fresh tag line if it
  * has none. `prefix` selects which tag family is written and read, and defaults to the grammar's test
- * prefix. `scenarioLine` is 1-based (the tree's `ScenarioRef.line`).
+ * prefix. `override` also removes every further tag of that prefix, so only a caller whose user agreed
+ * to lose them sets it. `scenarioLine` is 1-based (the tree's `ScenarioRef.line`).
  */
 export function computeLinkEdit(
   lines: readonly string[],
   scenarioLine: number,
   key: string,
   grammar: KeyGrammar,
-  prefix: string = grammar.testPrefix
+  prefix: string = grammar.testPrefix,
+  override = false
 ): LinkEdit {
   const newTag = tagFor(prefix, key);
   const newKey = grammar.canonicalizeKey(key);
 
-  const existing = tagsAbove(lines, scenarioLine, prefix, grammar)[0];
-  if (existing) {
-    if (existing.key === newKey) {
+  const [first, ...others] = tagsAbove(lines, scenarioLine, prefix, grammar);
+  if (first) {
+    const extra = override ? others : [];
+    if (extra.length === 0 && first.key === newKey) {
       return { kind: "unchanged" };
     }
-    // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip it here so replaceLine
-    // text is EOL-free and the caller writes it in front of the document's own "\r\n".
-    const line = stripCr(lines[existing.line] ?? "");
-    const text = line.slice(0, existing.start) + newTag + line.slice(existing.end);
-    return { kind: "replaceLine", line: existing.line, text };
+    const lastLine = extra.at(-1)?.line;
+    const block: (string | undefined)[] = lines.slice(first.line, (lastLine ?? first.line) + 1);
+    // Last to first, so each edit leaves the recorded positions before it valid.
+    for (const tag of extra.reverse()) {
+      block[tag.line - first.line] = withoutTag(block[tag.line - first.line] ?? "", tag);
+    }
+    const line = block[0] ?? "";
+    block[0] = line.slice(0, first.start) + newTag + line.slice(first.end);
+    // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip the last one here so the
+    // text ends EOL-free and the caller writes it in front of the document's own "\r\n".
+    const text = stripCr(block.filter((kept) => kept !== undefined).join("\n"));
+    return { kind: "replaceLine", line: first.line, lastLine, text };
   }
 
   // Every scenario inherits the Feature's tags, so a key placed there is already linked.
@@ -126,6 +142,23 @@ export function appendTags(lines: readonly string[], scenarioLine: number, newTa
   }
 
   return { kind: "insertLine", line: scenIdx, text: `${leadingWhitespace(lines[scenIdx] ?? "")}${newTag}` };
+}
+
+// The line once `tag` is gone, or undefined when nothing else was on it.
+function withoutTag(line: string, tag: PlacedTag): string | undefined {
+  const content = tagLineContent(line);
+  if ((content.slice(0, tag.start) + content.slice(tag.end)).trim() === "") {
+    return content.length === line.length ? undefined : leadingWhitespace(line) + line.slice(content.length).trimStart();
+  }
+  // Take one adjoining space with the token: the following space when there is one (so a leading or
+  // interior tag closes up), otherwise the preceding space (a trailing tag).
+  let { start, end } = tag;
+  if (end < content.length && line[end] === " ") {
+    end += 1;
+  } else if (start > 0 && line[start - 1] === " ") {
+    start -= 1;
+  }
+  return line.slice(0, start) + line.slice(end);
 }
 
 export type UnlinkEdit =
@@ -154,22 +187,10 @@ export function computeUnlinkEdit(
   }
 
   // EOL-free for the same reason as in computeLinkEdit.
-  const line = stripCr(lines[found.line] ?? "");
-  const content = tagLineContent(line);
-  if ((content.slice(0, found.start) + content.slice(found.end)).trim() === "") {
-    if (content.length === line.length) {return { kind: "deleteLine", line: found.line };}
-    const comment = line.slice(content.length).trimStart();
-    return { kind: "replaceLine", line: found.line, text: leadingWhitespace(line) + comment };
-  }
-  // Take one adjoining space with the token: the following space when there is one (so a leading or
-  // interior tag closes up), otherwise the preceding space (a trailing tag).
-  let { start, end } = found;
-  if (end < content.length && line[end] === " ") {
-    end += 1;
-  } else if (start > 0 && line[start - 1] === " ") {
-    start -= 1;
-  }
-  return { kind: "replaceLine", line: found.line, text: line.slice(0, start) + line.slice(end) };
+  const text = withoutTag(stripCr(lines[found.line] ?? ""), found);
+  return text === undefined
+    ? { kind: "deleteLine", line: found.line }
+    : { kind: "replaceLine", line: found.line, text };
 }
 
 export interface AuthorScenarioTestUi {

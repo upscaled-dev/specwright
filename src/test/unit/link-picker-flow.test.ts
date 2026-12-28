@@ -625,7 +625,7 @@ describe("runLinkPickerFlow", () => {
     expect(h.ui.closed).toBe(true);
   });
 
-  it("confirms another test while one stays linked, adding a second tag through the insert path", async () => {
+  it("hands the picked test to the link action without unlinking the current one first", async () => {
     const h = harness({
       linkedTests: [{ key: "CALC-1", summary: "Login works" }],
       localCandidates: [{ key: "CALC-2", summary: "Logout works" }],

@@ -13,6 +13,7 @@ import {
   AuthorScenarioTestUi,
   buildTestTag,
   linkScenarioPicks,
+  ownTestKeys,
 } from "../traceability/link-scenario";
 import {
   linkedTestsForScenario,
@@ -23,6 +24,7 @@ import {
   applyTagInsert as insertTag,
   applyTagRemove as removeTag,
   readCreateSource,
+  tagTarget,
   TagWrite,
 } from "../traceability/tag-edit";
 import { Logger } from "../utils/logger";
@@ -86,6 +88,12 @@ export function captureConnection(
     current = current && activeAdapter() === owner && siteUrl() === site;
     return current;
   } };
+}
+
+// A closed document keeps its version, so the version alone cannot vouch for the text on disk.
+function unchangedSince(doc: vscode.TextDocument): () => boolean {
+  const { version } = doc;
+  return () => !doc.isClosed && !doc.isDirty && doc.version === version;
 }
 
 // Runs one tag write and pairs its outcome with the reason to show should it be a refusal.
@@ -215,8 +223,16 @@ export class TraceabilityLinkCommands {
     adapter: TraceabilityAdapter,
     { site, current: connectionCurrent }: ReturnType<typeof captureConnection>
   ): Promise<void> {
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
+    // The answer covers only the tags the question named, so an override needs the document it read.
+    const sourceCurrent = unchangedSince(doc);
+    // A scenario the guard turns down has nothing to ask about; the write below reports why.
+    const target = tagTarget(doc, scenario);
+    const keys = "lines" in target ? ownTestKeys(target.lines, scenario.line, adapter.keyGrammar) : [];
+    const override = keys.length > 1;
+    if (override && !(await this.confirmOverride(keys, adapter.keyGrammar.canonicalizeKey(key)))) {return;}
     const { outcome, refusal } = await withRefusal((onRefused) =>
-      this.applyTagInsert(scenario, key, adapter.keyGrammar, { ownsConnection: connectionCurrent, onRefused }));
+      this.applyTagInsert(scenario, key, adapter.keyGrammar, { ...(override ? { sourceCurrent, override } : {}), ownsConnection: connectionCurrent, onRefused }));
     if (outcome === "unchanged") {
       vscode.window.showInformationMessage(`Scenario already linked to ${key}.`);
       return;
@@ -234,6 +250,21 @@ export class TraceabilityLinkCommands {
         });
       });
     }
+  }
+
+  private async confirmOverride(keys: readonly string[], key: string): Promise<boolean> {
+    const [question, action] = keys.includes(key)
+      ? [`Scenario already linked to ${key}. Remove its other test tags?`, "Remove others"] as const
+      : [`Replace all test tags on this scenario with ${key}?`, "Replace all"] as const;
+    const choice = await vscode.window.showWarningMessage(
+      question,
+      {
+        modal: true,
+        detail: `The scenario has ${keys.length} test tags of its own: ${keys.join(", ")}. After this it has one of its own: ${key}. Specwright publishes a scenario only when it is linked to one test.`,
+      },
+      action
+    );
+    return choice === action;
   }
 
   private captureConnection(owner: TraceabilityAdapter | undefined): ReturnType<typeof captureConnection> {
@@ -311,8 +342,7 @@ export class TraceabilityLinkCommands {
     let failure: string | undefined;
     try {
       const { doc, gherkin } = await readCreateSource(scenario);
-      const version = doc.version;
-      const sourceCurrent = (): boolean => !doc.isClosed && !doc.isDirty && doc.version === version;
+      const sourceCurrent = unchangedSince(doc);
       const spec: NewTestSpec = {
         project,
         summary: scenario.name,

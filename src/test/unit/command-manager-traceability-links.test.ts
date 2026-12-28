@@ -19,9 +19,10 @@ import type { TraceabilitySubsystem } from "../../traceability/traceability-subs
 import { NO_MAPPING_PAGE_SIZE } from "../../traceability/mapping-page-size";
 import { NO_PROJECT_SCOPE, ProjectScopeStore, projectScopeStore } from "../../traceability/project-scope";
 import { BoardViewModel, scenarioDropId } from "../../traceability/board-data";
-import { buildTraceabilitySnapshot, type TraceabilitySnapshot } from "../../traceability/traceability-model";
+import { artifactKeyResolver, buildTraceabilitySnapshot, type TraceabilitySnapshot } from "../../traceability/traceability-model";
+import { classifyPreflight } from "../../traceability/preflight";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import { stubEditableDocument } from "./helpers/workspace-edit";
+import { editableDocument, stubEditableDocument } from "./helpers/workspace-edit";
 import { captureHandlers, makeContext, memento } from "./helpers/command-manager-harness";
 import { connectBrowserClient, fakeScope, type StubPanel } from "./helpers/board-panel-driver";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
@@ -2094,8 +2095,8 @@ describe("traceability tag edits from a parsed feature", () => {
   // Parses the source the way the workspace does, then edits it through the board or the picker.
   async function parsedHarness(source: string) {
     const base = new InMemoryTraceabilityAdapter();
-    base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "9", summary: "Nine" }], []);
-    await base.metadata.sync({ testKeys: ["5", "9"] });
+    base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "7", summary: "Seven" }, { key: "9", summary: "Nine" }], []);
+    await base.metadata.sync({ testKeys: ["5", "7", "9"] });
     const createTest = vi.fn();
     const adapter: TraceabilityAdapter = {
       id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
@@ -2110,9 +2111,10 @@ describe("traceability tag edits from a parsed feature", () => {
       {}, adapter.keyGrammar, base.metadata.snapshot()
     );
     let snapshot = parse();
+    const rebuild = (): TraceabilitySnapshot => { snapshot = parse(); return snapshot; };
     manager.setTraceabilitySubsystem({
       traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => snapshot,
-      knownTestKeys: () => ["5", "9"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+      knownTestKeys: () => ["5", "7", "9"], rebuildNow: async () => { rebuild(); }, tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
       mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
     } as unknown as TraceabilitySubsystem);
     const pick = async (node: unknown, message: { type: string; id?: string; key?: string }): Promise<void> => {
@@ -2131,8 +2133,8 @@ describe("traceability tag edits from a parsed feature", () => {
       await pending;
     };
     return {
-      ...editor, createTest, pick, board: traceabilityBoardDeps(manager),
-      snapshot: () => snapshot, rebuild: () => { snapshot = parse(); return snapshot; },
+      ...editor, manager, createTest, pick, rebuild, board: traceabilityBoardDeps(manager),
+      snapshot: () => snapshot,
       dispose: () => { manager.dispose(); changed.dispose(); base.dispose(); },
     };
   }
@@ -2243,6 +2245,180 @@ describe("traceability tag edits from a parsed feature", () => {
       await h.board.applyUnlink!(scenarioDropId(h.rebuild().links[0]!.scenario), "9");
       expect(h.doc.getText()).toBe(source.replace("@TC-5\n", ""));
       expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  const TWICE_TAGGED = "@REQ_1\nFeature: F\n\n@smoke @TC-5\n@TC-7\nScenario: A\n  Given x\n";
+
+  const overrideQuestion = (key: string) => key === "9"
+    ? { question: "Replace all test tags on this scenario with 9?", action: "Replace all" }
+    : { question: `Scenario already linked to ${key}. Remove its other test tags?`, action: "Remove others" };
+  const overrideDetail = (key: string, tags = "5, 7"): string =>
+    `The scenario has 2 test tags of its own: ${tags}. After this it has one of its own: ${key}. Specwright publishes a scenario only when it is linked to one test.`;
+
+  it.each(["5", "7", "9"])("asks before linking a twice-tagged scenario to %s alone, then makes it publishable there", async (key) => {
+    const h = await parsedHarness(TWICE_TAGGED);
+    const { question, action } = overrideQuestion(key);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(action as never);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      const link = h.snapshot().links[0]!;
+      expect(classifyPreflight([link.scenario], h.snapshot())).toMatchObject([{ state: "duplicate-mapping" }]);
+      expect(artifactKeyResolver(h.snapshot())(link.scenario)).toBeUndefined();
+
+      await h.pick({ kind: "link", link }, { type: "confirm", id: key });
+
+      expect(ask).toHaveBeenCalledExactlyOnceWith(question, { modal: true, detail: overrideDetail(key) }, action);
+      expect(h.doc.getText()).toBe(TWICE_TAGGED.replace("@TC-5\n@TC-7", `@TC-${key}`));
+      const after = h.rebuild();
+      const scenario = after.links[0]!.scenario;
+      expect(after.links.map((row) => row.testKey)).toEqual([key]);
+      expect(classifyPreflight([scenario], after)).toEqual([{ scenario, testKey: key, state: "ready" }]);
+      expect(artifactKeyResolver(after)(scenario)?.testKey).toBe(key);
+
+      h.apply.mockClear();
+      await h.pick({ kind: "link", link: after.links[0] }, { type: "confirm", id: key });
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(ask).toHaveBeenCalledOnce();
+      expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it.each(["5", "7", "9"])("changes nothing when the user declines to link a twice-tagged scenario to %s alone", async (key) => {
+    const h = await parsedHarness(TWICE_TAGGED);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      const link = h.snapshot().links[0]!;
+      await h.pick({ kind: "link", link }, { type: "confirm", id: key });
+      expect(ask).toHaveBeenCalledOnce();
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(TWICE_TAGGED);
+      expect(classifyPreflight([link.scenario], h.rebuild())).toMatchObject([{ state: "duplicate-mapping" }]);
+      expect(info).not.toHaveBeenCalled();
+      expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it.each(["7", "9"])("asks before linking a scenario that carries the same test tag twice to %s", async (key) => {
+    const source = "Feature: F\n\n@TC-7 @TC-7\nScenario: A\n  Given x\n";
+    const h = await parsedHarness(source);
+    const { question, action } = overrideQuestion(key);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValueOnce(undefined).mockResolvedValueOnce(action as never);
+    vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      const link = h.snapshot().links[0]!;
+      await h.pick({ kind: "link", link }, { type: "confirm", id: key });
+      expect(ask).toHaveBeenCalledExactlyOnceWith(question, { modal: true, detail: overrideDetail(key, "7, 7") }, action);
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(source);
+
+      await h.pick({ kind: "link", link }, { type: "confirm", id: key });
+      expect(ask).toHaveBeenCalledTimes(2);
+      expect(h.doc.getText()).toBe(source.replace("@TC-7 @TC-7", `@TC-${key}`));
+    } finally { h.dispose(); }
+  });
+
+  it("writes nothing when the feature changes while the override question is open", async () => {
+    const h = await parsedHarness(TWICE_TAGGED);
+    const edited = TWICE_TAGGED.replace("@TC-7", "@TC-7 @TC-8");
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation((async () => {
+      h.setText(edited);
+      await h.doc.save();
+      return "Replace all";
+    }) as never);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "confirm", id: "9" });
+      expect(errors).toHaveBeenCalledExactlyOnceWith("Could not link 9: the feature file edit was not applied");
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(edited);
+    } finally { h.dispose(); }
+  });
+
+  it("writes nothing when the feature closes and gains a tag while the override question is open", async () => {
+    const source = "Feature: F\n\n@TC-5 @slow @TC-7\nScenario: A\n  Given x\n";
+    const h = await parsedHarness(source);
+    const reopened = editableDocument(source.replace("@TC-7", "@TC-7 @TC-55"));
+    const gained = reopened.doc.getText();
+    vi.spyOn(vscode.window, "showWarningMessage").mockImplementation((async () => {
+      h.doc.isClosed = true;
+      vi.mocked(vscode.workspace.openTextDocument).mockResolvedValue(reopened.doc as unknown as vscode.TextDocument);
+      h.apply.mockImplementation(async (edit) => reopened.applyEdit(edit));
+      return "Replace all";
+    }) as never);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "confirm", id: "9" });
+      expect(reopened.doc.getText()).toBe(gained);
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(errors).toHaveBeenCalledExactlyOnceWith("Could not link 9: the feature file edit was not applied");
+    } finally { h.dispose(); }
+  });
+
+  it("re-links a scenario with one test tag without asking, whatever its Feature carries", async () => {
+    const source = "@TC-7\nFeature: F\n\n@smoke @TC-5\nScenario: A\n  Given x\n";
+    const h = await parsedHarness(source);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage");
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "confirm", id: "9" });
+      expect(h.doc.getText()).toBe(source.replace("@TC-5", "@TC-9"));
+      expect(ask).not.toHaveBeenCalled();
+      expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it.each(["a board drop", "a create from the picker"])("keeps the second test tag on %s, which never asked about it", async (caller) => {
+    // The snapshot predates the tags, the only way a drop reaches a tagged scenario.
+    const feature = (tags: string): string => `Feature: F\n\n${tags}\nScenario: A\n  Given x\n\n@TC-9\nScenario: B\n  Given y\n`;
+    const h = await parsedHarness(feature("@smoke"));
+    const item = h.snapshot().untraced[0]!;
+    h.setText(feature("@smoke @TC-5 @TC-7"));
+    await h.doc.save();
+    h.createTest.mockResolvedValue({ key: "9", warnings: [] });
+    vi.spyOn(vscode.window, "showErrorMessage");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+    try {
+      if (caller === "a board drop") {await h.board.applyDrop!(scenarioDropId(item.scenario), "9");}
+      else {await h.pick({ kind: "untraced", item }, { type: "confirm", id: " create" });}
+      expect(h.doc.getText()).toBe(feature("@smoke @TC-9 @TC-7"));
+    } finally { h.dispose(); }
+  });
+
+  it("repairs a twice-tagged scenario from preflight and runs it as ready for the picked test", async () => {
+    const h = await parsedHarness(TWICE_TAGGED);
+    const publish = (traceabilityCommands(h.manager) as unknown as { getPublishCommands: () => object }).getPublishCommands();
+    const run = vi.spyOn(publish as { runResolvedBatch: (...args: unknown[]) => Promise<undefined> }, "runResolvedBatch")
+      .mockResolvedValue(undefined);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Remove others" as never);
+    const prompts: string[][] = [];
+    vi.spyOn(vscode.window, "showQuickPick").mockImplementation((async (rows: Array<vscode.QuickPickItem & { choice?: { kind: string } }>) => {
+      prompts.push(rows.map((row) => row.label));
+      return prompts.length === 1 ? rows.find((row) => row.choice?.kind === "repair") : undefined;
+    }) as never);
+    try {
+      const link = h.snapshot().links[0]!;
+      const pending = (publish as { runAndPublish: (node: unknown) => Promise<void> }).runAndPublish({ kind: "link", link });
+      await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
+      const panel = win.__webviewPanels[0]!;
+      await receiveBoard(panel, "shell", { type: "ready" });
+      await receiveBoard(panel, "link", { type: "search", value: "7" });
+      await receiveBoard(panel, "link", { type: "confirm", id: "7" });
+      await pending;
+
+      expect(h.doc.getText()).toBe(TWICE_TAGGED.replace("@TC-5\n@TC-7", "@TC-7"));
+      expect(ask).toHaveBeenCalledExactlyOnceWith(overrideQuestion("7").question, { modal: true, detail: overrideDetail("7") }, "Remove others");
+      expect(prompts).toHaveLength(1);
+      expect(run).toHaveBeenCalledOnce();
+      const [, invocations, decisions, reviewed] = run.mock.calls[0]! as [unknown, unknown, unknown, TraceabilitySnapshot];
+      const scenario = reviewed.links[0]!.scenario;
+      expect(scenario.line).toBe(link.scenario.line - 1);
+      expect(invocations).toEqual([{ kind: "scenario", ref: scenario }]);
+      expect(decisions).toEqual([]);
+      expect(classifyPreflight([scenario], reviewed)).toEqual([{ scenario, testKey: "7", state: "ready" }]);
+      expect(artifactKeyResolver(reviewed)(scenario)?.testKey).toBe("7");
     } finally { h.dispose(); }
   });
 

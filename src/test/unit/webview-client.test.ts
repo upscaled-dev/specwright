@@ -1780,6 +1780,16 @@ Scenario: No story
     client.dom.window.close();
   });
 
+  it("titles the picker under a linked test Link to test, not Link another test", async () => {
+    const client = await rig();
+    const section = client.dom.window.document.getElementById("link-linked-section")!;
+    client.send("link", { type: "linked", rows: [{ key: "CALC-9" }] });
+    expect(section.hidden).toBe(false);
+    expect([...section.querySelectorAll("h2")].map((heading) => heading.textContent)).toEqual(["Linked", "Link to test"]);
+    expect(client.dom.window.document.body.textContent).not.toContain("Link another test");
+    client.dom.window.close();
+  });
+
   it("shows missing linked tests, routes unlink and search, and ignores keys when the link pane is hidden", async () => {
     const client = await rig();
     const doc = client.dom.window.document;

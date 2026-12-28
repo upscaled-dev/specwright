@@ -39,7 +39,7 @@ function applyLinkEditExact(text: string, edit: LinkEdit): string {
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const parts = text.split(eol);
   if (edit.kind === "insertLine") {parts.splice(edit.line, 0, edit.text);}
-  else {parts[edit.line] = edit.text;}
+  else {parts.splice(edit.line, (edit.lastLine ?? edit.line) - edit.line + 1, edit.text);}
   return parts.join(eol);
 }
 
@@ -164,6 +164,46 @@ describe("computeLinkEdit", () => {
     const feature = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario: A\n  Given x\n";
     const edit = computeLinkEdit(lines(feature), 4, "CALC-9", JIRA_GRAMMAR);
     expect(edit).toEqual({ kind: "replaceLine", line: 2, text: "@TEST_CALC-9 @TEST_CALC-2" });
+  });
+
+  it.each([
+    ["one line", "@TEST_CALC-1 @TEST_CALC-2", "@K"],
+    ["the same key twice", "@TEST_CALC-2 @test_calc-2", "@K"],
+    ["other families around them", "@smoke @TEST_CALC-1 @REQ_CALC-9 @TEST_CALC-2 @wip", "@smoke @K @REQ_CALC-9 @wip"],
+    ["two lines", "  @TEST_CALC-1 @smoke\n  @TEST_CALC-2", "  @K @smoke"],
+    ["lines with other content", "@TEST_CALC-1\n# note\n@TEST_CALC-2 @TEST_CALC-3\n@wip @TEST_CALC-4", "@K\n# note\n@wip"],
+    ["a comment after a removed tag", "@TEST_CALC-1\n@TEST_CALC-2 # was @TEST_CALC-2", "@K\n# was @TEST_CALC-2"],
+    ["a removed line above a description", "@TEST_CALC-1\n@TEST_CALC-2\nA description", "@K\nA description"],
+  ])("leaves exactly the picked tag on override for %s", (_case, tags, expected) => {
+    for (const eol of ["\n", "\r\n"]) {
+      const feature = (block: string): string =>
+        `@TEST_CALC-7\nFeature: F\n\n${block}\nScenario: A\n  Given x\n`.replaceAll("\n", eol);
+      const source = feature(tags);
+      const line = lines(source).findIndex((text) => text.startsWith("Scenario:")) + 1;
+      for (const key of ["CALC-1", "CALC-2", "CALC-9"]) {
+        const result = applyLinkEditExact(source, computeLinkEdit(lines(source), line, key, JIRA_GRAMMAR, JIRA_GRAMMAR.testPrefix, true));
+        expect(result).toBe(feature(expected.replace("@K", `@TEST_${key}`)));
+      }
+    }
+  });
+
+  it("keeps the outline's and the other blocks' tags when an Examples block loses a second tag", () => {
+    const source = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario Outline: O\n  When <a>\n\n" +
+      "  @TEST_CALC-3\n  @TEST_CALC-4\n  Examples: one\n    | a |\n    | 1 |\n\n  @TEST_CALC-5\n  Examples: two\n    | a |\n    | 2 |\n";
+    expect(applyLinkEditExact(source, computeLinkEdit(lines(source), 9, "CALC-4", JIRA_GRAMMAR, JIRA_GRAMMAR.testPrefix, true)))
+      .toBe(source.replace("  @TEST_CALC-3\n", ""));
+  });
+
+  it("leaves an Examples block's tags alone when its outline is re-mapped", () => {
+    const source = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nScenario Outline: O\n  When <a>\n\n  @TEST_CALC-3\n  Examples:\n    | a |\n    | 1 |\n";
+    expect(applyLinkEditExact(source, computeLinkEdit(lines(source), 4, "CALC-2", JIRA_GRAMMAR, JIRA_GRAMMAR.testPrefix, true)))
+      .toBe(source.replace("@TEST_CALC-1 @TEST_CALC-2", "@TEST_CALC-2"));
+  });
+
+  it("leaves a Rule's tags alone when its first scenario is re-mapped", () => {
+    const source = "Feature: F\n\n@TEST_CALC-1 @TEST_CALC-2\nRule: R\n\n  @TEST_CALC-3 @TEST_CALC-4\n  Scenario: A\n    Given x\n";
+    expect(applyLinkEditExact(source, computeLinkEdit(lines(source), 7, "CALC-4", JIRA_GRAMMAR, JIRA_GRAMMAR.testPrefix, true)))
+      .toBe(source.replace("@TEST_CALC-3 @TEST_CALC-4", "@TEST_CALC-4"));
   });
 
   it("re-maps the matched token when an earlier tag starts with the same text", () => {
