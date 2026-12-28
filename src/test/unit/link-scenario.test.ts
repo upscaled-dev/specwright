@@ -36,6 +36,7 @@ function applyEdit(lines: readonly string[], edit: LinkEdit): string[] {
 // part is EOL-free line content), apply the structured edit, and rejoin with that EOL.
 function applyLinkEditExact(text: string, edit: LinkEdit): string {
   if (edit.kind === "unchanged") {return text;}
+  if (edit.kind === "refused") {throw new Error(edit.reason);}
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const parts = text.split(eol);
   if (edit.kind === "insertLine") {parts.splice(edit.line, 0, edit.text);}
@@ -47,6 +48,7 @@ function applyLinkEditExact(text: string, edit: LinkEdit): string {
 // EOL-free line content in place.
 function applyUnlinkEditExact(text: string, edit: UnlinkEdit): string {
   if (edit.kind === "unchanged") {return text;}
+  if (edit.kind === "refused") {throw new Error(edit.reason);}
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const parts = text.split(eol);
   if (edit.kind === "deleteLine") {parts.splice(edit.line, 1);}

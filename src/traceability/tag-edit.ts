@@ -213,6 +213,10 @@ function insertTags(
   return writeTagEdit(scenario, "inserted", (doc, uri, lines) => {
     const edit = plan(lines);
     if (edit === "rejected") {return edit;}
+    if (edit.kind === "refused") {
+      options.onRefused?.(edit.reason);
+      return "rejected";
+    }
     if (edit.kind === "unchanged") {
       return undefined;
     }
@@ -244,7 +248,7 @@ function insertTags(
   }, workspaceTrust, options);
 }
 
-function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Exclude<LinkEdit, { kind: "unchanged" }>, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
+function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Extract<LinkEdit, { kind: "insertLine" | "replaceLine" }>, documentEol: vscode.EndOfLine): NonNullable<PreparedTagEdit["restore"]> {
   const edit = new vscode.WorkspaceEdit();
   const applied = [...lines];
   if (change.kind === "insertLine") {
@@ -271,6 +275,10 @@ export function applyTagRemove(
 ): Promise<TagWrite<"removed">> {
   return writeTagEdit(scenario, "removed", (doc, uri, lines) => {
     const edit = computeUnlinkEdit(lines, scenario.line, key, grammar);
+    if (edit.kind === "refused") {
+      options.onRefused?.(edit.reason);
+      return "rejected";
+    }
     if (edit.kind === "unchanged") {
       return undefined;
     }

@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AstBuilder, GherkinClassicTokenMatcher, Parser } from "@cucumber/gherkin";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as vscode from "vscode";
 import { CommandManager } from "../../commands/command-manager";
@@ -2406,7 +2407,7 @@ describe("traceability tag edits from a parsed feature", () => {
     ? { question: "Replace all test tags on this scenario with 9?", action: "Replace all" }
     : { question: `Scenario already linked to ${key}. Remove its other test tags?`, action: "Remove others" };
   const overrideDetail = (key: string, tags = "5, 7"): string =>
-    `The scenario has 2 test tags of its own: ${tags}. After this it has one of its own: ${key}. Specwright publishes a scenario only when it is linked to one test.`;
+    `The scenario has ${tags.split(", ").length} test tags of its own: ${tags}. After this it has one of its own: ${key}. Specwright publishes a scenario only when it is linked to one test.`;
 
   it.each(["5", "7", "9"])("asks before linking a twice-tagged scenario to %s alone, then makes it publishable there", async (key) => {
     const h = await parsedHarness(TWICE_TAGGED);
@@ -2450,6 +2451,146 @@ describe("traceability tag edits from a parsed feature", () => {
       expect(classifyPreflight([link.scenario], h.rebuild())).toMatchObject([{ state: "duplicate-mapping" }]);
       expect(info).not.toHaveBeenCalled();
       expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  function savedText(editor: Awaited<ReturnType<typeof parsedHarness>>): () => string {
+    let saved = "";
+    editor.doc.save.mockImplementationOnce(async () => {
+      saved = editor.doc.getText();
+      editor.doc.isDirty = false;
+      return true;
+    });
+    return () => saved;
+  }
+
+  function cucumberScenario(source: string) {
+    let id = 0;
+    const cucumber = new Parser(new AstBuilder(() => String(++id)), new GherkinClassicTokenMatcher());
+    return cucumber.parse(source).feature?.children[0]?.scenario;
+  }
+
+  it.each([
+    ["@TC-7,@smoke", "@smoke", "5, 7", ["@TC-9", "@smoke"]],
+    ["@TC-7,@TC-5", "", "5, 7, 5", ["@TC-9"]],
+    ["@TC-7,@smoke # keep @TC-7", "@smoke # keep @TC-7", "5, 7", ["@TC-9", "@smoke"]],
+    ["  @smoke!,@TC-7,@slow", "  @smoke!,@slow", "5, 7", ["@TC-9", "@smoke!,", "@slow"]],
+    ["  @smoke! ,\t@TC-7 ,  @slow", "  @smoke!,  @slow", "5, 7", ["@TC-9", "@smoke!,", "@slow"]],
+    ["  @smoke!,\t@TC-7 \t# keep  ", "  @smoke! \t# keep  ", "5, 7", ["@TC-9", "@smoke!"]],
+    ["  @TC-7,@TC-5 \t# keep  ", "  # keep  ", "5, 7, 5", ["@TC-9"]],
+  ] as const)("saves a valid feature after replacing duplicate test tags on %s", async (extra, remaining, keys, tags) => {
+    const feature = (first: string, other: string): string =>
+      ["Feature: F", first, ...(other ? [other] : []), "Scenario: A", "  Given x", ""].join("\r\n");
+    const h = await parsedHarness(feature("@TC-5", extra));
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Replace all" as never);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const saved = savedText(h);
+    try {
+      const link = h.snapshot().links[0]!;
+      expect(classifyPreflight([link.scenario], h.snapshot())).toMatchObject([{ state: "duplicate-mapping" }]);
+      await h.pick({ kind: "link", link }, { type: "confirm", id: "9" });
+
+      expect(ask).toHaveBeenCalledExactlyOnceWith("Replace all test tags on this scenario with 9?", {
+        modal: true,
+        detail: overrideDetail("9", keys),
+      }, "Replace all");
+      expect(errors).not.toHaveBeenCalled();
+      expect(h.doc.save).toHaveBeenCalledOnce();
+      const scenario = cucumberScenario(saved());
+      expect(scenario?.tags.map((tag) => tag.name)).toEqual(tags);
+      expect(saved()).toBe(feature("@TC-9", remaining));
+      expect(h.rebuild().links.map((row) => [row.testKey, row.scenario.name, row.scenario.line]))
+        .toEqual([["9", "A", scenario?.location.line]]);
+    } finally { h.dispose(); }
+  });
+
+  it("leaves the comma-joined tags and their comments untouched when replacement is declined", async () => {
+    const source = "Feature: F\n@TC-5\n@TC-7,@smoke # note\nScenario: A\n  Given x\n";
+    const h = await parsedHarness(source);
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "confirm", id: "9" });
+      expect(ask).toHaveBeenCalledOnce();
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.save).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(source);
+      expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it("keeps the comma between the replacement and a surviving tag", async () => {
+    const source = "Feature: F\r\n  @TC-5,@smoke!,@TC-7 # keep\r\n  Scenario: A\r\n    Given x\r\n";
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Replace all" as never);
+    const saved = savedText(h);
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "confirm", id: "9" });
+      expect(errors).not.toHaveBeenCalled();
+      expect(h.doc.save).toHaveBeenCalledOnce();
+      expect(saved()).toBe(source.replace("@TC-5,@smoke!,@TC-7", "@TC-9,@smoke!"));
+      expect(cucumberScenario(saved())?.tags.map((tag) => tag.name)).toEqual(["@TC-9,", "@smoke!"]);
+      expect(h.rebuild().links.map((row) => row.testKey)).toEqual(["9"]);
+    } finally { h.dispose(); }
+  });
+
+  it("unlinks just the selected comma-joined tag through the picker", async () => {
+    const source = "Feature: F\r\n@TC-5,@smoke!,@TC-7 # keep @TC-5\r\nScenario: A\r\n  Given x\r\n";
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const saved = savedText(h);
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "unlink", key: "5" });
+      expect(errors).not.toHaveBeenCalled();
+      expect(h.doc.save).toHaveBeenCalledOnce();
+      expect(saved()).toBe(source.replace("@TC-5,", ""));
+      expect(cucumberScenario(saved())?.tags.map((tag) => tag.name)).toEqual(["@smoke!,", "@TC-7"]);
+      expect(h.rebuild().links.map((row) => row.testKey)).toEqual(["7"]);
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["@TC-7:", { type: "confirm", id: "9" }, "Could not link 9"],
+    ["@TC-7:", { type: "unlink", key: "7" }, "Could not unlink the test tag"],
+    ["@smoke,,@TC-7", { type: "confirm", id: "9" }, "Could not link 9"],
+  ] as const)("keeps the file untouched if removal would strand punctuation on %s", async (tags, message, error) => {
+    const source = `Feature: F\r\n@TC-5\r\n${tags} # keep\r\nScenario: A\r\n  Given x\r\n`;
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Replace all" as never);
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, message);
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        `${error}: the tag on line 3 cannot be edited safely. Separate tags with spaces and move any stray punctuation into a # comment, then try again.`
+      );
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.save).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(source);
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["@TC-5,\r\n@TC-7", "@TC-5,"],
+    ["@TC-5: @TC-7", "@TC-5:"],
+  ] as const)("refuses to replace a first test tag with ambiguous punctuation in %j", async (tags, first) => {
+    const source = `Feature: F\r\n${tags} # keep\r\nScenario: A\r\n  Given x\r\n`;
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Replace all" as never);
+    try {
+      const link = h.snapshot().links[0]!;
+      expect(classifyPreflight([link.scenario], h.snapshot())).toMatchObject([{ state: "duplicate-mapping" }]);
+      expect(cucumberScenario(source)?.tags.map((tag) => tag.name)).toEqual([first, "@TC-7"]);
+      await h.pick({ kind: "link", link }, { type: "confirm", id: "9" });
+
+      expect(ask).toHaveBeenCalledOnce();
+      expect(h.apply).not.toHaveBeenCalled();
+      expect(h.doc.save).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe(source);
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        "Could not link 9: the tag on line 2 cannot be edited safely. Separate tags with spaces and move any stray punctuation into a # comment, then try again."
+      );
     } finally { h.dispose(); }
   });
 

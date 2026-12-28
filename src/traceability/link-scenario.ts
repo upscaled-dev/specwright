@@ -29,13 +29,18 @@ export function linkScenarioPicks(snapshot: RemoteMetadataSnapshot): LinkScenari
     .sort((a, b) => compareIssueKeys(a.key, b.key));
 }
 
+type RefusedTagEdit = { kind: "refused"; reason: string };
+
 // `lastLine` closes a replacement that spans lines; its `text` may hold fewer lines than it replaces.
 export type LinkEdit =
   | { kind: "unchanged" }
   | { kind: "replaceLine"; line: number; lastLine?: number | undefined; text: string }
-  | { kind: "insertLine"; line: number; text: string };
+  | { kind: "insertLine"; line: number; text: string }
+  | RefusedTagEdit;
 
 const TAG_CLAIMING_KEYWORDS = [...SCENARIO_BLOCK_KEYWORDS, ...EXAMPLES_KEYWORDS];
+// Capture a comma only when it separates this tag from another tag.
+const NEXT_TAG_BOUNDARY = /^(?:(\s*,\s*)(?=@[^\s,@])|\s*(?=@|$))/;
 
 // The 0-based tag lines the parser gives to the block opening at `blockLine` (1-based), top to bottom.
 // It holds tags until a keyword line claims them, whatever sits between, so every tag edit looks as far.
@@ -165,10 +170,22 @@ export function computeLinkEdit(
     const block: (string | undefined)[] = lines.slice(first.line, (lastLine ?? first.line) + 1);
     // Last to first, so each edit leaves the recorded positions before it valid.
     for (const tag of extra.reverse()) {
-      block[tag.line - first.line] = withoutTag(block[tag.line - first.line] ?? "", tag);
+      const index = tag.line - first.line;
+      const remaining = withoutTag(block[index] ?? "", tag);
+      if (typeof remaining === "object") {return remaining;}
+      block[index] = remaining;
     }
     const line = block[0] ?? "";
+    if (lastLine !== undefined && !NEXT_TAG_BOUNDARY.test(tagLineContent(line).slice(first.end))) {
+      return unsafeTagEdit(first.line);
+    }
     block[0] = line.slice(0, first.start) + newTag + line.slice(first.end);
+    if (lastLine !== undefined) {
+      for (const [index, kept] of block.entries()) {
+        const at = first.line + index;
+        if (kept !== lines[at] && !validTagRemainder(kept)) {return unsafeTagEdit(at);}
+      }
+    }
     // The caller splits on "\n", so a CRLF line keeps a trailing "\r"; strip the last one here so the
     // text ends EOL-free and the caller writes it in front of the document's own "\r\n".
     const text = stripCr(block.filter((kept) => kept !== undefined).join("\n"));
@@ -196,18 +213,43 @@ export function appendTags(lines: readonly string[], scenarioLine: number, newTa
   return { kind: "insertLine", line: scenIdx, text: `${leadingWhitespace(lines[scenIdx] ?? "")}${newTag}` };
 }
 
+function unsafeTagEdit(line: number): RefusedTagEdit {
+  return {
+    kind: "refused",
+    reason: `the tag on line ${line + 1} cannot be edited safely. Separate tags with spaces and move any stray punctuation into a # comment, then try again.`,
+  };
+}
+
+// A remaining tag line must start with @ and have no whitespace inside its Gherkin tags.
+function validTagRemainder(line: string | undefined): boolean {
+  return line === undefined || line.trimStart().startsWith("#") || /^\s*(?:@[^@\s]+\s*)+$/.test(tagLineContent(line));
+}
+
 // The line once `tag` is gone, or undefined when nothing else was on it.
-function withoutTag(line: string, tag: PlacedTag): string | undefined {
+function withoutTag(line: string, tag: PlacedTag): string | RefusedTagEdit | undefined {
   const content = tagLineContent(line);
-  if ((content.slice(0, tag.start) + content.slice(tag.end)).trim() === "") {
+  const before = content.slice(0, tag.start);
+  const after = content.slice(tag.end);
+  const leftComma = /(?<=[^\s,@])\s*,\s*$/.exec(before)?.[0];
+  const boundary = NEXT_TAG_BOUNDARY.exec(after);
+  const rightComma = boundary?.[1];
+  if (!boundary || (!leftComma && !rightComma && /,\s*$/.test(before))) {
+    return unsafeTagEdit(tag.line);
+  }
+  if ((before + after).trim() === "") {
     return content.length === line.length ? undefined : leadingWhitespace(line) + line.slice(content.length).trimStart();
   }
-  // Take one adjoining space with the token: the following space when there is one (so a leading or
-  // interior tag closes up), otherwise the preceding space (a trailing tag).
   let { start, end } = tag;
-  if (end < content.length && line[end] === " ") {
+  if (rightComma && !/^\s/.test(leftComma ?? "")) {
+    end += rightComma.length;
+  } else if (leftComma) {
+    start -= leftComma.length;
+    // Whitespace before a comma would put whitespace inside a Cucumber tag. When both gaps
+    // contain commas, keep one next to the preceding tag.
+    if (rightComma) {end += rightComma.length - rightComma.trimStart().length;}
+  } else if (/^[ \t]/.test(after)) {
     end += 1;
-  } else if (start > 0 && line[start - 1] === " ") {
+  } else if (before.trim() && /[ \t]$/.test(before)) {
     start -= 1;
   }
   return line.slice(0, start) + line.slice(end);
@@ -216,13 +258,14 @@ function withoutTag(line: string, tag: PlacedTag): string | undefined {
 export type UnlinkEdit =
   | { kind: "unchanged" }
   | { kind: "replaceLine"; line: number; text: string }
-  | { kind: "deleteLine"; line: number };
+  | { kind: "deleteLine"; line: number }
+  | RefusedTagEdit;
 
 /**
  * The removal twin of `computeLinkEdit`: strips the `@TEST_<key>` tag from a scenario's tag lines
  * (`prefix` selects the tag family, defaulting to the grammar's test prefix). When the tag shares its
- * line with other tags the token and one adjoining space go; when it is the only tag on the line the
- * whole line (and its terminator) goes; a key that isn't tagged is a no-op. `scenarioLine` is 1-based
+ * line with other tags the token and an adjoining separator go; when it is the only tag on the line
+ * the line goes unless it has a comment. A key that isn't tagged is a no-op. `scenarioLine` is 1-based
  * (the tree's `ScenarioRef.line`).
  */
 export function computeUnlinkEdit(
@@ -240,6 +283,8 @@ export function computeUnlinkEdit(
 
   // EOL-free for the same reason as in computeLinkEdit.
   const text = withoutTag(stripCr(lines[found.line] ?? ""), found);
+  if (typeof text === "object") {return text;}
+  if (!validTagRemainder(text)) {return unsafeTagEdit(found.line);}
   return text === undefined
     ? { kind: "deleteLine", line: found.line }
     : { kind: "replaceLine", line: found.line, text };
