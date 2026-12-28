@@ -67,7 +67,31 @@ export function makeContext(
   };
 }
 
-type TestProvider = Parameters<CommandManager["setTestProvider"]>[0];
+type CommandDependencies = Parameters<typeof CommandManager.create>[1];
+type TestProvider = NonNullable<CommandDependencies["testProvider"]>;
+
+type MutableCommandDependencies = {
+  -readonly [Key in keyof CommandDependencies]: CommandDependencies[Key];
+};
+
+export function makeCommandDependencies(overrides?: Partial<CommandDependencies>): MutableCommandDependencies {
+  return {
+    testProvider: undefined,
+    usageIndexHost: undefined,
+    credentialStore: undefined,
+    xrayProbe: undefined,
+    traceabilitySubsystem: undefined,
+    publishLedger: undefined,
+    ...overrides,
+  };
+}
+
+export function makeCommandManager(
+  context: PlaywrightBddExtensionContext,
+  overrides?: Partial<CommandDependencies>
+): CommandManager {
+  return CommandManager.create(context, makeCommandDependencies(overrides));
+}
 
 export function fakeTestProvider(overrides: Partial<TestProvider>): TestProvider {
   const { organizationManager, discoveryManager } = makeContext();
@@ -97,8 +121,9 @@ export function memento(): vscode.Memento {
 }
 
 export function captureHandlers(
-  context: PlaywrightBddExtensionContext,
-  configure?: (manager: CommandManager) => void
+  ...[context, dependenciesOrInspect]:
+    | [manager: CommandManager]
+    | [context: PlaywrightBddExtensionContext, dependenciesOrInspect?: Partial<CommandDependencies> | ((manager: CommandManager) => void)]
 ): Map<string, (...args: unknown[]) => Promise<void>> {
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const commandsApi = vscode.commands as unknown as { registerCommand: unknown };
@@ -111,8 +136,9 @@ export function captureHandlers(
     return { dispose: () => {} };
   };
   try {
-    const manager = CommandManager.create(context);
-    configure?.(manager);
+    const dependencies = typeof dependenciesOrInspect === "function" ? undefined : dependenciesOrInspect;
+    const manager = context instanceof CommandManager ? context : makeCommandManager(context, dependencies);
+    if (typeof dependenciesOrInspect === "function") {dependenciesOrInspect(manager);}
     manager.registerCommands({
       subscriptions: [],
       extensionUri: vscode.Uri.file("/extension"),

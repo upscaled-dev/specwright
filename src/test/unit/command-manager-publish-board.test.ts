@@ -33,7 +33,7 @@ import type { TraceabilitySnapshot, TraceLink } from "../../traceability/traceab
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import type { PreflightChoice } from "../../traceability/preflight-flow";
 import { PublishAttachmentsModel } from "../../traceability/publish-flow";
-import { captureHandlers, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import { captureHandlers, makeCommandDependencies, makeCommandManager, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import { RemoteOutcomeUnknownError, WorkspaceTrust } from "../../core/workspace-trust";
 import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
 import { createXrayResultPublishing } from "../../xray/xray-result-publishing";
@@ -104,7 +104,7 @@ describe("traceability run-and-publish entry points", () => {
   });
 
   it("maps Explorer resources and preserves the entered tag expression unchanged", async () => {
-    const manager = CommandManager.create(makeContext());
+    const manager = makeCommandManager(makeContext());
     const commands = traceabilityCommands(manager);
     const run = vi.spyOn(publishCommands(manager), "runAndPublishSelection")
       .mockResolvedValue(undefined);
@@ -126,7 +126,7 @@ describe("traceability run-and-publish entry points", () => {
   });
 
   it("does not start an Explorer batch when no feature or folder resource is supplied", async () => {
-    const manager = CommandManager.create(makeContext());
+    const manager = makeCommandManager(makeContext());
     const commands = traceabilityCommands(manager);
     const run = vi.spyOn(publishCommands(manager), "runAndPublishSelection")
       .mockResolvedValue(undefined);
@@ -158,16 +158,17 @@ describe("traceability run-and-publish entry points", () => {
   });
 
   it("treats a cancelled tag prompt as a quiet no-op", async () => {
-    const manager = CommandManager.create(makeContext());
-    manager.setTraceabilitySubsystem({
-      traceabilityPanelActive: true,
-      getActiveAdapter: () => undefined,
-      getSnapshot: () => undefined,
-      tagDerivedProjectKeys: () => [],
-      projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
-      onDidChangeSnapshot: new vscode.EventEmitter<void>().event,
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(makeContext(), {
+      traceabilitySubsystem: {
+        traceabilityPanelActive: true,
+        getActiveAdapter: () => undefined,
+        getSnapshot: () => undefined,
+        tagDerivedProjectKeys: () => [],
+        projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
+        onDidChangeSnapshot: new vscode.EventEmitter<void>().event,
+      } as unknown as TraceabilitySubsystem,
+    });
     BoardPanel.open(traceabilityBoardDeps(manager));
     const panel = win.__webviewPanels[0]!;
     await receiveBoard(panel, "shell", { type: "ready" });
@@ -217,12 +218,6 @@ describe("traceability runAndPublish: preflight batch flow", () => {
       registerArtifactSink: vi.fn(() => ({ dispose: () => undefined })),
     };
     const config = ExtensionConfig.create();
-    const mgr = CommandManager.create(makeContext({
-      testExecutor: executor as unknown as TestExecutor,
-      runArtifactStore: store,
-      mappedScenarios: links.map((entry) => entry.scenario),
-      ...(executionGateway ? { executionGateway } : {}),
-    }));
     const subsystem = {
       getSnapshot: () => snapshot(links),
       getActiveAdapter: () => new XrayAdapter(config),
@@ -230,7 +225,12 @@ describe("traceability runAndPublish: preflight batch flow", () => {
       projectScope: () => scope ?? NO_PROJECT_SCOPE,
       tagDerivedProjectKeys: () => [],
     } as unknown as TraceabilitySubsystem;
-    mgr.setTraceabilitySubsystem(subsystem);
+    const mgr = makeCommandManager(makeContext({
+      testExecutor: executor as unknown as TestExecutor,
+      runArtifactStore: store,
+      mappedScenarios: links.map((entry) => entry.scenario),
+      ...(executionGateway ? { executionGateway } : {}),
+    }), { traceabilitySubsystem: subsystem });
     return { mgr, store, runScenarioWithOutput };
   }
 
@@ -244,7 +244,7 @@ describe("traceability runAndPublish: preflight batch flow", () => {
 
   it("guides both tree and board batch actions while traceability has not synced", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
 
     await publishCommands(mgr).runAndPublish({ kind: "all-mapped" });
     await publishCommands(mgr).runAndPublishSelection({ kind: "all-mapped" });
@@ -534,16 +534,14 @@ describe("traceability openBoard command handler", () => {
     traceabilityCommands(mgr).openBoard();
 
   it("opens the Coverage Board webview when the panel is active", () => {
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(fakeSubsystem());
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: fakeSubsystem() });
     openBoard(mgr);
     expect(win.__webviewPanels).toHaveLength(1);
     expect(win.__webviewPanels[0]!.title).toBe("Coverage Board");
   });
 
   it("reveals the existing board instead of opening a second (singleton surface)", () => {
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(fakeSubsystem());
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: fakeSubsystem() });
     openBoard(mgr);
     openBoard(mgr);
     expect(win.__webviewPanels).toHaveLength(1);
@@ -552,7 +550,7 @@ describe("traceability openBoard command handler", () => {
 
   it("guides the user and opens nothing when the traceability subsystem is not wired", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
     openBoard(mgr);
     expect(win.__webviewPanels).toHaveLength(0);
     expect(String(info.mock.calls[0]?.[0])).toContain("Coverage Board");
@@ -565,8 +563,7 @@ describe("traceability openBoard command handler", () => {
         return key === "xray.defaultProjectKey" ? " pay " : fallback;
       },
     } as unknown as vscode.WorkspaceConfiguration;
-    const mgr = CommandManager.create(makeContext({ config: ExtensionConfig.create(workspaceConfig, false) }));
-    mgr.setTraceabilitySubsystem(fakeSubsystem(true, ["SHOP", "MATH"]));
+    const mgr = makeCommandManager(makeContext({ config: ExtensionConfig.create(workspaceConfig, false) }), { traceabilitySubsystem: fakeSubsystem(true, ["SHOP", "MATH"]) });
 
     openBoard(mgr);
     const panel = win.__webviewPanels[0]!;
@@ -577,8 +574,7 @@ describe("traceability openBoard command handler", () => {
   });
 
   it("offers every project the connection can reach, plus the keys the workspace's own tags name", async () => {
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(fakeSubsystem(true, [], true, { tagDerived: ["CALC"], directory: ["OPS", "pay"] }));
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: fakeSubsystem(true, [], true, { tagDerived: ["CALC"], directory: ["OPS", "pay"] }) });
 
     openBoard(mgr);
     const panel = win.__webviewPanels[0]!;
@@ -589,8 +585,7 @@ describe("traceability openBoard command handler", () => {
   });
 
   it("offers the tag-derived keys alone when the connection enumerates no projects", () => {
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(fakeSubsystem(true, [], true, { tagDerived: ["calc"] }));
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: fakeSubsystem(true, [], true, { tagDerived: ["calc"] }) });
 
     expect(boardDeps(mgr).knownProjects()).toEqual(["CALC"]);
   });
@@ -599,14 +594,13 @@ describe("traceability openBoard command handler", () => {
     const workspaceConfig = {
       get: (key: string, fallback: unknown) => (key === "xray.syncProjectKeys" ? ["CALC"] : fallback),
     } as unknown as vscode.WorkspaceConfiguration;
-    const mgr = CommandManager.create(makeContext({ config: ExtensionConfig.create(workspaceConfig, false) }));
-    mgr.setTraceabilitySubsystem(fakeSubsystem(true, ["SHOP"], false));
+    const mgr = makeCommandManager(makeContext({ config: ExtensionConfig.create(workspaceConfig, false) }), { traceabilitySubsystem: fakeSubsystem(true, ["SHOP"], false) });
 
     expect(boardDeps(mgr).knownProjects()).toEqual([]);
   });
 
   it("hands the board the null scope store and no options when no subsystem is wired", () => {
-    const deps = boardDeps(CommandManager.create(makeContext()));
+    const deps = boardDeps(makeCommandManager(makeContext()));
 
     expect(deps.projectScope).toBe(NO_PROJECT_SCOPE);
     expect(deps.knownProjects()).toEqual([]);
@@ -617,8 +611,7 @@ describe("traceability openBoard command handler", () => {
   it("logs a rejected board mutation under the button that started it", async () => {
     const logger = Logger.create();
     const warn = vi.spyOn(logger, "warn");
-    const mgr = CommandManager.create(makeContext({ logger }));
-    mgr.setTraceabilitySubsystem(fakeSubsystem());
+    const mgr = makeCommandManager(makeContext({ logger }), { traceabilitySubsystem: fakeSubsystem() });
     vi.spyOn(publishCommands(mgr), "runPublish").mockRejectedValue(new Error("HTTP 500"));
 
     traceabilityBoardDeps(mgr).startPublish();
@@ -629,8 +622,7 @@ describe("traceability openBoard command handler", () => {
 
   it("guides the user and opens nothing when the panel is disabled (no live model)", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(fakeSubsystem(false));
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: fakeSubsystem(false) });
     openBoard(mgr);
     expect(win.__webviewPanels).toHaveLength(0);
     expect(String(info.mock.calls[0]?.[0])).toContain("Enable the Traceability panel");
@@ -718,8 +710,7 @@ describe("traceability openBoard command handler", () => {
       mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
       onDidChangeSnapshot: adapter.metadata!.onDidChange,
     } as unknown as TraceabilitySubsystem);
-    const pickerManager = CommandManager.create(context);
-    pickerManager.setTraceabilitySubsystem(subsystem());
+    const pickerManager = makeCommandManager(context, { traceabilitySubsystem: subsystem() });
     vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue(workspaceConfig);
     vi.spyOn(vscode.window, "showQuickPick").mockImplementation((items) => Promise.resolve(
       (items as readonly { label: string }[]).filter((item) => item.label === "CALC") as never
@@ -729,11 +720,10 @@ describe("traceability openBoard command handler", () => {
       await traceabilityCommands(pickerManager).selectSyncProjects();
       expect(configuredKeys).toEqual(["CALC"]);
 
-      const reloaded = CommandManager.create({
+      const reloaded = makeCommandManager({
         ...context,
         config: ExtensionConfig.create(workspaceConfig, false),
-      });
-      reloaded.setTraceabilitySubsystem(subsystem());
+      }, { traceabilitySubsystem: subsystem() });
       await traceabilityCommands(reloaded).syncTraceability();
 
       expect(queries.some((query) => query.includes("CALC"))).toBe(true);
@@ -742,11 +732,10 @@ describe("traceability openBoard command handler", () => {
       vi.spyOn(vscode.window, "showQuickPick").mockResolvedValueOnce([] as never);
       await traceabilityCommands(reloaded).selectSyncProjects();
       expect(configuredKeys).toEqual([]);
-      const emptyScope = CommandManager.create({
+      const emptyScope = makeCommandManager({
         ...context,
         config: ExtensionConfig.create(workspaceConfig, false),
-      });
-      emptyScope.setTraceabilitySubsystem(subsystem());
+      }, { traceabilitySubsystem: subsystem() });
       const beforeEmptySync = queries.length;
       const info = vi.spyOn(vscode.window, "showInformationMessage");
       await traceabilityCommands(emptyScope).syncTraceability();
@@ -880,14 +869,15 @@ describe("traceability publishLastRun: Publish tab", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage")
       .mockResolvedValue("Open in Jira" as never);
     const opened = vi.spyOn(vscode.env, "openExternal");
-    const manager = CommandManager.create({ ...context, runArtifactStore: store });
-    manager.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    manager.setCredentialStore(credentials);
-    manager.setTraceabilitySubsystem({
-      ...connectedSubsystem(),
-      getActiveAdapter: () => adapter,
-      rebuildNow: () => Promise.resolve(),
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager({ ...context, runArtifactStore: store }, {
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      credentialStore: credentials,
+      traceabilitySubsystem: {
+        ...connectedSubsystem(),
+        getActiveAdapter: () => adapter,
+        rebuildNow: () => Promise.resolve(),
+      } as unknown as TraceabilitySubsystem,
+    });
     const operation = publishCommands(manager).runPublish();
     try {
       await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
@@ -1035,14 +1025,15 @@ describe("traceability publishLastRun: Publish tab", () => {
       config: configWith({ "xray.siteUrl": "acme.atlassian.net" }),
       attachmentSpoolRoot: spoolRoot,
     });
-    const manager = CommandManager.create(context);
-    manager.setCredentialStore(credentials);
-    manager.setPublishLedger(ledger);
-    manager.setTraceabilitySubsystem({
-      ...connectedSubsystem([], NO_PROJECT_SCOPE, publish,
-        openInJira ? "https://acme.atlassian.net/browse/XNP-1" : undefined),
-      rebuildNow: () => Promise.resolve(),
-    } as TraceabilitySubsystem);
+    const manager = makeCommandManager(context, {
+      credentialStore: credentials,
+      publishLedger: ledger,
+      traceabilitySubsystem: {
+        ...connectedSubsystem([], NO_PROJECT_SCOPE, publish,
+          openInJira ? "https://acme.atlassian.net/browse/XNP-1" : undefined),
+        rebuildNow: () => Promise.resolve(),
+      } as TraceabilitySubsystem,
+    });
     const operation = publishCommands(manager).runPublish();
 
     try {
@@ -1179,16 +1170,17 @@ describe("traceability publishLastRun: Publish tab", () => {
     const publish = vi.spyOn(publishing, "publish").mockResolvedValue({
       ref: { kind: "execution", key: "XNP-9" }, imported: 1, warnings: [],
     });
-    const manager = CommandManager.create(makeContext({
+    const manager = makeCommandManager(makeContext({
       runArtifactStore: store,
       config: configWith({ "xray.siteUrl": "acme.atlassian.net" }),
-    }));
-    manager.setCredentialStore(credentials);
-    manager.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    manager.setTraceabilitySubsystem({
-      ...subsystem,
-      rebuildNow: () => Promise.resolve(),
-    } as TraceabilitySubsystem);
+    }), {
+      credentialStore: credentials,
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: {
+        ...subsystem,
+        rebuildNow: () => Promise.resolve(),
+      } as TraceabilitySubsystem,
+    });
     const operation = publishCommands(manager).runPublish();
 
     try {
@@ -1272,8 +1264,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   it("shows a completed mapped run in the selected Publish tab without a refresh", async () => {
     const store = new RunArtifactStore(memento(), Logger.create());
     const publish = vi.fn();
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish) });
     traceabilityCommands(mgr).openBoard();
     const panel = win.__webviewPanels[0]!;
     const browser = await connectBrowserClient(panel as unknown as StubPanel);
@@ -1311,8 +1302,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   it("includes a run sealed during attachment preparation in the first rendered Publish dropdown", async () => {
     const store = new RunArtifactStore(memento(), Logger.create());
     sealMappedRun(store, "Earlier checkout results");
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem() });
     let release!: (model: PublishAttachmentsModel) => void;
     const preparation = new Promise<PublishAttachmentsModel>((resolve) => {release = resolve;});
     const commands = publishCommands(mgr);
@@ -1356,9 +1346,10 @@ describe("traceability publishLastRun: Publish tab", () => {
     let rejectRebuild!: (error: Error) => void;
     const rebuilding = new Promise<void>((_resolve, reject) => {rejectRebuild = reject;});
     const rebuildNow = vi.fn(() => rebuilding);
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    mgr.setTraceabilitySubsystem({ ...connectedSubsystem([], NO_PROJECT_SCOPE, publish), rebuildNow } as unknown as TraceabilitySubsystem);
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: { ...connectedSubsystem([], NO_PROJECT_SCOPE, publish), rebuildNow } as unknown as TraceabilitySubsystem,
+    });
     const commands = publishCommands(mgr);
     const operation = commands.runPublish();
     await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
@@ -1427,8 +1418,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     const store = new RunArtifactStore(memento(), Logger.create());
     const publish = vi.fn();
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish) });
     traceabilityCommands(mgr).openBoard();
     const panel = win.__webviewPanels[0]! as PublishPanel & {
       __revealCount: number;
@@ -1470,8 +1460,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("keeps the Mapping tab selected when a mapped run completes", async () => {
     const store = new RunArtifactStore(memento(), Logger.create());
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem() });
     traceabilityCommands(mgr).openBoard();
     const panel = win.__webviewPanels[0]!;
     const browser = await connectBrowserClient(panel as unknown as StubPanel);
@@ -1489,8 +1478,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   it.each(["tab", "editor"])("preserves a move to another %s while the automatic Publish form prepares", async (destination) => {
     const store = new RunArtifactStore(memento(), Logger.create());
     const publish = vi.fn();
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish) });
     traceabilityCommands(mgr).openBoard();
     const panel = win.__webviewPanels[0]! as PublishPanel & {
       __revealCount: number;
@@ -1538,8 +1526,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("opens the board and presents the run model on the Publish tab", async () => {
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem() });
 
     const promise = publishCommands(mgr).runPublish();
     await flush();
@@ -1572,16 +1559,17 @@ describe("traceability publishLastRun: Publish tab", () => {
       return new Response(JSON.stringify({ enabled: true, uploadLimit: 1024 }));
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({
+    const mgr = makeCommandManager(makeContext({
       runArtifactStore: store,
       config: configWith({
         "xray.siteUrl": "acme.atlassian.net",
         "xray.reportGlob": ["artifacts/*.zip", "playwright-report/*.zip"],
         "xray.attachTo": "both",
       }),
-    }));
-    mgr.setCredentialStore(credentials);
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    }), {
+      credentialStore: credentials,
+      traceabilitySubsystem: connectedSubsystem(),
+    });
     const operation = publishCommands(mgr).runPublish();
 
     try {
@@ -1623,9 +1611,10 @@ describe("traceability publishLastRun: Publish tab", () => {
     vi.stubGlobal("fetch", fetch);
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, config: configWith(values) }));
-    mgr.setCredentialStore(credentials);
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store, config: configWith(values) }), {
+      credentialStore: credentials,
+      traceabilitySubsystem: connectedSubsystem(),
+    });
     const operation = publishCommands(mgr).runPublish();
     try {
       const panel = win.__webviewPanels[0]!;
@@ -1652,11 +1641,10 @@ describe("traceability publishLastRun: Publish tab", () => {
   it("explains missing Jira credentials in the Publish form without discovering report files", async () => {
     const findFiles = vi.spyOn(vscode.workspace, "findFiles");
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({
+    const mgr = makeCommandManager(makeContext({
       runArtifactStore: store,
       config: configWith({ "xray.reportGlob": ["artifacts/*.zip"] }),
-    }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    }), { traceabilitySubsystem: connectedSubsystem() });
     const operation = publishCommands(mgr).runPublish();
 
     await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
@@ -1682,10 +1670,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       },
     } as unknown as vscode.WorkspaceConfiguration;
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(
-      makeContext({ runArtifactStore: store, config: ExtensionConfig.create(workspaceConfig, false) })
-    );
-    mgr.setTraceabilitySubsystem(connectedSubsystem(["SHOP", "MATH"]));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store, config: ExtensionConfig.create(workspaceConfig, false) }), { traceabilitySubsystem: connectedSubsystem(["SHOP", "MATH"]) });
 
     const promise = publishCommands(mgr).runPublish();
     await flush();
@@ -1732,8 +1717,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("prefills the dialog from the board's persisted scope, keeping the derived key in the dropdown", async () => {
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, config: syncKeysConfig(["shop"]) }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], scopedTo("SHOP")));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store, config: syncKeysConfig(["shop"]) }), { traceabilitySubsystem: connectedSubsystem([], scopedTo("SHOP")) });
 
     const model = await publishModel(mgr);
 
@@ -1743,8 +1727,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("falls back to the derived prefill when the persisted scope is no longer a known project", async () => {
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, config: syncKeysConfig(["shop"]) }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], scopedTo("PAY")));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store, config: syncKeysConfig(["shop"]) }), { traceabilitySubsystem: connectedSubsystem([], scopedTo("PAY")) });
 
     const model = await publishModel(mgr);
 
@@ -1753,8 +1736,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("leaves the prefill on the run's derived key when the board has no scope store", async () => {
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem() });
 
     const model = await publishModel(mgr);
 
@@ -1810,17 +1792,19 @@ describe("traceability publishLastRun: Publish tab", () => {
       resolveIssueType: () => Promise.resolve({ kind: "resolved", name: "Test Execution" }),
     });
     const subsystem = connectedSubsystem();
-    const manager = CommandManager.create(context);
+    const manager = makeCommandManager(context, {
+      publishLedger: ledger,
+      credentialStore: credentials,
+      traceabilitySubsystem: {
+        ...subsystem,
+        getActiveAdapter: () => ({ ...subsystem.getActiveAdapter(), resultPublishing: publishing }),
+        rebuildNow: () => Promise.resolve(),
+      } as unknown as TraceabilitySubsystem,
+    });
     manager.registerCommands({
       subscriptions: [], extensionUri: vscode.Uri.file("/extension"), globalStorageUri: vscode.Uri.file(path.join(root, "global")),
       storageUri: storage ? vscode.Uri.file(path.join(root, "storage")) : undefined,
     } as unknown as vscode.ExtensionContext);
-    manager.setPublishLedger(ledger);
-    manager.setCredentialStore(credentials);
-    manager.setTraceabilitySubsystem({ ...subsystem,
-      getActiveAdapter: () => ({ ...subsystem.getActiveAdapter(), resultPublishing: publishing }),
-      rebuildNow: () => Promise.resolve(),
-    } as unknown as TraceabilitySubsystem);
     const warnings = vi.spyOn(vscode.window, "showWarningMessage");
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const uploaded: string[] = [];
@@ -1898,9 +1882,10 @@ describe("traceability publishLastRun: Publish tab", () => {
       });
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish),
+    });
     const commands = publishCommands(mgr);
 
     const first = commands.runPublish();
@@ -1949,8 +1934,7 @@ describe("traceability publishLastRun: Publish tab", () => {
     const upload = new Promise<{ remaining: number }>((resolve) => {
       release = () => resolve({ remaining: 0 });
     });
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext(), { traceabilitySubsystem: connectedSubsystem() });
     const commands = publishCommands(mgr);
     const attach = vi.spyOn(
       commands as unknown as {
@@ -1990,9 +1974,10 @@ describe("traceability publishLastRun: Publish tab", () => {
         : Promise.resolve({ ref: { kind: "execution" as const, key: "XNP-2" }, imported: 1, warnings: [] });
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish),
+    });
     const commands = publishCommands(mgr);
 
     const failed = commands.runPublish();
@@ -2021,20 +2006,21 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("retires command-level admission when setup rejects", async () => {
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
     const connected = connectedSubsystem();
     const adapter = connected.getActiveAdapter();
     let rejectSetup = true;
-    mgr.setTraceabilitySubsystem({
-      ...connected,
-      getActiveAdapter: () => {
-        if (rejectSetup) {
-          rejectSetup = false;
-          throw new Error("adapter unavailable");
-        }
-        return adapter;
-      },
-    } as TraceabilitySubsystem);
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      traceabilitySubsystem: {
+        ...connected,
+        getActiveAdapter: () => {
+          if (rejectSetup) {
+            rejectSetup = false;
+            throw new Error("adapter unavailable");
+          }
+          return adapter;
+        },
+      } as TraceabilitySubsystem,
+    });
     const commands = publishCommands(mgr);
 
     await expect(commands.runPublish()).rejects.toThrow("adapter unavailable");
@@ -2064,15 +2050,16 @@ describe("traceability publishLastRun: Publish tab", () => {
   ): Promise<{ tabs: Array<string | undefined>; rebuilds: number; retryOffers: number }> {
     let rebuilds = 0;
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store, ...(over.config ? { config: over.config } : {}) }));
-    mgr.setPublishLedger(over.ledger ?? new PublishLedger(memento(), Logger.create()));
-    mgr.setTraceabilitySubsystem({
-      ...connectedSubsystem([], NO_PROJECT_SCOPE, over.publish),
-      rebuildNow: () => {
-        rebuilds += 1;
-        return over.rebuild?.() ?? Promise.resolve();
-      },
-    } as unknown as TraceabilitySubsystem);
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store, ...(over.config ? { config: over.config } : {}) }), {
+      publishLedger: over.ledger ?? new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: {
+        ...connectedSubsystem([], NO_PROJECT_SCOPE, over.publish),
+        rebuildNow: () => {
+          rebuilds += 1;
+          return over.rebuild?.() ?? Promise.resolve();
+        },
+      } as unknown as TraceabilitySubsystem,
+    });
     const commands = publishCommands(mgr);
     if (over.attachments !== undefined) {
       vi.spyOn(
@@ -2136,12 +2123,21 @@ describe("traceability publishLastRun: Publish tab", () => {
     };
     const reload = (): PublishLedger => new PublishLedger(storage, Logger.create());
     const ledger = reload();
-    const manager = CommandManager.create({ ...context, runArtifactStore: store });
+    const snapshotChanged = new vscode.EventEmitter<void>();
+    const manager = makeCommandManager({ ...context, runArtifactStore: store }, {
+      publishLedger: ledger,
+      credentialStore: credentials,
+      traceabilitySubsystem: {
+        ...connectedSubsystem(),
+        getActiveAdapter: () => active,
+        rebuildNow: () => Promise.resolve(),
+        onDidChangeSnapshot: snapshotChanged.event,
+      } as unknown as TraceabilitySubsystem,
+    });
     const refocusBoard = (): void => {
       win.__webviewPanels[0]!.__setViewState(false);
       win.__webviewPanels[0]!.__setViewState(true);
     };
-    const snapshotChanged = new vscode.EventEmitter<void>();
     const executionsTab = (): unknown => {
       snapshotChanged.fire();
       return posts(win.__webviewPanels[0]!, "render", "board").at(-1)!["executions"];
@@ -2162,12 +2158,6 @@ describe("traceability publishLastRun: Publish tab", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const logged = vi.spyOn(context.logger, "error");
-    manager.setPublishLedger(ledger);
-    manager.setCredentialStore(credentials);
-    manager.setTraceabilitySubsystem({
-      ...connectedSubsystem(), getActiveAdapter: () => active, rebuildNow: () => Promise.resolve(),
-      onDidChangeSnapshot: snapshotChanged.event,
-    } as unknown as TraceabilitySubsystem);
     const operation = publishCommands(manager).runPublish();
     try {
       await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
@@ -2651,14 +2641,13 @@ describe("traceability publishLastRun: Publish tab", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setPublishLedger(new PublishLedger(memento(), Logger.create()));
-    mgr.setTraceabilitySubsystem(
-      connectedSubsystem([], NO_PROJECT_SCOPE, () => {
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      publishLedger: new PublishLedger(memento(), Logger.create()),
+      traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, () => {
         win.__webviewPanels[0]!.dispose();
         return Promise.reject(new Error("The operation was aborted"));
-      })
-    );
+      }),
+    });
 
     const promise = publishCommands(mgr).runPublish();
     await flush();
@@ -2677,8 +2666,7 @@ describe("traceability publishLastRun: Publish tab", () => {
       ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [],
     });
     const store = { list: () => [publishableArtifact()] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem([], NO_PROJECT_SCOPE, publish));
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem([], NO_PROJECT_SCOPE, publish) });
     const signal = new AbortController();
     signal.abort();
 
@@ -2696,7 +2684,7 @@ describe("traceability publishLastRun: Publish tab", () => {
 
   it("guides the user and opens no board when no publishing capability is connected", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
     await publishCommands(mgr).runPublish();
     expect(win.__webviewPanels).toHaveLength(0);
     expect(String(info.mock.calls[0]?.[0])).toContain("Connect");
@@ -2705,8 +2693,7 @@ describe("traceability publishLastRun: Publish tab", () => {
   it("shows the no-runs toast without opening the board when nothing is publishable", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const store = { list: () => [] } as unknown as RunArtifactStore;
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setTraceabilitySubsystem(connectedSubsystem());
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), { traceabilitySubsystem: connectedSubsystem() });
 
     await publishCommands(mgr).runPublish();
 
@@ -2797,8 +2784,7 @@ describe("board refresh on a settings change", () => {
       listener = handler as (event: vscode.ConfigurationChangeEvent) => void;
       return { dispose: () => undefined };
     });
-    const mgr = CommandManager.create(makeContext(config ? { config } : undefined));
-    mgr.setTraceabilitySubsystem(subsystem);
+    const mgr = makeCommandManager(makeContext(config ? { config } : undefined), { traceabilitySubsystem: subsystem });
     mgr.registerBoardSerializer({ subscriptions: registered } as unknown as vscode.ExtensionContext);
     return {
       openBoard: () => traceabilityCommands(mgr).openBoard(),
@@ -2883,9 +2869,10 @@ describe("traceability clearLocalRunHistory", () => {
       await ledger.record({ artifactId: `run-${i}`, executionRef: `XNP-${i}`, site: SITE, account: "id", publishedAt: i, pendingAttachments: [] });
     }
     const rebuildNow = vi.fn(() => Promise.resolve());
-    const mgr = CommandManager.create(makeContext({ runArtifactStore: store }));
-    mgr.setPublishLedger(ledger);
-    mgr.setTraceabilitySubsystem({ rebuildNow } as unknown as TraceabilitySubsystem);
+    const mgr = makeCommandManager(makeContext({ runArtifactStore: store }), {
+      publishLedger: ledger,
+      traceabilitySubsystem: { rebuildNow } as unknown as TraceabilitySubsystem,
+    });
     return { mgr, store, ledger, rebuildNow };
   }
 
@@ -2957,10 +2944,8 @@ describe("traceability clearLocalRunHistory", () => {
   });
 
   it("reports the clear even when the board refresh fails", async () => {
-    const { mgr, store } = await harness();
-    mgr.setTraceabilitySubsystem({
-      rebuildNow: () => Promise.reject(new Error("discovery down")),
-    } as unknown as TraceabilitySubsystem);
+    const { mgr, store, rebuildNow } = await harness();
+    rebuildNow.mockRejectedValueOnce(new Error("discovery down"));
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Clear runs" as never);
     const info = vi.spyOn(vscode.window, "showInformationMessage");
 
@@ -2987,8 +2972,7 @@ describe("traceability pending attachments against a reference the response neve
       publishedAt: 1,
       pendingAttachments: ["/ws/report.zip"] as never,
     });
-    const mgr = CommandManager.create(makeContext());
-    mgr.setPublishLedger(ledger);
+    const mgr = makeCommandManager(makeContext(), { publishLedger: ledger });
     return { mgr, ledger };
   }
 
@@ -3056,11 +3040,12 @@ describe("traceability pending attachments against a reference the response neve
     const { store: credentials } = mapCredentialStore();
     const logger = Logger.create();
     const makeWorkspace = (storage: string, ledger: PublishLedger): CommandManager => {
-      const manager = CommandManager.create(makeContext({
+      const manager = makeCommandManager(makeContext({
         config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: globalStorage,
-      }));
-      manager.setCredentialStore(credentials);
-      manager.setPublishLedger(ledger);
+      }), {
+        credentialStore: credentials,
+        publishLedger: ledger,
+      });
       manager.registerCommands({
         subscriptions: [], extensionUri: vscode.Uri.file("/extension"), storageUri: vscode.Uri.file(storage),
         globalStorageUri: vscode.Uri.file(globalStorage),
@@ -3146,10 +3131,7 @@ describe("traceability pending attachments against a reference the response neve
     const storage = memento();
     const logger = Logger.create();
     const { store: credentials } = mapCredentialStore();
-    const manager = CommandManager.create(makeContext({
-      config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: root,
-    }));
-    manager.setCredentialStore(credentials);
+    let manager: CommandManager | undefined;
     try {
       await credentials.setJiraCredentials(SITE, "qa@example.com", "token");
       const source = path.join(root, "receipt.txt");
@@ -3177,7 +3159,9 @@ describe("traceability pending attachments against a reference the response neve
         future, earlier, { ...earlier, artifactId: "run-2", executionRef: "PAY-2" },
       ]);
       const ledger = new PublishLedger(storage, logger);
-      manager.setPublishLedger(ledger);
+      manager = makeCommandManager(makeContext({
+        config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: root,
+      }), { credentialStore: credentials, publishLedger: ledger });
       const posts: string[] = [];
       vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
         if (url.endsWith("/attachment/meta")) {return Response.json({ enabled: true, uploadLimit: 1024 });}
@@ -3203,7 +3187,7 @@ describe("traceability pending attachments against a reference the response neve
       expect(fs.readFileSync(saved, "utf8")).toBe("settled payment");
       expect(storage.get("specwright.publishLedger")).toContainEqual(future);
     } finally {
-      manager.dispose();
+      manager?.dispose();
       credentials.dispose();
       vi.unstubAllGlobals();
       fs.rmSync(root, { recursive: true, force: true });
@@ -3215,9 +3199,10 @@ describe("traceability pending attachments against a reference the response neve
     const ledger = await pendingReport(SITE);
     const { store } = mapCredentialStore();
     await store.setJiraCredentials(SITE, "qa@example.com", "fixture-token");
-    const mgr = CommandManager.create(makeContext({ config: configWith(values) }));
-    mgr.setPublishLedger(ledger);
-    mgr.setCredentialStore(store);
+    const mgr = makeCommandManager(makeContext({ config: configWith(values) }), {
+      publishLedger: ledger,
+      credentialStore: store,
+    });
     const fetch = vi.fn(async () => {
       values["xray.siteUrl"] = "south.atlassian.net";
       return Response.json({ enabled: true, uploadLimit: 1024 });
@@ -3286,9 +3271,10 @@ describe("traceability pending attachments against a reference the response neve
       const { store } = mapCredentialStore();
       await store.setJiraCredentials(SITE, "qa@example.com", "fixture-north");
       await store.setJiraCredentials(otherSite, "qa@example.com", "fixture-south");
-      const mgr = CommandManager.create(makeContext({ config: configWith(values), attachmentSpoolRoot: spoolRoot }));
-      mgr.setCredentialStore(store);
-      mgr.setPublishLedger(ledger);
+      const mgr = makeCommandManager(makeContext({ config: configWith(values), attachmentSpoolRoot: spoolRoot }), {
+        credentialStore: store,
+        publishLedger: ledger,
+      });
       const info = vi.spyOn(vscode.window, "showInformationMessage");
       const warning = vi.spyOn(vscode.window, "showWarningMessage");
       try {
@@ -3319,10 +3305,9 @@ describe("traceability pending attachments against a reference the response neve
   it.each([undefined, "original"])("offers the trust action when a pending-attachment retry is blocked (%s)", async (id) => {
     const site = "";
     const ledger = await pendingReport(site);
-    const mgr = CommandManager.create(makeContext({
+    const mgr = makeCommandManager(makeContext({
       workspaceTrust: new WorkspaceTrust(() => false),
-    }));
-    mgr.setPublishLedger(ledger);
+    }), { publishLedger: ledger });
     vi.spyOn(vscode.window, "showWarningMessage")
       .mockResolvedValue("Manage Workspace Trust" as never);
     const manage = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined);
@@ -3385,11 +3370,13 @@ describe("traceability pending attachments against a reference the response neve
     });
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const warn = vi.spyOn(vscode.window, "showWarningMessage");
+    const dependencies = makeCommandDependencies({
+      credentialStore: credentials,
+      publishLedger: ledger,
+    });
     const manager = CommandManager.create(makeContext({
       config: configWith({ "xray.siteUrl": SITE }), attachmentSpoolRoot: spoolRoot,
-    }));
-    manager.setCredentialStore(credentials);
-    manager.setPublishLedger(ledger);
+    }), dependencies);
 
     try {
       const delegate = publishCommands(manager).publishDelegate();
@@ -3430,7 +3417,7 @@ describe("traceability pending attachments against a reference the response neve
         }
         const reloaded = new PublishLedger(stored, Logger.create());
         expect(reloaded.find("run-1", SITE)?.pendingAttachments).toEqual(expect.arrayContaining(recoverable));
-        manager.setPublishLedger(reloaded);
+        dependencies.publishLedger = reloaded;
         failWrites = false;
         failFinalWrite = false;
         discard.mockRestore();
@@ -3473,7 +3460,7 @@ describe("publish attachment picker", () => {
       vscode.Uri.file(existing),
       vscode.Uri.file(removed),
     ]);
-    const manager = CommandManager.create(makeContext());
+    const manager = makeCommandManager(makeContext());
 
     const files = await publishCommands(manager).publishDelegate().browseFiles();
 
@@ -3486,7 +3473,7 @@ describe("publish attachment picker", () => {
 
   it("returns no attachments when the user dismisses the picker", async () => {
     vi.spyOn(vscode.window, "showOpenDialog").mockResolvedValue(undefined);
-    const manager = CommandManager.create(makeContext());
+    const manager = makeCommandManager(makeContext());
 
     await expect(publishCommands(manager).publishDelegate().browseFiles()).resolves.toEqual([]);
   });

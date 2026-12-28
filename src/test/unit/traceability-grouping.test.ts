@@ -5,7 +5,7 @@ import * as vscode from "vscode";
 import { CommandManager } from "../../commands/command-manager";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
 import { JiraAccessError, searchJiraProjects } from "../../xray/jira-project-search";
-import { captureHandlers, makeContext, memento } from "./helpers/command-manager-harness";
+import { captureHandlers, makeCommandManager, makeContext, memento } from "./helpers/command-manager-harness";
 import { NO_PROJECT_SCOPE, projectScopeStore, type ProjectScopeStore } from "../../traceability/project-scope";
 import { NO_MAPPING_PAGE_SIZE } from "../../traceability/mapping-page-size";
 import type { BoardPanelDeps } from "../../traceability/board-panel";
@@ -88,13 +88,12 @@ describe("toggleGrouping command handler", () => {
   function toggleWith(subsystem: TraceabilitySubsystem | undefined) {
     let toggled = 0;
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const manager = CommandManager.create(makeContext());
-    if (subsystem) {
-      manager.setTraceabilitySubsystem({
+    const manager = makeCommandManager(makeContext(), {
+      traceabilitySubsystem: subsystem && {
         ...subsystem,
         toggleGrouping: () => {toggled += 1;},
-      } as unknown as TraceabilitySubsystem);
-    }
+      } as TraceabilitySubsystem,
+    });
     const commands = (manager as unknown as {
       traceabilityCommands: { toggleGrouping: () => void };
     }).traceabilityCommands;
@@ -226,8 +225,7 @@ describe("switchDefaultProject: Jira project QuickPick branch", () => {
       return { dispose: () => {} };
     };
     try {
-      const mgr = CommandManager.create(makeContext());
-      mgr.setCredentialStore(store);
+      const mgr = makeCommandManager(makeContext(), { credentialStore: store });
       mgr.registerCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext);
     } finally {
       commandsApi.registerCommand = original;
@@ -463,10 +461,7 @@ describe("selectSyncProjects command handler", () => {
   it("offers every known project, says where each came from, and checks the ones in scope today", async () => {
     stubConfig({ "xray.defaultProjectKey": "PAY" });
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(
-        subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"], directory: ["OPS"] })
-      )
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"], directory: ["OPS"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -492,8 +487,7 @@ describe("selectSyncProjects command handler", () => {
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
     const scope = projectScopeStore(memento(), () => undefined);
     scope.set("OPS");
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"], directory: ["OPS"], scope }))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"], directory: ["OPS"], scope }) }
     );
 
     await handlers.get(CMD)!();
@@ -507,10 +501,7 @@ describe("selectSyncProjects command handler", () => {
   it("still opens on the last known projects when the site cannot be enumerated", async () => {
     stubConfig({ "xray.defaultProjectKey": "PAY" });
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(
-        subsystemWith({ cachedDirectory: ["OPS"], directoryFails: true })
-      )
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ cachedDirectory: ["OPS"], directoryFails: true }) }
     );
 
     await handlers.get(CMD)!();
@@ -524,10 +515,7 @@ describe("selectSyncProjects command handler", () => {
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockImplementation(
       ((items: PickItem[]) => Promise.resolve(items.filter((item) => item.picked))) as never
     );
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(
-        subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"], directory: ["OPS"] })
-      )
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"], directory: ["OPS"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -546,11 +534,11 @@ describe("selectSyncProjects command handler", () => {
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockReturnValue(
       new Promise((resolve) => {confirm = resolve;}) as never
     );
-    let board!: BoardPanelDeps;
-    const handlers = captureHandlers(makeContext(), (manager) => {
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"] }));
-      board = boardDeps(manager);
+    const manager = makeCommandManager(makeContext(), {
+      traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"] }),
     });
+    const handlers = captureHandlers(manager);
+    const board = boardDeps(manager);
 
     const fromPalette = handlers.get(CMD)!();
     board.selectSyncProjects();
@@ -567,8 +555,7 @@ describe("selectSyncProjects command handler", () => {
   it("checks only the setting's projects once it names the scope", async () => {
     stubConfig({ "xray.defaultProjectKey": "PAY", "xray.syncProjectKeys": ["math"] });
     const quickPick = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"] }))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"], catalogue: ["MATH"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -584,8 +571,7 @@ describe("selectSyncProjects command handler", () => {
       { label: "CALC", description: "referenced by workspace tags", picked: true },
       { label: "OPS", description: "from site directory", picked: false },
     ] as never);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"], directory: ["OPS"] }))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"], directory: ["OPS"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -602,8 +588,7 @@ describe("selectSyncProjects command handler", () => {
   it("writes an empty list when every box is cleared, which syncs nothing", async () => {
     const updates = stubConfig({ "xray.defaultProjectKey": "PAY", "xray.syncProjectKeys": ["PAY"] });
     vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue([] as never);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({}))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({}) }
     );
 
     await handlers.get(CMD)!();
@@ -619,8 +604,7 @@ describe("selectSyncProjects command handler", () => {
     vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue([
       { label: "PAY", description: "default project", picked: true },
     ] as never);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"] }))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -633,8 +617,7 @@ describe("selectSyncProjects command handler", () => {
   it("writes nothing when the picker is dismissed", async () => {
     const updates = stubConfig({ "xray.defaultProjectKey": "PAY" });
     vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue(undefined);
-    const handlers = captureHandlers(makeContext(), (manager) =>
-      manager.setTraceabilitySubsystem(subsystemWith({ tagDerived: ["CALC"] }))
+    const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: subsystemWith({ tagDerived: ["CALC"] }) }
     );
 
     await handlers.get(CMD)!();
@@ -674,12 +657,14 @@ describe("traceability sync command", () => {
       }),
     };
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const handlers = captureHandlers(makeContext(), (manager) => manager.setTraceabilitySubsystem({
-      getActiveAdapter: () => ({ metadata, keyGrammar: { projectOf: () => "CALC" } }),
-      knownTestKeys: () => ["CALC-7"],
-      tagDerivedProjectKeys: () => ["CALC"],
-      projectScope: () => scope,
-    } as unknown as TraceabilitySubsystem));
+    const handlers = captureHandlers(makeContext(), {
+      traceabilitySubsystem: {
+        getActiveAdapter: () => ({ metadata, keyGrammar: { projectOf: () => "CALC" } }),
+        knownTestKeys: () => ["CALC-7"],
+        tagDerivedProjectKeys: () => ["CALC"],
+        projectScope: () => scope,
+      } as unknown as TraceabilitySubsystem,
+    });
 
     await handlers.get("playwrightBddRunner.traceability.sync")!();
 
@@ -697,12 +682,14 @@ describe("traceability sync command", () => {
       sync: vi.fn().mockResolvedValue(undefined),
       snapshot: () => ({ tests: new Map(), errors: ["permission denied"], syncedAt: 0, catalogueProjects: [] }),
     };
-    const handlers = captureHandlers(makeContext({ logger }), (manager) => manager.setTraceabilitySubsystem({
-      getActiveAdapter: () => ({ metadata, keyGrammar: { projectOf: () => "CALC" } }),
-      knownTestKeys: () => [],
-      tagDerivedProjectKeys: () => ["CALC"],
-      projectScope: () => NO_PROJECT_SCOPE,
-    } as unknown as TraceabilitySubsystem));
+    const handlers = captureHandlers(makeContext({ logger }), {
+      traceabilitySubsystem: {
+        getActiveAdapter: () => ({ metadata, keyGrammar: { projectOf: () => "CALC" } }),
+        knownTestKeys: () => [],
+        tagDerivedProjectKeys: () => ["CALC"],
+        projectScope: () => NO_PROJECT_SCOPE,
+      } as unknown as TraceabilitySubsystem,
+    });
 
     await handlers.get("playwrightBddRunner.traceability.sync")!();
 

@@ -497,17 +497,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     sharedContext.stories = stories;
     context.subscriptions.push(stories);
 
-    commandManager = CommandManager.create(sharedContext);
+    commandManager = CommandManager.create(sharedContext, {
+      testProvider,
+      usageIndexHost: providerRegistry,
+      credentialStore,
+      xrayProbe: probe,
+      publishLedger,
+      traceabilitySubsystem,
+    });
     commandManager.registerCommands(context);
     context.subscriptions.push(commandManager);
-    commandManager.setTestProvider(testProvider);
-    commandManager.setUsageIndexHost(providerRegistry);
-    commandManager.setCredentialStore(credentialStore);
-    commandManager.setXrayProbe(probe);
-    commandManager.setPublishLedger(publishLedger);
-    commandManager.setTraceabilitySubsystem(traceabilitySubsystem);
-    // After the setters above, so a Coverage Board tab revived from the previous window reads deps that
-    // are fully wired.
     commandManager.registerBoardSerializer(context);
 
     providerRegistry.applyCurrent();

@@ -23,7 +23,7 @@ import { artifactKeyResolver, buildTraceabilitySnapshot, type TraceabilitySnapsh
 import { classifyPreflight } from "../../traceability/preflight";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import { editableDocument, stubEditableDocument } from "./helpers/workspace-edit";
-import { captureHandlers, makeContext, memento } from "./helpers/command-manager-harness";
+import { captureHandlers, makeCommandDependencies, makeCommandManager, makeContext, memento } from "./helpers/command-manager-harness";
 import { connectBrowserClient, fakeScope, type StubPanel } from "./helpers/board-panel-driver";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { connected, configWith, mapCredentialStore } from "./helpers/xray-setup-driver";
@@ -441,15 +441,16 @@ describe("traceability linkScenario command", () => {
     if (mode === "rejected") {apply.mockResolvedValueOnce(false);}
     const errors = vi.spyOn(vscode.window, "showErrorMessage");
     const changed = new vscode.EventEmitter<void>();
-    const manager = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
-    manager.setTraceabilitySubsystem({
-      traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter,
-      getSnapshot: () => ({ links: [{ testKey: "5", scenario, reqKeys: [],
-        ...(mode === "missing" ? { remoteMissing: true } : { meta: { key: "5", summary: "Five" } }),
-      }], untraced: [], orphans: [], stale: false, completeProjects: [], errors: [] }),
-      knownTestKeys: () => ["5"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(makeContext({ traceabilityAdapter: adapter }), {
+      traceabilitySubsystem: {
+        traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter,
+        getSnapshot: () => ({ links: [{ testKey: "5", scenario, reqKeys: [],
+          ...(mode === "missing" ? { remoteMissing: true } : { meta: { key: "5", summary: "Five" } }),
+        }], untraced: [], orphans: [], stale: false, completeProjects: [], errors: [] }),
+        knownTestKeys: () => ["5"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
+      } as unknown as TraceabilitySubsystem,
+    });
     const pending = traceabilityCommands(manager).linkScenario({ kind: "link", link: { scenario } });
     const panel = win.__webviewPanels.at(-1)!;
     await receiveBoard(panel, "shell", { type: "ready" });
@@ -483,17 +484,18 @@ describe("traceability linkScenario command", () => {
       const { doc, apply } = stubEditableDocument(source);
       vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
       const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
-      const manager = CommandManager.create(ctx);
       const changed = new vscode.EventEmitter<void>();
       const snapshot = () => buildTraceabilitySnapshot(
         [{ filePath: doc.uri.fsPath, scenarios: ctx.featureParser.parseFeatureContent(doc.getText())!.scenarios }],
         {}, adapter.keyGrammar, adapter.metadata!.snapshot()
       );
-      manager.setTraceabilitySubsystem({
-        traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: snapshot,
-        knownTestKeys: () => ["5", "9"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
-        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
-      } as unknown as TraceabilitySubsystem);
+      const manager = makeCommandManager(ctx, {
+        traceabilitySubsystem: {
+          traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: snapshot,
+          knownTestKeys: () => ["5", "9"], tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+          mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
+        } as unknown as TraceabilitySubsystem,
+      });
       try {
         const original = snapshot().links.find((link) => link.testKey === "5")!;
         const pending = traceabilityCommands(manager).linkScenario({ kind: "link", link: original });
@@ -633,21 +635,22 @@ describe("traceability linkScenario command", () => {
     vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("CALC" as never);
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
 
-    const manager = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
-    manager.setTraceabilitySubsystem({
-      traceabilityPanelActive: true,
-      connected: true,
-      getActiveAdapter: () => adapter,
-      getSnapshot: () => ({
-        links: [], untraced: [{ scenario, reqKeys: [] }], orphans: [], stale: false,
-        completeProjects: ["CALC"], errors: [],
-      }),
-      knownTestKeys: () => [],
-      tagDerivedProjectKeys: () => [],
-      projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
-      onDidChangeSnapshot: changed.event,
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(makeContext({ traceabilityAdapter: adapter }), {
+      traceabilitySubsystem: {
+        traceabilityPanelActive: true,
+        connected: true,
+        getActiveAdapter: () => adapter,
+        getSnapshot: () => ({
+          links: [], untraced: [{ scenario, reqKeys: [] }], orphans: [], stale: false,
+          completeProjects: ["CALC"], errors: [],
+        }),
+        knownTestKeys: () => [],
+        tagDerivedProjectKeys: () => [],
+        projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
+        onDidChangeSnapshot: changed.event,
+      } as unknown as TraceabilitySubsystem,
+    });
     const commands = traceabilityCommands(manager);
     const sync = vi.spyOn(commands, "syncTraceability").mockResolvedValue();
 
@@ -842,17 +845,18 @@ describe("traceability linkScenario command", () => {
         const scenarios = [scenario, { ...scenario, line: 8, name: "B" }];
         if (count === 3) {scenarios.push({ ...scenario, line: 11, name: "C" });}
         await metadata.sync({ projectKeys: ["CALC"], testKeys: [] });
-        const manager = CommandManager.create(makeContext({ traceabilityAdapter: adapter, config }));
-        manager.setCredentialStore(credentials);
         const scope = projectScopeStore(memento(), () => {});
-        manager.setTraceabilitySubsystem({
-          traceabilityPanelActive: true, connected: true, getActiveAdapter: () => active, getSnapshot: () => ({
-            links: [], untraced: scenarios.map((ref) => ({ scenario: ref, reqKeys: [] })), orphans: [],
-            stale: false, completeProjects: ["CALC"], errors: [],
-          }),
-          knownTestKeys: () => [...metadata.snapshot().tests.keys()], tagDerivedProjectKeys: () => [],
-          projectScope: () => scope, mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: metadata.onDidChange,
-        } as unknown as TraceabilitySubsystem);
+        const manager = makeCommandManager(makeContext({ traceabilityAdapter: adapter, config }), {
+          credentialStore: credentials,
+          traceabilitySubsystem: {
+            traceabilityPanelActive: true, connected: true, getActiveAdapter: () => active, getSnapshot: () => ({
+              links: [], untraced: scenarios.map((ref) => ({ scenario: ref, reqKeys: [] })), orphans: [],
+              stale: false, completeProjects: ["CALC"], errors: [],
+            }),
+            knownTestKeys: () => [...metadata.snapshot().tests.keys()], tagDerivedProjectKeys: () => [],
+            projectScope: () => scope, mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: metadata.onDidChange,
+          } as unknown as TraceabilitySubsystem,
+        });
         traceabilityCommands(manager).openBoard();
         const panel = win.__webviewPanels.at(-1)!;
         await receiveBoard(panel, "shell", { type: "ready" });
@@ -1153,17 +1157,17 @@ describe("traceability sync command handler", () => {
     subsystem: TraceabilitySubsystem,
     settings: Record<string, unknown> = {},
     logger = Logger.create(),
-    workspaceTrust = trustedWorkspace()
+    workspaceTrust = trustedWorkspace(),
+    credentialStore?: XrayCredentialStore
   ): CommandManager {
     const workspaceConfig = {
       get: (key: string, fallback: unknown) => (key in settings ? settings[key] : fallback),
       inspect: (key: string) => key in settings ? { key, workspaceValue: settings[key] } : { key },
     } as unknown as vscode.WorkspaceConfiguration;
-    const mgr = CommandManager.create(
-      makeContext({ config: ExtensionConfig.create(workspaceConfig, false), logger, workspaceTrust })
-    );
-    mgr.setTraceabilitySubsystem(subsystem);
-    return mgr;
+    return makeCommandManager(makeContext({ config: ExtensionConfig.create(workspaceConfig, false), logger, workspaceTrust }), {
+      traceabilitySubsystem: subsystem,
+      credentialStore,
+    });
   }
 
   const runSyncOn = (mgr: CommandManager): Promise<void> =>
@@ -1488,10 +1492,15 @@ describe("traceability sync command handler", () => {
     });
     const links = [{ testKey: "CALC-1", scenario: { filePath: "/ws/a.feature", line: 3, name: "Log in", kind: "scenario" }, reqKeys: [], meta: { key: "CALC-1", issueId: "101" } }];
     const base = subsystem.getSnapshot()!;
-    const mgr = managerFor({ ...subsystem, getSnapshot: () => ({ ...base, links }) } as unknown as TraceabilitySubsystem, { "xray.siteUrl": "acme.atlassian.net" });
     const { store } = mapCredentialStore();
     await store.setCredentials("acme.atlassian.net", "account", "secret");
-    mgr.setCredentialStore(store);
+    const mgr = managerFor(
+      { ...subsystem, getSnapshot: () => ({ ...base, links }) } as unknown as TraceabilitySubsystem,
+      { "xray.siteUrl": "acme.atlassian.net" },
+      undefined,
+      undefined,
+      store
+    );
     vi.spyOn(BoardPanel, "selectedTests").mockReturnValue(["CALC-1"]);
     vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("CALC-90");
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Add to Test Set" as never);
@@ -1905,24 +1914,24 @@ describe("traceability board drag-to-link drop handler", () => {
   function harness(snapshot: TraceabilitySnapshot) {
     const adapter = new InMemoryTraceabilityAdapter();
     const editor = stubEditableDocument("Feature: F\n\nScenario: A\n  Given x\n");
-    const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
     const subsystem = {
       getActiveAdapter: () => adapter,
       getSnapshot: () => snapshot,
       projectScope: () => NO_PROJECT_SCOPE,
       mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
     } as unknown as TraceabilitySubsystem;
-    mgr.setTraceabilitySubsystem(subsystem);
-    return { mgr, ...editor };
+    const dependencies = makeCommandDependencies({ traceabilitySubsystem: subsystem });
+    const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }), dependencies);
+    return { mgr, dependencies, ...editor };
   }
 
   const drop = (mgr: CommandManager, dropId: string, key: string): Promise<void> =>
     traceabilityBoardDeps(mgr).applyDrop!(dropId, key);
 
   it.each(["applyDrop", "applyUnlink"] as const)("ignores %s after the active adapter disconnects", async (method) => {
-    const { mgr, apply } = harness(dropSnapshot());
+    const { mgr, apply, dependencies } = harness(dropSnapshot());
     const commands = traceabilityBoardDeps(mgr);
-    mgr.setTraceabilitySubsystem({ getActiveAdapter: () => undefined } as unknown as TraceabilitySubsystem);
+    dependencies.traceabilitySubsystem = { getActiveAdapter: () => undefined } as unknown as TraceabilitySubsystem;
     await commands[method]!(scenarioDropId(A), "5");
     expect(apply).not.toHaveBeenCalled();
     mgr.dispose();
@@ -2028,17 +2037,18 @@ describe("Coverage Board story links", () => {
     let current = snapshot(source);
     const changes = new vscode.EventEmitter<void>();
     const scope = fakeScope("SHOP");
-    const manager = CommandManager.create(context);
-    manager.setTraceabilitySubsystem({
-      traceabilityPanelActive: true,
-      connected: false,
-      getActiveAdapter: () => context.traceabilityAdapter,
-      getSnapshot: () => current,
-      tagDerivedProjectKeys: () => ["SHOP", "FIN"],
-      projectScope: () => scope,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
-      onDidChangeSnapshot: changes.event,
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(context, {
+      traceabilitySubsystem: {
+        traceabilityPanelActive: true,
+        connected: false,
+        getActiveAdapter: () => context.traceabilityAdapter,
+        getSnapshot: () => current,
+        tagDerivedProjectKeys: () => ["SHOP", "FIN"],
+        projectScope: () => scope,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
+        onDidChangeSnapshot: changes.event,
+      } as unknown as TraceabilitySubsystem,
+    });
     traceabilityCommands(manager).openBoard();
     const panel = win.__webviewPanels.at(-1)!;
     const browser = await connectBrowserClient(panel as unknown as StubPanel);
@@ -2104,7 +2114,6 @@ describe("traceability tag edits from a parsed feature", () => {
     };
     const editor = stubEditableDocument(source);
     const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
-    const manager = CommandManager.create(ctx);
     const changed = new vscode.EventEmitter<void>();
     const parse = () => buildTraceabilitySnapshot(
       [{ filePath: editor.doc.uri.fsPath, scenarios: ctx.featureParser.parseFeatureContent(editor.doc.getText())!.scenarios }],
@@ -2112,11 +2121,13 @@ describe("traceability tag edits from a parsed feature", () => {
     );
     let snapshot = parse();
     const rebuild = (): TraceabilitySnapshot => { snapshot = parse(); return snapshot; };
-    manager.setTraceabilitySubsystem({
-      traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => snapshot,
-      knownTestKeys: () => ["5", "7", "9"], rebuildNow: async () => { rebuild(); }, tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(ctx, {
+      traceabilitySubsystem: {
+        traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => snapshot,
+        knownTestKeys: () => ["5", "7", "9"], rebuildNow: async () => { rebuild(); }, tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
+      } as unknown as TraceabilitySubsystem,
+    });
     const pick = async (node: unknown, message: { type: string; id?: string; key?: string }): Promise<void> => {
       const pending = traceabilityCommands(manager).linkScenario(node);
       const panel = win.__webviewPanels.at(-1)!;
@@ -2461,13 +2472,14 @@ describe("traceability board unlink handler", () => {
   function harness(snapshot: TraceabilitySnapshot) {
     const adapter = new InMemoryTraceabilityAdapter();
     const editor = stubEditableDocument(SOURCE);
-    const mgr = CommandManager.create(makeContext({ traceabilityAdapter: adapter }));
-    mgr.setTraceabilitySubsystem({
-      getActiveAdapter: () => adapter,
-      getSnapshot: () => snapshot,
-      projectScope: () => NO_PROJECT_SCOPE,
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
-    } as unknown as TraceabilitySubsystem);
+    const mgr = makeCommandManager(makeContext({ traceabilityAdapter: adapter }), {
+      traceabilitySubsystem: {
+        getActiveAdapter: () => adapter,
+        getSnapshot: () => snapshot,
+        projectScope: () => NO_PROJECT_SCOPE,
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE,
+      } as unknown as TraceabilitySubsystem,
+    });
     return { mgr, ...editor };
   }
 
@@ -2537,19 +2549,18 @@ describe("traceability bulkCreateTests wiring", () => {
 
   it("reads an unconfigured site as not connected instead of letting the credential lookup reject", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const mgr = CommandManager.create(makeContext());
-    mgr.setTraceabilitySubsystem(subsystemWithAuthoring());
-    // The real store throws on a site that normalizes empty, which is exactly the default config here.
-    mgr.setCredentialStore(
-      new XrayCredentialStore(
+    const mgr = makeCommandManager(makeContext(), {
+      traceabilitySubsystem: subsystemWithAuthoring(),
+      // The real store throws on a site that normalizes empty, which is exactly the default config here.
+      credentialStore: new XrayCredentialStore(
         {
           get: () => Promise.resolve(undefined),
           store: () => Promise.resolve(),
           delete: () => Promise.resolve(),
         } as unknown as vscode.SecretStorage,
         trustedWorkspace()
-      )
-    );
+      ),
+    });
     await selectOnBoard(mgr);
 
     const run = (
@@ -2571,7 +2582,7 @@ describe("board authoring entry-point prerequisites", () => {
   it.each(["createTestSet", "addToTestSet", "createTestPlan", "addToTestPlan"] as const)(
     "explains the missing selection when the board requests %s", async action => {
       const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-      const manager = CommandManager.create(makeContext());
+      const manager = makeCommandManager(makeContext());
       const deps = traceabilityBoardDeps(manager);
       deps[action]!();
       await vi.waitFor(() => expect(info).toHaveBeenCalledWith("Select tests on the Coverage Board's Mapping tab first."));
@@ -2581,14 +2592,14 @@ describe("board authoring entry-point prerequisites", () => {
 
   it.each(["addToTestSet", "addToTestPlan"] as const)("explains the missing selection through command %s", async method => {
     const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-    const manager = CommandManager.create(makeContext());
+    const manager = makeCommandManager(makeContext());
     await traceabilityCommands(manager)[method]();
     expect(info).toHaveBeenCalledWith("Select tests on the Coverage Board's Mapping tab first.");
   });
 
   it("asks users to connect before creating an execution from the board", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-    const deps = traceabilityBoardDeps(CommandManager.create(makeContext()));
+    const deps = traceabilityBoardDeps(makeCommandManager(makeContext()));
     deps.createTestExecution!();
     await vi.waitFor(() => expect(info).toHaveBeenCalledWith("Connect to your test tracker before creating a Test Execution."));
     await vi.waitFor(() => expect(deps.mutationActive?.()).toBe(false));
@@ -2596,7 +2607,7 @@ describe("board authoring entry-point prerequisites", () => {
 
   it("asks users to connect before pushing a linked row through the board", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-    const deps = traceabilityBoardDeps(CommandManager.create(makeContext()));
+    const deps = traceabilityBoardDeps(makeCommandManager(makeContext()));
     deps.pushText!("scenario-id", "CALC-1");
     await vi.waitFor(() => expect(info).toHaveBeenCalledWith("Connect to your test tracker before pushing scenario text."));
     await vi.waitFor(() => expect(deps.mutationActive?.()).toBe(false));
@@ -2625,15 +2636,16 @@ describe("standalone execution creation through the board", () => {
       return credentials;
     });
     const adapter = { ...stubAdapter(() => undefined), testAuthoring: { createTest: vi.fn(), createTestExecution: create } };
-    const manager = CommandManager.create(context);
-    manager.setCredentialStore(store);
-    manager.setPublishLedger(ledger);
-    manager.setTraceabilitySubsystem({
-      getActiveAdapter: () => adapter, getSnapshot: () => undefined,
-      projectScope: () => ({ get: () => "CALC", set: () => Promise.resolve() }),
-      mappingPageSize: () => NO_MAPPING_PAGE_SIZE, tagDerivedProjectKeys: () => [], knownTestKeys: () => [],
-      rebuildNow: () => Promise.resolve(),
-    } as unknown as TraceabilitySubsystem);
+    const manager = makeCommandManager(context, {
+      credentialStore: store,
+      publishLedger: ledger,
+      traceabilitySubsystem: {
+        getActiveAdapter: () => adapter, getSnapshot: () => undefined,
+        projectScope: () => ({ get: () => "CALC", set: () => Promise.resolve() }),
+        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, tagDerivedProjectKeys: () => [], knownTestKeys: () => [],
+        rebuildNow: () => Promise.resolve(),
+      } as unknown as TraceabilitySubsystem,
+    });
     vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("Nightly checkout");
     vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create Test Execution" as never);
     const deps = traceabilityBoardDeps(manager);
@@ -2684,15 +2696,16 @@ describe("standalone execution creation through the board", () => {
           ...(mode === "malformed errors" || mode === "HTTP conflict" || mode === "refused" ? { errors } : {}),
         }, { status: mode === "HTTP conflict" ? 400 : 200 }));
       });
-      const manager = CommandManager.create(context);
-      manager.setCredentialStore(store);
-      manager.setPublishLedger(ledger);
-      manager.setTraceabilitySubsystem({
-        getActiveAdapter: () => adapter, getSnapshot: () => undefined,
-        projectScope: () => ({ get: () => "CALC", set: () => Promise.resolve() }),
-        mappingPageSize: () => NO_MAPPING_PAGE_SIZE, tagDerivedProjectKeys: () => [], knownTestKeys: () => [],
-        rebuildNow: () => Promise.resolve(),
-      } as unknown as TraceabilitySubsystem);
+      const manager = makeCommandManager(context, {
+        credentialStore: store,
+        publishLedger: ledger,
+        traceabilitySubsystem: {
+          getActiveAdapter: () => adapter, getSnapshot: () => undefined,
+          projectScope: () => ({ get: () => "CALC", set: () => Promise.resolve() }),
+          mappingPageSize: () => NO_MAPPING_PAGE_SIZE, tagDerivedProjectKeys: () => [], knownTestKeys: () => [],
+          rebuildNow: () => Promise.resolve(),
+        } as unknown as TraceabilitySubsystem,
+      });
       vi.spyOn(vscode.window, "showInputBox").mockResolvedValue("Nightly checkout");
       const warn = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create Test Execution" as never);
       const info = vi.spyOn(vscode.window, "showInformationMessage");

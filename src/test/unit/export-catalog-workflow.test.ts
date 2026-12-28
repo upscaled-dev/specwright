@@ -168,12 +168,14 @@ describe("catalog export workflow", () => {
     ]]]) } as unknown as StepUsageIndex;
     if (route === "direct") {await exportStepsCatalog(index);}
     else {
-      const handlers = captureHandlers(context, (manager) => manager.setUsageIndexHost({
-        getUsageIndex: () => index,
-        projectCapabilities: async () => ({
-          workspace: false, featureFiles: files.length, stepDefinitions: 1, stepDefinitionPaths: ["**/*.steps.ts"],
-        }),
-      }));
+      const handlers = captureHandlers(context, {
+        usageIndexHost: {
+          getUsageIndex: () => index,
+          projectCapabilities: async () => ({
+            workspace: false, featureFiles: files.length, stepDefinitions: 1, stepDefinitionPaths: ["**/*.steps.ts"],
+          }),
+        },
+      });
       await handlers.get("playwrightBddRunner.exportSteps")!();
     }
     expect(output()).toContain("a basket");

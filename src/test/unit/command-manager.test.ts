@@ -13,7 +13,7 @@ import type {
 import { Logger } from "../../utils/logger";
 import { ExtensionConfig } from "../../core/extension-config";
 import type { TraceabilitySubsystem } from "../../traceability/traceability-subsystem";
-import { captureHandlers, fakeDoc, fakeTestProvider, makeContext } from "./helpers/command-manager-harness";
+import { captureHandlers, fakeDoc, fakeTestProvider, makeCommandManager, makeContext } from "./helpers/command-manager-harness";
 
 const EXECUTION_IDENTITY = { engine: "legacy-direct", schemaProfile: "legacy.v1" } as const;
 
@@ -47,14 +47,14 @@ describe("CommandManager: StepDefinitionProvider caching", () => {
   type StepDefProviderAccess = { getStepDefinitionProvider: () => unknown };
 
   it("reuses a single provider across invocations (no per-call re-scan)", () => {
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
     const get = (): unknown => (mgr as unknown as StepDefProviderAccess).getStepDefinitionProvider();
     expect(get()).toBe(get());
   });
 
   it("rebuilds the provider after a configuration change", () => {
     const config = ExtensionConfig.create();
-    const mgr = CommandManager.create(makeContext({ config }));
+    const mgr = makeCommandManager(makeContext({ config }));
     const get = (): unknown => (mgr as unknown as StepDefProviderAccess).getStepDefinitionProvider();
     const first = get();
     config.reload();
@@ -139,15 +139,17 @@ describe("Go to Step Definition command context", () => {
 describe("Refresh Steps Panel command", () => {
   it("rescans the active usage index so its change event can repaint the tree", async () => {
     const refresh = vi.fn();
-    const handlers = captureHandlers(makeContext(), (manager) => manager.setUsageIndexHost({
-      getUsageIndex: () => ({ refresh }) as never,
-      projectCapabilities: () => Promise.resolve({
-        workspace: true,
-        featureFiles: 1,
-        stepDefinitions: 1,
-        stepDefinitionPaths: ["steps/**/*.ts"],
-      }),
-    }));
+    const handlers = captureHandlers(makeContext(), {
+      usageIndexHost: {
+        getUsageIndex: () => ({ refresh }) as never,
+        projectCapabilities: () => Promise.resolve({
+          workspace: true,
+          featureFiles: 1,
+          stepDefinitions: 1,
+          stepDefinitionPaths: ["steps/**/*.ts"],
+        }),
+      },
+    });
 
     await handlers.get("playwrightBddRunner.refreshStepsPanel")!();
 
@@ -170,15 +172,17 @@ describe("Insert Step command from the Steps panel", () => {
       }),
       insertSnippet,
     };
-    const handlers = captureHandlers(makeContext(), (manager) => manager.setUsageIndexHost({
-      getUsageIndex: () => ({ getAllUsages }) as never,
-      projectCapabilities: () => Promise.resolve({
-        workspace: true,
-        featureFiles: 1,
-        stepDefinitions: 1,
-        stepDefinitionPaths: ["steps/**/*.ts"],
-      }),
-    }));
+    const handlers = captureHandlers(makeContext(), {
+      usageIndexHost: {
+        getUsageIndex: () => ({ getAllUsages }) as never,
+        projectCapabilities: () => Promise.resolve({
+          workspace: true,
+          featureFiles: 1,
+          stepDefinitions: 1,
+          stepDefinitionPaths: ["steps/**/*.ts"],
+        }),
+      },
+    });
     const node = {
       kind: "stepDefinition", ...step, humanized: "I pay {int} dollars", usageCount: 0, line: 1,
     };
@@ -259,9 +263,11 @@ describe("Command diagnostics", () => {
 
   it("reports a rejected Discover Tests request to the user", async () => {
     const error = vi.spyOn(vscode.window, "showErrorMessage");
-    const handlers = captureHandlers(makeContext(), (manager) => manager.setTestProvider(fakeTestProvider({
-      discoverTests: () => Promise.reject(new Error("the feature scanner stopped")),
-    })));
+    const handlers = captureHandlers(makeContext(), {
+      testProvider: fakeTestProvider({
+        discoverTests: () => Promise.reject(new Error("the feature scanner stopped")),
+      }),
+    });
 
     try {
       await handlers.get("playwrightBddRunner.discoverTests")!();
@@ -280,22 +286,23 @@ describe("CommandManager onboarding discovery ordering", () => {
     const context = makeContext({
       executionGateway: testGateway(vi.fn(() => Promise.reject(new Error("not used")))),
     });
-    const manager = CommandManager.create(context);
-    manager.setUsageIndexHost({
-      getUsageIndex: () => undefined as never,
-      projectCapabilities: () => Promise.resolve({
-        workspace: true,
-        featureFiles: 1,
-        stepDefinitions: 1,
-        stepDefinitionPaths: ["steps/**/*.ts"],
+    const manager = makeCommandManager(context, {
+      usageIndexHost: {
+        getUsageIndex: () => undefined as never,
+        projectCapabilities: () => Promise.resolve({
+          workspace: true,
+          featureFiles: 1,
+          stepDefinitions: 1,
+          stepDefinitionPaths: ["steps/**/*.ts"],
+        }),
+      },
+      testProvider: fakeTestProvider({
+        discoverTests: () => {
+          events.push("discovery:start");
+          return discovery.then(() => {events.push("discovery:end");});
+        },
       }),
     });
-    manager.setTestProvider(fakeTestProvider({
-      discoverTests: () => {
-        events.push("discovery:start");
-        return discovery.then(() => {events.push("discovery:end");});
-      },
-    }));
     vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue("Open Testing" as never);
     const registered = new Map<string, (...args: unknown[]) => Promise<void>>();
     vi.spyOn(vscode.commands, "registerCommand").mockImplementation((command, handler) => {
@@ -426,7 +433,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       return { dispose: () => {} };
     };
     try {
-      const mgr = CommandManager.create(makeContext());
+      const mgr = makeCommandManager(makeContext());
       mgr.registerCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext);
       mgr.dispose();
     } finally {
@@ -440,7 +447,7 @@ describe("command contributions ↔ handler registrations parity", () => {
   it("survives a re-run of registerCommands once the board serializer is registered", () => {
     const subscriptions: Array<{ dispose: () => void }> = [];
     const context = { subscriptions } as unknown as vscode.ExtensionContext;
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
 
     mgr.registerCommands(context);
     mgr.registerBoardSerializer(context);
@@ -466,7 +473,7 @@ describe("command contributions ↔ handler registrations parity", () => {
   // A failure message names the registered title. A title the manifest never declares sends the user
   // looking for a command that appears nowhere in the UI.
   it("registers each command under the title the manifest declares", () => {
-    const mgr = CommandManager.create(makeContext());
+    const mgr = makeCommandManager(makeContext());
     try {
       mgr.registerCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext);
       const registered = [...mgr.registeredTitles].sort(([a], [b]) => a.localeCompare(b));
@@ -515,8 +522,7 @@ describe("command contributions ↔ handler registrations parity", () => {
         return { dispose: () => {} };
       }
     );
-    const manager = CommandManager.create(makeContext());
-    manager.setTestProvider(fakeTestProvider({ discoverTests }));
+    const manager = makeCommandManager(makeContext(), { testProvider: fakeTestProvider({ discoverTests }) });
     manager.registerCommands({ subscriptions: [] } as unknown as vscode.ExtensionContext);
     try {
       await handlers.get("playwrightBddRunner.discoverTests")!();
@@ -610,15 +616,17 @@ describe("command contributions ↔ handler registrations parity", () => {
     const groups: string[][] = [];
     const picker = vi.spyOn(vscode.window, "showQuickPick").mockImplementation(async (choices) => (await choices)[0] as never);
     const info = vi.spyOn(vscode.window, "showInformationMessage").mockResolvedValue(undefined);
-    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(fakeTestProvider({
-      organizationManager: context.organizationManager,
-      discoveryManager: context.discoveryManager,
-      persistOrganizationStrategy: persist,
-      discoverTests: () => {
-        groups.push(context.organizationManager.organizeTests(scenarios).map(({ label }) => label));
-        return Promise.resolve();
-      },
-    })));
+    const handlers = captureHandlers(context, {
+      testProvider: fakeTestProvider({
+        organizationManager: context.organizationManager,
+        discoveryManager: context.discoveryManager,
+        persistOrganizationStrategy: persist,
+        discoverTests: () => {
+          groups.push(context.organizationManager.organizeTests(scenarios).map(({ label }) => label));
+          return Promise.resolve();
+        },
+      }),
+    });
     try {
       await handlers.get(`playwrightBddRunner.${name}`)!();
       expect(context.organizationManager.getStrategy().strategyType).toBe(strategyType);
@@ -635,7 +643,7 @@ describe("command contributions ↔ handler registrations parity", () => {
   it("reports the current test grouping from the connected provider", async () => {
     const context = makeContext();
     const info = vi.spyOn(vscode.window, "showInformationMessage");
-    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(fakeTestProvider({ organizationManager: context.organizationManager })));
+    const handlers = captureHandlers(context, { testProvider: fakeTestProvider({ organizationManager: context.organizationManager }) });
     try {
       await handlers.get("playwrightBddRunner.debugOrganization")!();
       expect(info).toHaveBeenCalledWith(`Current test grouping: ${context.organizationManager.getStrategy().strategyType}`);
@@ -909,9 +917,7 @@ describe("command contributions ↔ handler registrations parity", () => {
     const execute = vi.spyOn(vscode.commands, "executeCommand").mockResolvedValue(undefined);
     const focusFilter = vi.fn();
     try {
-      const handlers = captureHandlers(makeContext(), (manager) => {
-        manager.setTraceabilitySubsystem({ focusFilter } as unknown as TraceabilitySubsystem);
-      });
+      const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: { focusFilter } as unknown as TraceabilitySubsystem });
 
       await handlers.get("playwrightBddRunner.traceability.find")!();
 
@@ -926,9 +932,7 @@ describe("command contributions ↔ handler registrations parity", () => {
     const execute = vi.spyOn(vscode.commands, "executeCommand").mockRejectedValue(new Error("focus failed"));
     const focusFilter = vi.fn();
     try {
-      const handlers = captureHandlers(makeContext(), (manager) => {
-        manager.setTraceabilitySubsystem({ focusFilter } as unknown as TraceabilitySubsystem);
-      });
+      const handlers = captureHandlers(makeContext(), { traceabilitySubsystem: { focusFilter } as unknown as TraceabilitySubsystem });
 
       await handlers.get("playwrightBddRunner.traceability.find")!();
 

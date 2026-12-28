@@ -40,6 +40,15 @@ interface UsageIndexHost extends ProjectCapabilitySource {
   getUsageIndex(): StepUsageIndex;
 }
 
+interface CommandManagerDependencies {
+  readonly testProvider: CommandTestProvider | undefined;
+  readonly usageIndexHost: UsageIndexHost | undefined;
+  readonly credentialStore: XrayCredentialStore | undefined;
+  readonly xrayProbe: XrayProbe | undefined;
+  readonly traceabilitySubsystem: TraceabilitySubsystem | undefined;
+  readonly publishLedger: PublishLedger | undefined;
+}
+
 export interface CommandOptions {
   command: string;
   title: string;
@@ -98,17 +107,11 @@ export const PRIVILEGED_COMMANDS: ReadonlySet<string> = new Set([
 export class CommandManager {
   private readonly commands = new Map<string, { title: string; disposable: vscode.Disposable }>();
   private readonly context: PlaywrightBddExtensionContext;
-  private testProvider: CommandTestProvider | undefined;
   private generateStepsCommand: GenerateStepsCommand | undefined;
   private generateStepsResolver: StepResolver | undefined;
   private stepDefinitionProvider: StepDefinitionProvider | undefined;
   private stepDefinitionResolver: StepResolver | undefined;
   private stepDefinitionConfigListener: vscode.Disposable | undefined;
-  private usageIndexHost: UsageIndexHost | undefined;
-  private credentialStore: XrayCredentialStore | undefined;
-  private xrayProbe: XrayProbe | undefined;
-  private traceabilitySubsystem: TraceabilitySubsystem | undefined;
-  private publishLedger: PublishLedger | undefined;
   private extensionUri: vscode.Uri | undefined;
   private attachmentSpoolRoot: string | undefined;
   private readonly traceabilityCommands: TraceabilityCommands;
@@ -116,26 +119,32 @@ export class CommandManager {
   private readonly onboardingCommands: OnboardingCommands;
   private diagnosticsCommands: DiagnosticsCommands | undefined;
 
-  public static create(context: PlaywrightBddExtensionContext): CommandManager {
-    return new CommandManager(context);
+  public static create(
+    context: PlaywrightBddExtensionContext,
+    dependencies: CommandManagerDependencies
+  ): CommandManager {
+    return new CommandManager(context, dependencies);
   }
 
-  private constructor(context: PlaywrightBddExtensionContext) {
+  private constructor(
+    context: PlaywrightBddExtensionContext,
+    private readonly dependencies: CommandManagerDependencies
+  ) {
     this.context = context;
     this.attachmentSpoolRoot = context.attachmentSpoolRoot;
     this.extensionUri = context.extensionUri;
-    this.runCommands = new RunCommands(context, () => this.testProvider);
+    this.runCommands = new RunCommands(context, () => this.dependencies.testProvider);
     this.onboardingCommands = new OnboardingCommands(
       context.executionGateway,
-      () => this.usageIndexHost
+      () => this.dependencies.usageIndexHost
     );
     this.traceabilityCommands = new TraceabilityCommands(context.logger, {
       config: context.config,
       fallbackAdapter: () => context.traceabilityAdapter,
-      credentialStore: () => this.credentialStore,
-      xrayProbe: () => this.xrayProbe,
-      subsystem: () => this.traceabilitySubsystem,
-      publishLedger: () => this.publishLedger,
+      credentialStore: () => this.dependencies.credentialStore,
+      xrayProbe: () => this.dependencies.xrayProbe,
+      subsystem: () => this.dependencies.traceabilitySubsystem,
+      publishLedger: () => this.dependencies.publishLedger,
       extensionUri: () => this.extensionUri,
       attachmentSpoolRoot: () => this.attachmentSpoolRoot,
       runArtifactStore: context.runArtifactStore,
@@ -148,32 +157,6 @@ export class CommandManager {
 
   private get logger(): Logger {
     return this.context.logger;
-  }
-
-  public setTestProvider(testProvider: CommandTestProvider): void {
-    this.testProvider = testProvider;
-  }
-
-  public setUsageIndexHost(host: UsageIndexHost): void {
-    this.usageIndexHost = host;
-  }
-
-  public setCredentialStore(store: XrayCredentialStore): void {
-    this.credentialStore = store;
-  }
-
-  // The setup commands receive the extension's probe implementation and supply their own lifecycle
-  // signal, independently from the live adapter owned by the traceability subsystem.
-  public setXrayProbe(probe: XrayProbe): void {
-    this.xrayProbe = probe;
-  }
-
-  public setTraceabilitySubsystem(subsystem: TraceabilitySubsystem): void {
-    this.traceabilitySubsystem = subsystem;
-  }
-
-  public setPublishLedger(ledger: PublishLedger): void {
-    this.publishLedger = ledger;
   }
 
   public registerCommands(context: vscode.ExtensionContext): void {
@@ -243,7 +226,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.traceability.openBoard", title: "Open Coverage Board", category: CATEGORY, handler: () => this.traceabilityCommands.openBoard() },
         { command: "playwrightBddRunner.traceability.find", title: "Find in Traceability", category: CATEGORY, handler: async () => {
           await vscode.commands.executeCommand(`${TRACEABILITY_VIEW_ID}.focus`);
-          this.traceabilitySubsystem?.focusFilter();
+          this.dependencies.traceabilitySubsystem?.focusFilter();
         } },
         { command: "playwrightBddRunner.traceability.manageConnection", title: "Manage Xray Connection", category: CATEGORY, handler: () => this.traceabilityCommands.manageConnection() },
         { command: "playwrightBddRunner.traceability.showPanel", title: "Enable Xray Traceability", category: CATEGORY, handler: () => this.onboardingCommands.enableTraceability() },
@@ -321,11 +304,11 @@ export class CommandManager {
   }
 
   private discoverTests(): Promise<void> {
-    if (!this.testProvider) {
+    if (!this.dependencies.testProvider) {
       this.showErrorMessage("Failed to discover tests: Test provider not available");
       return Promise.resolve();
     }
-    return this.testProvider.discoverTests().catch((error) => {
+    return this.dependencies.testProvider.discoverTests().catch((error) => {
       this.logger.error("Failed to discover tests", { error: errMsg(error) });
       this.showErrorMessage(`Failed to discover tests: ${errMsg(error)}`);
     });
@@ -366,7 +349,7 @@ export class CommandManager {
 
   private async setStrategyByValue(strategyValue: string): Promise<void> {
     try {
-      const provider = this.testProvider;
+      const provider = this.dependencies.testProvider;
       if (!provider) {throw new Error("Organization manager not available");}
       const { organizationManager } = provider;
 
@@ -426,11 +409,11 @@ export class CommandManager {
   }
 
   private requireUsageIndexHost(action: string): UsageIndexHost | undefined {
-    if (!this.usageIndexHost) {
+    if (!this.dependencies.usageIndexHost) {
       this.showErrorMessage(`${action} is unavailable: provider registry not wired.`);
       return undefined;
     }
-    return this.usageIndexHost;
+    return this.dependencies.usageIndexHost;
   }
 
   private async refreshStepsPanel(): Promise<void> {
@@ -567,7 +550,7 @@ export class CommandManager {
 
   private debugOrganization(): void {
     try {
-      const provider = this.testProvider;
+      const provider = this.dependencies.testProvider;
       if (!provider) {throw new Error("Organization manager not available");}
       const { organizationManager } = provider;
 

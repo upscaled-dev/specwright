@@ -211,6 +211,30 @@ describe("activate", () => {
     expect(discover).not.toHaveBeenCalled();
   });
 
+  it("reports the saved test grouping when the command becomes available", async () => {
+    const context = makeStubContext();
+    await context.workspaceState.update("playwrightBddRunner.organizationStrategyType", "FileBasedOrganization");
+    vi.spyOn(vscode.tests, "createTestController").mockReturnValue(new FakeTestController() as never);
+    const info = vi.spyOn(vscode.window, "showInformationMessage");
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const register = vscode.commands.registerCommand;
+    let invocation: Promise<unknown> | undefined;
+    vi.spyOn(vscode.commands, "registerCommand").mockImplementation((id, handler) => {
+      const registration = register(id, handler);
+      if (id === "playwrightBddRunner.debugOrganization") {
+        invocation = Promise.resolve(handler());
+      }
+      return registration;
+    });
+
+    await activate(context as unknown as vscode.ExtensionContext);
+    expect(invocation).toBeDefined();
+    await invocation;
+
+    expect(info).toHaveBeenCalledWith("Current test grouping: FileBasedOrganization");
+    expect(error).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("supplies workspace attachment storage on activation when available (%s)", async (hasWorkspaceStorage) => {
     vi.spyOn(vscode.tests, "createTestController").mockReturnValue(new FakeTestController() as never);
     const context = makeStubContext();
@@ -219,7 +243,10 @@ describe("activate", () => {
 
     await activate(context as unknown as vscode.ExtensionContext);
 
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ attachmentSpoolRoot: context.storageUri?.fsPath }));
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentSpoolRoot: context.storageUri?.fsPath }),
+      expect.anything()
+    );
   });
 
   it("records activation duration as structured logger data", async () => {
@@ -354,7 +381,7 @@ describe("activate", () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const board = vi.spyOn(vscode.window, "createWebviewPanel");
-    const ledgerRegistration = vi.spyOn(CommandManager.prototype, "setPublishLedger");
+    const create = vi.spyOn(CommandManager, "create");
     const publish = vi.fn();
     const createTestExecution = vi.fn().mockResolvedValue({ key: "PAY-46", warnings: [] });
     vi.spyOn(TraceabilitySubsystem.prototype, "getActiveAdapter").mockReturnValue({
@@ -374,7 +401,7 @@ describe("activate", () => {
     await commands("validateConfiguration");
     await commands("traceability.publishLastRun");
     await commands("traceability.createTestExecution");
-    const ledger = ledgerRegistration.mock.lastCall?.[0];
+    const ledger = create.mock.lastCall?.[1].publishLedger;
     expect(ledger?.entriesForSite(normalizeSiteUrl(`https://${oldEntry.site}`))).toEqual([
       { ...oldEntry, pendingAttachments: [] },
     ]);

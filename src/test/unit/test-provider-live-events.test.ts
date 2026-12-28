@@ -282,7 +282,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     });
     const { provider, controller, context, gateway } = buildProvider(shell);
     await provider.discoverTests();
-    const handlers = captureHandlers(context, (manager) => manager.setTestProvider(provider));
+    const handlers = captureHandlers(context, { testProvider: provider });
     const { featurePath } = fixture;
     const text = fs.readFileSync(featurePath, "utf8");
     const lens = context.featureParser.provideScenarioCodeLenses(text, featurePath).find(({ command }) =>

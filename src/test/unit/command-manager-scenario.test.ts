@@ -20,7 +20,7 @@ import {
   scopeArtifactDetails,
 } from "../../traceability/run-artifact-store";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
-import { captureHandlers, fakeDoc, fakeTestProvider, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
+import { captureHandlers, fakeDoc, fakeTestProvider, makeCommandManager, makeContext, memento, writeTempFeature } from "./helpers/command-manager-harness";
 import {
   ExecutionFailure,
   LegacyDirectExecutionGateway,
@@ -85,7 +85,7 @@ describe("CommandManager scenario intents: one parse per invocation", () => {
   }
 
   function seam(parser: FeatureParser): IntentSeam["runCommands"] {
-    const mgr = CommandManager.create(makeContext({ featureParser: parser }));
+    const mgr = makeCommandManager(makeContext({ featureParser: parser }));
     return (mgr as unknown as IntentSeam).runCommands;
   }
 
@@ -231,7 +231,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
 
   it("runScenario executes only the captured (WithOutput) path once, never the terminal path", async () => {
     const exec = makeExecutorSpy();
-    const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
+    const mgr = makeCommandManager(makeContext({ testExecutor: exec as unknown as TestExecutor }));
     const filePath = writeTempFeature("Feature: F\n\nScenario: S");
     try {
       await handlers(mgr).runScenario(filePath, 3, "S");
@@ -242,7 +242,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
 
   it("runFeature executes only the captured (WithOutput) path once, never the terminal path", async () => {
     const exec = makeExecutorSpy();
-    const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
+    const mgr = makeCommandManager(makeContext({ testExecutor: exec as unknown as TestExecutor }));
     await handlers(mgr).runFeature("/abs/x.feature");
     expect(exec.runPathFilterWithOutput).toHaveBeenCalledTimes(1);
     expect(exec.runFeatureFile).not.toHaveBeenCalled();
@@ -296,12 +296,11 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       vi.fn(() => Promise.reject(new ExecutionFailure(completion)))
     );
     const context = makeContext({ logger, executionGateway });
-    const manager = CommandManager.create(context);
     const complete = vi.fn();
     const end = vi.fn();
-    manager.setTestProvider(fakeTestProvider({
-      beginExternalRun: () => ({ progress: {}, complete, end }),
-    }));
+    const manager = makeCommandManager(context, {
+      testProvider: fakeTestProvider({ beginExternalRun: () => ({ progress: {}, complete, end }) }),
+    });
 
     await expect(handlers(manager).runFeature("/abs/x.feature"))
       .rejects.toThrow("Test failed: worker teardown failed");
@@ -378,7 +377,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       return Promise.resolve({ success: true, output: "", duration: 1, scenarioDetails: details });
     });
     const registerArtifactSink = vi.fn(() => ({ dispose: () => undefined }));
-    const manager = CommandManager.create(makeContext({
+    const manager = makeCommandManager(makeContext({
       featureParser: parser,
       runArtifactStore: store,
       testExecutor: { runScenarioWithOutput, registerArtifactSink } as unknown as TestExecutor,
@@ -462,7 +461,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
       });
       return Promise.resolve({ success: true, output: "", duration: 1, scenarioDetails: details });
     });
-    const manager = CommandManager.create(makeContext({
+    const manager = makeCommandManager(makeContext({
       featureParser: parser,
       runArtifactStore: store,
       mappedScenarios: [mappedBlock],
@@ -493,7 +492,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
 
   it("context-menu run commands execute only once each", async () => {
     const exec = makeExecutorSpy();
-    const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
+    const mgr = makeCommandManager(makeContext({ testExecutor: exec as unknown as TestExecutor }));
     const filePath = writeTempFeature("Feature: F\n\nScenario: S");
     try {
       await handlers(mgr).runScenarioWithContext(filePath, 3, "S");
@@ -507,7 +506,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
 
   it("context-menu commands accept a vscode.Uri arg and pass its fsPath, not the Uri object", async () => {
     const exec = makeExecutorSpy();
-    const mgr = CommandManager.create(makeContext({ testExecutor: exec as unknown as TestExecutor }));
+    const mgr = makeCommandManager(makeContext({ testExecutor: exec as unknown as TestExecutor }));
     // VS Code invokes resource context-menu commands with a Uri (has .fsPath), not a string.
     const uri = { fsPath: "/abs/login.feature", scheme: "file" };
     await handlers(mgr).runFeatureWithContext(uri);
@@ -536,7 +535,7 @@ describe("CommandManager run commands: single execution (no double-run)", () => 
     const beginExternalRun = vi.fn(() => ({ progress: {}, complete, end }));
     const registered = captureHandlers(
       makeContext({ testExecutor: exec as unknown as TestExecutor }),
-      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
+      { testProvider: fakeTestProvider({ beginExternalRun }) }
     );
     const progressSpy = vi.spyOn(vscode.window, "withProgress").mockImplementation((
       _options,
@@ -1005,7 +1004,7 @@ describe("CommandManager run command admission", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const handlers = captureHandlers(
       makeContext({ executionGateway: gateway }),
-      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
+      { testProvider: fakeTestProvider({ beginExternalRun }) }
     );
     const filePath = writeTempFeature("Feature: F\n\nScenario: S\n  Given a step");
     const uri = vscode.Uri.file(filePath);
@@ -1408,7 +1407,7 @@ describe("context-menu run boundaries", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const handlers = captureHandlers(
       makeContext({ executionGateway: gateway }),
-      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun }))
+      { testProvider: fakeTestProvider({ beginExternalRun }) }
     );
 
     await handlers.get("playwrightBddRunner.runFeatureFileWithContext")!(vscode.Uri.file("/ws/a.feature"));
@@ -1431,7 +1430,7 @@ describe("context-menu run boundaries", () => {
     const applyExternalRunResult = vi.fn();
     const handlers = captureHandlers(
       makeContext({ executionGateway: testGateway(async () => completed) }),
-      (manager) => manager.setTestProvider(fakeTestProvider({ beginExternalRun: vi.fn(), applyExternalRunResult }))
+      { testProvider: fakeTestProvider({ beginExternalRun: vi.fn(), applyExternalRunResult }) }
     );
 
     await handlers.get("playwrightBddRunner.runFeatureFileWithContext")!(vscode.Uri.file("/ws/a.feature"));
