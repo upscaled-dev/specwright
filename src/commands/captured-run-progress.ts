@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { withCancellableProgress } from "./cancellable-progress";
 import {
   combineRunProgressObservers,
   formatRunProgress,
@@ -33,15 +34,13 @@ export async function runCapturedWithProgress(
   title: string,
   session: RunProgressSession | undefined,
   execute: (signal: AbortSignal, progress: RunProgressObserver) => Promise<RunOutputResult>,
-  window: typeof vscode.window = vscode.window
+  window: typeof vscode.window = vscode.window,
+  logger?: Logger
 ): Promise<RunOutputResult> {
-  const abort = new AbortController();
   try {
-    const result = await window.withProgress(
+    const result = await withCancellableProgress(
       { location: vscode.ProgressLocation.Notification, title, cancellable: true },
-      async (notification, token) => {
-        const cancelSub = token.onCancellationRequested(() => abort.abort());
-        if (token.isCancellationRequested) {abort.abort();}
+      (notification, signal) => {
         let state: RunProgress = { phase: "running" };
         const report = (): void => {
           try {notification.report({ message: formatRunProgress(state) });} catch { /* progress is optional */ }
@@ -58,12 +57,9 @@ export async function runCapturedWithProgress(
         };
         const progress = combineRunProgressObservers(session?.progress, notificationProgress)
           ?? notificationProgress;
-        try {
-          return await execute(abort.signal, progress);
-        } finally {
-          cancelSub.dispose();
-        }
-      }
+        return execute(signal, progress);
+      },
+      { window, logger }
     );
     session?.complete(result);
     return result;
@@ -79,7 +75,8 @@ export function runGatewayWithProgress(
   gateway: ExecutionGateway,
   intent: RunIntent,
   parser: PlaywrightJsonParser,
-  workingDir: string
+  workingDir: string,
+  logger: Logger
 ): Promise<RunOutputResult> {
   return runCapturedWithProgress(
     title,
@@ -91,6 +88,8 @@ export function runGatewayWithProgress(
       progress,
       parser,
       workingDir
-    )
+    ),
+    vscode.window,
+    logger
   );
 }

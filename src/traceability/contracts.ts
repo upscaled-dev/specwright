@@ -295,10 +295,8 @@ export interface RunArtifact {
   readonly state: RunArtifactState;
 }
 
-// Immutable multi-test store: a publish buffer keeping the last few runs, newest first. Badge parity
-// is `latestOutcome`; badges themselves still flow through the separate `RunResultStore`.
+// Immutable multi-test store: a publish buffer keeping the last few runs, newest first.
 export interface RunArtifactStore {
-  latestOutcome(testKey: string): RunArtifactOutcome | undefined;
   latest(): RunArtifact | undefined;
   list(): RunArtifact[];
   coverageGapAfter(): string | null | undefined;

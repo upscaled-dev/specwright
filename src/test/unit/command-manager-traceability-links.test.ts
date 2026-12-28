@@ -15,6 +15,7 @@ import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../../traceability/adapter-
 import { InMemoryTraceabilityAdapter } from "../../traceability/in-memory-adapter";
 import { PublishLedger } from "../../traceability/publish-ledger";
 import { BoardPanel, BoardPanelDeps } from "../../traceability/board-panel";
+import { trustedAdapter } from "../../traceability/trusted-adapter";
 import type { TraceabilitySubsystem } from "../../traceability/traceability-subsystem";
 import { NO_MAPPING_PAGE_SIZE } from "../../traceability/mapping-page-size";
 import { NO_PROJECT_SCOPE, ProjectScopeStore, projectScopeStore } from "../../traceability/project-scope";
@@ -1763,21 +1764,31 @@ describe("traceability sync command handler", () => {
     expect(info).not.toHaveBeenCalled();
   });
 
-  it("reports a cancelled sync as information rather than an error", async () => {
+  it("honors a pre-cancelled sync token and disposes its listener", async () => {
     const info = vi.spyOn(vscode.window, "showInformationMessage");
     const errorToast = vi.spyOn(vscode.window, "showErrorMessage").mockResolvedValue(undefined);
-    // A token that is already cancelled aborts the run's signal the moment the task subscribes.
+    const dispose = vi.fn();
     vi.spyOn(vscode.window, "withProgress").mockImplementation((_opts, task) =>
       (task as (p: unknown, t: unknown) => Thenable<unknown>)(
         { report: () => {} },
-        { isCancellationRequested: true, onCancellationRequested: (cb: () => void) => { cb(); return { dispose: () => {} }; } }
+        { isCancellationRequested: true, onCancellationRequested: () => ({ dispose }) }
       )
     );
+    const transport = vi.fn(() => Promise.resolve());
+    const trust = trustedWorkspace();
+    const subsystem = syncSubsystem({ sync: transport, tagDerived: ["CALC"] });
+    const adapter = trustedAdapter(subsystem.getActiveAdapter()!, trust);
+    vi.spyOn(subsystem, "getActiveAdapter").mockReturnValue(adapter);
+    const logger = Logger.create();
+    const logError = vi.spyOn(logger, "error");
 
-    await runSyncOn(managerFor(syncSubsystem({ tagDerived: ["CALC"] })));
+    await runSyncOn(managerFor(subsystem, {}, logger, trust));
 
+    expect(transport).not.toHaveBeenCalled();
+    expect(logError).not.toHaveBeenCalled();
     expect(info).toHaveBeenCalledWith("Sync cancelled.");
     expect(errorToast).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledOnce();
   });
 
   // The strip's whole lifecycle: the pages it counts, the handover to the repaint, and the clear that

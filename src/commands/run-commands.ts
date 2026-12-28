@@ -182,7 +182,8 @@ export class RunCommands {
       this.context.executionGateway,
       suiteRunIntent("run", "palette", workers),
       this.context.playwrightJsonParser,
-      root
+      root,
+      this.context.logger
     );
     this.finishGatewayRun(label, result);
   }
@@ -255,7 +256,8 @@ export class RunCommands {
       this.context.executionGateway,
       intent,
       this.context.playwrightJsonParser,
-      vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath ?? path.dirname(filePath)
+      vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath ?? path.dirname(filePath),
+      this.context.logger
     );
     if (!session && result.error !== "Cancelled") {
       provider?.applyExternalRunResult(filePath, result, lineNumber === undefined ? undefined : { lineNumber });

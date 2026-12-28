@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { withCancellableProgress } from "./cancellable-progress";
 import { Logger } from "../utils/logger";
 import { errMsg, plural } from "../utils/text";
 import { singleFlight } from "../utils/single-flight";
@@ -18,6 +19,7 @@ import {
   TraceabilityAdapter,
 } from "../traceability/contracts";
 import {
+  projectTarget,
   RemoteWriteCancellation,
   runContainerAddCommand,
   runContainerWrite,
@@ -69,12 +71,6 @@ const CONNECTION_CHANGED = "The tracker connection changed. Reopen the create ac
 function* bulkFailures(result: BulkCreateResult): IterableIterator<string> {
   for (const failure of result.failed) {yield failure.reason;}
   if (result.uncertain) {yield result.uncertain.error.message;}
-}
-
-// Where a create is about to land, named the way every confirm names it: with the site when one is
-// configured, so the user reads which tracker is being written to.
-function projectTarget(site: string, project: string): string {
-  return site !== "" ? `project ${project} on ${site}` : `project ${project}`;
 }
 
 // The write one container verb runs, and how that verb reads its own seam off a capability that need
@@ -378,7 +374,7 @@ export class TraceabilityAuthoringCommands {
     project: string,
     create: (signal: AbortSignal) => Promise<T>
   ): Promise<T> {
-    return runContainerWrite(`Creating ${providerLabel} ${kind} in ${project}…`, create);
+    return runContainerWrite(`Creating ${providerLabel} ${kind} in ${project}…`, create, this.logger);
   }
 
   // Every container create reports the same way: bounded warning detail goes to the log while the toast
@@ -680,16 +676,14 @@ export class TraceabilityAuthoringCommands {
       }
       return true;
     };
-    return vscode.window.withProgress(
+    return withCancellableProgress(
       {
         location: vscode.ProgressLocation.Notification,
         title: `Creating ${adapter.label} tests in ${project}…`,
         cancellable: true,
       },
-      (progress, token) => {
-        token.onCancellationRequested(() => controller.abort());
-        if (token.isCancellationRequested) {controller.abort();}
-        return runBulkCreate(
+      (progress, signal) =>
+        runBulkCreate(
           scenarios,
           project,
           {
@@ -715,9 +709,9 @@ export class TraceabilityAuthoringCommands {
               });
             },
           },
-          controller.signal
-        );
-      }
+          signal
+        ),
+      { controller, logger: this.logger }
     );
   }
 

@@ -412,7 +412,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   );
   context.subscriptions.push(traceabilitySubsystem);
   // Thread scenario→testKey from the snapshot into every artifact capture (Test Explorer runs
-  // included), so a mapped scenario's result carries its key and `latestOutcome(testKey)` lights up.
+  // included), so a mapped scenario's result carries its key for publishing.
   // The factory is invoked per batch, freezing one snapshot for the whole artifact.
   const subsystemForKeys = traceabilitySubsystem;
   runArtifactStore.setKeyResolver(() => subsystemForKeys.captureKeyResolver());

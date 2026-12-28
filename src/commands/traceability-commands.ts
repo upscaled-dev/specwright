@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { withCancellableProgress } from "./cancellable-progress";
 import { configurationTarget, ExtensionConfig } from "../core/extension-config";
 import { FeatureParser } from "../parsers/feature-parser";
 import type { StoryPanel } from "../stories/story-panel";
@@ -511,31 +512,29 @@ export class TraceabilityCommands {
       return;
     }
     const scope: SyncScope = { projectKeys, testKeys };
-    const controller = new AbortController();
     const site = this.siteUrl();
     const syncedAtBefore = metadata.snapshot().syncedAt;
     let counted = false;
     let committed = false;
     let result: TraceabilitySyncResult;
     try {
-      result = await vscode.window.withProgress(
+      result = await withCancellableProgress(
         {
           location: { viewId: "playwrightBddRunner.traceability" },
           title: "Syncing traceability…",
         },
-        (_progress, token) => {
-          token.onCancellationRequested(() => controller.abort());
-          return this.deps.workspaceTrust.run((signal) => runTraceabilitySync({
+        (_progress, progressSignal) =>
+          this.deps.workspaceTrust.run((signal) => runTraceabilitySync({
             metadata,
             scope,
-            signal: AbortSignal.any([controller.signal, signal]),
+            signal: AbortSignal.any([progressSignal, signal]),
             logger: this.logger,
             onProgress: (event) => {
               counted = true;
               BoardPanel.reportSyncProgress(syncProgressText(event));
             },
-          }));
-        }
+          })),
+        { logger: this.logger }
       );
       committed = metadata.snapshot().syncedAt !== syncedAtBefore;
     } catch (error) {
@@ -772,11 +771,8 @@ export class TraceabilityCommands {
 
   private async writeDefaultProjectKey(key: string): Promise<void> {
     const config = vscode.workspace.getConfiguration("playwrightBddRunner");
-    const target =
-      config.inspect<string>("xray.defaultProjectKey")?.workspaceValue !== undefined
-        ? vscode.ConfigurationTarget.Workspace
-        : vscode.ConfigurationTarget.Global;
-    await config.update("xray.defaultProjectKey", key, target);
+    const setting = "xray.defaultProjectKey";
+    await config.update(setting, key, configurationTarget(config, setting));
   }
 
   private getConnectionCommands(): XrayConnectionCommands {

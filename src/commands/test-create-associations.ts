@@ -94,7 +94,7 @@ export async function associateCreatedTests(
       const result = await runContainerWrite(`Adding created tests to ${noun} ${target.key}…`, (abort) => {
         trust.require();
         return add(target.kind, target.issueId, ids, abort);
-      }, signal);
+      }, logger, signal);
       const report = describeContainerAdd(noun, target.key, ids.length, result, "created");
       const warnings = providerWarnings(result.warning === undefined ? [] : [result.warning]);
       if (warnings.count > 0) {

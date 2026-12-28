@@ -423,14 +423,6 @@ describe("RunArtifactStore", () => {
     );
   });
 
-  it("latestOutcome scans newest-first for the test key (badge parity)", () => {
-    const store = new RunArtifactStore(fakeMemento(), logger);
-    store.append(artifact({ results: [result({ testKey: "T-1", outcome: "failed" })] }));
-    store.append(artifact({ results: [result({ testKey: "T-1", outcome: "passed" })] }));
-    expect(store.latestOutcome("T-1")).toBe("passed");
-    expect(store.latestOutcome("T-2")).toBeUndefined();
-  });
-
   it("opens, contributes to, and seals a batch into one stored artifact", () => {
     const store = new RunArtifactStore(fakeMemento(), logger);
     const batch = store.beginBatch(FEATURE_SEL);
@@ -664,7 +656,7 @@ describe("RunArtifactStore", () => {
     ];
     const store = new RunArtifactStore(fakeMemento({ "specwright.runArtifacts": stored }), logger);
     expect(store.list().map((a) => a.id)).toEqual(["good", "also-good"]);
-    expect(store.latestOutcome("T-9")).toBe("failed");
+    expect(store.list()[1]?.results).toEqual([expect.objectContaining({ testKey: "T-9", outcome: "failed" })]);
   });
 
   it("hydrates old and new selection shapes without rewriting their meaning", () => {
@@ -768,7 +760,7 @@ describe("testKey threading and preflight decisions", () => {
     expect(unmapped?.testKey).toBeUndefined();
   });
 
-  it("threads the resolver factory through a captured batch so latestOutcome lights up", () => {
+  it("keeps the resolved test key and outcome on the latest captured artifact", () => {
     const store = new RunArtifactStore(fakeMemento(), logger);
     const factory = vi.fn((): ArtifactKeyResolver =>
       (scenario) => scenario.name === "Logs in" ? { scenario, testKey: "CALC-7" } : undefined
@@ -779,7 +771,7 @@ describe("testKey threading and preflight decisions", () => {
     const sealed = store.sealBatch(batch, "complete");
     expect(factory).toHaveBeenCalledWith();
     expect(sealed?.results[0]?.testKey).toBe("CALC-7");
-    expect(store.latestOutcome("CALC-7")).toBe("failed");
+    expect(store.latest()?.results).toEqual([expect.objectContaining({ testKey: "CALC-7", outcome: "failed" })]);
   });
 
   it("normalizes a relative report path before resolving its mapped key", () => {

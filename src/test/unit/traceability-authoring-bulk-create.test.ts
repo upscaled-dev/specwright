@@ -771,8 +771,9 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
   });
 
   it("counts the scenarios a cancellation never reached, so a stopped batch never reads as a whole one", async () => {
-    fakeWorkspace();
+    const editor = fakeWorkspace();
     acceptConfirm();
+    const dispose = vi.fn();
     let cancel = (): void => {};
     vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) =>
       (task as (p: unknown, t: unknown) => Thenable<unknown>)(
@@ -781,7 +782,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
           isCancellationRequested: false,
           onCancellationRequested: (cb: () => void) => {
             cancel = cb;
-            return { dispose: () => {} };
+            return { dispose };
           },
         }
       )
@@ -802,7 +803,10 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
 
     await commands.bulkCreateTests();
 
-    expect(specs).toHaveLength(2);
+    expect(specs.map(({ summary }) => summary)).toEqual(["Ship", "Refund"]);
+    expect(editor.text()).toBe(SOURCE.replace("Scenario: Ship", "@TEST_CALC-1\nScenario: Ship")
+      .replace("Scenario: Refund", "@TEST_CALC-2\nScenario: Refund"));
+    expect(dispose).toHaveBeenCalledOnce();
     expect(String(warn.mock.calls.at(-1)?.[0])).toBe("Created 2 Xray tests, 2 not attempted.");
     // Nothing failed, so nothing was logged: offering the output channel would send the user nowhere.
     expect(warn.mock.calls.at(-1)?.[1]).toBeUndefined();
@@ -947,6 +951,35 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(associations.addTestsToContainer).toHaveBeenCalledOnce();
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Created tests remain: CALC-9, CALC-9. The outcome of adding tests to Test Set CALC-111 is unknown"));
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Association not attempted for Test Plan CALC-222"));
+  });
+
+  it("preserves the partial create report and reconciliation when progress cleanup fails", async () => {
+    const editor = fakeWorkspace();
+    acceptConfirm();
+    const dispose = vi.fn(() => {throw new Error("private host data");});
+    vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) => task(
+      { report: () => {} },
+      { isCancellationRequested: false, onCancellationRequested: () => ({ dispose }) }
+    ));
+    const ambiguity = new RemoteOutcomeUnknownError("Creating a test", "RIV-91");
+    const create = vi.fn(async (spec: NewTestSpec) => {
+      if (spec.summary === "Checkout") {return { key: "CALC-72", warnings: [] };}
+      throw ambiguity;
+    });
+    const { commands, specs, recoveries, logger } = rig({ create });
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const logWarning = vi.spyOn(logger, "warn");
+
+    await commands.bulkCreateTests();
+
+    expect(specs.map(({ summary }) => summary)).toEqual(["Checkout", "Log in"]);
+    expect(editor.text()).toBe(SOURCE.replace("Scenario: Checkout", "@TEST_CALC-72\nScenario: Checkout"));
+    expect(recoveries).toEqual([{ project: "CALC" }]);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining(
+      `Confirmed creation of 1 Xray test. The create outcome is unknown for “Log in”. ${ambiguity.recoveryMessage}`
+    ));
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(logWarning.mock.calls).toEqual([["Could not dispose the progress cancellation listener."]]);
   });
 
   // The real client and adapter boundary, with only the network replaced.

@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { withCancellableProgress } from "./cancellable-progress";
 import { remoteOutcomeUnknown } from "../core/workspace-trust";
 import { describeContainerAdd, validateContainerTargetKey } from "../traceability/container-add-flow";
 import { containerMemberIssueId, resolveContainerMembers } from "../traceability/container-create-flow";
@@ -43,38 +44,38 @@ export class RemoteWriteCancellation extends Error {
 export function runContainerWrite<T>(
   title: string,
   write: (signal: AbortSignal) => Promise<T>,
+  logger: Logger,
   parentSignal?: AbortSignal
 ): Promise<T> {
-  return Promise.resolve(vscode.window.withProgress(
+  const controller = new AbortController();
+  return withCancellableProgress(
     {
       location: vscode.ProgressLocation.Notification,
       title,
       cancellable: true,
     },
-    async (_progress, token): Promise<T> => {
-      const controller = new AbortController();
+    async (_progress, signal): Promise<T> => {
       const abort = (): void => controller.abort();
-      const subscription = token.onCancellationRequested(abort);
       parentSignal?.addEventListener("abort", abort, { once: true });
-      if (token.isCancellationRequested || parentSignal?.aborted) {controller.abort();}
       try {
-        if (controller.signal.aborted) {throw new RemoteWriteCancellation(false);}
-        const result = await write(controller.signal);
-        if (controller.signal.aborted) {throw new RemoteWriteCancellation(true);}
+        if (parentSignal?.aborted) {abort();}
+        if (signal.aborted) {throw new RemoteWriteCancellation(false);}
+        const result = await write(signal);
+        if (signal.aborted) {throw new RemoteWriteCancellation(true);}
         return result;
       } catch (error) {
         if (error instanceof RemoteWriteCancellation || remoteOutcomeUnknown(error)) {throw error;}
-        if (controller.signal.aborted) {throw new RemoteWriteCancellation(true);}
+        if (signal.aborted) {throw new RemoteWriteCancellation(true);}
         throw error;
       } finally {
-        subscription.dispose();
         parentSignal?.removeEventListener("abort", abort);
       }
-    }
-  ));
+    },
+    { controller, logger }
+  );
 }
 
-function projectTarget(site: string, project: string): string {
+export function projectTarget(site: string, project: string): string {
   return site !== "" ? `project ${project} on ${site}` : `project ${project}`;
 }
 
@@ -107,30 +108,29 @@ function resolveExistingContainer(
   kind: TestContainerKind,
   noun: string,
   key: string,
-  resolve: ResolveContainer
+  resolve: ResolveContainer,
+  logger: Logger
 ): Promise<ContainerLookup> {
-  return Promise.resolve(vscode.window.withProgress(
+  return withCancellableProgress(
     {
       location: vscode.ProgressLocation.Notification,
       title: `Resolving ${noun} ${key}…`,
       cancellable: true,
     },
-    async (_progress, token): Promise<ContainerLookup> => {
-      const controller = new AbortController();
-      token.onCancellationRequested(() => controller.abort());
-      if (token.isCancellationRequested) {controller.abort();}
-      if (controller.signal.aborted) {return { kind: "cancelled" };}
+    async (_progress, signal): Promise<ContainerLookup> => {
+      if (signal.aborted) {return { kind: "cancelled" };}
       try {
-        const target = await resolve(kind, key, controller.signal);
-        return controller.signal.aborted
+        const target = await resolve(kind, key, signal);
+        return signal.aborted
           ? { kind: "cancelled" }
           : { kind: "completed", target };
       } catch (error) {
-        if (controller.signal.aborted) {return { kind: "cancelled" };}
+        if (signal.aborted) {return { kind: "cancelled" };}
         throw error;
       }
-    }
-  ));
+    },
+    { logger }
+  );
 }
 
 async function confirmAppend(
@@ -207,7 +207,7 @@ export async function promptExistingContainer(
   }
   let lookup: ContainerLookup;
   try {
-    lookup = await resolveExistingContainer(kind, noun, checked.key, resolve);
+    lookup = await resolveExistingContainer(kind, noun, checked.key, resolve, logger);
   } catch (error) {
     logger.error(`Resolving a ${noun} failed`, { key: checked.key, error: errMsg(error) });
     vscode.window.showErrorMessage(`Could not resolve ${noun} ${checked.key}: ${errMsg(error)}`);
@@ -253,7 +253,8 @@ export async function runContainerAddCommand(
   if (!(await confirmAppend(noun, resolved.key, project, keys.length, adapter.label, deps.siteUrl()))) {return;}
   try {
     const result = await runContainerWrite(`Adding selected tests to ${adapter.label} ${noun} ${resolved.key}…`, (signal) =>
-      add(kind, resolved.issueId, members.issueIds, signal)
+      add(kind, resolved.issueId, members.issueIds, signal),
+      logger
     );
     const report = describeContainerAdd(noun, resolved.key, keys.length, result);
     const diagnostics = result.warning === undefined ? [] : [result.warning];

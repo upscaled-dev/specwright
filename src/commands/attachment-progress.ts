@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { withCancellableProgress } from "./cancellable-progress";
 import { formatAttachmentSize } from "../webview/jira-attachment-policy";
 import type { AttachmentSealProgress } from "../traceability/attachment-spool";
 import {
@@ -77,19 +78,13 @@ export async function uploadJiraAttachmentsWithProgress(
   });
   try {
     try {
-      return await vscode.window.withProgress(
+      return await withCancellableProgress(
         { location: vscode.ProgressLocation.Notification, title: "Uploading Jira attachments…", cancellable: true },
-        async (notification, token) => {
-          const abortFromToken = (): void => controller.abort();
-          const cancellation = token.onCancellationRequested(abortFromToken);
-          if (token.isCancellationRequested) {abortFromToken();}
+        (notification) => {
           observe = progressReporter(notification, deps.onProgress);
-          try {
-            return await start();
-          } finally {
-            try {cancellation.dispose();} catch { /* optional cancellation subscription */ }
-          }
-        }
+          return start();
+        },
+        { controller, logger: deps.logger }
       );
     } catch {
       return await start();

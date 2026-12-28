@@ -786,7 +786,8 @@ export class TraceabilityPublishCommands {
       initiatedBy,
       snapshot.links.map((link) => link.scenario),
       () => matchesPreflight(snapshot, this.deps.subsystem()?.getSnapshot()),
-      (output, failure) => logCapturedRunOutput(this.logger, "Traceability batch", output, failure)
+      (output, failure) => logCapturedRunOutput(this.logger, "Traceability batch", output, failure),
+      this.logger
     );
     return artifactId === undefined
       ? undefined

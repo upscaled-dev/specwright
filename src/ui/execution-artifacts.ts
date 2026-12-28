@@ -1,13 +1,12 @@
 import { EventEmitter, type Event } from "vscode";
 import type { ExecutionSelectionOwner } from "../core/execution-engine";
-import type { RunArtifact, RunArtifactOutcome } from "../traceability/contracts";
+import type { RunArtifact } from "../traceability/contracts";
 import type { RunArtifactStore } from "../traceability/run-artifact-store";
 
 export interface ExecutionArtifactCatalog {
   readonly onDidChange: Event<void>;
   list(): RunArtifact[];
   latest(): RunArtifact | undefined;
-  latestOutcome(testKey: string): RunArtifactOutcome | undefined;
   coverageGapAfter(): string | null | undefined;
   clear(): number;
 }
@@ -30,9 +29,6 @@ export class SelectedArtifactCatalog implements ExecutionArtifactCatalog {
   public list(): RunArtifact[] {return this.selected()?.list() ?? [];}
   public latest(): RunArtifact | undefined {return this.selected()?.latest();}
   public coverageGapAfter(): string | null | undefined {return this.selected()?.coverageGapAfter();}
-  public latestOutcome(testKey: string): RunArtifactOutcome | undefined {
-    return this.selected()?.latestOutcome(testKey);
-  }
   public clear(): number {return this.selected()?.clear() ?? 0;}
   public dispose(): void {
     this.subscriptions.forEach((subscription) => subscription.dispose());

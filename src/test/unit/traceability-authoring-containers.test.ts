@@ -229,16 +229,23 @@ describe("TraceabilityAuthoringCommands container creates", () => {
     ]);
   });
 
-  it("surfaces a failed create as an error and logs it", async () => {
+  it("surfaces the original create failure when progress cleanup throws", async () => {
     nameAndConfirm("Test Set");
+    const dispose = vi.fn(() => {throw new Error("private host data");});
+    vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) =>
+      task({ report: () => {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose }) })
+    );
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const { commands, logger } = containerRig({ create: () => Promise.reject(new Error("permission denied")) });
     const logged = vi.spyOn(logger, "error");
+    const logWarning = vi.spyOn(logger, "warn");
 
     await commands.createTestSet();
 
     expect(String(error.mock.calls[0]?.[0])).toBe("Could not create this Test Set: permission denied");
     expect(logged.mock.calls[0]?.[1]).toMatchObject({ project: "CALC" });
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(logWarning.mock.calls).toEqual([["Could not dispose the progress cancellation listener."]]);
   });
 
   it("does not start the POST or report an ambiguous result when progress was already cancelled", async () => {
@@ -455,6 +462,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
 
   it("exits silently when target resolution is cancelled in flight", async () => {
     const warn = targetAndConfirm("Test Plan", "CALC-91");
+    const dispose = vi.fn();
     let cancel = (): void => {};
     vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) =>
       (task as (progress: unknown, token: unknown) => Thenable<unknown>)(
@@ -463,7 +471,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
           isCancellationRequested: false,
           onCancellationRequested: (listener: () => void) => {
             cancel = listener;
-            return { dispose: () => {} };
+            return { dispose };
           },
         }
       )
@@ -483,6 +491,7 @@ describe("TraceabilityAuthoringCommands existing containers", () => {
     expect(resolve).toHaveBeenCalledOnce();
     expect(additions).toEqual([]);
     expect(warn).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledOnce();
   });
 
   it("discards a target returned while its resolution is being cancelled", async () => {

@@ -630,15 +630,6 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     return this.artifacts.find(({ id }) => id === this.gapAfter || id === this.firstRunBeforeUnreadable)?.id;
   }
 
-  public latestOutcome(testKey: string): RunArtifactOutcome | undefined {
-    for (const artifact of this.artifacts) {
-      for (const result of artifact.results) {
-        if (result.testKey === testKey) {return result.outcome;}
-      }
-    }
-    return undefined;
-  }
-
   // Preserve the boundary as newer artifacts arrive, until the old history drops out of the buffer.
   private persist(): void {
     this.saveHistory();

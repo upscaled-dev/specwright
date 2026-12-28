@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { projectTarget } from "./traceability-container-add-command";
 import { ExtensionConfig } from "../core/extension-config";
 import {
   BoardDropResolution,
@@ -443,7 +444,7 @@ export class TraceabilityLinkCommands {
     providerLabel: string,
     targets: readonly TestContainerTarget[]
   ): Promise<boolean> {
-    const target = site !== "" ? `project ${project} on ${site}` : `project ${project}`;
+    const target = projectTarget(site, project);
     const choice = await vscode.window.showWarningMessage(
       `Create a new ${providerLabel} test in ${target} from "${scenarioName}"?${testCreateAssociationConfirmation(targets)}`,
       { modal: true },

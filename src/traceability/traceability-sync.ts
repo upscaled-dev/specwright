@@ -23,15 +23,15 @@ export interface TraceabilitySyncDeps {
  * not an error; the caller reports it as information rather than a failure.
  */
 export async function runTraceabilitySync(deps: TraceabilitySyncDeps): Promise<TraceabilitySyncResult> {
+  const cancelled: TraceabilitySyncResult = { ok: true, message: "Sync cancelled.", cancelled: true };
+  if (deps.signal.aborted) {return cancelled;}
   try {
     await deps.metadata.sync(deps.scope, deps.signal, deps.onProgress);
   } catch (error) {
     deps.logger.error(`Traceability sync failed: ${errMsg(error)}`);
     return { ok: false, message: "Sync failed: see the output channel for details.", cancelled: false };
   }
-  if (deps.signal.aborted) {
-    return { ok: true, message: "Sync cancelled.", cancelled: true };
-  }
+  if (deps.signal.aborted) {return cancelled;}
   const snapshot = deps.metadata.snapshot();
   if (snapshot.errors.length > 0) {
     for (const message of snapshot.errors) {
