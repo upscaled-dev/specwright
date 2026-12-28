@@ -1,7 +1,7 @@
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
 import { OutlineExampleRow, OutlineStub, RegularScenario, Scenario } from "../types/index";
-import { countLabel, detailsTag, renderFooter, renderMasthead } from "./brand";
-import { codeSpan, compareText, portableSource, tableCell } from "./catalog-text";
+import { countLabel, detailsTag, pushBlock, renderFooter, renderMasthead } from "./brand";
+import { codeSpan, compareText, escapeMarkdownProse, portableSource, tableCell } from "./catalog-text";
 import { escapeHtml } from "./html-escape";
 import { MarkdownSlugger } from "./markdown-slugger";
 
@@ -190,7 +190,7 @@ function renderSummary(
     "## Summary",
   ];
   if (filterNote) {
-    lines.push(`_${escapeHtml(filterNote)}_`, "");
+    lines.push(`_${escapeMarkdownProse(filterNote)}_`, "");
   }
 
   const folderCol = multiRoot ? "| Folder " : "";
@@ -300,7 +300,7 @@ function renderTagIndex(
     "## Browse by tag",
   ];
   for (const [tag] of sorted) {
-    lines.push(`- **${escapeHtml(tag)}**`);
+    lines.push(`- **${escapeMarkdownProse(tag)}**`);
     for (const link of featuresByTag.get(tag) ?? []) {lines.push(`  - ${link}`);}
   }
   lines.push("", "</details>");
@@ -375,7 +375,7 @@ function unitMatches(unit: Unit, filter: Set<string> | undefined): boolean {
 function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[], slugger: MarkdownSlugger): string[] {
   const heading = (title: string) => {
     slugger.slug(title);
-    return `${scenarioLevel} ${escapeHtml(title)}`;
+    return `${scenarioLevel} ${escapeMarkdownProse(title)}`;
   };
   if (unit.kind === "regular") {
     return renderScenarioLines(
@@ -420,10 +420,10 @@ function renderUnit(unit: Unit, scenarioLevel: string, rawLines: string[], slugg
 
 function renderScenarioLines(heading: string, tags: string[], steps: string[]): string[] {
   const lines = [heading];
-  if (tags.length > 0) {lines.push(`Tags: ${tags.join(" ")}`);}
+  if (tags.length > 0) {lines.push(`Tags: ${escapeMarkdownProse(tags.join(" "))}`);}
   // Steps are prose list items, so outline placeholders like `<user>` must be entity-escaped
   // or the renderer swallows them as HTML tags.
-  for (const step of steps) {lines.push(`- ${escapeHtml(step)}`);}
+  for (const step of steps) {lines.push(`- ${escapeMarkdownProse(step)}`);}
   return lines;
 }
 
@@ -436,7 +436,7 @@ function outlineLevelTags(row: OutlineExampleRow): string[] {
 }
 
 function examplesLabel(row: OutlineExampleRow): string {
-  return row.examplesBlockName ? `Examples: ${escapeHtml(row.examplesBlockName)}` : "Examples:";
+  return row.examplesBlockName ? `Examples: ${escapeMarkdownProse(row.examplesBlockName)}` : "Examples:";
 }
 
 // The table is copied straight from the source so cell alignment survives. The parsed rows say
@@ -446,10 +446,4 @@ function examplesTable(rawLines: string[], rows: OutlineExampleRow[]): string[] 
   const header = rawLines.slice(block).map((line) => line.trim())
     .find((line) => line.startsWith("|") && line.endsWith("|"));
   return [header ?? "", ...rows.map((row) => (rawLines[row.lineNumber - 1] ?? "").trim())];
-}
-
-function pushBlock(out: string[], block: string[]): void {
-  if (block.length === 0) {return;}
-  if (out.length > 0) {out.push("");}
-  for (const line of block) {out.push(line);}
 }

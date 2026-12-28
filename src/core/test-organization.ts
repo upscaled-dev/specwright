@@ -8,6 +8,22 @@ function fileBasename(filePath: string): string {
   return path.win32.basename(filePath);
 }
 
+function groupByFile(scenarios: readonly Scenario[], kind: "file" | "feature"): TestGroup[] {
+  const files = new Map<string, Scenario[]>();
+  for (const scenario of scenarios) {
+    const filePath = scenario.filePath;
+    const group = files.get(filePath);
+    if (group) {group.push(scenario);}
+    else {files.set(filePath, [scenario]);}
+  }
+  return Array.from(files, ([filePath, fileScenarios]) => ({
+    id: `group:${kind}:${filePath}`,
+    label: fileBasename(filePath),
+    description: `${fileScenarios.length} scenario(s) in ${filePath}`,
+    scenarios: fileScenarios,
+  }));
+}
+
 export class TagBasedOrganization implements TestOrganizationStrategy {
   private logger: Logger;
 
@@ -153,32 +169,7 @@ export class FileBasedOrganization implements TestOrganizationStrategy {
         scenarioCount: scenarios.length,
       });
 
-      // Group scenarios by their file path
-      const fileGroups = new Map<string, Scenario[]>();
-
-      for (const scenario of scenarios) {
-        const filePath = scenario.filePath;
-        if (!fileGroups.has(filePath)) {
-          fileGroups.set(filePath, []);
-        }
-        const group = fileGroups.get(filePath);
-        if (group) {
-          group.push(scenario);
-        }
-      }
-
-      const groups: TestGroup[] = [];
-
-      // Create groups for each file
-      for (const [filePath, fileScenarios] of fileGroups) {
-        const fileName = fileBasename(filePath);
-        groups.push({
-          id: `group:file:${filePath}`,
-          label: fileName,
-          description: `${fileScenarios.length} scenario(s) in ${filePath}`,
-          scenarios: fileScenarios,
-        });
-      }
+      const groups = groupByFile(scenarios, "file");
 
       this.logger.debug("File-based organization completed", {
         groupCount: groups.length,
@@ -357,25 +348,7 @@ export class FeatureBasedOrganization implements TestOrganizationStrategy {
     this.logger.debug("Organizing tests by feature file (hierarchical)", {
       scenarioCount: scenarios.length,
     });
-    // Group scenarios by their file path
-    const fileGroups = new Map<string, Scenario[]>();
-    for (const scenario of scenarios) {
-      const filePath = scenario.filePath;
-      if (!fileGroups.has(filePath)) {
-        fileGroups.set(filePath, []);
-      }
-      fileGroups.get(filePath)?.push(scenario);
-    }
-    const groups: TestGroup[] = [];
-    for (const [filePath, fileScenarios] of fileGroups) {
-      const fileName = fileBasename(filePath);
-      groups.push({
-        id: `group:feature:${filePath}`,
-        label: fileName,
-        description: `${fileScenarios.length} scenario(s) in ${filePath}`,
-        scenarios: fileScenarios,
-      });
-    }
+    const groups = groupByFile(scenarios, "feature");
     this.logger.debug("Feature-based (hierarchical) organization completed", {
       groupCount: groups.length,
       totalScenarios: scenarios.length,

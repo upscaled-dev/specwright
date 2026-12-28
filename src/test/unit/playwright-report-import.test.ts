@@ -9,6 +9,7 @@ import { TestInsightsHistory } from "../../test-insights/history";
 import { TestInsights } from "../../test-insights/panel";
 import { parseImportedPlaywrightReport, readImportedPlaywrightReport } from "../../test-insights/playwright-report-import";
 import { FeatureParser } from "../../parsers/feature-parser";
+import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import { Logger } from "../../utils/logger";
 import { insightsCsv } from "../../webview/test-insights-csv";
 import { PLAYWRIGHT_IMPORT_COMMAND } from "../../webview/test-insights-protocol";
@@ -174,6 +175,44 @@ it("keeps timed out, interrupted, skipped, and expected timeout outcomes distinc
   const parsed = parseImportedPlaywrightReport(raw);
   expect(parsed).toMatchObject({ state: "partial" });
   expect(parsed.results.map(({ status }) => status)).toEqual(["P", "T", "I", "S"]);
+});
+
+it("shares retry interpretation while keeping import and live-report display distinctions", () => {
+  const raw = report();
+  const templates = raw.suites[0]!.specs;
+  const attempts = [
+    ["Recovered failure", "passed", ["failed", "passed"]],
+    ["Expected failure", "failed", ["passed", "failed"]],
+    ["Expected timeout", "timedout", ["failed", "timedout"]],
+    ["Interrupted", "passed", ["interrupted"]],
+    ["Pending", "passed", []],
+  ] as const;
+  raw.suites[0]!.specs = attempts.map(([title, expectedStatus, statuses], i) => ({
+    ...templates[0]!,
+    title,
+    line: i + 1,
+    tests: [{
+      ...templates[0]!.tests[0]!,
+      expectedStatus,
+      results: statuses.map((status) => ({ status, duration: 1 })),
+    }],
+  }));
+  raw.stats = { ...raw.stats, expected: 0, unexpected: 0, flaky: 3, skipped: 2 };
+
+  const live = PlaywrightJsonParser.create(Logger.create()).parse(JSON.stringify(raw));
+  expect(live.map(({ scenarioName, status, outcome, flaky }) => [scenarioName, status, outcome, flaky])).toEqual([
+    ["Recovered failure", "passed", undefined, true],
+    ["Expected failure", "passed", undefined, true],
+    ["Expected timeout", "passed", "timed-out", true],
+    ["Interrupted", "failed", "interrupted", undefined],
+    ["Pending", "skipped", undefined, undefined],
+  ]);
+  expect(parseImportedPlaywrightReport(raw).results.map(({ name, status }) => [name, status])).toEqual([
+    ["Recovered failure", "R"], ["Expected failure", "R"], ["Expected timeout", "P"], ["Interrupted", "I"], ["Pending", "U"],
+  ]);
+
+  raw.suites[0]!.specs[0]!.tests[0]!.results[0]!.status = "unknown";
+  expect(() => parseImportedPlaywrightReport(raw)).toThrow("unsupported test result status");
 });
 
 it("rejects invalid timing, nesting, suite, result, and outcome shapes", () => {

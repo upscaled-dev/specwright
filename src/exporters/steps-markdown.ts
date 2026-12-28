@@ -1,4 +1,4 @@
-import { countLabel, detailsTag, renderFooter, renderMasthead } from "./brand";
+import { countLabel, detailsTag, pushBlock, renderFooter, renderMasthead } from "./brand";
 import { codeSpan, compareText, portableSource } from "./catalog-text";
 import { MarkdownSlugger } from "./markdown-slugger";
 
@@ -149,10 +149,4 @@ function sourceSpan(def: StepDefExport): string {
 function usageSuffix(count: number): string {
   const base = count === 1 ? "1 use" : `${count} uses`;
   return count === 0 ? `${base} _(unused)_` : base;
-}
-
-function pushBlock(out: string[], block: string[]): void {
-  if (block.length === 0) {return;}
-  if (out.length > 0) {out.push("");}
-  for (const line of block) {out.push(line);}
 }

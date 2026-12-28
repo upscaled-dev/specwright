@@ -483,7 +483,7 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-function processGroupExists(pid: number): boolean {
+export function processGroupExists(pid: number): boolean {
   try {
     process.kill(-pid, 0);
     return true;

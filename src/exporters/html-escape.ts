@@ -5,5 +5,5 @@
  * is safe there and entities would render literally.
  */
 export function escapeHtml(text: string): string {
-  return text.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }

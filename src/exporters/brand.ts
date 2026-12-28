@@ -1,3 +1,5 @@
+import { plural } from "../utils/text";
+
 /**
  * The Specwright mark, inlined as a self-contained data URI so an exported catalog
  * carries its own logo with no external asset to ship alongside the .md file. It is the
@@ -50,6 +52,12 @@ export function detailsTag(collapsed?: boolean): string {
 }
 
 /** English pluralization for a count + noun, e.g. `countLabel(1, "feature")` → "1 feature". */
-export function countLabel(count: number, singular: string, plural = `${singular}s`): string {
-  return `${count} ${count === 1 ? singular : plural}`;
+export function countLabel(count: number, singular: string, many?: string): string {
+  return `${count} ${plural(count, singular, many)}`;
+}
+
+export function pushBlock(out: string[], block: readonly string[]): void {
+  if (block.length === 0) {return;}
+  if (out.length > 0) {out.push("");}
+  for (const line of block) {out.push(line);}
 }

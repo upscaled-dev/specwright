@@ -12,6 +12,7 @@ import {
   type ProcessIdentity,
   type ProcessMember,
 } from "./windows-process-tree";
+import { processGroupExists } from "./bounded-command-runner";
 
 const MAX_ADMISSION_ENTRIES = 256;
 const MAX_ADMISSION_RECORDS = 64;
@@ -136,15 +137,6 @@ function readLease(value: unknown): StoredLease | "unprovable" | undefined {
   if (!Array.isArray(survivors) || !survivors.every(readsAsMember)) {return undefined;}
   if (survivors.length === 0) {return candidate["cohort"] === undefined ? "unprovable" : undefined;}
   return candidate as StoredLease;
-}
-
-function defaultProcessGroupExists(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
 }
 
 /** One durable file per lease, so independent extension hosts never overwrite each other. */
@@ -347,7 +339,7 @@ export class ExecutionAdmission {
     private readonly store?: AdmissionStore,
     options: ExecutionAdmissionOptions = {}
   ) {
-    this.groupExists = options.processGroupExists ?? defaultProcessGroupExists;
+    this.groupExists = options.processGroupExists ?? processGroupExists;
     this.processTable = options.processTable ?? readProcessTable;
     this.logger = options.logger;
     const resolveBootId = options.bootId ?? systemBootId;

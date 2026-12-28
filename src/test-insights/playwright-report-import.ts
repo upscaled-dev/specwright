@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { resolveTestStatus } from "../core/test-result-status";
 import { readPlaywrightReport } from "../utils/playwright-report-reader";
-import { isAbsolutePathKey, normalizePathKey } from "../utils/playwright-json-parser";
+import { isAbsolutePathKey, normalizePathKey, summarizePlaywrightAttempts } from "../utils/playwright-json-parser";
 import { INSIGHTS_RESULT_LIMIT, type InsightReportRun, type InsightResult, type InsightState, type InsightStatus } from "../webview/test-insights-protocol";
 import { INSIGHTS_SUMMARY_BYTES_LIMIT } from "./capture";
 
@@ -39,25 +38,20 @@ function sourcePath(value: string, root: string | undefined): string {
   if (isAbsolutePathKey(normalized)) {return normalized.split("/").at(-1) ?? "";}
   return normalized;
 }
-function finalStatus(results: readonly JsonObject[], expected: string | undefined): InsightStatus {
-  if (!results.length) {return "U";}
-  for (const result of results) {
-    const status = text(result["status"])?.toLowerCase();
-    if (!status || !["passed", "failed", "skipped", "timedout", "interrupted"].includes(status)) {
-      throw new Error("has an unsupported test result status.");
-    }
+function attemptStatus(result: JsonObject | undefined): string {
+  const status = text(result?.["status"])?.toLowerCase();
+  if (!status || !["passed", "failed", "skipped", "timedout", "interrupted"].includes(status)) {
+    throw new Error("has an unsupported test result status.");
   }
-  const final = text(results.at(-1)?.["status"])?.toLowerCase();
-  if (final === "timedout") {return expected?.toLowerCase() === "timedout" ? "P" : "T";}
-  if (final === "interrupted") {return "I";}
-  if (final === "skipped") {return "S";}
-  if (final !== "passed" && final !== "failed") {throw new Error("has an unsupported test result status.");}
-  const passed = resolveTestStatus(final, expected) === "passed";
-  const retried = passed && results.slice(0, -1).some((result) => {
-    const status = text(result["status"])?.toLowerCase();
-    return status && status !== "skipped" && resolveTestStatus(status, expected) === "failed";
-  });
-  return passed ? retried ? "R" : "P" : "F";
+  return status;
+}
+function finalStatus(attempts: readonly string[], expected: string): InsightStatus {
+  if (!attempts.length) {return "U";}
+  const { status, outcome, flaky } = summarizePlaywrightAttempts(attempts, expected, (actual) => actual);
+  if (outcome === "timed-out") {return status === "passed" ? "P" : "T";}
+  if (outcome === "interrupted") {return "I";}
+  if (status === "skipped") {return "S";}
+  return status === "passed" ? flaky ? "R" : "P" : "F";
 }
 function projectEnvironments(config: JsonObject | undefined): ReadonlyMap<string, string> {
   const environments = new Map<string, string>();
@@ -110,9 +104,9 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
         if (!test || !attempts || attempts.some((attempt) => !attempt)) {throw new Error("contains invalid test results.");}
         if (rows.length >= INSIGHTS_RESULT_LIMIT) {throw new Error(`exceeds the ${INSIGHTS_RESULT_LIMIT.toLocaleString()} result limit.`);}
         const expected = text(test["expectedStatus"], 32)?.toLowerCase() ?? "passed";
-        const status = finalStatus(attempts as JsonObject[], expected);
+        const statuses = attempts.map(attemptStatus);
+        const status = finalStatus(statuses, expected);
         // Reporter totals classify the whole retry sequence, even when the final attempt skipped.
-        const statuses = attempts.map(attempt => text(attempt?.["status"])?.toLowerCase());
         const executed = statuses.filter(value => value !== "skipped" && value !== "interrupted");
         if (!executed.length) {outcomes.skipped++;}
         else if (executed.every(value => value === expected)) {outcomes.expected++;}
@@ -123,7 +117,7 @@ function rowsFromReport(raw: JsonObject): { startedAt: number; elapsedMs: number
         const environment = projectId ? environments.get(projectId) ?? "" : "";
         const sourceIdentity = sourcePath(file, root);
         const source = `${sourceIdentity.slice(-MAX_TEXT)}${line ? `:${line}` : ""}`;
-        const startedAttempts = attempts.filter((attempt) => text(attempt?.["status"])?.toLowerCase() !== "skipped");
+        const startedAttempts = attempts.filter((_attempt, index) => statuses[index] !== "skipped");
         if (startedAttempts.some((attempt) => attempt?.["duration"] !== undefined && number(attempt?.["duration"]) === undefined)) {
           throw new Error("has an unsafe test duration.");
         }

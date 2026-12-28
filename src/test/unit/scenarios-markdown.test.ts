@@ -1,3 +1,5 @@
+import { JSDOM } from "jsdom";
+import { marked } from "marked";
 import { describe, it, expect, vi } from "vitest";
 import { renderScenariosMarkdown } from "../../exporters/scenarios-markdown";
 import { renderFooter, renderMasthead } from "../../exporters/brand";
@@ -31,6 +33,128 @@ const PROFILE = [
 ].join("\n");
 
 describe("renderScenariosMarkdown", () => {
+  it("renders literal entities in prose and keeps the feature anchor and raw Examples code", async () => {
+    const feature = "Cards & bills &amp; <detail>";
+    const catalog = renderScenariosMarkdown([{ features: [{
+      pathRel: "features/pay.feature",
+      rawText: [
+        `Feature: ${feature}`, "  Scenario: Tax & fees &copy;", "    Given I read &lt; & <raw>",
+        "  Scenario Outline: Pay & report <currency>", "    Given I enter <currency>",
+        "    Examples: Rates &copy;", "      | currency |", "      | &lt;EUR&gt; |",
+      ].join("\n"),
+    }] }]);
+    const { window } = new JSDOM(await marked.parse(catalog));
+    try {
+      const { document } = window;
+      const link = [...document.querySelectorAll("a")].find((item) => item.textContent === feature);
+      expect(link?.getAttribute("href")).toBe("#specwright-cards--bills-amp-detail");
+      expect(document.getElementById("specwright-cards--bills-amp-detail")).not.toBeNull();
+      expect([...document.querySelectorAll("h2, summary strong, td")].filter((node) => node.textContent === feature))
+        .toHaveLength(3);
+      expect([...document.querySelectorAll("h3")].map((node) => node.textContent)).toEqual([
+        "Scenario: Tax & fees &copy;", "Scenario Outline: Pay & report <currency>",
+      ]);
+      expect([...document.querySelectorAll("li")].map((node) => node.textContent)).toContain("Given I read &lt; & <raw>");
+      expect([...document.querySelectorAll("p")].map((node) => node.textContent)).toContain("Examples: Rates &copy;");
+      expect(document.querySelector("pre code")?.textContent).toBe("| currency |\n| &lt;EUR&gt; |\n");
+    } finally {
+      window.close();
+    }
+  });
+
+  it("keeps inline code literal alongside escaped Markdown prose", async () => {
+    const catalog = renderScenariosMarkdown([{ features: [{
+      pathRel: "features/code.feature",
+      rawText: [
+        "Feature: Decode text",
+        "  Scenario: Decode `a&b <token>` &copy;",
+        "    Given I run `curl 'https://example.org/path?a=1&b=2'` and inspect &copy;",
+        "    When an unmatched ``` precedes `` a`b &copy; <raw> `` and <outside>",
+        "    Then an unclosed ` keeps &lt; and <unsafe> visible",
+        "    And a literal \\` gives way to `a&b <inside>`",
+      ].join("\n"),
+    }] }]);
+    const { window } = new JSDOM(await marked.parse(catalog));
+    try {
+      const { document } = window;
+      expect(document.querySelector("h3")?.textContent).toBe("Scenario: Decode a&b <token> &copy;");
+      expect([...document.querySelectorAll("h3 code, li code")].map((code) => code.textContent)).toEqual([
+        "a&b <token>", "curl 'https://example.org/path?a=1&b=2'", "a`b &copy; <raw>", "a&b <inside>",
+      ]);
+      expect([...document.querySelectorAll("li")].map((node) => node.textContent)).toEqual(expect.arrayContaining([
+        "Given I run curl 'https://example.org/path?a=1&b=2' and inspect &copy;",
+        "When an unmatched ``` precedes a`b &copy; <raw> and <outside>",
+        "Then an unclosed ` keeps &lt; and <unsafe> visible",
+        "And a literal ` gives way to a&b <inside>",
+      ]));
+      expect(document.querySelector("token, raw, outside, unsafe, inside")).toBeNull();
+    } finally {
+      window.close();
+    }
+  });
+
+  it("escapes placeholders between Markdown links and genuine code spans", async () => {
+    const catalog = renderScenariosMarkdown([{ features: [{
+      pathRel: "features/links.feature",
+      rawText: [
+        "Feature: Help",
+        "  Scenario Outline: Select <user>",
+        '    Given I select [backtick](help "Insert `") for <user> and type `A&B` .',
+        '    And [probe](link "a `") <user> and ` .',
+        '    And **[try `A&B <raw>`](help "Hint `")** for <user>',
+        '    And [escaped \\[label\\] and `A&B <raw>`](help "Nested `")',
+        '    And I read <script>no action</script> and `&lt;raw&gt;`',
+        "    Examples:", "      | user |", "      | Ada |",
+      ].join("\n"),
+    }] }]);
+    const { window } = new JSDOM(await marked.parse(catalog));
+    try {
+      const { document } = window;
+      expect([...document.querySelectorAll("li")].slice(-5).map((item) => item.textContent)).toEqual([
+        "Given I select backtick for <user> and type A&B .",
+        "And probe <user> and ` .",
+        "And try A&B <raw> for <user>",
+        "And escaped [label] and A&B <raw>",
+        "And I read <script>no action</script> and &lt;raw&gt;",
+      ]);
+      const links = [...document.querySelectorAll("li a")].filter((link) => link.hasAttribute("title"));
+      expect(links.map((link) => [link.textContent, link.getAttribute("href"), link.getAttribute("title")])).toEqual([
+        ["backtick", "help", "Insert `"], ["probe", "link", "a `"], ["try A&B <raw>", "help", "Hint `"],
+        ["escaped [label] and A&B <raw>", "help", "Nested `"],
+      ]);
+      expect([...document.querySelectorAll("li code")].map((code) => code.textContent))
+        .toEqual(["A&B", "A&B <raw>", "A&B <raw>", "&lt;raw&gt;"]);
+      expect(document.querySelector("li user, li raw, li script")).toBeNull();
+    } finally {
+      window.close();
+    }
+  });
+
+  it("preserves inline code in Examples labels, the summary note, and Markdown cells", async () => {
+    const title = "Inspect `a&b <table>|raw` &copy;";
+    const catalog = renderScenariosMarkdown([{ features: [{
+      pathRel: "features/example.feature",
+      rawText: [
+        `Feature: ${title}`, "  @kind`A&B`x", "  Scenario Outline: Check <code>",
+        "    Given I enter <code>", "    Examples: Rates `EUR&USD <currency>` &copy;",
+        "      | code |", "      | &amp; |",
+      ].join("\n"),
+    }] }], { filterNote: "Selected `a&b <filter>` &copy;" });
+    const { window } = new JSDOM(await marked.parse(catalog));
+    try {
+      const { document } = window;
+      expect([...document.querySelectorAll("p code")].map((code) => code.textContent))
+        .toEqual(["a&b <filter>", "features/example.feature", "A&B", "EUR&USD <currency>"]);
+      expect([...document.querySelectorAll("td code")].map((code) => code.textContent))
+        .toEqual(["a&b <table>|raw", "A&B"]);
+      expect([...document.querySelectorAll("summary strong")].map((label) => label.textContent)).toContain(title);
+      expect(document.querySelector("pre code")?.textContent).toBe("| code |\n| &amp; |\n");
+      expect(document.querySelector("table table, filter, currency")).toBeNull();
+    } finally {
+      window.close();
+    }
+  });
+
   it("writes the same catalog on every host locale and path style", () => {
     const feature = (tag: string) => `Feature: F\n  ${tag}\n  Scenario: S\n    Given x\n`;
     const render = (separator: string) => renderScenariosMarkdown([{ features: ["zebra", "ärende", "apple"].map((name) => ({
@@ -406,7 +530,7 @@ describe("scenario catalog source boundaries", () => {
       "  Scenario: Finished", "    Then complete",
     ].join("\n");
     const md = renderScenariosMarkdown([{ features: [{ pathRel: "accounts.feature", rawText }] }]);
-    expect(md).toContain("Examples: Staff & guests\n```\n| role |\n| staff |\n```");
+    expect(md).toContain("Examples: Staff &amp; guests\n```\n| role |\n| staff |\n```");
     expect(md).toContain("### Scenario: Finished");
     expect(md).not.toContain("Tags:");
   });

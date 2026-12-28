@@ -11,10 +11,11 @@ export class MarkdownSlugger {
 
   public linkedHeading(level: string, title: string): { heading: string; link: string } {
     const { slug, explicit } = this.allocate(title);
-    const text = escapeHtml(title.replaceAll("&", "&amp;")).replaceAll(/[\\`*_[\]~#]/g, "\\$&");
+    const escaped = escapeHtml(title);
+    const text = escaped.replaceAll(/[\\`*_[\]~#]/g, "\\$&");
     // Preserve literal Markdown in the heading and link label. Reserve a separate target if
     // inline formatting or Unicode normalization could change a renderer's automatic ID.
-    const special = text !== escapeHtml(title) || /\p{No}/u.test(title);
+    const special = text !== escaped || title.includes("&") || /\p{No}/u.test(title);
     const target = special ? this.claim(`specwright-${slug}`) : slug;
     const anchor = explicit || special ? `<a id="${target}"></a>\n\n` : "";
     return { heading: `${anchor}${level} ${text}`, link: `[${text}](#${target})` };

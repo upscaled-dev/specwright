@@ -218,6 +218,22 @@ function detailedOutcome(rawStatus: string | undefined): ScenarioOutcome {
   return "passed";
 }
 
+/** Classify one Playwright test entry. Separate project and repeat entries are folded by callers. */
+export function summarizePlaywrightAttempts<Attempt>(
+  attempts: readonly Attempt[],
+  expected: string | undefined,
+  statusOf: (attempt: Attempt) => string | undefined
+): { status: ScenarioStatus; outcome: ScenarioOutcome; flaky: boolean } {
+  const last = attempts.at(-1);
+  if (!last) {return { status: "skipped", outcome: "skipped", flaky: false };}
+  const actual = statusOf(last);
+  const status = resolveTestStatus(actual, expected);
+  const flaky = status === "passed" && attempts.some((attempt, index) =>
+    index < attempts.length - 1 && resolveTestStatus(statusOf(attempt), expected) === "failed"
+  );
+  return { status, outcome: detailedOutcome(actual), flaky };
+}
+
 // path.posix.isAbsolute alone misses normalized win32 drive paths like `C:/repo`.
 export function isAbsolutePathKey(p: string): boolean {
   return path.posix.isAbsolute(p) || /^[A-Za-z]:\//.test(p);
@@ -451,15 +467,8 @@ export class PlaywrightJsonParser {
     const duration = lastResult?.duration;
     const errorMessage = lastResult?.error?.message;
     const stack = lastResult?.error?.stack;
-    const outcome = lastResult ? detailedOutcome(lastResult.status) : "skipped";
-    const status = this.aggregateStatus(test);
+    const { outcome, status, flaky } = summarizePlaywrightAttempts(attempts, test.expectedStatus, (attempt) => attempt.status);
     const unexpectedPass = lastResult?.status?.toLowerCase() === "passed" && test.expectedStatus?.toLowerCase() === "failed";
-    const flaky =
-      status === "passed" &&
-      attempts.length > 1 &&
-      attempts.slice(0, -1).some((attempt) =>
-        resolveTestStatus(attempt.status, test.expectedStatus) === "failed"
-      );
     const attachmentPaths = collectPlaywrightAttachmentPaths(attempts);
     const previousPaths = new Set(collectPlaywrightAttachmentPaths(attempts.slice(0, -1)).map(normalizePathKey));
     const finalAttachmentPaths = status === "failed" && (outcome === "failed" || outcome === "timed-out" || unexpectedPass) && lastResult
@@ -527,20 +536,6 @@ export class PlaywrightJsonParser {
       return null;
     }
     return parseBddSourceData(content, baseDir) ?? null;
-  }
-
-  /**
-   * Status of one test entry, decided from its LAST attempt only. Entries in `results[]` are
-   * retries of the same test, so a [failed, passed] sequence is Playwright's "flaky" case: the
-   * final attempt passed and the run exits 0, so we collapse it to passed (not failed). Empty
-   * results means nothing ran → skipped. Expected failures count as passed, while an expected
-   * failure that unexpectedly passes counts as failed. Cross-entry worst-wins (multi-project /
-   * repeat-each emit separate entries) is applied later in toStatusMap.
-   */
-  private aggregateStatus(test: RawTest): ScenarioStatus {
-    const last = (test.results ?? []).at(-1);
-    if (!last) {return "skipped";}
-    return resolveTestStatus(last.status, test.expectedStatus);
   }
 
   /**
