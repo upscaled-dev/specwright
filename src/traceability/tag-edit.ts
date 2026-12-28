@@ -4,11 +4,12 @@ import { docStringMask, opensScenario, scenarioGherkinSlice, stripCr } from "../
 import { collectTagNames } from "../parsers/tag-regex";
 import { KeyGrammar } from "./contracts";
 import {
-  appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, ownTags, testKeys, type LinkEdit,
+  appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, ownTags, ownTestKeys, testKeys, type LinkEdit,
 } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 import type { Logger } from "../utils/logger";
+import { plural } from "../utils/text";
 
 // What a tag write can answer: the caller's success label, the file already saying it, or a refusal.
 export type TagWrite<Written extends string> = Written | "unchanged" | "rejected";
@@ -47,11 +48,17 @@ function lineAfterSave(before: Declarations, after: Declarations, line: number):
 }
 
 // The one guard on a recorded scenario. A remote create asks it first, so no test is made that the tag
-// write would then refuse.
-export function tagTarget(doc: vscode.TextDocument, scenario: ScenarioRef): { lines: string[] } | { error: string } {
+// write would then refuse. Its line must still declare it, unless `recordedIn` gives the text the line was
+// recorded in: then the scenario may have moved since.
+export function tagTarget(
+  doc: vscode.TextDocument, scenario: ScenarioRef, recordedIn?: string
+): { lines: string[]; ref: ScenarioRef } | { error: string } {
   if (doc.isDirty || doc.isClosed) {return { error: "Save and reopen the feature before trying again." };}
   const text = doc.getText();
-  return declarations(text, scenario).has(scenario.line) ? { lines: text.split("\n") } : { error: "Feature declaration changed" };
+  const declared = declarations(text, scenario);
+  const line = recordedIn === undefined ? scenario.line : lineAfterSave(declarations(recordedIn, scenario), declared, scenario.line);
+  return line !== undefined && declared.has(line) ? { lines: text.split("\n"), ref: { ...scenario, line } }
+    : { error: "Feature declaration changed" };
 }
 
 /** Why no test can be named after this scenario: the parser's stand-in name must not become a remote title. */
@@ -61,15 +68,29 @@ export function titleRefusal(doc: vscode.TextDocument, scenario: ScenarioRef): s
     ? "Give the scenario a title before creating a test from it." : undefined;
 }
 
-/** What a remote create may send: text from a read the guard has checked. Throws the reason when there is none. */
-export async function readCreateSource(scenario: ScenarioRef, grammar: KeyGrammar): Promise<{ doc: vscode.TextDocument; gherkin: string }> {
+// A batch works from the board's untagged scenarios, so it leaves one that was tagged since alone.
+function ownTestRefusal(lines: readonly string[], line: number, grammar: KeyGrammar): string | undefined {
+  const keys = [...new Set(ownTestKeys(lines, line, grammar))];
+  return keys.length === 0 ? undefined : `the scenario already has ${plural(keys.length, "a test tag", "these test tags")}: ${keys.join(", ")}.`;
+}
+
+/**
+ * What a remote create may send: text from a read the guard has checked. Throws the reason when there is none.
+ * `untaggedIn` is the saved text that listed the scenario as untagged: it is found again from there, and
+ * turned down if it has a test tag by now.
+ */
+export async function readCreateSource(
+  scenario: ScenarioRef, grammar: KeyGrammar, untaggedIn?: string
+): Promise<{ doc: vscode.TextDocument; gherkin: string }> {
   const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(scenario.filePath));
-  const target = tagTarget(doc, scenario);
+  const target = tagTarget(doc, scenario, untaggedIn);
   if ("error" in target) {throw new Error(target.error);}
   if (scenario.kind === "examplesBlock") {throw new Error("Create the test from the scenario outline.");}
-  const refusal = titleRefusal(doc, scenario) ?? inheritedTestRefusal(target.lines, scenario.line, grammar);
+  const { lines, ref } = target;
+  const refusal = titleRefusal(doc, ref) ?? (untaggedIn === undefined ? undefined : ownTestRefusal(lines, ref.line, grammar)) ??
+    inheritedTestRefusal(lines, ref.line, grammar);
   if (refusal) {throw new Error(refusal);}
-  return { doc, gherkin: scenarioGherkinSlice(target.lines, scenario.line) };
+  return { doc, gherkin: scenarioGherkinSlice(lines, ref.line) };
 }
 
 const CHANGED_DURING_EDIT = "the file changed while the tag was being updated. Check the scenario's tags.";
@@ -83,6 +104,8 @@ function addedKeyRefusal(left: ReadonlySet<string>, saved: ReadonlySet<string>):
 }
 
 interface TagWriteOptions {
+  // The text the scenario's line was recorded in, when the file may have moved it since. See `tagTarget`.
+  readonly recordedIn?: string | undefined;
   readonly reviewCurrent?: () => boolean;
   readonly ownsConnection?: () => boolean;
   // Hears why the scenario was turned down, or, with `applied`, how a save changed the file after our edit.
@@ -118,13 +141,13 @@ async function restoreOwnTagEdit(
 async function writeTagEdit<Written extends string>(
   scenario: ScenarioRef,
   written: Written,
-  build: (doc: vscode.TextDocument, uri: vscode.Uri, lines: readonly string[]) => PreparedTagEdit | "rejected" | undefined,
+  build: (doc: vscode.TextDocument, uri: vscode.Uri, lines: readonly string[], ref: ScenarioRef) => PreparedTagEdit | "rejected" | undefined,
   workspaceTrust: WorkspaceTrust,
-  { reviewCurrent, ownsConnection, onRefused, onMoved }: TagWriteOptions
+  { recordedIn, reviewCurrent, ownsConnection, onRefused, onMoved }: TagWriteOptions
 ): Promise<TagWrite<Written>> {
   const uri = vscode.Uri.file(scenario.filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
-  const target = tagTarget(doc, scenario);
+  const target = tagTarget(doc, scenario, recordedIn);
   if ("error" in target) {
     if (reviewCurrent) {throw new Error(target.error);}
     onRefused?.(target.error);
@@ -133,7 +156,7 @@ async function writeTagEdit<Written extends string>(
   if (reviewCurrent && !reviewCurrent()) {throw new Error("Stale scenario");}
   if (ownsConnection && !ownsConnection()) {return "rejected";}
   const version = doc.version;
-  const change = build(doc, uri, target.lines);
+  const change = build(doc, uri, target.lines, target.ref);
   if (change === "rejected") {return change;}
   if (!change) {return "unchanged";}
   workspaceTrust.require();
@@ -180,38 +203,41 @@ async function writeTagEdit<Written extends string>(
   }
 }
 
-// The idempotent `@TEST_<key>` insert, shared by linking an existing test and authoring a new one.
+// The idempotent `@TEST_<key>` insert, shared by linking an existing test and authoring a new one. `untaggedIn`
+// means what it does in `readCreateSource`; without it a tag already there is replaced.
 export function applyTagInsert(
   scenario: ScenarioRef,
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  { sourceCurrent, override, ...options }: { readonly sourceCurrent?: () => boolean; readonly override?: boolean } & Omit<TagWriteOptions, "reviewCurrent"> = {}
+  { sourceCurrent, override, untaggedIn, ...options }: {
+    readonly sourceCurrent?: () => boolean; readonly override?: boolean; readonly untaggedIn?: string;
+  } & Omit<TagWriteOptions, "reviewCurrent" | "recordedIn"> = {}
 ): Promise<TagWrite<"inserted">> {
-  return insertTags(scenario, workspaceTrust, (lines) => {
+  return insertTags(scenario, workspaceTrust, (lines, line) => {
     if (sourceCurrent && !sourceCurrent()) {return "rejected";}
-    const refusal = inheritedTestRefusal(lines, scenario.line, grammar, key);
+    const refusal = (untaggedIn === undefined ? undefined : ownTestRefusal(lines, line, grammar)) ?? inheritedTestRefusal(lines, line, grammar, key);
     if (refusal) {
       options.onRefused?.(refusal);
       return "rejected";
     }
-    return computeLinkEdit(lines, scenario.line, key, grammar, grammar.testPrefix, override);
-  }, options, grammar);
+    return computeLinkEdit(lines, line, key, grammar, grammar.testPrefix, override);
+  }, { ...options, recordedIn: untaggedIn }, grammar);
 }
 
 // A story may cover several requirements. Add the reviewed tags together without remapping any.
 export function addStoryTags(
   scenario: ScenarioRef, tags: readonly string[], workspaceTrust: WorkspaceTrust, current: () => boolean
 ): Promise<TagWrite<"inserted">> {
-  return insertTags(scenario, workspaceTrust, (lines) => appendTags(lines, scenario.line, tags.join(" ")), { reviewCurrent: current });
+  return insertTags(scenario, workspaceTrust, (lines, line) => appendTags(lines, line, tags.join(" ")), { reviewCurrent: current });
 }
 
 function insertTags(
-  scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (lines: readonly string[]) => LinkEdit | "rejected",
+  scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (lines: readonly string[], line: number) => LinkEdit | "rejected",
   options: TagWriteOptions, grammar?: KeyGrammar
 ): Promise<TagWrite<"inserted">> {
-  return writeTagEdit(scenario, "inserted", (doc, uri, lines) => {
-    const edit = plan(lines);
+  return writeTagEdit(scenario, "inserted", (doc, uri, lines, ref) => {
+    const edit = plan(lines, ref.line);
     if (edit === "rejected") {return edit;}
     if (edit.kind === "refused") {
       options.onRefused?.(edit.reason);
@@ -234,7 +260,7 @@ function insertTags(
       shift = written.length - (lastLine - edit.line + 1);
     }
     const restore = options.ownsConnection ? prepareTagRestore(uri, lines, edit, doc.eol) : undefined;
-    const next = { ...scenario, line: scenario.line + shift };
+    const next = { ...ref, line: ref.line + shift };
     return {
       edit: wsEdit,
       next,

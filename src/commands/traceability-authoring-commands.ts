@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as vscode from "vscode";
 import { withCancellableProgress } from "./cancellable-progress";
 import { Logger } from "../utils/logger";
@@ -611,8 +612,8 @@ export class TraceabilityAuthoringCommands {
   // not attempted, rather than failing the whole batch. An untitled scenario comes back apart, already
   // refused, so the confirm never counts it.
   //
-  // Descending line order within a file is load-bearing: an inserted tag line shifts everything below
-  // it, so the batch writes bottom-up and no later write sits on a line its own predecessor moved.
+  // Bottom-up within a file, so an inserted tag line never moves a scenario still to come. A save can move them
+  // all the same, so each keeps the saved text that listed it as untagged and is found again from there.
   private async resolveScenarios(ids: readonly string[]): Promise<{ scenarios: BulkCreateScenario[]; untitled: BulkCreateResult["failed"] }> {
     const live = new Map((this.deps.snapshot()?.untraced ?? []).map((item) => [scenarioDropId(item.scenario), item.scenario]));
     const scenarios: BulkCreateScenario[] = [];
@@ -624,8 +625,10 @@ export class TraceabilityAuthoringCommands {
         continue;
       }
       try {
-        const reason = titleRefusal(await vscode.workspace.openTextDocument(vscode.Uri.file(ref.filePath)), ref);
-        if (reason) {untitled.push({ scenario: { ref }, reason });} else {scenarios.push({ ref });}
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(ref.filePath));
+        const scenario = { ref, untaggedIn: doc.isDirty ? await fs.promises.readFile(ref.filePath, "utf-8") : doc.getText() };
+        const reason = titleRefusal(doc, ref);
+        if (reason) {untitled.push({ scenario, reason });} else {scenarios.push(scenario);}
       } catch (error) {
         this.logger.warn("A selected scenario's feature file could not be read", {
           scenario: ref.name,
@@ -639,9 +642,9 @@ export class TraceabilityAuthoringCommands {
 
   // Read under the tag write's own guard just before the create, because lines move: nothing is created
   // that could not be tagged. A refusal is shown once per file and reason, not per scenario.
-  private async readSource({ ref }: BulkCreateScenario, grammar: KeyGrammar, shown: Set<string>): Promise<string> {
+  private async readSource({ ref, untaggedIn }: BulkCreateScenario, grammar: KeyGrammar, shown: Set<string>): Promise<string> {
     try {
-      return (await readCreateSource(ref, grammar)).gherkin;
+      return (await readCreateSource(ref, grammar, untaggedIn)).gherkin;
     } catch (error) {
       const message = `No test was created for some scenarios in ${vscode.workspace.asRelativePath(vscode.Uri.file(ref.filePath))}: ${errMsg(error)}`;
       if (!shown.has(message)) {vscode.window.showErrorMessage(message);}
@@ -692,9 +695,9 @@ export class TraceabilityAuthoringCommands {
               requireConnection();
               return authoring.createTest(spec, signal);
             },
-            insertTag: async (scenario, key) => {
+            insertTag: async ({ ref, untaggedIn }, key, onRefused) => {
               try {
-                return await applyTagInsert(scenario.ref, key, adapter.keyGrammar, this.deps.workspaceTrust, { ownsConnection: connectionCurrent });
+                return await applyTagInsert(ref, key, adapter.keyGrammar, this.deps.workspaceTrust, { untaggedIn, ownsConnection: connectionCurrent, onRefused });
               } finally {
                 if (!connectionCurrent()) {controller.abort();}
               }

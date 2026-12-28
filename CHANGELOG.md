@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Linking or unlinking a scenario no longer reports a failure when a formatter moves the scenario or rearranges its tags on save.
 - After an unlink, the next pick in the link picker follows the scenario when a formatter moves it on save, instead of tagging another scenario with the same name. If Specwright cannot find the scenario, it asks you to reopen the picker.
 - When saving the file adds another test tag that applies to the scenario, Specwright names the test tags instead of reporting the link as done.
+- **Create tests** follows each selected scenario when a save or another edit moves it, instead of using another scenario with the same name. It creates no test for one that was renamed, removed, or given different steps or a test tag.
+- When **Create tests** cannot link a new test, the log names the test and the reason. A test tag added in the meantime is kept.
 - Find Matrix rows by feature file name in the board search. Each Matrix file header counts all of the file's matching rows, and issue keys sort by number, so CALC-2 comes before CALC-10.
 - Keep Test Sets visible when the Repository tab reaches its row limit. Each tab now has its own limit.
 - Name the feature file or limit that prevents Defects from checking case IDs in the current checkout. Jira issues with more than 30 case labels keep their associations after a refresh.

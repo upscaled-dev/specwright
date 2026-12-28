@@ -178,7 +178,7 @@ For an unlinked scenario, the same picker can offer **Create new Xray test from 
 
 These actions make remote changes and always ask for confirmation:
 
-- **Create tests** creates one Xray Cucumber test for each selected untraced scenario. The scenario name and its current Gherkin are sent to Xray, then Specwright adds the returned test tag locally. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for what is left out of the text that is sent.
+- **Create tests** creates one Xray Cucumber test for each selected untraced scenario. The scenario name and its current Gherkin are sent to Xray, then Specwright adds the returned test tag locally. If saving a tag, or another edit, moves a selected scenario, Specwright finds it again by its name and steps. If it was renamed, removed, or given different steps or a test tag, no test is created for it. If that happens while its test is being created, the test stays in Xray and the file is left unchanged. See [Scenario Outlines in Xray](#scenario-outlines-in-xray) for what is left out of the text that is sent.
 - The Test Set and Test Plan icon pairs create a new container or add the selected tests to an existing one. Hover an icon to see its current action and state. A new Test Set defaults to the project and `Test Set` without a member count. Its confirmation still names the selected count, while its success message reports only the created key. Adding to an existing container asks for its exact key, verifies that it is the expected container type in the selected project, and names the key, project, site, and selected count before writing.
 - **Create Execution** creates an empty remote Test Execution in the selected project. It has no results until you publish a run to it later.
 
@@ -188,7 +188,7 @@ Specwright warns that the outcome is unknown when a create response reports both
 
 The separate board actions that create a container or add selected existing tests require every selected test to have a synced remote issue ID. If any selected test cannot be resolved, nothing is written and the message names the tests to sync. After an existing-container update, Specwright reports how many tests Xray says it added. A lower count can mean tests were already members or were not accepted; if Xray does not return a readable count, inspect the target rather than assuming zero. A cancelled or interrupted update may still have reached Xray once it was sent, so inspect the exact target before retrying.
 
-A cancelled or partially completed bulk create can leave tests that were already created in Xray. If Specwright cannot apply the matching local tag, the remote test still exists; link it manually from the feature file or the Coverage Board.
+A cancelled or partially completed bulk create can leave tests that were already created in Xray. If Specwright cannot apply the matching local tag, or saving the file changes the scenario's test tags, the remote test still exists; choose **Show Output** in the summary for the test key and the reason, then link it manually from the feature file or the Coverage Board.
 
 ### Push local Gherkin to an existing Xray test
 

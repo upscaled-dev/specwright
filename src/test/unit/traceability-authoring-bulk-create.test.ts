@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import * as vscode from "vscode";
 import { AuthoringCommandDeps, TraceabilityAuthoringCommands } from "../../commands/traceability-authoring-commands";
@@ -78,6 +79,8 @@ interface FakeWorkspace {
   applied: Recorded[][];
   text(filePath?: string): string;
   edit(text: string, filePath?: string, dirty?: boolean): void;
+  // What a formatter makes of the text on every save from here on.
+  formatOnSave(format: (text: string) => string): void;
 }
 
 // A workspace whose documents actually change: every applied edit is replayed into the file's text, so
@@ -85,6 +88,18 @@ interface FakeWorkspace {
 // a file that no longer exists and refuses to open.
 function fakeWorkspace(files: Record<string, string> = { [FEATURE]: SOURCE }): FakeWorkspace {
   const documents = new Map(Object.entries(files).map(([path, text]) => [path, editableDocument(text, path)]));
+  const disk = new Map(Object.entries(files));
+  vi.spyOn(fs.promises, "readFile").mockImplementation(async (path) => disk.get(String(path)) ?? Promise.reject(new Error(`cannot read ${String(path)}`)));
+  let formatted = (text: string): string => text;
+  for (const [path, { doc, setText }] of documents) {
+    doc.save.mockImplementation(async () => {
+      const text = formatted(doc.getText());
+      if (text !== doc.getText()) {setText(text);}
+      doc.isDirty = false;
+      disk.set(path, text);
+      return true;
+    });
+  }
   vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation((uri: unknown) => {
     const filePath = (uri as vscode.Uri).fsPath;
     const editor = documents.get(filePath);
@@ -106,7 +121,9 @@ function fakeWorkspace(files: Record<string, string> = { [FEATURE]: SOURCE }): F
       const { doc, setText } = documents.get(filePath)!;
       setText(text);
       doc.isDirty = dirty;
+      if (!dirty) {disk.set(filePath, text);}
     },
+    formatOnSave: (format) => {formatted = format;},
   };
 }
 
@@ -318,15 +335,20 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(String(info.mock.calls.at(-1)?.[0])).toBe("Created 2 Xray tests.");
   });
 
-  it("keeps the second test tag of a scenario tagged since the board was painted", async () => {
-    const tagged = (tags: string): string => `Feature: F\n${tags}\nScenario: Log in\n  Given a user\n`;
-    const workspace = fakeWorkspace({ [FEATURE]: tagged("@TEST_CALC-5 @TEST_CALC-7") });
+  it("creates no test for a scenario tagged since the board was painted", async () => {
+    const tagged = "Feature: F\n@TEST_CALC-5 @TEST_CALC-7\nScenario: Log in\n  Given a user\n";
+    const workspace = fakeWorkspace({ [FEATURE]: tagged });
     acceptConfirm();
-    const { commands } = rig({ selected: [scenarioDropId(LOGIN)] });
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const { commands, specs } = rig({ selected: [scenarioDropId(LOGIN)] });
 
     await commands.bulkCreateTests();
 
-    expect(workspace.text()).toBe(tagged("@TEST_CALC-1 @TEST_CALC-7"));
+    expect(specs).toEqual([]);
+    expect(workspace.text()).toBe(tagged);
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      `No test was created for some scenarios in ${FEATURE}: the scenario already has these test tags: CALC-5, CALC-7.`
+    );
   });
 
   it("lands all three tags on their own scenarios when the board is checked top-down", async () => {
@@ -556,6 +578,30 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(warn.mock.calls.at(-1)?.[1]).toBe("Show Output");
   });
 
+  it.each([
+    ["one of two selected", [LOGIN, BROWSE], ["Browse"], "Created 1 Xray test, 1 not attempted."],
+    ["the only one selected", [LOGIN], [], "That selection is out of date because the board changed. Pick the scenarios again."],
+  ])("creates nothing for a file with unsaved edits that cannot be read from disk (%s)", async (_name, refs, sent, summary) => {
+    const workspace = fakeWorkspace({ [FEATURE]: SOURCE, [SECOND]: SECOND_SOURCE });
+    workspace.edit(`${SOURCE}# draft\n`);
+    vi.mocked(fs.promises.readFile).mockRejectedValue(new Error("cannot read the file"));
+    acceptConfirm();
+    const warn = vi.mocked(vscode.window.showWarningMessage);
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const { commands, specs, logger } = rig({ snapshot: snapshot(refs), selected: refs.map(scenarioDropId) });
+    const logged = vi.spyOn(logger, "warn");
+
+    await commands.bulkCreateTests();
+
+    expect(specs.map((spec) => spec.summary)).toEqual(sent);
+    expect(workspace.text()).toBe(`${SOURCE}# draft\n`);
+    expect(warn.mock.calls.at(-1)?.[0]).toBe(summary);
+    expect(error).not.toHaveBeenCalled();
+    expect(logged.mock.calls).toEqual([
+      ["A selected scenario's feature file could not be read", { scenario: "Log in", error: "cannot read the file" }],
+    ]);
+  });
+
   it("counts a selection the board has moved on from as not attempted, not as a smaller batch", async () => {
     fakeWorkspace();
     acceptConfirm();
@@ -596,7 +642,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
   });
 
   it("releases the bulk guard before an optional warning summary settles", async () => {
-    fakeWorkspace({ [FEATURE]: SOURCE.replace("\n\nScenario: Log in", "\n@smoke\nScenario: Log in") });
+    const workspace = fakeWorkspace();
     const never = new Promise<never>(() => undefined);
     const warning = "Project CALC may require administrator reindexing";
     const toast = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation((_message, options) => (
@@ -611,6 +657,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     const logged = vi.spyOn(logger, "warn");
 
     await commands.bulkCreateTests();
+    workspace.edit(SOURCE, FEATURE, false);
     await commands.bulkCreateTests();
 
     expect(specs).toHaveLength(2);
@@ -1102,5 +1149,213 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(associations.addTestsToContainer).not.toHaveBeenCalled();
     expect(warning).toHaveBeenCalledWith("Created 1 Xray test, 1 not attempted.");
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Association not attempted for Test Set CALC-111 and Test Plan CALC-222"));
+  });
+
+  describe.each([["LF", "\n"], ["CRLF", "\r\n"]])("when the feature file changes under the batch (%s)", (_name, eol) => {
+    const inEol = (text: string): string => text.replaceAll("\n", eol);
+    const collapseBlankLines = (text: string): string => text.replaceAll(/\n{3,}/g, "\n\n");
+    const scenarioText = (name: string, step: string): string => `Scenario: ${name}\n  Given ${step}\n`;
+    const [A1, A2, B] = [scenarioText("A", "s1"), scenarioText("A", "s2"), scenarioText("B", "s3")];
+
+    // Picks scenarios by their place in the file, as the board lists them, and creates tests from them. `between`
+    // runs before the second create, once the first item has settled, and `during` while a create is in flight.
+    async function createFrom(source: string, picked: readonly number[], change: {
+      format?: (text: string) => string;
+      between?: (text: string) => string;
+      during?: (text: string) => string;
+      start?: (workspace: FakeWorkspace) => void;
+      confirmed?: (workspace: FakeWorkspace) => void;
+    }) {
+      const workspace = fakeWorkspace({ [FEATURE]: inEol(source) });
+      const onText = (rewrite: (text: string) => string) => (text: string): string => inEol(rewrite(text.replaceAll("\r\n", "\n")));
+      if (change.format) {workspace.formatOnSave(onText(change.format));}
+      const board = buildTraceabilitySnapshot(
+        [{ filePath: FEATURE, scenarios: FeatureParser.create().parseFeatureContent(inEol(source))!.scenarios }],
+        {}, new InMemoryTraceabilityAdapter().keyGrammar
+      );
+      const summary = vi.spyOn(vscode.window, "showWarningMessage").mockImplementation(async (_message, options) => {
+        if (!(options as { modal?: boolean } | undefined)?.modal) {return undefined;}
+        change.confirmed?.(workspace);
+        return "Create tests" as never;
+      });
+      const info = vi.spyOn(vscode.window, "showInformationMessage");
+      const error = vi.spyOn(vscode.window, "showErrorMessage");
+      vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) => task(
+        { report: ({ message }: { message?: string }) => {
+          if (change.between && message?.startsWith("2/")) {workspace.edit(onText(change.between)(workspace.text()), FEATURE, false);}
+        } },
+        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: () => {} }) }
+      ));
+      const { commands, specs, logger } = rig({
+        snapshot: board, selected: picked.map((index) => scenarioDropId(board.untraced[index]!.scenario)),
+        create: async () => {
+          if (change.during) {workspace.edit(onText(change.during)(workspace.text()), FEATURE, false);}
+          return { key: `CALC-${specs.length}`, warnings: [] };
+        },
+      });
+      const logged = vi.spyOn(logger, "warn");
+      change.start?.(workspace);
+
+      await commands.bulkCreateTests();
+
+      return {
+        sent: specs.map(({ gherkin }) => `${gherkin}\n`),
+        text: workspace.text(),
+        summary: String((info.mock.calls.at(-1) ?? summary.mock.calls.at(-1))?.[0]),
+        errors: error.mock.calls.map(([message]) => message),
+        reasons: logged.mock.calls.map(([, data]) => (data as { reason?: string }).reason),
+      };
+    }
+
+    it("sends and tags the selected scenario when a save puts a namesake on its line", async () => {
+      const result = await createFrom(`Feature: F\n\n\n\n${A1}${A2}${B}`, [0, 2], { format: collapseBlankLines });
+
+      expect(result.sent).toEqual([B, A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n\n@TEST_CALC-2\n${A1}${A2}@TEST_CALC-1\n${B}`));
+      expect(result.summary).toBe("Created 2 Xray tests.");
+    });
+
+    it("creates every selected scenario that a save only moved", async () => {
+      const outline = "Scenario Outline: Checkout\n  Given <x>\n  Examples:\n    | x |\n    | 1 |\n";
+      const [first, second, third] = [scenarioText("Log in", "a"), outline, scenarioText("Refund", "c")];
+      const result = await createFrom(`Feature: F\n\n\n\n${first}\n\n\n${second}\n${third}`, [0, 1, 2], { format: collapseBlankLines });
+
+      expect(result.sent).toEqual([third, second, first]);
+      expect(result.text).toBe(inEol(`Feature: F\n\n@TEST_CALC-3\n${first}\n@TEST_CALC-2\n${second}\n@TEST_CALC-1\n${third}`));
+      expect(result.errors).toEqual([]);
+      expect(result.summary).toBe("Created 3 Xray tests.");
+    });
+
+    it.each([
+      ["removes", ""],
+      ["renames", scenarioText("Pay", "b")],
+      ["rewrites the steps of", scenarioText("Checkout", "b2")],
+    ])("creates no test for a selected scenario that a save %s, and carries on", async (_change, replacement) => {
+      const [first, second, third] = [scenarioText("Log in", "a"), scenarioText("Checkout", "b"), scenarioText("Refund", "c")];
+      const result = await createFrom(`Feature: F\n${first}${second}${third}`, [0, 1, 2], { format: (text) => text.replace(second, replacement) });
+
+      expect(result.sent).toEqual([third, first]);
+      expect(result.text).toBe(inEol(`Feature: F\n@TEST_CALC-2\n${first}${replacement}@TEST_CALC-1\n${third}`));
+      expect(result.errors).toEqual([`No test was created for some scenarios in ${FEATURE}: Feature declaration changed`]);
+      expect(result.reasons).toEqual(["Feature declaration changed"]);
+      expect(result.summary).toBe("Created 2 Xray tests, 1 scenario failed.");
+    });
+
+    it("tells two selected namesakes apart after a save moves them", async () => {
+      const result = await createFrom(`Feature: F\n\n\n\n${A1}${A2}${B}`, [0, 1, 2], { format: collapseBlankLines });
+
+      expect(result.sent).toEqual([B, A2, A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n\n@TEST_CALC-3\n${A1}@TEST_CALC-2\n${A2}@TEST_CALC-1\n${B}`));
+      expect(result.summary).toBe("Created 3 Xray tests.");
+    });
+
+    it.each([
+      ["first", 0, `@smoke @TEST_CALC-2\n${A1}@slow\n${A1}`],
+      ["second", 1, `@smoke\n${A1}@slow @TEST_CALC-2\n${A1}`],
+    ])("tags the selected one of two identical scenarios after a save moves them (%s)", async (_name, picked, tagged) => {
+      const result = await createFrom(`Feature: F\n\n\n\n@smoke\n${A1}@slow\n${A1}${B}`, [picked, 2], { format: collapseBlankLines });
+
+      expect(result.sent).toEqual([B, A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n\n${tagged}@TEST_CALC-1\n${B}`));
+      expect(result.summary).toBe("Created 2 Xray tests.");
+    });
+
+    it("creates no test for one of two identical scenarios once a save leaves only one", async () => {
+      const result = await createFrom(`Feature: F\n${A1}${A1}${B}`, [0, 2], { format: (text) => text.replace(A1, "") });
+
+      expect(result.sent).toEqual([B]);
+      expect(result.text).toBe(inEol(`Feature: F\n${A1}@TEST_CALC-1\n${B}`));
+      expect(result.reasons).toEqual(["Feature declaration changed"]);
+    });
+
+    it.each([
+      ["moves the selected scenario", (text: string) => text.replace(A1, `${A2}${A1}`), [B, A1], `${A2}@TEST_CALC-2\n${A1}`],
+      ["rewrites the selected scenario", (text: string) => text.replace(A1, A2), [B], A2],
+    ])("reads the file again after an outside edit between two creates %s", async (_name, between, sent, scenarios) => {
+      const result = await createFrom(`Feature: F\n${A1}${B}`, [0, 1], { between });
+
+      expect(result.sent).toEqual(sent);
+      expect(result.text).toBe(inEol(`Feature: F\n${scenarios}@TEST_CALC-1\n${B}`));
+      expect(result.reasons).toEqual(sent.length === 2 ? [] : ["Feature declaration changed"]);
+    });
+
+    it.each([
+      ["puts a namesake on its line", A2],
+      ["only moves it", B],
+    ])("tags the scenario a test was made from when a save during the create %s", async (_name, below) => {
+      // The save that follows the tag moves it once more.
+      const format = (text: string): string => text.replace(/\n+/, "\n");
+      const result = await createFrom(`Feature: F\n\n\n\n${A1}${below}`, [0], { during: collapseBlankLines, format });
+
+      expect(result.sent).toEqual([A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n@TEST_CALC-1\n${A1}${below}`));
+      expect(result.summary).toBe("Created 1 Xray test.");
+    });
+
+    it.each([
+      ["removes", ""],
+      ["rewrites", scenarioText("A", "s9")],
+    ])("leaves the file alone and names the created test when a save during the create %s its scenario", async (_name, replacement) => {
+      const result = await createFrom(`Feature: F\n${A1}${A2}`, [0], { during: (text) => text.replace(A1, replacement) });
+
+      expect(result.sent).toEqual([A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n${replacement}${A2}`));
+      expect(result.reasons).toEqual(["CALC-1 was created, but the feature file edit was not applied: Feature declaration changed"]);
+      expect(result.summary).toBe("Created 1 Xray test, 0 scenarios linked, 1 scenario failed.");
+    });
+
+    describe.each([
+      ["a new line", (text: string) => text.replace(A1, `@TEST_CALC-99\n${A1}`), `@smoke\n@TEST_CALC-99\n${A1}`],
+      ["its tag line", (text: string) => text.replace("@smoke", "@smoke @TEST_CALC-99"), `@smoke @TEST_CALC-99\n${A1}`],
+    ])("with a test tag added on %s", (_line, addTag, tagged) => {
+      const source = `Feature: F\n@smoke\n${A1}${B}`;
+
+      it.each([
+        ["during the confirm", { confirmed: (workspace: FakeWorkspace) => workspace.edit(inEol(addTag(source)), FEATURE, false) }],
+        ["between two creates", { between: addTag }],
+      ])("creates no second test when the tag was added %s", async (_when, change) => {
+        const result = await createFrom(source, [0, 1], change);
+
+        expect(result.sent).toEqual([B]);
+        expect(result.text).toBe(inEol(`Feature: F\n${tagged}@TEST_CALC-1\n${B}`));
+        expect(result.reasons).toEqual(["the scenario already has a test tag: CALC-99."]);
+        expect(result.errors).toEqual([`No test was created for some scenarios in ${FEATURE}: the scenario already has a test tag: CALC-99.`]);
+        expect(result.summary).toBe("Created 1 Xray test, 1 scenario failed.");
+      });
+
+      it("keeps the tag and names both tests when the tag was added during the create", async () => {
+        const result = await createFrom(source, [0], { during: addTag });
+
+        expect(result.sent).toEqual([A1]);
+        expect(result.text).toBe(inEol(`Feature: F\n${tagged}${B}`));
+        expect(result.reasons).toEqual(["CALC-1 was created, but the feature file edit was not applied: the scenario already has a test tag: CALC-99."]);
+        expect(result.summary).toBe("Created 1 Xray test, 0 scenarios linked, 1 scenario failed.");
+      });
+    });
+
+    it("follows the selected scenario when edits left unsaved at the start are saved during the confirm", async () => {
+      const source = `Feature: F\n${A1}${B}`;
+      const drafted = inEol(source.replace(A1, `${A2}${A1}`));
+      const result = await createFrom(source, [0], {
+        start: (workspace) => workspace.edit(drafted),
+        confirmed: (workspace) => workspace.edit(drafted, FEATURE, false),
+      });
+
+      expect(result.sent).toEqual([A1]);
+      expect(result.text).toBe(inEol(`Feature: F\n${A2}@TEST_CALC-1\n${A1}${B}`));
+    });
+
+    it.each([
+      ["adds another test tag", (text: string) => text.replace("@TEST_CALC-1\n", "@TEST_CALC-1 @TEST_CALC-8\n"), "@TEST_CALC-1 @TEST_CALC-8\n",
+        "saving the file left the scenario with these test tags, including any on its Feature or Rule: CALC-1, CALC-8. Keep the one you want and remove any others."],
+      ["drops the new tag", (text: string) => text.replace("@TEST_CALC-1\n", "\n"), "\n",
+        "the file changed while the tag was being updated. Check the scenario's tags."],
+    ])("says what the file holds when the save after a create %s", async (_name, format, above, reason) => {
+      const result = await createFrom(`Feature: F\n${A1}`, [0], { format });
+
+      expect(result.text).toBe(inEol(`Feature: F\n${above}${A1}`));
+      expect(result.reasons).toEqual([`CALC-1 was created, but ${reason}`]);
+      expect(result.summary).toBe("Created 1 Xray test, 0 scenarios linked, 1 scenario failed.");
+    });
   });
 });

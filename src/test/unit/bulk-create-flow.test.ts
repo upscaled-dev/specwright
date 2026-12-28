@@ -6,6 +6,7 @@ import { TagWrite } from "../../traceability/tag-edit";
 function scenario(name: string, line: number): BulkCreateScenario {
   return {
     ref: { filePath: "/ws/a.feature", line, name, kind: "scenario" },
+    untaggedIn: "",
   };
 }
 
@@ -168,7 +169,7 @@ describe("runBulkCreate", () => {
     const { deps, merged } = rig([created("CALC-1"), created("CALC-2")]);
     const throwing: BulkCreateDeps = {
       ...deps,
-      insertTag: (item, key) => (item === A ? Promise.reject(new Error("document closed")) : deps.insertTag(item, key)),
+      insertTag: (item, ...rest) => (item === A ? Promise.reject(new Error("document closed")) : deps.insertTag(item, ...rest)),
     };
 
     const result = await runBulkCreate([A, B], "CALC", throwing, new AbortController().signal);
@@ -178,6 +179,24 @@ describe("runBulkCreate", () => {
     }]);
     expect(result.created.map((entry) => entry.key)).toEqual(["CALC-2"]);
     expect(merged).toEqual(["CALC-1", "CALC-2"]);
+  });
+
+  it.each([
+    [false, "CALC-1 was created, but the feature file edit was not applied: Feature declaration changed"],
+    [true, "CALC-1 was created, but Feature declaration changed"],
+  ])("gives the reason a tag write was refused, before or after the edit reached the file (%s)", async (applied, reason) => {
+    const { deps } = rig([created("CALC-1")]);
+    const refused: BulkCreateDeps = {
+      ...deps,
+      insertTag: (_item, _key, onRefused) => {
+        onRefused("Feature declaration changed", applied);
+        return Promise.resolve("rejected");
+      },
+    };
+
+    const result = await runBulkCreate([A], "CALC", refused, new AbortController().signal);
+
+    expect(result.failed).toEqual([{ scenario: A, reason }]);
   });
 
   it("fails a create that answered no readable key, naming the issue id and tagging nothing", async () => {

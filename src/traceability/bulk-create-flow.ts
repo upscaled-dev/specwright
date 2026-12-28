@@ -5,19 +5,20 @@ import { createAndTagTest } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { TagWrite } from "./tag-edit";
 
-// One selected scenario to author a test from: the ref the tag write lands on.
+// One selected scenario to author a test from, and the saved text that listed it, at that line, as untagged.
 export interface BulkCreateScenario {
   readonly ref: ScenarioRef;
+  readonly untaggedIn: string;
 }
 
 export interface BulkCreateDeps {
   // The scenario's text, read immediately before its create, because lines move: this batch's own
-  // inserts shift them, and so does any edit from outside. Rejects when it could not be tagged there.
+  // saves shift them, and so does any edit from outside. Rejects when it could not be tagged.
   readSource(scenario: BulkCreateScenario): Promise<string>;
   createTest(spec: NewTestSpec, signal?: AbortSignal): Promise<AuthoredTest>;
-  // The truthful tag write (tag-edit's spine): "rejected" means the edit never reached disk, so the
-  // summary can never claim a tag that isn't in the file.
-  insertTag(scenario: BulkCreateScenario, key: string): Promise<TagWrite<"inserted">>;
+  // The truthful tag write (tag-edit's spine), which finds the scenario again because the file can change during
+  // the create. "rejected" means it does not hold the link the summary would claim; `onRefused` hears why.
+  insertTag(scenario: BulkCreateScenario, key: string, onRefused: (reason: string, applied?: boolean) => void): Promise<TagWrite<"inserted">>;
   merge(key: string): void;
   // Called before each item, so the progress UI can name the scenario about to be created.
   report(scenario: BulkCreateScenario, index: number): void;
@@ -72,7 +73,7 @@ export async function runBulkCreate(
           },
           insertTag: async (key) => {
             try {
-              write = await deps.insertTag(scenario, key);
+              write = await deps.insertTag(scenario, key, (reason, applied) => {refusal = applied ? reason : `${refusal}: ${reason}`;});
             } catch (error) {
               write = "rejected";
               refusal += `: ${errMsg(error)}`;
