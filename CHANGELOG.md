@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replay and pilot forms from an earlier build must be generated again if their Git comparison includes an unsupported file, even one that was deleted or only changed its executable bit.
 - **Convert … to … parameter** is no longer offered where its edit could be wrong: for optional text or an alternative in the pattern, directly after `$` in a template literal, in a definition file that does not parse, or for a handler it cannot extend safely.
 - Rename the link picker's "Link another test" heading to "Link to test". Picking a test for a scenario that has one replaces that link.
+- In Explorer, select one feature file for **Run Feature File** or one feature file or folder for **Run and Publish**. If you select several, Specwright asks you to choose one.
+- Store pending attachments separately for each workspace. Clearing or pruning one workspace’s copies leaves the others intact. You may need to reattach the originals for uploads pending from an older version.
+- Preserve unreadable run and publication records and their attachments. If Specwright cannot safely update run history, new results that fit the history limit stay available for the current session.
+- Block repeat imports and attachment retries when an unreadable record could mean the same run was already published to that site.
 
 ### Fixed
 
@@ -80,6 +84,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Defects: when Jira does not confirm a **Create bug** request and shows no bug, **Release this failure…** unlocks Create for that failure after you confirm that you checked Jira. Before, Create stayed locked for good.
 - Promoting a literal from a Gherkin step (**Convert … to … parameter**) no longer rewrites the feature step to the placeholder text, which left the step without a match. It edits the pattern and handler of the matching definition, and the step keeps its literal.
 - Ask before linking a scenario that has more than one test tag. Specwright names the tags and, if you agree, keeps only the picked one. It previously kept an extra tag or wrote the same tag twice.
+- Run or debug the scenario or Examples row at the cursor from the editor context menu. If an edit makes a CodeLens action stale, Specwright stops before it can launch the wrong test.
+- Show individual Examples rows in Testing even when the heading is `Scenario:` or `Example:`. Escaped pipes and literal dollar signs keep their values, and text after the last pipe no longer shifts later rows.
+- Keep the feature Background in effect for later rules when an unnamed Rule has its own Background.
+- Keep local tests available if Specwright cannot recover the record of past publishes on startup. Reload the VS Code window to retry recovery before publishing or creating a Test Execution.
+- Prevent a double-click from starting a second run while Specwright prepares the first.
+- Begin stopping Playwright when VS Code shuts down even if a notification is still open.
+- Record `bddgen` failures and their exit codes in run history for suite, file, folder and tag runs. A missing project file no longer triggers advice to install a command.
+- Preserve quoted test names containing `--reporter=` when setting up Playwright reporting. Saved commands keep your reporter flags, omit the JSON reporter Specwright adds and hide absolute paths it cannot verify.
+- Keep the story and its approvals visible after a temporary Jira reload failure. Story Explorer marks the data as stale and explains field or size errors on the affected story. If Jira denies access, it clears the affected details.
+- Keep your place in Test Insights when you edit a bug draft in Defects.
+- Speed up **Refresh** and **Verify fix** in Defects by checking which feature files changed before parsing them again.
+- Recognize Jira issue IDs up to 32 digits in Defects, Story Explorer and Impact Analysis. A partial refresh in Defects keeps the same issue selected if it’s still listed. Saved issues with invalid IDs are read-only until Jira confirms them.
+- Send only results that pass the preflight checks when creating or updating an Xray Test Execution. Excluded results stay in local history.
+- Recognize unchanged feature files reached through symbolic links when publishing. Specwright skips evidence files reached through links inside the workspace.
+- Show **No result** in Story Explorer when Specwright cannot read a newer run that could change the outcome.
 
 ## [0.12.0] - 2026-12-23
 ### Changed
