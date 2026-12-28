@@ -744,14 +744,27 @@ test("a failed release restores the version bump only in an unchanged checkout",
   }
 });
 
-test("a release needs at least one entry under Unreleased", () => {
+test("a release needs at least one visible entry under Unreleased", () => {
   const older = "\n## [1.0.0] - 2026-01-01\n### Added\n\n- Old entry.\n";
   assert.equal(changelogProblem(`# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- New entry.\n${older}`), undefined);
   assert.equal(changelogProblem("## Unreleased\r\n- New entry.\r\n"), undefined);
+  assert.equal(changelogProblem("## Unreleased\n\nPlain text.\n"), undefined);
+  assert.equal(changelogProblem("## Unreleased\n\n<div style=\"visibility:hidden\"><span style=\"visibility:visible\">Visible entry.</span></div>\n"), undefined);
+  assert.equal(changelogProblem("## Unreleased\n\n<h2 hidden>Ignored</h2>\n\n- New entry.\n"), undefined);
+  assert.equal(changelogProblem(`## Unreleased\n\n<section>\n\n<h2 hidden>Ignored</h2>\n\n- New entry.\n${older}\n</section>\n`), undefined);
+  assert.equal(changelogProblem(`## Unreleased\n\n- [Details][issue]\n${older}\n[issue]: https://example.org/\n`), undefined);
   assert.match(changelogProblem(`# Changelog\n${older}`), /no '## Unreleased'/u);
-  for (const empty of ["## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n", "## [Unreleased]\r\n\r\n"]) {
-    assert.match(changelogProblem(`${empty}${older}`), /no entries under Unreleased/u);
-    assert.match(changelogProblem(empty), /no entries under Unreleased/u);
+  for (const body of ["", "  \r\n", "  ### Fixed\n", "---\n", "[issue]: https://example.org/\n", "<!-- note -->\n",
+    "<!--\n- Invisible\n-->\n", "- <!-- note -->\n", "- &nbsp;\n", "- <span hidden>Invisible</span>\n", "-\n",
+    "<div hidden=\"until-found\">Invisible</div>\n", "<noscript>Fallback only</noscript>\n",
+    "<script>document.body.textContent = 'Injected entry';</script>\n"]) {
+    const empty = `## [Unreleased]\n\n${body}`;
+    assert.match(changelogProblem(`${empty}${older}`), /no entries under Unreleased/u, body);
+    assert.match(changelogProblem(empty), /no entries under Unreleased/u, body);
+  }
+  for (const hidden of ["<!--\n## Unreleased\n\n- Hidden\n-->\n", "```md\n## Unreleased\n\n- Example\n```\n",
+    "<div hidden>\n\n## Unreleased\n\n- Hidden\n\n</div>\n"]) {
+    assert.match(changelogProblem(`${hidden}${older}`), /no '## Unreleased'/u, hidden);
   }
 });
 
@@ -822,7 +835,32 @@ test("release gates preserve concurrent edits and commits and tag only the teste
     "releases a package.json with an escaped letter": { "package.json": (text) => text.replace('"scripts"', '"author": "Ren\\u00e9",\n  "scripts"') },
     "releases a lock whose root version is behind": { "package-lock.json": (text) => text.replaceAll(/("name": "fixture",\s+"version": )"1\.0\.0"/gu, '$1"0.9.0"') },
   };
-  const released = { clean: "v1.0.1", "npm-clean": "v1.1.0", ...Object.fromEntries(Object.keys(reformatted).map((name) => [name, "v1.0.1"])) };
+  const notesWithDuplicateDefinitions = '# Changelog\n\n[Docs]: /old\n[docs]: /current\n  "Docs"\n\n<!--\n## Unreleased\n-->\n\n## [Unreleased]\n\n- [Details](https://example.org/)\n';
+  const releaseNotes = {
+    "real Unreleased heading with LF": notesWithDuplicateDefinitions,
+    "real Unreleased heading with CRLF": notesWithDuplicateDefinitions.replaceAll("\n", "\r\n"),
+    "open dialog entry": "## [Unreleased]\n\n<dialog open>Visible note.</dialog>\n",
+  };
+  const rejectedNotes = {
+    "reference definition only": "## Unreleased\n\n[issue]: https://example.org/\n",
+    "multiline comment only": "## Unreleased\n\n<!--\n- Hidden.\n-->\n",
+    "invisible bullet only": "## Unreleased\n\n- &nbsp;\n",
+    "fenced fake Unreleased heading": "```md\n## Unreleased\n\n- Example.\n```\n",
+    "old entry under a wrapped heading": "## Unreleased\n\n<section>\n\n## [1.0.0]\n\n- Old.\n\n</section>\n",
+    "HTML title only": "## Unreleased\n\n<title>Metadata</title>\n",
+    "HTML datalist only": "## Unreleased\n\n<datalist><option>Metadata</option></datalist>\n",
+    "closed dialog only": "## Unreleased\n\n<dialog>Not shown</dialog>\n\n## [1.0.0]\n\n- Old.\n",
+    "closed popover only": "## Unreleased\n\n<div popover>Not shown</div>\n",
+    "ruby fallback only": "## Unreleased\n\n<rp>Not shown</rp>\n",
+  };
+  const changelogs = {
+    ...rejectedNotes,
+    ...releaseNotes,
+    "dry run with invisible notes warns": rejectedNotes["invisible bullet only"],
+    "empty-changelog": "## [Unreleased]\n",
+    "dry run without an Unreleased section promises no insert": "# Changelog\n",
+  };
+  const released = { clean: "v1.0.1", "npm-clean": "v1.1.0", ...Object.fromEntries([...Object.keys(reformatted), ...Object.keys(releaseNotes)].map((name) => [name, "v1.0.1"])) };
   const npmArgs = {
     "npm-clean": ["release:minor"],
     "npm-dry-run": ["release:minor", "--", "--dry-run"],
@@ -845,6 +883,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
     "npm-kept-override": { status: 3, output: /its own --type\. Remove it from before --, npm config and the environment\.$/mu },
     "npm-kept-two": { status: 3, output: /its own --type\. Remove them from .*, and add after --: --dry-run$/mu },
     "dry run without an Unreleased section promises no insert": { status: 0, output: /^(?![\s\S]*would insert)[\s\S]*no '## Unreleased'/u },
+    "dry run with invisible notes warns": { status: 0, output: /would insert[\s\S]*no entries under Unreleased/u },
   };
   // Each edit is saved at the named moment, before the named step fails.
   const files = ["package.json", "package-lock.json", "CHANGELOG.md"];
@@ -866,10 +905,9 @@ test("release gates preserve concurrent edits and commits and tag only the teste
   edits["another file staged during git add is not released"] = { file: "notes", mode: "staged", step: "none", when: "git add" };
   edits["CHANGELOG.md edit right after the clean-tree check is not released"] = { file: "CHANGELOG.md", mode: "unstaged", step: "none", when: "git rev-parse --abbrev-ref HEAD" };
   const restore = "git restore --source=HEAD --staged --worktree package.json package-lock.json CHANGELOG.md";
-  for (const change of [...Object.keys(released), ...Object.keys(untouched), ...Object.keys(edits), "empty-changelog", "bump", "bump-other-staged", "add", "tree", "locked", "lint", "hook", "fail", "unstaged", "staged", "commit", "switch", "before", "before-staged", "success-commit"]) await t.test(change, () => {
+  for (const change of [...Object.keys(released), ...Object.keys(untouched), ...Object.keys(rejectedNotes), ...Object.keys(edits), "empty-changelog", "bump", "bump-other-staged", "add", "tree", "locked", "lint", "hook", "fail", "unstaged", "staged", "commit", "switch", "before", "before-staged", "success-commit"]) await t.test(change, () => {
     const edit = edits[change] ?? (change === "bump-other-staged" ? { file: "notes", mode: "staged", when: "npm version" } : undefined);
-    const dryRunWithoutSection = change.startsWith("dry run without");
-    const step = edit?.step ?? (reformatted[change] || dryRunWithoutSection ? "none" : change.replace("-other-staged", ""));
+    const step = edit?.step ?? (reformatted[change] || releaseNotes[change] || change.startsWith("dry run") ? "none" : change.replace("-other-staged", ""));
     const cwd = mkdtempSync(resolve(tmpdir(), "specwright-release-"));
     const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
     try {
@@ -878,7 +916,13 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       git("config", "user.email", "fixture@example.invalid");
       git("config", "commit.gpgsign", "false");
       git("config", "tag.gpgSign", "false");
+      git("config", "core.autocrlf", "false");
       mkdirSync(resolve(cwd, "scripts"));
+      mkdirSync(resolve(cwd, "node_modules"));
+      for (const name of ["marked", "jsdom"]) {
+        symlinkSync(resolve(REPO_ROOT, "node_modules", name), resolve(cwd, "node_modules", name), "junction");
+      }
+      writeFileSync(resolve(cwd, ".gitignore"), "/node_modules/\n");
       const fixture = script.replace('  log(`$ ${cmd}`);', `
         if (cmd.startsWith("npm version")) {
           saveEdit(cmd);
@@ -947,7 +991,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       writeFileSync(resolve(cwd, "package-lock.json"), `${JSON.stringify({
         name: "fixture", version: "1.0.0", lockfileVersion: 3, requires: true, packages: { "": { name: "fixture", version: "1.0.0" }, "node_modules/same-version": { version: "1.0.0" } },
       }, null, 2)}\n`);
-      writeFileSync(resolve(cwd, "CHANGELOG.md"), change === "empty-changelog" ? "## [Unreleased]\n" : dryRunWithoutSection ? "# Changelog\n" : "## [Unreleased]\n\n- Entry.\n");
+      writeFileSync(resolve(cwd, "CHANGELOG.md"), changelogs[change] ?? "## [Unreleased]\n\n- Entry.\n");
       for (const [file, reformat] of Object.entries(reformatted[change] ?? {})) {
         const text = readFileSync(resolve(cwd, file), "utf8");
         assert.notEqual(reformat(text), text);
@@ -958,15 +1002,27 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       git("add", ".");
       git("commit", "-qm", "initial");
       const parent = git("rev-parse", "HEAD");
+      const releaseArgs = ["scripts/release.mjs"];
+      if (releaseNotes[change]) releaseArgs.push("--date=2026-12-28");
+      if (change === "equals-dry-run" || change.startsWith("dry run")) releaseArgs.push("--type=minor", "--dry-run");
       const plan = npmArgs[change]
         ? spawnPlan("npm", ["run", ...npmArgs[change]])
-        : { file: process.execPath, args: ["scripts/release.mjs", ...(change === "equals-dry-run" || dryRunWithoutSection ? ["--type=minor", "--dry-run"] : [])], shell: false };
+        : { file: process.execPath, args: releaseArgs, shell: false };
       const result = spawnSync(plan.file, plan.args, {
         cwd,
         shell: plan.shell,
         encoding: "utf8",
         env: change === "npm-kept-upper" ? { ...process.env, NPM_CONFIG_DRY_RUN: "true" } : process.env,
       });
+      if (rejectedNotes[change]) {
+        assert.doesNotMatch(result.stdout, /npm version/u);
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /no (?:entries under Unreleased|'## Unreleased')/u);
+        assert.equal(git("status", "--porcelain"), "");
+        assert.equal(git("rev-parse", "HEAD"), parent);
+        assert.equal(git("tag"), "");
+        return;
+      }
       if (edits[change]) {
         if (edit.mode === "index removal") {
           assert.equal(result.status, 1, result.stderr);
@@ -1031,6 +1087,11 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       assert.equal(result.status, released[change] ? 0 : ["switch", "success-commit"].includes(change) ? 2 : 1, result.stderr);
       assert.equal(git("tag"), released[change] ?? "");
       if (released[change]) assert.equal(git("rev-parse", `${released[change]}^{}`), git("rev-parse", "HEAD"));
+      if (releaseNotes[change]) {
+        const newline = releaseNotes[change].includes("\r\n") ? "\r\n" : "\n";
+        const committed = execFileSync("git", ["show", "HEAD:CHANGELOG.md"], { cwd, encoding: "utf8" });
+        assert.equal(committed, releaseNotes[change].replace("## [Unreleased]", `## [Unreleased]${newline}${newline}## [1.0.1] - 2026-12-28`));
+      }
       if (reformatted[change]) {
         manifest.version = lock.version = lock.packages[""].version = "1.0.1";
         assert.deepEqual([manifest, lock], files.slice(0, 2).map((file) => JSON.parse(git("show", `HEAD:${file}`))));

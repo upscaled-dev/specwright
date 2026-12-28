@@ -19,9 +19,12 @@
 //   4 tag already exists
 
 import { execSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { defaults, Lexer, Parser, Tokenizer } from "marked";
 import { isEntryPoint, parseFlags } from "./release-artifact.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -31,7 +34,8 @@ const CHANGELOG_PATH = resolve(REPO_ROOT, "CHANGELOG.md");
 const RELEASE_FILES = ["package.json", "package-lock.json", "CHANGELOG.md"];
 const RESTORE_COMMAND = `git restore --source=HEAD --staged --worktree ${RELEASE_FILES.join(" ")}`;
 const MANUAL_RESTORE = `Save any edits you want to keep, then run: ${RESTORE_COMMAND}`;
-const UNRELEASED_HEADER = /^## \[?Unreleased\]?\s*$/m;
+const UNRELEASED_HEADER = /^ {0,3}##[ \t]+(?:Unreleased|\[Unreleased\])(?:[ \t]+#+)?\s*$/u;
+const require = createRequire(import.meta.url);
 
 let args = {};
 // Only main() may turn this off, so importing this module can never change the repository.
@@ -136,16 +140,83 @@ function ensureTagFree(newVersion) {
   if (existing === tag) die(4, `tag '${tag}' already exists`);
 }
 
-export function changelogProblem(changelog) {
-  const match = UNRELEASED_HEADER.exec(changelog);
-  if (!match) return "CHANGELOG.md has no '## Unreleased' or '## [Unreleased]' section.";
-  const [section] = changelog.slice(match.index + match[0].length).split(/^## /m, 1);
-  const hasEntry = section.split("\n").some((line) => line.trim() !== "" && !line.startsWith("#"));
-  return hasEntry ? undefined : "CHANGELOG.md has no entries under Unreleased.";
+function hidesContents(style) {
+  return style.display === "none" || style.contentVisibility === "hidden";
 }
 
-function ensureChangelogEntries(changelog) {
-  const problem = changelogProblem(changelog);
+function showsText(style) {
+  return style.visibility !== "hidden" && style.visibility !== "collapse";
+}
+
+function hasEntryAfter(heading, window) {
+  const pending = [heading.nextSibling];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (!node) continue;
+    pending.push(node.nextSibling);
+    if (node.nodeType === node.TEXT_NODE && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(node.textContent)
+      && showsText(window.getComputedStyle(node.parentElement))) return true;
+    // The inert parser shows noscript fallback text, which the Markdown preview hides.
+    if (node.nodeType !== node.ELEMENT_NODE || node.localName === "noscript") continue;
+    const style = window.getComputedStyle(node);
+    if (hidesContents(style)) continue;
+    if (node.matches("h1, h2") && showsText(style)) return false;
+    if (!node.matches("h1, h2, h3, h4, h5, h6")) pending.push(node.firstChild);
+  }
+  return false;
+}
+
+function inspectChangelog(changelog) {
+  const missing = { problem: "CHANGELOG.md has no '## Unreleased' or '## [Unreleased]' section." };
+  const marker = `data-release-${randomUUID()}`;
+  const source = changelog.replace(/\r\n?/gu, "\n");
+  const offsets = new Map();
+  const tokenizer = new Tokenizer();
+  const tokenizeHeading = tokenizer.heading.bind(tokenizer);
+  tokenizer.heading = (remainder) => {
+    const token = tokenizeHeading(remainder);
+    if (token?.depth === 2 && UNRELEASED_HEADER.test(token.raw)) {
+      // The lexer can omit tokens, so read the source position before it does.
+      offsets.set(token, source.length - remainder.length);
+    }
+    return token;
+  };
+  let found = false;
+  const tokens = Lexer.lex(source, { ...defaults, tokenizer }).map((token) => {
+    const offset = offsets.get(token);
+    if (offset === undefined) return token;
+    found = true;
+    // Carry the source position into the rendered heading to rule out HTML wrappers.
+    return { type: "html", text: `<h2 ${marker}="${offset}">Unreleased</h2>\n` };
+  });
+  if (!found) return missing;
+
+  // JSDOM's default options keep script execution and resource loading disabled.
+  const { JSDOM } = require("jsdom");
+  const { window } = new JSDOM();
+  try {
+    const { body } = window.document;
+    body.innerHTML = Parser.parse(tokens);
+    const heading = Array.from(body.children).find((element) => {
+      if (!element.hasAttribute(marker)) return false;
+      const style = window.getComputedStyle(element);
+      return !hidesContents(style) && showsText(style);
+    });
+    if (!heading) return missing;
+
+    const offset = Number(heading.getAttribute(marker));
+    const headingLine = source.slice(0, offset).split("\n").length - 1;
+    return hasEntryAfter(heading, window) ? { headingLine } : { headingLine, problem: "CHANGELOG.md has no entries under Unreleased." };
+  } finally {
+    window.close();
+  }
+}
+
+export function changelogProblem(changelog) {
+  return inspectChangelog(changelog).problem;
+}
+
+function ensureChangelogEntries(problem) {
   if (problem === undefined) return;
   if (!isDryRun) die(1, problem);
   warn(`${problem} (would fail on a real run; continuing for dry-run only).`);
@@ -170,7 +241,7 @@ function updatePackageVersion(newVersion) {
 //    leave a fresh empty ## [Unreleased] above for the next round.
 function updateChangelog(prepared, newVersion, releaseDate) {
   if (isDryRun) {
-    if (UNRELEASED_HEADER.test(prepared.before["CHANGELOG.md"])) log(`(dry-run) would insert '## [${newVersion}] - ${releaseDate}' below the Unreleased header`);
+    if (prepared.before["CHANGELOG.md"] !== prepared.bumped["CHANGELOG.md"]) log(`(dry-run) would insert '## [${newVersion}] - ${releaseDate}' below the Unreleased header`);
     return;
   }
   // An edit saved during the version bump stays as it is; filesNotReadyToCommit reports it.
@@ -192,18 +263,23 @@ function readReleaseFiles() {
 }
 
 // What each release file should say once this run has bumped it.
-function bumpedFiles(before, next, releaseDate) {
+function bumpedFiles(before, next, releaseDate, headingLine) {
   const withVersion = (text) => {
     const json = JSON.parse(text);
     json.version = next;
     if (json.packages?.[""]) json.packages[""].version = next;
     return JSON.stringify(json);
   };
+  const changelog = before["CHANGELOG.md"].split(/(\r\n?|\n)/u);
+  if (headingLine !== undefined) {
+    const afterHeading = headingLine * 2 + 1;
+    const newline = changelog[afterHeading] ?? "\n";
+    changelog.splice(afterHeading, 0, `${newline}${newline}## [${next}] - ${releaseDate}`);
+  }
   return {
     "package.json": withVersion(before["package.json"]),
     "package-lock.json": withVersion(before["package-lock.json"]),
-    // Keep whichever style the file uses for the Unreleased header.
-    "CHANGELOG.md": before["CHANGELOG.md"].replace(UNRELEASED_HEADER, (header) => `${header}\n\n## [${next}] - ${releaseDate}`),
+    "CHANGELOG.md": changelog.join(""),
   };
 }
 
@@ -333,11 +409,12 @@ function main() {
 
   ensureCleanTree();
   ensureTagFree(next);
-  ensureChangelogEntries(before["CHANGELOG.md"]);
+  const { headingLine, problem } = inspectChangelog(before["CHANGELOG.md"]);
+  ensureChangelogEntries(problem);
 
   const parent = runCapture("git rev-parse HEAD");
   const branch = isDryRun ? "" : runCapture("git symbolic-ref HEAD");
-  const prepared = { parent, branch, before, bumped: bumpedFiles(before, next, releaseDate), tree: undefined };
+  const prepared = { parent, branch, before, bumped: bumpedFiles(before, next, releaseDate, headingLine), tree: undefined };
   try {
     updatePackageVersion(next);
     updateChangelog(prepared, next, releaseDate);
