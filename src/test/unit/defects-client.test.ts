@@ -1216,6 +1216,205 @@ describe("Defects editor", () => {
   });
 });
 
+describe("Releasing an uncertain Create", () => {
+  const site = "acme.atlassian.net";
+  const CHECKED = "I checked Jira" as never;
+
+  async function editor() {
+    const logger = Logger.create();
+    const state = memoryState();
+    const history = new DefectHistory(state, FeatureParser.create(logger));
+    await recordCheckout(history, 1);
+    const config = makeConfig();
+    vi.spyOn(config, "xraySiteUrl", "get").mockReturnValue(site);
+    vi.spyOn(config, "xrayDefaultProjectKey", "get").mockReturnValue("SHOP");
+    const { dom, dispose, creds, send, open, close } = mount(history, state, os.tmpdir(), logger, config);
+    const statuses: string[] = [];
+    let shown: Extract<DefectsHostMessage, { type: "detail" }>["detail"] | undefined;
+    dom.window.addEventListener("message", ({ data }: MessageEvent<DefectsHostMessage>) => {
+      if (data.type === "status") {statuses.push(data.text);}
+      if (data.type === "detail") {shown = data.detail;}
+    });
+    await creds.setJiraCredentials(site, "tester@example.com", "test-token");
+    const jira = vi.fn<(url: string) => Promise<Response>>();
+    vi.stubGlobal("fetch", jira);
+    const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
+    dom.window.eval(await browserClientCode("defects"));
+    const element = (id: string): HTMLButtonElement => dom.window.document.querySelector<HTMLButtonElement>(`#${id}`)!;
+    const { id: runId, failures } = history.list()[0]!;
+    const failureId = failures[0]!.id;
+    const report = () => history.list()[0]?.failures[0]?.report;
+    const savedFailure = () => new DefectHistory(state, FeatureParser.create(logger)).list()[0]?.failures[0];
+    const setReport = (next: ReturnType<typeof report>) =>
+      history.editFailure(runId, failureId, (current) => ({ ...current, report: next }));
+    await vi.waitFor(() => expect(element("submit").disabled).toBe(false));
+    return {
+      element, jira, confirm, report, statuses, savedFailure, setReport, close,
+      status: () => element("status").textContent,
+      savedReport: () => savedFailure()?.report,
+      release: () => send({ type: "releaseCreate", runId, failureId }),
+      show: async (next: ReturnType<typeof report>) => {
+        await setReport(next);
+        send({ type: "select", runId, failureId });
+        await vi.waitFor(() => expect(shown?.report?.kind).toBe(next?.kind));
+      },
+      prepare: () => history.editFailure(runId, failureId, (current) => ({
+        ...current, teamCase: { suite: "checkout", identity: { id: "pay-card", example: "visa" } },
+        draft: { summary: "Card payment failed", description: "Declined", project: "SHOP", skipped: ["log-1"],
+          added: [{ id: "log-1", file: path.join(os.tmpdir(), "missing.log"), version: "1", size: 4 }] },
+      })),
+      reopen: () => {open(undefined); send({ type: "ready" }); send({ type: "copy", runId, failureId });},
+      dispose: async () => {
+        vi.unstubAllGlobals();
+        confirm.mockRestore();
+        await dispose();
+        history.dispose();
+      },
+    };
+  }
+
+  it("keeps the lock when the confirmation is cancelled, then creates the bug after the user confirms", async () => {
+    const view = await editor();
+    try {
+      await view.prepare();
+      const unreported = view.savedFailure();
+      view.jira.mockRejectedValueOnce(new Error("connection reset"));
+      view.element("submit").click();
+      await vi.waitFor(() => expect(view.status()).toBe("Jira may have created this bug. Check Jira and use Link existing to recover " +
+        "the association. If Jira shows no bug, release this failure to create it again."));
+      await vi.waitFor(() => expect(view.element("release-create").disabled).toBe(false));
+      expect(view.element("check-jira").hidden).toBe(false);
+
+      view.element("release-create").click();
+      await vi.waitFor(() => expect(view.confirm).toHaveBeenCalledOnce());
+      expect(view.confirm.mock.calls[0]).toEqual(["Release “Checkout 1” for another Create?",
+        { modal: true, detail: expect.stringMatching(/Check Jira first\..*use Link existing/) }, "I checked Jira"]);
+
+      // The queue runs this release after the cancelled one, so the lock was still there to ask about.
+      view.confirm.mockImplementationOnce(async () => {
+        expect(view.savedReport()).toEqual({ site, kind: "creating" });
+        return CHECKED;
+      });
+      view.element("release-create").click();
+      await vi.waitFor(() => expect(view.status()).toBe("Previous Create reviewed. You can create this bug again."));
+      expect(view.confirm).toHaveBeenCalledTimes(2);
+      expect(view.report()).toBeUndefined();
+      expect(view.savedFailure()).toEqual(unreported);
+      expect(view.element("check-jira").hidden).toBe(true);
+      expect(view.element("submit").textContent).toBe("Create bug");
+
+      view.jira.mockResolvedValueOnce(Response.json({ key: "SHOP-8" }, { status: 201 }));
+      view.element("submit").click();
+      await vi.waitFor(() => expect(view.status()).toBe("Created SHOP-8."));
+      expect(view.savedReport()).toEqual({ site, key: "SHOP-8", kind: "created" });
+      expect(view.jira).toHaveBeenCalledTimes(2);
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  it("refuses a release while the Create is still running", async () => {
+    const view = await editor();
+    let respond!: (response: Response) => void;
+    try {
+      view.jira.mockImplementationOnce(() => new Promise((resolve) => {respond = resolve;}));
+      view.confirm.mockResolvedValue(CHECKED);
+      view.element("submit").click();
+      await vi.waitFor(() => expect(view.jira).toHaveBeenCalledOnce());
+      view.release();
+      expect(view.status()).toBe("Create is still running for this failure. Wait for it to finish before releasing it.");
+      expect(view.report()).toEqual({ site, kind: "creating" });
+      expect(view.element("submit").disabled).toBe(true);
+
+      respond(Response.json({ key: "SHOP-9" }, { status: 201 }));
+      await vi.waitFor(() => expect(view.status()).toBe("Created SHOP-9."));
+      expect(view.confirm).not.toHaveBeenCalled();
+      expect(view.savedReport()).toEqual({ site, key: "SHOP-9", kind: "created" });
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  it.each(["created", "linked"] as const)("never drops a %s report", async (kind) => {
+    const view = await editor();
+    const saved = { site, key: "SHOP-10", kind };
+    try {
+      view.confirm.mockResolvedValue(CHECKED);
+      await view.setReport(saved);
+      view.release();
+      view.element("copy").click();
+      await vi.waitFor(() => expect(view.status()).toBe("Copied the defect draft."));
+      expect(view.confirm).not.toHaveBeenCalled();
+      expect(view.savedReport()).toEqual(saved);
+
+      await view.setReport({ site, kind: "creating" });
+      view.confirm.mockImplementationOnce(async () => {
+        await view.setReport(saved);
+        return CHECKED;
+      });
+      view.release();
+      view.element("copy").click();
+      await vi.waitFor(() => expect(view.statuses.filter((text) => text === "Copied the defect draft.")).toHaveLength(2));
+      expect(view.confirm).toHaveBeenCalledOnce();
+      expect(view.statuses.join()).not.toContain("Previous Create reviewed");
+      expect(view.savedReport()).toEqual(saved);
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  it.each([
+    [undefined, false], ["created", false], ["linked", false], ["creating", true],
+  ] as const)("offers the release for a report of kind %s: %s", async (kind, offered) => {
+    const view = await editor();
+    try {
+      await view.show(kind && { site, kind, ...(kind === "creating" ? {} : { key: "SHOP-10" }) });
+      expect(view.element("release-create").closest("[hidden]") === null).toBe(offered);
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  it("disables the release while Link existing is running", async () => {
+    const view = await editor();
+    let respond!: (response: Response) => void;
+    try {
+      await view.show({ site, kind: "creating" });
+      expect(view.element("release-create").disabled).toBe(false);
+      view.jira.mockImplementationOnce(() => new Promise((resolve) => {respond = resolve;}));
+      const issue = view.element("issue");
+      issue.value = "SHOP-11";
+      issue.dispatchEvent(new issue.ownerDocument.defaultView!.Event("input", { bubbles: true }));
+      view.element("submit").click();
+      await vi.waitFor(() => expect(view.jira).toHaveBeenCalledOnce());
+      expect(view.element("release-create").disabled).toBe(true);
+      respond(new Response(null, { status: 404 }));
+      await vi.waitFor(() => expect(view.element("release-create").disabled).toBe(false));
+      expect(view.savedReport()).toEqual({ site, kind: "creating" });
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  it("keeps the lock when the editor closes before the confirmation returns", async () => {
+    const view = await editor();
+    try {
+      await view.show({ site, kind: "creating" });
+      view.confirm.mockImplementationOnce(async () => {
+        view.close();
+        return CHECKED;
+      });
+      view.release();
+      await vi.waitFor(() => expect(view.confirm).toHaveBeenCalledOnce());
+      view.reopen();
+      await vi.waitFor(() => expect(view.status()).toBe("Copied the defect draft."));
+      expect(view.savedReport()).toEqual({ site, kind: "creating" });
+    } finally {
+      await view.dispose();
+    }
+  });
+});
+
 describe("Shared Defects editor", () => {
   it.each(["padded", "missing", "zero", "object"] as const)("keeps saved issues with %s IDs readable until Jira confirms them", async (kind) => {
     const site = "acme.atlassian.net";

@@ -147,7 +147,10 @@ export class DefectsPanel implements vscode.Disposable {
       }
       const signal = this.lifetime.signal;
       if (message.type === "edit") {this.queueEdit(message, signal);}
-      else {
+      else if (message.type === "releaseCreate" && this.reports.isCreating(message.failureId)) {
+        // Queued, this would wait for the Create and then ask about an outcome the user has not seen yet.
+        this.post({ type: "status", text: "Create is still running for this failure. Wait for it to finish before releasing it.", busy: false });
+      } else {
         const edits = this.takeEdits();
         this.enqueue(async () => {
           try {
@@ -451,6 +454,8 @@ export class DefectsPanel implements vscode.Disposable {
         return { ...current, report: { ...current.report, tracking: undefined } };
       });
       await this.refreshSelected();
+    } else if (message.type === "releaseCreate") {
+      await this.releaseCreate(message.runId, failure, signal);
     } else if ("site" in message) {
       await this.runStatus(signal, "Working with Jira Cloud…", () => this.trust.run(async (trustedSignal) => {
         this.team.admit(message.epoch);
@@ -485,6 +490,19 @@ export class DefectsPanel implements vscode.Disposable {
         return status;
       }, signal));
     }
+  }
+
+  private async releaseCreate(runId: string, failure: CapturedFailure, signal: AbortSignal): Promise<void> {
+    if (failure.report?.kind !== "creating") {return;}
+    const checked = await vscode.window.showWarningMessage(
+      `Release “${failure.name}” for another Create?`,
+      { modal: true, detail: "Jira has not confirmed the previous Create. Check Jira first. If the bug is there, cancel and use Link existing to save its issue key. Creating it again would add a duplicate." },
+      "I checked Jira",
+    );
+    if (checked !== "I checked Jira" || signal.aborted) {return;}
+    const released = await this.reports.releaseCreate(runId, failure.id);
+    await this.refreshSelected();
+    if (released) {this.post({ type: "status", text: "Previous Create reviewed. You can create this bug again.", busy: false });}
   }
 
   private defaultProject(): string {

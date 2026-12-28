@@ -31,7 +31,11 @@ interface ReportTarget {
 }
 
 export class DefectReports {
+  private readonly creating = new Set<string>();
+
   constructor(private readonly history: DefectHistory) {}
+
+  public isCreating(failureId: string): boolean {return this.creating.has(failureId);}
 
   public async submit(
     connection: DefectJiraConnection,
@@ -61,14 +65,18 @@ export class DefectReports {
         connection.signal.throwIfAborted();
       }
       let receipt: Awaited<ReturnType<typeof createJiraBug>>;
+      this.creating.add(failure.id);
       try {
         receipt = await createJiraBug(connection, draft);
       } catch (error) {
         if (error instanceof JiraAccessError) {await this.setReport(target, undefined);}
         if (error instanceof RemoteOutcomeUnknownError) {
-          throw new Error("Jira may have created this bug. Check Jira and use Link existing to recover the association.");
+          throw new Error("Jira may have created this bug. Check Jira and use Link existing to recover the association. " +
+            "If Jira shows no bug, release this failure to create it again.");
         }
         throw error;
+      } finally {
+        this.creating.delete(failure.id);
       }
       const tracking = scope?.projects.includes(draft.project) ? { suite: scope.suite, pending: true } : undefined;
       report = { site, ...receipt, kind: "created", tracking };
@@ -132,6 +140,17 @@ export class DefectReports {
       if (current.report) {throw new Error("This failure already has a Jira association or a create request to check.");}
       return { ...current, report: { site, kind: "creating" } };
     });
+  }
+
+  /** Resolves to whether a Create was still unconfirmed and is now cleared. */
+  public async releaseCreate(runId: string, failureId: string): Promise<boolean> {
+    let released = false;
+    await this.history.editFailure(runId, failureId, (current) => {
+      if (current.report?.kind !== "creating") {return current;}
+      released = true;
+      return { ...current, report: undefined };
+    });
+    return released;
   }
 
   private setReport(target: ReportTarget, report: DefectReport | undefined): Promise<void> {

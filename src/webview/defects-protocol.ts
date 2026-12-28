@@ -160,7 +160,7 @@ export type DefectsClientMessage =
   | { readonly type: "saveTemplate"; readonly text: string }
   | { readonly type: "removeRuns"; readonly runIds: readonly string[] }
   | { readonly type: "pin" | "remove"; readonly runId: string }
-  | ({ readonly type: "select" | "add" | "copy" | "source" | "openIssue" | "keepLocal" } & Target)
+  | ({ readonly type: "select" | "add" | "copy" | "source" | "openIssue" | "keepLocal" | "releaseCreate" } & Target)
   | ({ readonly type: "export" } & Target & EvidenceSelection)
   | ({ readonly type: "attach"; readonly site: string } & Target & EvidenceSelection)
   | ({ readonly type: "link"; readonly site: string; readonly issue: string } & Target & EvidenceSelection)
@@ -215,7 +215,7 @@ export function parseDefectsClientMessage(value: unknown): DefectsClientMessage 
   if (type === "pin" || type === "remove") {return { type, runId };}
   if (!isId(failureId)) {return undefined;}
   switch (type) {
-    case "select": case "add": case "copy": case "source": case "openIssue": case "keepLocal":
+    case "select": case "add": case "copy": case "source": case "openIssue": case "keepLocal": case "releaseCreate":
       return { type, runId, failureId };
     case "create": case "link": case "attach": case "export": case "share": case "contribute": {
       const { site, project, issue, issueId, evidenceIds } = value as Record<string, unknown>;

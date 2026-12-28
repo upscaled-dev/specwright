@@ -55,6 +55,17 @@ Review the checked files **before** choosing a submit action. Creating or linkin
 | Contribute to a suggested bug | Select a row under **Associated defects**. Check the key on the submit button, for example **Link failure to SHOP-305**, then click it. | Specwright links this failure to the selected issue, confirms its tracking labels and sends checked files. |
 | Add evidence later | Open the linked failure, check the additional files and choose **Attach selected**. | Specwright skips files already confirmed or marked **Check Jira** for that report. |
 
+### Recover an uncertain create
+
+If Jira does not confirm a **Create bug** request, for example after a timeout, the failure is marked **Check Jira** and creating is locked so that you do not file a duplicate. Look for the bug in Jira, then choose one of these:
+
+- **Jira shows the bug.** Choose **Link existing** and enter its key.
+- **Jira shows no bug.** Choose **Release this failure…** and confirm with **I checked Jira**. The draft and evidence stay as they are, and you can choose **Create bug** again.
+
+Specwright cannot see a bug that an unconfirmed create left in Jira. If you release the failure without checking, creating it again can add a duplicate with no warning, even with team tracking on.
+
+You cannot release a failure while its create request is still running. Releasing never removes a created or linked issue.
+
 ## Enable team tracking
 
 Use the same Jira site, suite ID and project list across checkouts. Set both values below in **Workspace** settings before running the tests. In a single-folder project, add them to `.vscode/settings.json`. In a multi-root workspace, put them inside the `settings` object of the shared `.code-workspace` file. User settings alone do not enable tracking.
@@ -131,8 +142,8 @@ Cleanup removes local drafts and review records. Test output files, published re
 | Actions are disabled for a saved tracked issue | Choose **Refresh** to confirm the issue with Jira. The saved issue stays visible until Jira returns an updated list. |
 | The saved Jira issue ID is invalid | Open the saved issue in Jira to update it. The local association and evidence stay available in Defects. |
 | **Tracking pending** | The issue already exists. Check that Jira allows editing Labels. **Retry tracking** retries labels only. Use **Attach selected** afterwards for pending files, or **Keep local association** to stop retrying tracking. |
-| **Check Jira** or an uncertain result | Inspect the issue before retrying. For an uncertain create, find the issue and use **Link existing** with its key. For an uncertain upload, check the filename in Jira. For a status change, review Jira activity before choosing **I checked Jira**. |
-| Jira could not be reached, so nothing was created | The request never left your machine. Check your network or VPN connection, then choose **Create bug** again. If the connection drops after the request may have been sent, Specwright keeps the create locked as an uncertain result. |
+| **Check Jira** or an uncertain result | Inspect the issue before retrying. For an uncertain create, see [Recover an uncertain create](#recover-an-uncertain-create). For an uncertain upload, check the filename in Jira. For a status change, review Jira activity before choosing **I checked Jira**. |
+| Jira could not be reached, so nothing was created | The request never left your machine. Check your network or VPN connection, then choose **Create bug** again. If the connection drops after the request may have been sent, Specwright keeps the create locked as an [uncertain result](#recover-an-uncertain-create). |
 | Jira refused the write because of rate limiting | Jira did not make the change. Wait for the time shown, if any, then retry. Specwright does not retry it for you. |
 | A file is unavailable | A rerun may have removed or replaced it. Review the current file before adding it again. Defects accepts 16 files per failure, up to 5 MiB each and 25 MiB per export or upload batch. Jira may impose a smaller limit. |
 | Jira is offline or access is denied | Continue editing or exporting locally. Offline, a saved list for the same account and scope can be restored for up to seven days. Jira changes are disabled until the connection recovers. Access denial clears cached issue details. |

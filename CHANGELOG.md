@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A write that Jira or Xray rejects because of rate limiting (HTTP 429) is reported as refused, with the wait when the service gives one, instead of as an unknown outcome. During an attachment upload, the refused file and the files not yet sent stay pending.
 - **Create tests** stops at the first rate-limit refusal. The remaining scenarios are reported as not attempted, and nothing is added to a Test Set or Test Plan after one.
 - **Create bug** can be chosen again when the request never reached Jira, for example with no network connection. Before, the failure stayed locked as an uncertain result although no bug could exist.
+- Defects: when Jira does not confirm a **Create bug** request and shows no bug, **Release this failure…** unlocks Create for that failure after you confirm that you checked Jira. Before, Create stayed locked for good.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

@@ -219,7 +219,7 @@ function clearImage(): void {
   element("preview-message").textContent = "";
 }
 
-function sendForSelected(type: "select" | "add" | "copy" | "source" | "openIssue" | "keepLocal"): void {
+function sendForSelected(type: "select" | "add" | "copy" | "source" | "openIssue" | "keepLocal" | "releaseCreate"): void {
   if (runId && failureId) {post({ type, runId, failureId });}
 }
 
@@ -245,7 +245,7 @@ function actionButtons(): void {
   team.controls(locked, trusted);
   element<HTMLButtonElement>("copy").disabled = !detail || locked;
   element<HTMLButtonElement>("export").disabled = !detail || locked;
-  for (const id of ["add", "connection", "pin", "remove", "template", "save-template", "link-mode"]) {
+  for (const id of ["add", "connection", "pin", "remove", "template", "save-template", "link-mode", "release-create"]) {
     element<HTMLButtonElement>(id).disabled = locked || (!trusted && (id === "add" || id === "connection"));
   }
   element<HTMLButtonElement>("new-bug").disabled = locked || detail?.report?.kind === "creating";
@@ -498,6 +498,7 @@ element("export").addEventListener("click", () => {
 });
 element("open-issue").addEventListener("click", () => sendForSelected("openIssue"));
 element("keep-local").addEventListener("click", () => sendForSelected("keepLocal"));
+element("release-create").addEventListener("click", () => sendForSelected("releaseCreate"));
 element("connection").addEventListener("click", () => post({ type: "setup" }));
 element("disconnect").addEventListener("click", () => post({ type: "disconnect" }));
 element("share-with-team").addEventListener("click", () => {
