@@ -983,7 +983,11 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
   });
 
   // The real client and adapter boundary, with only the network replaced.
-  async function rateLimitedAfter(accepted: number, options: RigOptions = {}) {
+  async function rateLimitedAfter(
+    accepted: number,
+    options: RigOptions = {},
+    refused: () => Response = () => new Response("slow down", { status: 429, headers: { "Retry-After": "30" } })
+  ) {
     const site = "acme.atlassian.net";
     const { store: credentials } = mapCredentialStore();
     await credentials.setCredentials(site, "client", "secret");
@@ -995,7 +999,7 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     vi.stubGlobal("fetch", async (url: string) => {
       if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
       writes += 1;
-      return writes > accepted ? new Response("slow down", { status: 429, headers: { "Retry-After": "30" } })
+      return writes > accepted ? refused()
         : Response.json({ data: { createTest: { test: { issueId: "45678", jira: { key: "CALC-9" } }, warnings: [] } } });
     });
     const refs = [LOGIN, CHECKOUT, REFUND];
@@ -1025,6 +1029,32 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(warning).toHaveBeenLastCalledWith(
       "Created 0 Xray tests, 1 scenario failed, 2 not attempted. Xray refused the write because of rate limiting (HTTP 429): try again in 1 minute.",
       "Show Output");
+  });
+
+  it("shows the wait in the bulk summary when Xray's 429 response stream fails", async () => {
+    const workspace = fakeWorkspace();
+    acceptConfirm();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    expect(await rateLimitedAfter(0, {}, () => new Response(new ReadableStream({
+      pull(body) {body.error(new Error("Xray closed the response stream"));},
+    }), { status: 429, headers: { "Retry-After": "127" } }))).toBe(1);
+    expect(workspace.applied).toEqual([]);
+    expect(warning).toHaveBeenLastCalledWith(
+      "Created 0 Xray tests, 1 scenario failed, 2 not attempted. Xray refused the write because of rate limiting (HTTP 429): try again in 3 minutes.",
+      "Show Output");
+  });
+
+  it("shows an unknown outcome when a readable 429 also returns a create receipt", async () => {
+    const workspace = fakeWorkspace();
+    acceptConfirm();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    expect(await rateLimitedAfter(0, {}, () => Response.json({
+      data: { createTest: { test: { issueId: "45678", jira: { key: "CALC-9" } } } },
+    }, { status: 429, headers: { "Retry-After": "127" } }))).toBe(1);
+    expect(workspace.applied).toEqual([]);
+    expect(warning).toHaveBeenLastCalledWith(expect.stringMatching(
+      /Confirmed creation of 0 Xray tests, 2 not attempted\. The create outcome is unknown.*result data for CALC-9 \(issue id 45678\) with HTTP 429/
+    ));
   });
 
   it("keeps the test created before a rate limit and sends no membership request", async () => {

@@ -202,7 +202,7 @@ class JiraAttachmentUpload {
           uploaded.push(file);
         } else if (one.outcome === "unrecoverable") {
           unrecoverable.push({ file, reason: "Local copy missing or corrupt. Attach the original file directly in Jira." });
-        } else if (this.aborted() || one.outcome === "cancelled") {
+        } else if (one.outcome === "cancelled" || (one.rateLimit === undefined && this.aborted())) {
           return { ...batch(), cancelled: eligible.slice(index) };
         } else {
           failed.push(file);

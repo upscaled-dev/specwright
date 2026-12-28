@@ -17,7 +17,7 @@ import {
 } from "./publish-ledger";
 import { normalizeProjectKeys } from "./project-scope";
 import { IntegrationAdapterError } from "./adapter-contract";
-import { remoteOutcomeUnknown, RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { rateLimitRefusal, remoteOutcomeUnknown, RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg, plural, scrubJwtLike } from "../utils/text";
 import { isJiraAttachmentFilenameAllowed } from "../webview/jira-attachment-policy";
 import {
@@ -482,12 +482,13 @@ async function confirmAndPublish(
         return undefined;
       }
       if (recorded) {await deps.withdrawPublish(attempt);}
-      // A cancelled import rejects like any other failure; only the signal separates the two.
-      if (deps.signal?.aborted) {
+      const cancelled = deps.signal?.aborted === true;
+      if (cancelled && rateLimitRefusal(error) === undefined) {
         deps.reportCancelled();
-        return undefined;
+      } else {
+        deps.reportFailure(error);
       }
-      deps.reportFailure(error);
+      if (cancelled) {return undefined;}
       answer = await deps.presentRetry(dialog.runId);
     }
   }

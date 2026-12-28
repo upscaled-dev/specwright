@@ -124,41 +124,47 @@ export function describeRefusal(name: RemoteOperationName, status: number, retry
   return `${service} ${problem} (HTTP ${status}): ${retryAdvice(retryAfterMs)}.`;
 }
 
-export interface RunRemoteOperationDeps {
+export interface RunRemoteOperationDeps<T> {
   readonly identity: OperationIdentity;
   readonly logger?: Logger | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly random: () => number;
   readonly abortError: () => Error;
+  readonly resultCertainty?: (result: T) => "confirmed" | "failed";
 }
 
 export async function runRemoteOperation<T>(
   run: (attempt: number) => Promise<T>,
-  deps: RunRemoteOperationDeps
+  deps: RunRemoteOperationDeps<T>
 ): Promise<T> {
   const policy = REMOTE_OPERATION_POLICY[deps.identity.name];
   for (let attempt = 1; ; attempt += 1) {
     if (deps.signal?.aborted) {throw deps.abortError();}
+    const logData = {
+      operationId: deps.identity.id,
+      operation: deps.identity.name,
+      operationClass: policy.class,
+      attempt,
+    };
+    const logFailure = (): void => deps.logger?.warn("Remote operation failed", {
+      ...logData, outcomeCertainty: "failed" satisfies OutcomeCertainty,
+    });
     try {
       const result = await run(attempt);
-      deps.logger?.info("Remote operation completed", {
-        operationId: deps.identity.id,
-        operation: deps.identity.name,
-        operationClass: policy.class,
-        attempt,
-        outcomeCertainty: "confirmed" satisfies OutcomeCertainty,
-      });
+      if (deps.resultCertainty?.(result) === "failed") {
+        logFailure();
+      } else {
+        deps.logger?.info("Remote operation completed", {
+          ...logData, outcomeCertainty: "confirmed" satisfies OutcomeCertainty,
+        });
+      }
       return result;
     } catch (error) {
       const retryable = error instanceof RetryableRemoteError;
       if (error instanceof RemoteOutcomeUnknownError || (retryable && policy.class !== "read" && !policy.idempotencyKey)) {
         deps.logger?.warn("Remote operation outcome is unknown", {
-          operationId: deps.identity.id,
-          operation: deps.identity.name,
-          operationClass: policy.class,
-          attempt,
-          outcomeCertainty: "unknown" satisfies OutcomeCertainty,
+          ...logData, outcomeCertainty: "unknown" satisfies OutcomeCertainty,
         });
         throw error instanceof RemoteOutcomeUnknownError ? error : new RemoteOutcomeUnknownError(
           deps.identity.name,
@@ -172,23 +178,12 @@ export async function runRemoteOperation<T>(
       }
       if (!retryable || attempt >= policy.attempts || deps.signal?.aborted
         || (error.retryAfterMs ?? 0) > RETRY_AFTER_CAP_MS) {
-        deps.logger?.warn("Remote operation failed", {
-          operationId: deps.identity.id,
-          operation: deps.identity.name,
-          operationClass: policy.class,
-          attempt,
-          outcomeCertainty: "failed" satisfies OutcomeCertainty,
-        });
+        logFailure();
         throw error;
       }
       const backoffMs = delayFor(attempt, deps.random, error.retryAfterMs);
       deps.logger?.info("Remote operation retry scheduled", {
-        operationId: deps.identity.id,
-        operation: deps.identity.name,
-        operationClass: policy.class,
-        attempt,
-        backoffMs,
-        outcomeCertainty: "failed" satisfies OutcomeCertainty,
+        ...logData, backoffMs, outcomeCertainty: "failed" satisfies OutcomeCertainty,
       });
       await deps.sleep(backoffMs, deps.signal);
     }

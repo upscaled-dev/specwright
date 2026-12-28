@@ -942,8 +942,9 @@ describe("traceability publishLastRun: Publish tab", () => {
     { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 1, openInJira: false, extraFile: true },
     { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 2, openInJira: false, extraFile: true, ambiguous: true },
     { failedUploads: 1, retriesAccepted: 0, attempts: 1, pending: 2, openInJira: false, extraFile: true, rateLimited: true },
+    { failedUploads: 1, retriesAccepted: 0, attempts: 1, pending: 2, openInJira: false, extraFile: true, rateLimited: true, cancelDuringRestore: true },
     { failedUploads: 0, retriesAccepted: 0, attempts: 1, pending: 0, openInJira: false, extraFile: false, fallback: true },
-  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile, ambiguous, fallback, rateLimited }) => {
+  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile, ambiguous, fallback, rateLimited, cancelDuringRestore }) => {
     const fixture = writeTempFeature("Feature: Evidence\nScenario: publishes\n  Given evidence\n");
     const chosen = path.join(path.dirname(fixture), "browser-evidence.json");
     const pauseMidstream = failedUploads === 0 && retriesAccepted === 0 && !extraFile && !ambiguous && !fallback;
@@ -987,7 +988,24 @@ describe("traceability publishLastRun: Publish tab", () => {
       });
     vi.spyOn(AttachmentSpool.prototype, "openSnapshot")
       .mockImplementation((...args) => realRead.call(supportedSpool, ...args));
-    const ledger = new PublishLedger(memento(), Logger.create());
+    const storage = memento();
+    const ledger = new PublishLedger(storage, Logger.create());
+    const cancellation = new vscode.EventEmitter<void>();
+    const cancelUpload = vi.spyOn(cancellation, "fire");
+    if (cancelDuringRestore) {
+      vi.spyOn(vscode.window, "withProgress").mockImplementation((_options, task) => task(
+        { report: () => {} }, { isCancellationRequested: false, onCancellationRequested: cancellation.event },
+      ));
+      const reserve = ledger.reservePendingAttachment.bind(ledger);
+      vi.spyOn(ledger, "reservePendingAttachment").mockImplementation(async (...args) => {
+        const reservation = await reserve(...args);
+        return { ...reservation, restore: async () => {
+          const restoring = reservation.restore();
+          cancellation.fire();
+          await restoring;
+        } };
+      });
+    }
     const publish = vi.fn().mockResolvedValue({
       ref: { kind: "execution", key: "XNP-1" }, imported: 1, warnings: [],
     });
@@ -1132,17 +1150,23 @@ describe("traceability publishLastRun: Publish tab", () => {
         contents: extraFile && index === 1 ? secondContents : chosenContents,
       })));
       expect(publish).toHaveBeenCalledOnce();
-      expect(ledger.find("run-1", "acme.atlassian.net")?.pendingAttachments).toEqual(pending === 0
+      const reloaded = new PublishLedger(storage, Logger.create()).find("run-1", "acme.atlassian.net");
+      expect(reloaded?.pendingAttachments).toEqual(pending === 0
         ? []
         : expect.arrayContaining([
           expect.objectContaining({ name: "browser-evidence.json", size: 15 }),
           ...(ambiguous ? [expect.objectContaining({ name: "tail.zip" })] : []),
           ...(rateLimited ? [expect.objectContaining({ name: "second-evidence.txt" })] : []),
         ]));
+      if (cancelDuringRestore) {
+        expect(cancelUpload).toHaveBeenCalledOnce();
+        expect(reloaded?.inFlightAttachments ?? []).toEqual([]);
+      }
       browser.dom.window.close();
     } finally {
       releasePreparation();
       releaseUpload();
+      cancellation.dispose();
       win.__resetWebviewPanels();
       credentials.dispose();
       vi.unstubAllGlobals();
@@ -2096,8 +2120,12 @@ describe("traceability publishLastRun: Publish tab", () => {
   // The production path from the form to the wire: Xray adapter, registry boundary, commands, and a ledger
   // over storage a reload can read back. Only the network is replaced.
   async function publishThroughXray(
-    respond: (rig: XrayImportRig) => Response | Promise<Response>,
-    { storage = memento(), confirms = 1 }: { storage?: ReturnType<typeof memento>; confirms?: number } = {}
+    respond: (rig: XrayImportRig, init: RequestInit | undefined) => Response | Promise<Response>,
+    { storage = memento(), confirms = 1, drivePublish }: {
+      storage?: ReturnType<typeof memento>;
+      confirms?: number;
+      drivePublish?: (panel: PublishPanel, operation: Promise<void>) => Promise<void>;
+    } = {}
   ) {
     const site = "acme.atlassian.net";
     const featurePath = writeTempFeature("Feature: Checkout\n\nScenario: a\n  Given a completed checkout\n");
@@ -2142,13 +2170,13 @@ describe("traceability publishLastRun: Publish tab", () => {
       snapshotChanged.fire();
       return posts(win.__webviewPanels[0]!, "render", "board").at(-1)!["executions"];
     };
-    const imports = vi.fn(() => respond({
+    const imports = vi.fn((init: RequestInit | undefined) => respond({
       teardown, stored: () => reload().find("run-1", site), manager, refocusBoard, executionsTab,
-    }));
+    }, init));
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
-      if (url.endsWith("/import/execution/cucumber/multipart")) {
-        const response = await imports();
+      if (url.endsWith("/import/execution/cucumber/multipart") || url.endsWith("/import/execution")) {
+        const response = await imports(init);
         init?.signal?.throwIfAborted();
         return response;
       }
@@ -2158,25 +2186,31 @@ describe("traceability publishLastRun: Publish tab", () => {
     const warning = vi.spyOn(vscode.window, "showWarningMessage");
     const error = vi.spyOn(vscode.window, "showErrorMessage");
     const logged = vi.spyOn(context.logger, "error");
+    const auditCompleted = vi.spyOn(context.logger, "info");
+    const auditFailed = vi.spyOn(context.logger, "warn");
     const operation = publishCommands(manager).runPublish();
     try {
       await vi.waitFor(() => expect(win.__webviewPanels).toHaveLength(1));
       const panel = win.__webviewPanels[0]!;
-      await receive(panel, { type: "ready" });
-      await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
       const retries = (): ReturnType<typeof posts> => posts(panel, "retry", "publish");
-      for (let confirmed = 1; confirmed <= confirms; confirmed += 1) {
-        await receive(panel, { surface: "publish", ...CONFIRM });
-        await Promise.race([
-          operation,
-          vi.waitFor(() => expect(retries()).toHaveLength(confirmed), { timeout: 5_000 }),
-        ]);
+      if (drivePublish) {
+        await drivePublish(panel, operation);
+      } else {
+        await receive(panel, { type: "ready" });
+        await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+        for (let confirmed = 1; confirmed <= confirms; confirmed += 1) {
+          await receive(panel, { surface: "publish", ...CONFIRM });
+          await Promise.race([
+            operation,
+            vi.waitFor(() => expect(retries()).toHaveLength(confirmed), { timeout: 5_000 }),
+          ]);
+        }
+        if (retries().length > 0) {await receive(panel, { surface: "publish", type: "cancel" });}
       }
-      const retryOffers = retries().length;
-      if (retryOffers > 0) {await receive(panel, { surface: "publish", type: "cancel" });}
       await operation;
       return {
-        imports, info, warning, error, logged, retryOffers, store, entries: reload().entriesForSite(site),
+        imports, info, warning, error, logged, auditCompleted, auditFailed,
+        retryOffers: retries().length, store, entries: reload().entriesForSite(site),
         offeredRuns: retries().at(-1)?.["runs"], executions: executionsTab(),
       };
     } finally {
@@ -2203,25 +2237,96 @@ describe("traceability publishLastRun: Publish tab", () => {
     expect(entries).toEqual([]);
   });
 
-  it("tells the user how long to wait when Xray rate-limits an import, and records nothing", async () => {
-    const { imports, error, warning, retryOffers, entries } = await publishThroughXray(() =>
-      new Response("slow down", { status: 429, headers: { "Retry-After": "30" } }));
+  it.each(["readable", "broken"])("reports a refused import with a %s 429 body and records nothing", async (body) => {
+    const { imports, error, warning, auditCompleted, auditFailed, retryOffers, entries } = await publishThroughXray(() =>
+      new Response(body === "readable" ? "slow down" : new ReadableStream({
+        pull(stream) {stream.error(new Error("Xray closed the response stream"));},
+      }), { status: 429, headers: { "Retry-After": "127" } }));
 
     expect(imports).toHaveBeenCalledOnce();
     expect(error).toHaveBeenCalledWith(
-      "Publish failed: Xray refused the write because of rate limiting (HTTP 429): try again in 1 minute.");
+      "Publish failed: Xray refused the write because of rate limiting (HTTP 429): try again in 3 minutes.");
     expect(warning).not.toHaveBeenCalled();
+    expect(auditFailed).toHaveBeenCalledWith("Remote operation failed", expect.objectContaining({
+      operation: "xray.execution.import-cucumber", attempt: 1, outcomeCertainty: "failed",
+    }));
+    expect(auditCompleted).not.toHaveBeenCalledWith("Remote operation completed", expect.objectContaining({
+      operation: "xray.execution.import-cucumber",
+    }));
     expect(retryOffers).toBe(1);
+    expect(entries).toEqual([]);
+  });
+
+  it("shows Xray's wait and settles Publish when the user cancels a refused append", async () => {
+    const now = Date.UTC(2026, 6, 22, 9);
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    let cancel!: () => Promise<void>;
+    let cancelledBeforeBodyError = false;
+    const { imports, info, error, warning, auditFailed, retryOffers, entries } = await publishThroughXray(
+      (_rig, init) => new Response(new ReadableStream({
+        async pull(body) {
+          await cancel();
+          cancelledBeforeBodyError = init?.signal?.aborted === true;
+          body.error(new Error("Cancelled Xray response read"));
+        },
+      }, { highWaterMark: 0 }), {
+        status: 429, headers: { "Retry-After": new Date(now + 241_000).toUTCString() },
+      }),
+      { drivePublish: async (panel, operation) => {
+        const browser = await connectBrowserClient(panel as unknown as StubPanel);
+        const document = browser.dom.window.document;
+        const button = (id: string): HTMLButtonElement => document.querySelector<HTMLButtonElement>(`#${id}`)!;
+        try {
+          await vi.waitFor(() => expect(posts(panel, "model", "publish")).toHaveLength(1));
+          await browser.pumpHost();
+          cancel = async () => {
+            await browser.pumpHost();
+            expect(button("cancel").textContent).toBe("Cancel publish");
+            button("cancel").click();
+            await browser.flushInbound();
+          };
+          document.querySelector<HTMLInputElement>("#mode-append")!.click();
+          document.querySelector<HTMLInputElement>("#execution")!.value = "CALC-240";
+          button("publish").click();
+          await browser.flushInbound();
+          await operation;
+          await browser.pumpHost();
+          expect(document.getElementById("publish-idle")?.hidden).toBe(false);
+          expect(button("publish").disabled).toBe(true);
+        } finally {
+          browser.dom.window.close();
+        }
+      } },
+    );
+
+    expect(imports).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(imports.mock.calls[0]![0]?.body))).toMatchObject({
+      testExecutionKey: "CALC-240", tests: [{ testKey: "CALC-1", status: "PASSED" }],
+    });
+    expect(cancelledBeforeBodyError).toBe(true);
+    expect(error).toHaveBeenCalledWith(
+      "Publish failed: Xray refused the write because of rate limiting (HTTP 429): try again in 5 minutes.");
+    expect(info).not.toHaveBeenCalledWith("Publish cancelled.");
+    expect(warning).not.toHaveBeenCalled();
+    expect(auditFailed).toHaveBeenCalledWith("Remote operation failed", expect.objectContaining({
+      operation: "xray.execution.import-json", attempt: 1, outcomeCertainty: "failed",
+    }));
+    expect(retryOffers).toBe(0);
     expect(entries).toEqual([]);
   });
 
   it("holds a durable unknown outcome while the import is in flight and replaces it once it lands", async () => {
     let duringImport: LedgerEntry | undefined;
-    const { entries } = await publishThroughXray(({ stored }) => {
+    const { entries, imports, info, auditCompleted } = await publishThroughXray(({ stored }) => {
       duringImport = stored();
       return Response.json({ key: "CALC-100", id: "2100" });
     });
 
+    expect(imports).toHaveBeenCalledOnce();
+    expect(info).toHaveBeenCalledWith("CALC-100 created: 1 result imported", "Open in Jira");
+    expect(auditCompleted).toHaveBeenCalledWith("Remote operation completed", expect.objectContaining({
+      operation: "xray.execution.import-cucumber", attempt: 1, outcomeCertainty: "confirmed",
+    }));
     expect(duringImport).toMatchObject({ kind: "outcome-unknown", artifactId: "run-1", pendingAttachments: [] });
     expect(entries).toMatchObject([{ executionRef: "CALC-100", publicationId: duringImport!.publicationId }]);
     expect(entries[0]).not.toHaveProperty("kind");

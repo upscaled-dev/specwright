@@ -1395,6 +1395,29 @@ describe("XrayClient response normalization", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it.each([200, 429])("keeps the HTTP %s write outcome when cancellation breaks the response stream", async (status) => {
+    const controller = new AbortController();
+    const fetchImpl = vi.fn<FetchLike>(async (url) => url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT))
+      : new Response(new ReadableStream({
+        pull(body) {
+          controller.abort();
+          body.error(new Error("Cancelled response read"));
+        },
+      }, { highWaterMark: 0 }), { status, headers: { "Retry-After": "127" } }));
+    const error = await makeClient({ fetchImpl }).createTestExecution("CALC", "Nightly", controller.signal)
+      .catch((reason: unknown) => reason);
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    if (status === 429) {
+      expect(error).toBeInstanceOf(XrayMutationError);
+      expect((error as Error).message).toContain("Xray refused the write because of rate limiting (HTTP 429): try again in 3 minutes.");
+    } else {
+      expect(error).toBeInstanceOf(RemoteOutcomeUnknownError);
+    }
+  });
+
   it.each([undefined, "0", "soon", "1e308"])("names no wait for a refused write whose Retry-After is %s", async (retryAfter) => {
     const fetchImpl: FetchLike = async (url) => url.endsWith("/authenticate") ? response(200, JSON.stringify(JWT))
       : new Response("", { status: 429, ...(retryAfter === undefined ? {} : { headers: { "retry-after": retryAfter } }) });

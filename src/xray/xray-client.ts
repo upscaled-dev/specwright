@@ -881,7 +881,7 @@ export class XrayClient {
     return jwt;
   }
 
-  private sendWithRetry<T>(
+  private async sendWithRetry<T>(
     url: string,
     init: RequestInit,
     signal: AbortSignal | undefined,
@@ -889,10 +889,10 @@ export class XrayClient {
     receive: (response: TimedResponse) => T,
     inspectRejection?: (response: TimedResponse) => void
   ): Promise<T> {
-    return runRemoteOperation(
+    const write = REMOTE_OPERATION_POLICY[identity.name].class !== "read";
+    const { value } = await runRemoteOperation(
       async () => {
         const response = await this.timedFetch(url, init, signal, identity);
-        const write = REMOTE_OPERATION_POLICY[identity.name].class !== "read";
         let received: T;
         try {
           if (!response.ok) {inspectRejection?.(response);}
@@ -912,7 +912,7 @@ export class XrayClient {
           const issue = receiptLabel(parseBody(response.bodyText));
           this.requireCurrentAfterWrite(identity, undefined, issue && `Xray returned ${issue}.`);
         }
-        return received;
+        return { value: received, ok: response.ok };
       },
       {
         identity,
@@ -921,8 +921,10 @@ export class XrayClient {
         random: this.random,
         signal,
         abortError: () => new XrayAbortError(),
+        resultCertainty: ({ ok }) => (write && !ok ? "failed" : "confirmed"),
       }
     );
+    return value;
   }
 
   private requireCurrentAfterWrite(identity: OperationIdentity, error?: RemoteOutcomeUnknownError | RetryableError, receipt?: string): void {
@@ -944,8 +946,8 @@ export class XrayClient {
   private async timedFetch(
     url: string,
     init: RequestInit,
-    signal?: AbortSignal,
-    operation?: OperationIdentity
+    signal: AbortSignal | undefined,
+    operation: OperationIdentity
   ): Promise<TimedResponse> {
     if (signal?.aborted) {
       throw new XrayAbortError();
@@ -956,14 +958,19 @@ export class XrayClient {
     const onAbort = (): void => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), uploadTimeoutMs(REQUEST_TIMEOUT_MS, bodyBytes(init.body)));
+    const write = REMOTE_OPERATION_POLICY[operation.name].class !== "read";
     try {
       const response = await this.fetchImpl(url, { ...init, signal: controller.signal });
-      const bodyText = await response.text();
       const headers = response.headers ?? new Headers();
+      const bodyText = await response.text().catch((error: unknown) => {
+        // A readable body may carry a contradictory receipt. A failed diagnostic read keeps the refusal.
+        if (write && response.status === 429) {return "";}
+        throw error;
+      });
       const retryAfterMs = retryAfterMilliseconds(headers.get("retry-after"), this.now());
       return { status: response.status, ok: response.ok, bodyText, headers, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
     } catch (error) {
-      if (operation && REMOTE_OPERATION_POLICY[operation.name].class !== "read") {
+      if (write) {
         this.requireCurrentAfterWrite(operation);
         if (signal?.aborted) {throw new RetryableError("Request aborted after dispatch");}
       }

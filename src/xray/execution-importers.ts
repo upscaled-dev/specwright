@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { RemoteOutcomeUnknownError, RemoteRefusalError } from "../core/workspace-trust";
 import type { PublishRequest, RunArtifact, RunArtifactIteration, RunArtifactOutcome, RunStep } from "../traceability/contracts";
 import type { PublishableResult } from "../traceability/publish-core";
 import type { EmbeddedEvidence } from "../traceability/evidence-resolution";
@@ -49,11 +49,11 @@ export interface ImportTransport {
 // A non-2xx import response. `serverMessage` is resolved from the body's error envelope (see
 // serverMessageOf); the wire-confirmed shape for this endpoint is the `{error}` string of §5, the
 // other shapes are defensive breadth. 3b surfaces it in a toast, scrubbed and clipped.
-export class XrayImportError extends Error {
+export class XrayImportError extends RemoteRefusalError {
   public readonly status: number;
   public readonly serverMessage?: string | undefined;
-  constructor(status: number, detail?: string) {
-    super(detail !== undefined ? `Import failed (HTTP ${status}): ${detail}` : `Import failed (HTTP ${status}).`);
+  constructor(status: number, detail?: string, rateLimit?: string) {
+    super(detail !== undefined ? `Import failed (HTTP ${status}): ${detail}` : `Import failed (HTTP ${status}).`, rateLimit);
     this.name = "XrayImportError";
     this.status = status;
     if (detail !== undefined) {
@@ -94,7 +94,7 @@ export interface ExecutionImporter<Input, Payload> {
 function handleImportResponse(response: ImportResponse, operationId?: string): ExecutionImportResponse {
   if (!response.ok) {
     const message = response.refusal ?? serverMessageOf(response.body);
-    throw message !== undefined ? new XrayImportError(response.status, message) : new XrayImportError(response.status);
+    throw new XrayImportError(response.status, message, response.refusal);
   }
   const parsed = parseImportResponse(response.body);
   if (!parsed.key && !parsed.id && !parsed.self) {
