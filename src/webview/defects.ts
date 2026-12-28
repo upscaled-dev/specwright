@@ -262,21 +262,23 @@ function actionButtons(): void {
 }
 
 function drawMode(): void {
-  const hasKey = detail?.report?.key !== undefined;
-  const unresolved = detail?.report?.kind === "creating";
+  const report = detail?.report;
+  const hasKey = report?.key !== undefined;
+  const recoverySite = report?.kind === "creating" ? report.site : undefined;
   element("modes").hidden = hasKey;
   element("new-bug").setAttribute("aria-pressed", String(!team.issue && mode === "create"));
   element("link-mode").setAttribute("aria-pressed", String(!team.issue && mode === "link"));
   element("jira-fields").hidden = hasKey || Boolean(team.issue) || mode !== "create";
   element("issue-field").hidden = hasKey || Boolean(team.issue) || mode !== "link";
   element("association").hidden = !hasKey;
-  element("check-jira").hidden = !unresolved;
-  element("open-issue").textContent = detail?.report?.key ?? "";
-  const receipt = detail?.report?.tracking;
+  element("check-jira").hidden = recoverySite === undefined;
+  element("check-jira-site").textContent = recoverySite ?? "";
+  element("open-issue").textContent = report?.key ?? "";
+  const receipt = report?.tracking;
   const shared = receipt?.suite === team.suite;
   element("tracking-receipt").textContent = receipt && shared ? receipt.pending ? "Tracking pending" : "Shared with team" : "";
   const share = element("share-with-team");
-  share.hidden = !hasKey || !team.suite || !site || detail?.report?.site !== site || Boolean(shared && !receipt?.pending);
+  share.hidden = !hasKey || !team.suite || !site || report?.site !== site || Boolean(shared && !receipt?.pending);
   share.textContent = shared && receipt?.pending ? "Retry tracking" : "Share with team";
   element("keep-local").hidden = !receipt?.pending;
   drawDescriptionExample();

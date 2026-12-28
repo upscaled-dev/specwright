@@ -493,10 +493,12 @@ export class DefectsPanel implements vscode.Disposable {
   }
 
   private async releaseCreate(runId: string, failure: CapturedFailure, signal: AbortSignal): Promise<void> {
-    if (failure.report?.kind !== "creating") {return;}
+    const report = failure.report;
+    if (report?.kind !== "creating") {return;}
     const checked = await vscode.window.showWarningMessage(
       `Release “${failure.name}” for another Create?`,
-      { modal: true, detail: "Jira has not confirmed the previous Create. Check Jira first. If the bug is there, cancel and use Link existing to save its issue key. Creating it again would add a duplicate." },
+      { modal: true, detail: `Check the original Jira site, ${report.site}, for the bug. ` +
+        "If you find it, cancel and use Link existing on that site to save its issue key. Creating it again would add a duplicate." },
       "I checked Jira",
     );
     if (checked !== "I checked Jira" || signal.aborted) {return;}

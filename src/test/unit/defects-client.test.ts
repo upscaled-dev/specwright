@@ -1217,7 +1217,8 @@ describe("Defects editor", () => {
 });
 
 describe("Releasing an uncertain Create", () => {
-  const site = "acme.atlassian.net";
+  const site = "mercury.atlassian.net";
+  const otherSite = "venus.atlassian.net";
   const CHECKED = "I checked Jira" as never;
 
   async function editor() {
@@ -1236,7 +1237,7 @@ describe("Releasing an uncertain Create", () => {
       if (data.type === "detail") {shown = data.detail;}
     });
     await creds.setJiraCredentials(site, "tester@example.com", "test-token");
-    const jira = vi.fn<(url: string) => Promise<Response>>();
+    const jira = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
     vi.stubGlobal("fetch", jira);
     const confirm = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue(undefined);
     dom.window.eval(await browserClientCode("defects"));
@@ -1249,7 +1250,7 @@ describe("Releasing an uncertain Create", () => {
       history.editFailure(runId, failureId, (current) => ({ ...current, report: next }));
     await vi.waitFor(() => expect(element("submit").disabled).toBe(false));
     return {
-      element, jira, confirm, report, statuses, savedFailure, setReport, close,
+      element, creds, jira, confirm, report, statuses, savedFailure, setReport, close,
       status: () => element("status").textContent,
       savedReport: () => savedFailure()?.report,
       release: () => send({ type: "releaseCreate", runId, failureId }),
@@ -1273,42 +1274,93 @@ describe("Releasing an uncertain Create", () => {
     };
   }
 
-  it("keeps the lock when the confirmation is cancelled, then creates the bug after the user confirms", async () => {
+  it.each([
+    { connection: "with the original Jira connection", switchSite: false },
+    { connection: "after switching and disconnecting Jira", switchSite: true },
+  ])("names the original site in recovery and confirmation $connection", async ({ switchSite }) => {
     const view = await editor();
+    const address = vi.spyOn(vscode.window, "showInputBox");
+    const account = vi.spyOn(vscode.window, "showQuickPick").mockResolvedValue("Use saved Jira credentials" as never);
+    const connection = view.element("connection");
+    const recovery = view.element("check-jira");
+    const createRequests = () => view.jira.mock.calls.flatMap(([url, { method }]) => method === "POST" ? [url] : []);
+    const issueEndpoint = `https://${site}/rest/api/3/issue`;
+    async function connectTo(host: string): Promise<void> {
+      address.mockResolvedValueOnce(host);
+      view.jira.mockResolvedValueOnce(Response.json({ accountId: "test-account" }));
+      connection.click();
+      await vi.waitFor(() => {
+        expect(connection.textContent).toBe(`Jira Cloud · ${host}`);
+        expect(connection.disabled).toBe(false);
+      });
+    }
+
     try {
       await view.prepare();
       const unreported = view.savedFailure();
-      view.jira.mockRejectedValueOnce(new Error("connection reset"));
+      view.jira.mockResolvedValueOnce(new Response(new ReadableStream({
+        start: (controller) => controller.error(new Error("connection reset")),
+      }), { status: 201 }));
       view.element("submit").click();
-      await vi.waitFor(() => expect(view.status()).toBe("Jira may have created this bug. Check Jira and use Link existing to recover " +
-        "the association. If Jira shows no bug, release this failure to create it again."));
-      await vi.waitFor(() => expect(view.element("release-create").disabled).toBe(false));
-      expect(view.element("check-jira").hidden).toBe(false);
+      await vi.waitFor(() => {
+        expect(view.status()).toBe("Jira may have created this bug. Check Jira and use Link existing to recover " +
+          "the association. If Jira shows no bug, release this failure to create it again.");
+        expect(recovery.hidden).toBe(false);
+        expect(view.element("release-create").disabled).toBe(false);
+      });
+      expect(createRequests()).toEqual([issueEndpoint]);
+      expect(view.savedReport()).toEqual({ site, kind: "creating" });
+      expect(view.element("summary").value).toBe("Card payment failed");
+
+      if (switchSite) {
+        await view.creds.setJiraCredentials(otherSite, "other@example.com", "other-token");
+        await connectTo(otherSite);
+      }
+      expect(recovery.hidden).toBe(false);
+      expect.soft(recovery.textContent).toContain(`Check the original Jira site, ${site},`);
+      expect(recovery.textContent).not.toContain(otherSite);
 
       view.element("release-create").click();
       await vi.waitFor(() => expect(view.confirm).toHaveBeenCalledOnce());
-      expect(view.confirm.mock.calls[0]).toEqual(["Release “Checkout 1” for another Create?",
-        { modal: true, detail: expect.stringMatching(/Check Jira first\..*use Link existing/) }, "I checked Jira"]);
+      expect.soft(view.confirm.mock.calls[0]).toEqual(["Release “Checkout 1” for another Create?",
+        { modal: true, detail: expect.stringContaining(`Check the original Jira site, ${site},`) }, "I checked Jira"]);
+      view.element("copy").click();
+      await vi.waitFor(() => expect(view.status()).toBe("Copied the defect draft."));
+      expect(view.savedReport()).toEqual({ site, kind: "creating" });
+      expect(view.element("new-bug").disabled).toBe(true);
+      expect(createRequests()).toEqual([issueEndpoint]);
 
-      // The queue runs this release after the cancelled one, so the lock was still there to ask about.
+      if (switchSite) {
+        view.element("disconnect").click();
+        await vi.waitFor(() => expect(view.status()).toBe("Disconnected from Jira."));
+        expect(connection.textContent).toBe("Connect Jira Cloud");
+        expect(recovery.hidden).toBe(false);
+        expect.soft(recovery.textContent).toContain(`Check the original Jira site, ${site},`);
+      }
       view.confirm.mockImplementationOnce(async () => {
         expect(view.savedReport()).toEqual({ site, kind: "creating" });
         return CHECKED;
       });
       view.element("release-create").click();
-      await vi.waitFor(() => expect(view.status()).toBe("Previous Create reviewed. You can create this bug again."));
+      await vi.waitFor(() => expect(recovery.hidden).toBe(true));
+      expect(view.status()).toBe("Previous Create reviewed. You can create this bug again.");
       expect(view.confirm).toHaveBeenCalledTimes(2);
+      expect(view.confirm.mock.calls[1]).toEqual(view.confirm.mock.calls[0]);
       expect(view.report()).toBeUndefined();
       expect(view.savedFailure()).toEqual(unreported);
-      expect(view.element("check-jira").hidden).toBe(true);
+      expect(view.element("summary").value).toBe("Card payment failed");
       expect(view.element("submit").textContent).toBe("Create bug");
 
+      if (switchSite) {await connectTo(site);}
       view.jira.mockResolvedValueOnce(Response.json({ key: "SHOP-8" }, { status: 201 }));
       view.element("submit").click();
-      await vi.waitFor(() => expect(view.status()).toBe("Created SHOP-8."));
+      await vi.waitFor(() => expect(view.element("open-issue").textContent).toBe("SHOP-8"));
+      expect(view.status()).toBe("Created SHOP-8.");
       expect(view.savedReport()).toEqual({ site, key: "SHOP-8", kind: "created" });
-      expect(view.jira).toHaveBeenCalledTimes(2);
+      expect(createRequests()).toEqual([issueEndpoint, issueEndpoint]);
     } finally {
+      address.mockRestore();
+      account.mockRestore();
       await view.dispose();
     }
   });

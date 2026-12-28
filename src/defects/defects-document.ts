@@ -84,7 +84,7 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   .rowTitle { font-weight: 600 }
   .muted { color: var(--muted) }
   .failed { color: var(--failure-text) }
-  #context, #failed-step { overflow-wrap: anywhere }
+  #context, #failed-step, #check-jira { overflow-wrap: anywhere }
   label.field { display: grid; gap: 4px; margin-bottom: 10px; font-weight: 600 }
   label.field input, label.field textarea { width: 100%; font-weight: 400 }
   .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
@@ -189,7 +189,8 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
       <p id="association" hidden><button id="open-issue" class="text"></button> <span id="tracking-receipt"></span>
         <button id="share-with-team" class="text" hidden>Share with team</button>
         <button id="keep-local" class="text" hidden>Keep local association</button></p>
-      <p id="check-jira" class="muted" hidden>Check Jira for the bug, then use Link existing to save its issue key. If Jira shows no bug, release the failure to create it again.
+      <p id="check-jira" class="muted" hidden>Check the original Jira site, <span id="check-jira-site"></span>, for the bug.
+        If you find it, connect to that site and use Link existing to save its issue key. If you find no bug, release the failure to create it again.
         <button id="release-create" class="text">Release this failure…</button></p>
       <div class="bar"><span>Automated test failure</span><button id="template" class="text">Edit template</button></div>
       <label class="field">Summary<input id="summary" maxlength="${DEFECT_SUMMARY_LIMIT}"></label>

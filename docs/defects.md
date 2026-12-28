@@ -57,9 +57,9 @@ Review the checked files **before** choosing a submit action. Creating or linkin
 
 ### Recover an uncertain create
 
-If Jira does not confirm a **Create bug** request, for example after a timeout, the failure is marked **Check Jira** and creating is locked so that you do not file a duplicate. Look for the bug in Jira, then choose one of these:
+If Jira does not confirm a **Create bug** request, for example after a timeout, the failure is marked **Check Jira** and creating is locked to prevent a duplicate. Look for the bug on the original Jira site named in the recovery message and the release confirmation. Both show that site even if you have switched sites or disconnected.
 
-- **Jira shows the bug.** Choose **Link existing** and enter its key.
+- **Jira shows the bug.** Connect to the original site, choose **Link existing** and enter its key.
 - **Jira shows no bug.** Choose **Release this failure…** and confirm with **I checked Jira**. The draft and evidence stay as they are, and you can choose **Create bug** again.
 
 Specwright cannot see a bug that an unconfirmed create left in Jira. If you release the failure without checking, creating it again can add a duplicate with no warning, even with team tracking on.
