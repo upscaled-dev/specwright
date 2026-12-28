@@ -49,7 +49,11 @@ interface Line {
   complete: boolean;
   indent?: string;
   heading?: number;
+  aside?: true;
 }
+
+// Marks a paragraph that Jira shows beside the text. JSON cannot carry a symbol, so only a caller can set it.
+export const aside = Symbol("aside");
 
 const stepLine = new RegExp(String.raw`^(?:${STEP_KEYWORDS})[ \t]+\S`, "i");
 
@@ -91,7 +95,8 @@ export function* jiraLines(value: unknown, depth = 0, indent = "", supported = t
       return " ";
     }).join("");
     for (const [index, line] of text.split(/\r?\n/).entries()) {
-      yield { text: line, complete, indent, ...(heading && index === 0 ? { heading: validLevel ? level : 1 } : {}) };
+      yield { text: line, complete, indent, ...(heading && index === 0 ? { heading: validLevel ? level : 1 } : {}),
+        ...(aside in value ? { aside: true } : {}) };
     }
     return;
   }

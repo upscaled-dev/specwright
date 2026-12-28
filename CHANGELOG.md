@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explain why a Jira project download failed, such as a rejected request, a size limit or an issue with invalid data, and name the issue when its key is known. A download that passes the search index limit stops early and suggests a shorter date range.
 - Download Jira projects that contain large tables. A page of results may now be larger than 256 KiB, and only the 16 MiB limit for the whole download applies.
 - Search task lists, decisions, mentions, emoji and status labels in Jira descriptions. The panel says how many issues have description content it could not read in full.
+- Find words next to a mention, emoji or status in a Jira description, and text in expand titles and image captions, in **Specwright: Search Jira Project**.
+- Find a criterion written in an expand title or image caption by its number, unless the description text already uses that number.
 - Find words such as `SHA-256` that look like issue keys, and words inside very long camel-case names. A match in a criterion ranks above an equally rare match in a summary, whatever the length of the text.
 - Find names that contain digits by the words inside them in Framework Map and **Search Jira Project**. For example, "checkout" finds `CheckoutV2`.
 - Search Framework Map titles for text such as `cart.ts:20` when no source line matches. The title index also holds twice as many words before search falls back to literal text.

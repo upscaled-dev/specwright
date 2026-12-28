@@ -70,6 +70,80 @@ it("preserves text and offsets from incomplete Jira document lines", () => {
   expect(item.criteria[1]?.text).toBe("AC2- Open the receipt");
 });
 
+const read = (...content: unknown[]) => readProject({ ...scope, issues: [{ ...issue, description: { type: "doc", content } }] }).issues[0]!;
+const status = (text: string) => ({ type: "status", attrs: { text } });
+const mention = (text: string) => ({ type: "mention", attrs: { id: "1", text } });
+const words = (text: string, ...types: string[]) => ({ type: "text", text, marks: types.map(type => ({ type })) });
+
+it.each<[string, unknown[], string]>([
+  ["a status between two words", [words("Refund"), status("BLOCKED"), words("until")], "Refund BLOCKED until"],
+  ["a mention after a word", [words("ask"), mention("@Sam")], "ask @Sam"],
+  ["an emoji before a word", [{ type: "emoji", attrs: { shortName: ":smile:" } }, words("ok")], ":smile: ok"],
+  ["two labels", [status("DRAFT"), mention("@Sam"), status("SKIPPED")], "DRAFT @Sam SKIPPED"],
+  ["an accented word and a digit", [words("Cafe\u0301"), status("NEW"), words("7 days")], "Cafe\u0301 NEW 7 days"],
+  ["underscores", [words("day_"), status("READY"), words("_end")], "day_ READY _end"],
+  ["punctuation", [words("("), status("BLOCKED"), words("), "), mention("@Sam"), words(", go")], "(BLOCKED), @Sam, go"],
+  ["spaces and a line break", [words("ask "), mention("@Sam"), { type: "hardBreak" }, status("DONE"), words(" now")], "ask @Sam\nDONE now"],
+  ["one word split by formatting", [words("re", "strong"), words("fund", "em")], "refund"],
+])("keeps a Jira label apart from what touches it: %s", (_, content, expected) => {
+  const item = read({ type: "paragraph", content });
+  expect(item.description).toBe(expected);
+  expect(item).not.toHaveProperty("descriptionIncomplete");
+});
+
+it("reads a criterion from an expand title and an image caption and keeps the description incomplete", () => {
+  const below = { type: "paragraph", content: [words("Within five days")] };
+  const row = { type: "tableRow", content: [{ type: "tableCell", content: [{ type: "nestedExpand", attrs: { title: "AC2: Refund the fee" }, content: [below] }] }] };
+  const caption = { type: "caption", content: [words("AC3: Show the "), status("PAID"), words("stamp")] };
+  const item = read({ type: "expand", attrs: { title: "AC1: Refund the order" }, content: [below] },
+    { type: "table", content: [row] }, { type: "mediaSingle", content: [{ type: "media", attrs: {} }, caption] });
+  expect(item.criteria.map(({ id, text }) => [id, text.split("\n")[0]])).toEqual([
+    ["AC-1", "AC1: Refund the order"], ["AC-2", "AC2: Refund the fee"], ["AC-3", "AC3: Show the PAID stamp"]]);
+  expect(item.criteria[0]?.text).toBe("AC1: Refund the order\nWithin five days");
+  for (const { start, end, text } of item.criteria) {expect(item.description.slice(start, end)).toBe(text);}
+  expect(item.descriptionIncomplete).toBe(true);
+  expect(read(caption).descriptionIncomplete).toBe(true);
+  for (const attrs of [undefined, {}, { title: "" }, { title: 7 }]) {
+    expect(read({ type: "expand", attrs, content: [below] })).toMatchObject({ description: "\nWithin five days", descriptionIncomplete: true });
+  }
+});
+
+const line = (text: string) => ({ type: "paragraph", content: [words(text)] });
+const expand = (title: string, ...content: unknown[]) => ({ type: "expand", attrs: { title }, content });
+const captioned = (text: string) => ({ type: "mediaSingle", content: [{ type: "media", attrs: {} }, { type: "caption", content: [words(text)] }] });
+const inTable = (...content: unknown[]) => ({ type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content }] }] });
+
+it.each<[string, unknown[], string[]]>([
+  ["a caption after it", [line("AC1: Refund"), captioned("AC1: evidence")], ["AC1: Refund\n\n\n\nAC1: evidence"]],
+  ["a caption before it", [captioned("AC1: evidence"), line("AC1: Refund")], ["AC1: Refund"]],
+  ["the second line of a caption", [{ type: "caption", content: [words("Figure two"), { type: "hardBreak" }, words("AC 1: evidence")] }, line("AC1: Refund the order")],
+    ["AC1: Refund the order"]],
+  ["the title of the expand that holds it", [expand("AC1: Refund", line("AC1: Refund the order"))], ["AC1: Refund the order"]],
+  ["a title in a table", [inTable({ ...expand("AC-01: log", line("Paid")), type: "nestedExpand" }), line("AC1: Refund")], ["AC1: Refund"]],
+  ["a title in the section of another criterion", [line("AC1: Refund"), line("AC2: Ship"), expand("AC1: evidence", line("Unless exempt"))],
+    ["AC1: Refund", "AC2: Ship\n\nAC1: evidence\nUnless exempt"]],
+  ["two captions", [captioned("AC1: before"), line("AC1: Refund"), line("AC2: Ship"), captioned("AC1: after")],
+    ["AC1: Refund", "AC2: Ship\n\n\n\nAC1: after"]],
+])("keeps a criterion whose number is repeated by %s", (_, content, expected) => {
+  const item = read(...content);
+  expect(item.criteria.map(({ text }) => text)).toEqual(expected);
+  for (const { start, end, text } of item.criteria) {expect(item.description.slice(start, end)).toBe(text);}
+});
+
+it("treats a number as repeated when only titles and captions use it twice or when the text does", () => {
+  const texts = (...content: unknown[]) => read(...content).criteria.map(({ text }) => text);
+  expect(texts(expand("AC1: Refund", line("Within five days")))).toEqual(["AC1: Refund\nWithin five days"]);
+  expect(texts(line("AC2: Ship"), expand("AC1: Refund", line("Now")), captioned("AC1: Refund"))).toEqual(["AC2: Ship"]);
+  expect(texts(line("AC1: Refund"), captioned("AC1: evidence"), line("AC1: Return"))).toEqual([]);
+  expect(texts({ ...line("AC1: Refund"), aside: true }, line("AC1: Return"))).toEqual([]);
+});
+
+it("counts a title towards the criterion limit only when it is a criterion", () => {
+  const full = Array.from({ length: 200 }, (_, i) => line(`AC${i}: Rule`));
+  expect(read(expand("AC7: evidence", line("Log")), ...full, captioned("AC8: evidence")).criteria).toHaveLength(200);
+  expect(() => read(...full, expand("AC200: Rule", line("Log")))).toThrow("Too many acceptance criteria.");
+});
+
 it("distinguishes an empty project from unavailable fields, an invalid export and an incomplete page sequence", () => {
   expect(readProject({ ...scope, issues: [] }).issues).toEqual([]);
   const next = { isLast: false, nextPageToken: "page2", issues: [api] };

@@ -1,6 +1,6 @@
 import { defectIssueKey, jiraCloudSite, jiraIssueId } from "../defects/jira-defects";
 import { criterionDefinition } from "../stories/criterion-id";
-import { jiraLines, MAX_CRITERIA } from "../stories/jira-story";
+import { aside, jiraLines, MAX_CRITERIA } from "../stories/jira-story";
 import { utcTimestamp } from "./input";
 import { sourceTerms } from "./search-lexicon";
 import { record } from "../webview/protocol-validation";
@@ -33,40 +33,53 @@ export class ProjectFailure extends Error {
 
 const inlineLabels = new Set<unknown>(["mention", "emoji", "status"]);
 
-// Rewrite task lists and labelled inline nodes into the lists and text that jiraLines reads.
+function labelText(node: unknown): string | undefined {
+  if (!record(node) || !inlineLabels.has(node["type"])) {return undefined;}
+  const attrs = node["attrs"];
+  const text = record(attrs) && (attrs["text"] ?? attrs["shortName"]);
+  return text && typeof text === "string" ? text : undefined;
+}
+
+// Jira draws a label as its own shape, so it stays apart from a word or label that touches it.
+function labelTouches(before: unknown, after: unknown): boolean {
+  const joins = (node: unknown, edge: RegExp) => labelText(node) !== undefined
+    || (record(node) && node["type"] === "text" && typeof node["text"] === "string" && edge.test(node["text"]));
+  return (labelText(before) ?? labelText(after)) !== undefined
+    && joins(before, /[\p{L}\p{M}\p{N}_]$/u) && joins(after, /^[\p{L}\p{M}\p{N}_]/u);
+}
+
+// Rewrite task lists, labelled inline nodes, captions and expand titles into the lists and text that jiraLines reads.
 function readableNode(node: unknown, depth = 0): unknown {
   if (!record(node) || depth > 24) {return node;}
+  const text = labelText(node);
+  if (text !== undefined) {return { type: "text", text };}
   const type = node["type"];
   const attrs = node["attrs"];
-  if (inlineLabels.has(type)) {
-    const text = record(attrs) && (attrs["text"] ?? attrs["shortName"]);
-    return text && typeof text === "string" ? { type: "text", text } : node;
-  }
   const children = node["content"];
   if (!Array.isArray(children)) {return node;}
-  const content = children.map(child => readableNode(child, depth + 1));
+  const content = children.flatMap((child, i): unknown[] => {
+    const readable = readableNode(child, depth + 1);
+    return labelTouches(children[i - 1], child) ? [{ type: "text", text: " " }, readable] : [readable];
+  });
   if (type === "taskItem" || type === "decisionItem") {return { type: "listItem", content: [{ type: "paragraph", content }] };}
+  // The wrapping node keeps its own type, so jiraLines still reports the description as incomplete.
+  if (type === "caption") {return { ...node, content: [{ type: "paragraph", [aside]: true, content }] };}
+  const title = (type === "expand" || type === "nestedExpand") && record(attrs) && attrs["title"];
+  if (title && typeof title === "string") {content.unshift({ type: "paragraph", [aside]: true, content: [{ type: "text", text: title }] });}
   return { ...node, type: type === "taskList" || type === "decisionList" ? "bulletList" : type, content };
 }
 
 // Offsets belong to the original string. ADF has no plain-text offsets, so expose
 // positions in its rendered text. This uses the Story Explorer paragraph reader after readableNode
-// rewrites task lists and labels that Story Explorer does not read.
+// rewrites the nodes that Story Explorer does not read.
 function passage(value: unknown) {
   let description = "";
   let descriptionIncomplete = false;
-  const starts: { id: string; start: number; end?: number }[] = [];
-  const seen = new Set<string>();
-  const repeated = new Set<string>();
-  function mark(text: string, offset: number, heading: boolean, indent = "") {
-    const match = criterionDefinition(text);
-    const previous = starts.at(-1);
-    if (previous && (match || heading)) {previous.end ??= offset;}
-    if (!match) {return;}
-    if (seen.has(match.id)) {repeated.add(match.id);}
-    seen.add(match.id);
-    if (starts.length >= MAX_CRITERIA) {throw new Error("Too many acceptance criteria.");}
-    starts.push({ id: match.id, start: offset + indent.length });
+  // Each line that starts a criterion or ends the one before it. A plain heading has no ID.
+  const boundaries: { id: string | undefined; offset: number; start: number; beside: boolean }[] = [];
+  function mark(text: string, offset: number, heading: boolean, indent = "", beside = false) {
+    const id = criterionDefinition(text)?.id;
+    if (id || heading) {boundaries.push({ id, offset, start: offset + indent.length, beside });}
   }
   if (typeof value === "string") {
     description = value;
@@ -82,19 +95,23 @@ function passage(value: unknown) {
       descriptionIncomplete ||= !line.complete;
       const indent = line.indent ?? "";
       const part = indent + line.text;
-      mark(line.text, length, line.heading !== undefined, indent);
+      mark(line.text, length, line.heading !== undefined, indent, line.aside);
       length += part.length + 1;
       if (length > maxText + 1) {throw new Error("Description exceeds the text limit.");}
       parts.push(part);
     }
     description = parts.join("\n");
   }
-  const criteria: ProjectIssue["criteria"] = [];
-  for (const { id, start, end: limit } of starts) {
-    if (repeated.has(id)) {continue;}
-    const text = description.slice(start, limit).trimEnd();
-    criteria.push({ id, text, start, end: start + text.length });
-  }
+  // A title or caption can come before the criterion it repeats, so compare them once every line is read.
+  const inText = new Set(boundaries.filter(({ beside }) => !beside).map(({ id }) => id));
+  const kept = boundaries.filter(({ id, beside }) => !beside || !inText.has(id));
+  const ids = kept.flatMap(({ id }) => id ?? []);
+  if (ids.length > MAX_CRITERIA) {throw new Error("Too many acceptance criteria.");}
+  const criteria = kept.flatMap(({ id, start }, i): ProjectIssue["criteria"] => {
+    if (!id || ids.indexOf(id) !== ids.lastIndexOf(id)) {return [];}
+    const text = description.slice(start, kept[i + 1]?.offset).trimEnd();
+    return [{ id, text, start, end: start + text.length }];
+  });
   return { description, criteria, ...(descriptionIncomplete && { descriptionIncomplete: true as const }) };
 }
 

@@ -553,7 +553,7 @@ it("reads task list criteria, mentions and emoji and accepts the account email a
   const issue = (id: string, description: unknown) => ({ id, key: `SHOP-${id}`, fields: { summary: "Order", description, updated } });
   const task = { type: "taskItem", attrs: { state: "TODO" }, content: [text("AC2: The bank must log quokka refunds.")] };
   const people = [text("Ask "), { type: "mention", attrs: { id: "abc", text: "@Wombat" } }, text(" "),
-    { type: "emoji", attrs: { shortName: ":ferret:" } }, { type: "status", attrs: { text: "BLOCKED" } }, text(` at ${email}`)];
+    { type: "emoji", attrs: { shortName: ":ferret:" } }, text("until"), { type: "status", attrs: { text: "BLOCKED" } }, text(`at ${email}`)];
   fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: [
     issue("1", { type: "doc", content: [{ type: "paragraph", content: [text("AC1: Review payouts.")] }, { type: "taskList", content: [task] }] }),
     issue("2", { type: "doc", content: [{ type: "paragraph", content: people }] }),
@@ -565,10 +565,11 @@ it("reads task list criteria, mentions and emoji and accepts the account email a
   expect(view.text("#snapshot")).toContain("3 issues, 2 criteria · Complete");
   await view.search("quokka");
   expect(view.text(".project-result pre")).toBe("AC2: The bank must log quokka refunds.");
-  for (const query of ["wombat", "ferret", "blocked", email]) {
+  for (const query of ["wombat", "ferret", "until", "blocked", email]) {
     await view.search(query);
     expect(view.text("#notice")).toBe("");
     expect(view.text(".project-result h3")).toContain("SHOP-2");
+    expect(view.text(".project-result pre")).toBe(`Ask @Wombat :ferret: until BLOCKED at ${email}`);
     expect(view.text(".project-result .workspace-status")).not.toContain("incomplete");
   }
   expect(JSON.stringify(host.webview.__posted)).not.toContain(token);
@@ -665,6 +666,31 @@ it.each(["JIRA", "TOKEN", "reader", "shop", "  shop  ", "cmVhZGVy", "AB-CD9"])("
   await view.click("#download");
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(view.text("#snapshot")).toContain(`${typed.trim().toUpperCase()} · `);
+});
+
+it("keeps an exact criterion match when a title or caption repeats its number", async () => {
+  const { view, fetch } = await open();
+  await vi.waitFor(() => expect(view.find<HTMLButtonElement>("#download").disabled).toBe(false));
+  const line = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
+  const caption = { type: "mediaSingle", content: [{ type: "media", attrs: {} }, { type: "caption", content: [{ type: "text", text: "AC-1: evidence" }] }] };
+  const table = { type: "table", content: [{ type: "tableRow", content: [{ type: "tableCell", content: [caption] }] }] };
+  const rule = line("AC-1: Refund the order");
+  const documents = [[rule, caption], [caption, rule], [{ type: "expand", attrs: { title: "Log" }, content: [caption] }, rule], [table, rule],
+    [rule, line("AC-2: Ship the order"), caption, line("Unless exempt")], [{ type: "expand", attrs: { title: "AC-1: Refund" }, content: [rule] }]];
+  fetch.mockResolvedValueOnce(Response.json({ isLast: true, issues: documents.map((content, i) => (
+    { id: String(i + 1), key: `SHOP-${i + 1}`, fields: { summary: "Order", description: { type: "doc", content }, updated } })) }));
+  view.scope();
+  await view.click("#download");
+  for (const index of documents.keys()) {
+    await view.search(`SHOP-${index + 1} AC-1`);
+    expect(view.text("#result-count")).toBe("1 match");
+    expect(view.text(".project-result .workspace-status")).toContain("Exact criterion match");
+    expect(view.text(".project-result pre")).toMatch(/^AC-1: Refund the order/);
+  }
+  await view.search("SHOP-5 AC-2");
+  expect(view.text(".project-result pre")).toMatch(/^AC-2: Ship the order\s+AC-1: evidence\nUnless exempt$/);
+  await view.search("evidence");
+  expect(view.text("#result-count")).toBe("5 matches");
 });
 
 it("withholds an issue key that matches the saved token", async () => {

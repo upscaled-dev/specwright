@@ -27,6 +27,17 @@ it("compares the original payout passages and identifies the exact cent whose ap
   }
 });
 
+it.each([" ", ""])("asks about a restriction in a status with %j on both sides", gap => {
+  const text = (value: string) => ({ type: "text", text: value });
+  const snapshot = (source: typeof initial | typeof changed, amount: string, label: string) => readProject({ ...source, issues: [{ ...source.issues[0]!, description: {
+    type: "doc", content: [[text(`This rule is${gap}`), { type: "status", attrs: { text: label } }, text(`${gap}in force`)],
+      [text(`AC1: The bank must review payouts above USD ${amount}.`)]].map(content => ({ type: "paragraph", content })),
+  } }] });
+  const report = (label: string) => compareProjectRules(snapshot(initial, "5,000", label), snapshot(changed, "10,000", label), "SHOP-142", "AC1");
+  expect(report("NOT")).toMatchObject({ status: "confirmation-required", question: "Does the surrounding restriction or exemption apply to this rule?" });
+  expect(report("NOW").status).toBe("compared");
+});
+
 it("leaves uncertain identities, changed scope and inconsistent revisions for a reviewer", () => {
   const { description } = issue;
   for (const patch of [{ key: "SHOP-99" }, { id: "9999" }, { summary: "Overseas" },
