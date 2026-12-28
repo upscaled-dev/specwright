@@ -214,7 +214,12 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
   };
 }
 
-function publicReport<Replay extends ReturnType<typeof evaluateReplay>>(replay: Replay) {
+type ReplayEvaluation = ReturnType<typeof evaluateReplay>;
+function publicReport<Replay extends ReplayEvaluation>(replay: Replay): Replay extends ReplayEvaluation
+  ? Omit<Replay, "source" | "metrics" | "laterDefects"> & { source?: NonNullable<Replay["source"]> }
+  : never;
+// eslint-disable-next-line no-redeclare -- The overload keeps the blank and scored report types distinct.
+function publicReport(replay: ReplayEvaluation) {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
   const { source, metrics, laterDefects, ...report } = replay;
   return { ...report, ...(source && { source }) };
@@ -230,9 +235,7 @@ function datedReport<Report extends { snapshot: string; missingTests: unknown },
 }
 
 export function replayImpact(graph: ImpactGraph, request: ImpactRequest, labels?: unknown, revision?: ImpactRevision) {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Exclude internal benchmark and date metadata.
-  const { source, metrics, laterDefects, ...report } = evaluateReplay(prepareReplay(graph, request, revision), labels);
-  return { ...report, ...(source && { source }) };
+  return publicReport(evaluateReplay(prepareReplay(graph, request, revision), labels));
 }
 
 export function datedReplayImpact(

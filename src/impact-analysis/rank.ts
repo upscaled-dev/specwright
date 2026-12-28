@@ -2,6 +2,7 @@ import { isScenario } from "../framework-map/browser";
 import { sourceOrder as fileOrder } from "../framework-map/graph";
 import { FrameworkRetrieval } from "../framework-map/retrieval";
 import { ranks, tied, words } from "../framework-map/search";
+import { compareText } from "../utils/text";
 import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode } from "../webview/framework-map-protocol";
 import type { stepOrder, workflowOrder } from "./order";
 import type { PhraseMatch } from "./phrases";
@@ -22,7 +23,7 @@ interface Route<Match extends Seed> {
 export const contribution = (position?: number) => (position === undefined ? 0 : 1 / (60 + position));
 
 export function sourceOrder(a: MapNode, b: MapNode): number {
-  return fileOrder(a, b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return fileOrder(a, b) || compareText(a.id, b.id);
 }
 
 export function rankOrder(positions: ReadonlyMap<MapNode, number>) {
@@ -60,17 +61,12 @@ export function impactGraph(graph: MapGraph) {
       incompleteBodies.push(node);
       for (const field of CALL_GAP_FIELDS) {counts[field] += gaps[field];}
     }
-    if (node.type !== "Step") {continue;}
-    const count = index.forward.get(node.id)?.length ?? 0;
-    if (!count) {unresolved.missing++;}
-    if (count > 1) {unresolved.ambiguous++;}
-  }
-  function dependencies(node: MapNode) {
-    const next = index.forward.get(node.id) ?? [];
-    return node.type === "Step" && next.length !== 1 ? [] : next;
+    const count = index.unresolvedStep(node);
+    if (count === 0) {unresolved.missing++;}
+    else if (count !== undefined) {unresolved.ambiguous++;}
   }
   for (const [id, parents] of index.back) {
-    index.back.set(id, parents.filter((parent) => parent.type !== "Step" || dependencies(parent).length === 1));
+    index.back.set(id, parents.filter((parent) => index.unresolvedStep(parent) === undefined));
   }
 
   function callers<Match extends Seed>(seeds: Match[]) {
@@ -143,7 +139,7 @@ export function impactGraph(graph: MapGraph) {
     const scores = new Map<MapNode, number>();
     const sequences = new Map<MapNode, MapNode[]>();
     const orderedWorkflows = new Set<MapNode>();
-    const steps = (node: MapNode) => index.forward.get(node.id) ?? [];
+    const steps = (node: MapNode) => index.dependencies(node);
     const withoutPhrase = (node: MapNode) => baseline(node)
       + (sequences.has(node) || orderedWorkflows.has(node) ? contribution(1) : 0);
     for (const scenario of positions.keys()) {
@@ -199,5 +195,5 @@ export function impactGraph(graph: MapGraph) {
   }
 
   const callGaps = incompleteBodies.length ? { counts, nodes: incompleteBodies } : undefined;
-  return { index, scenarios, unresolved, callGaps, dependencies, callers, rank };
+  return { index, scenarios, unresolved, callGaps, callers, rank };
 }

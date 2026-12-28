@@ -1,6 +1,7 @@
 import MiniSearch, { type SearchResult } from "minisearch";
 import { projectPageLimit, projectQueryLimit } from "../webview/project-search-protocol";
 import { criterionTag, localCriterionId } from "../stories/criterion-id";
+import { compareText } from "../utils/text";
 import { projectFromKey } from "../xray/xray-adapter";
 import { maxIssues, maxProjectCriteria, ProjectTerms, type ProjectIssue } from "./project-input";
 import { firstSourceTermOffset, identifiers, sourceTerms } from "./search-lexicon";
@@ -34,7 +35,6 @@ type Candidate = {
 type SearchRow = { issue: ClientIssue; exact: Candidate["exact"]; matches: ReturnType<typeof evidence> }
   & ({ criterion: Criterion; context?: never } | { criterion?: never; context: ReturnType<typeof excerpt> });
 
-const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const stableScore = (score: number) => Number(score.toPrecision(12));
 
 function queryTerms(

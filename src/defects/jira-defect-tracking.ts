@@ -1,4 +1,5 @@
 import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { jiraIssueSearchPages } from "../xray/jira-request";
 import { RetryableRemoteError } from "../xray/remote-operation";
 import { projectFromKey } from "../xray/xray-adapter";
 import { jqlString } from "../xray/xray-search";
@@ -113,11 +114,11 @@ export async function searchTrackedDefects(
     ...(ambiguous.size ? { ambiguousKeys: [...ambiguous] } : {}),
   });
   const tokens = new Set<string>();
-  let nextPageToken: string | undefined;
   let incomplete = false;
-  for (let page = 0; page < TRACKED_DEFECT_LIMIT / PAGE_SIZE; page += 1) {
-    const result = await requestDefectJira(connection, "search/jql", {
-      method: "POST", body: { jql, fields: FIELDS, maxResults: PAGE_SIZE, nextPageToken }, access: ACCESS, wrapAccess: true,
+  const search = { jql, fields: FIELDS, maxResults: PAGE_SIZE };
+  const paging = await jiraIssueSearchPages(search, TRACKED_DEFECT_LIMIT / PAGE_SIZE, async (endpoint, body) => {
+    const result = await requestDefectJira(connection, endpoint, {
+      method: "POST", body, access: ACCESS, wrapAccess: true,
       parse: (value) => {
         const response = record(value);
         if (!Array.isArray(response["issues"])) {throw new RetryableRemoteError("Jira returned an incomplete issue list.");}
@@ -137,12 +138,15 @@ export async function searchTrackedDefects(
         issues.set(summary.id, summary);
       }
     }
-    if (result.last || !result.next) {return searchResult(incomplete || (!result.last && !result.next));}
-    if (tokens.has(result.next)) {break;}
+    if (result.last) {return undefined;}
+    if (!result.next || tokens.has(result.next)) {
+      incomplete = true;
+      return undefined;
+    }
     tokens.add(result.next);
-    nextPageToken = result.next;
-  }
-  return searchResult(true);
+    return result.next;
+  });
+  return searchResult(incomplete || paging === "page-limit");
 }
 
 async function readIssue(

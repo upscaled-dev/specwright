@@ -37,6 +37,10 @@ function describeFault(code: string | undefined, detail: string | undefined): st
   return detail === undefined ? code : `${code}: ${detail}`;
 }
 
+export function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

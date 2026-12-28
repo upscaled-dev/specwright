@@ -1,5 +1,5 @@
 import { PLACEHOLDERS, redactFrameworkMapText } from "../framework-map/presentation";
-import { words, type TitleSearch } from "../framework-map/search";
+import { textIndexLimits, words, type TitleSearch } from "../framework-map/search";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { stepOrder, workflowOrder } from "./order";
 
@@ -57,7 +57,7 @@ function corrections(sources: string[], candidates: Candidate[], offers: (source
 }
 
 function checkBudget() {
-  let remaining = 20_000_000;
+  let remaining = textIndexLimits.work;
   return (checks: number) => {
     if (checks > remaining) {return false;}
     remaining -= checks;

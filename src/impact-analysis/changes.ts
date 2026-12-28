@@ -2,6 +2,7 @@ import { parse } from "@babel/parser";
 import type { ClassDeclaration, ImportDeclaration, Node } from "@babel/types";
 import { isScenario } from "../framework-map/browser";
 import { frameworkSourceRegions } from "../framework-map/calls";
+import { stepDefinitionNode, stepDefinitionTitle } from "../framework-map/graph";
 import { syntax, type NamedHandler } from "../framework-map/handlers";
 import { frameworkMapLabel } from "../framework-map/presentation";
 import type { MapNode } from "../webview/framework-map-protocol";
@@ -126,12 +127,11 @@ function sourceView(
   }
   for (const { call, definition, namedHandler, uniqueAtLine } of steps) {
     const { keyword, pattern, isRegex, flags } = definition;
-    const line = definition.line + 1;
-    const genericTitle = frameworkMapLabel(`${keyword} step definition`);
-    const title = isRegex ? genericTitle : frameworkMapLabel(`${keyword} ${pattern}`) || "Step definition";
+    const site = stepDefinitionNode(file, definition.line + 1, keyword, isRegex ? "step definition" : pattern);
+    const genericTitle = isRegex ? site.title : stepDefinitionTitle(keyword, "step definition");
     add({
       key: JSON.stringify(["definition", keyword, pattern, isRegex, flags]), node: call,
-      site: { id: `definition:${file}:${line}`, type: "Step definition", title, file, line },
+      site,
       ambiguous: !uniqueAtLine, genericTitle, registration: definition,
       ...registerHandler(namedHandler),
     });

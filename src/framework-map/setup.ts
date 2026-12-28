@@ -2,6 +2,7 @@ import { posix, sep } from "node:path";
 import type * as t from "@babel/types";
 import { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../utils/path-keys";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
+import { stepDefinitionId } from "./graph";
 import { bareTarget, constantValue, fixtureNames, moduleInitializers, type SourceBindings, type SourceCallable } from "./bindings";
 import type { importedHandlerResolver, namedStepHandlers } from "./handlers";
 import { frameworkMapLabel } from "./presentation";
@@ -386,7 +387,8 @@ export function frameworkSetup(
     for (const [file, setup] of reads) {
       for (const [call, origin] of setup.origins) {
         if (setup.hooks.has(call)) {continue;}
-        const node = nodesById.get(`definition:${file}:${call.callee.loc?.start.line}`);
+        const line = call.callee.loc?.start.line;
+        const node = line === undefined ? undefined : nodesById.get(stepDefinitionId(file, line));
         await demand(node, origin);
       }
       for (const registration of setup.hooks.values()) {
@@ -399,7 +401,9 @@ export function frameworkSetup(
       for (const [call] of owner.definitions) {
         if (call.type !== "CallExpression" || call.callee.type !== "Identifier" || setup.origins.has(call)) {continue;}
         const binding = owner.bindings.get(call.callee.name);
-        const id = `definition:${file}:${call.callee.loc?.start.line}`;
+        const line = call.callee.loc?.start.line;
+        if (line === undefined) {continue;}
+        const id = stepDefinitionId(file, line);
         if (binding?.kind === "import" && binding.source !== "@cucumber/cucumber" && nodesById.has(id)) {
           setupBySource.set(id, unread(file, call.callee));
         }

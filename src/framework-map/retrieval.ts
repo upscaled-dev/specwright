@@ -41,6 +41,17 @@ export class FrameworkRetrieval {
     return this.search ??= new TitleSearch(this.graph.nodes);
   }
 
+  /** Return the definition count only when a step cannot be resolved. */
+  public unresolvedStep(node: MapNode): number | undefined {
+    if (node.type !== "Step") {return undefined;}
+    const count = this.forward.get(node.id)?.length ?? 0;
+    return count === 1 ? undefined : count;
+  }
+
+  public dependencies(node: MapNode): readonly MapNode[] {
+    return this.unresolvedStep(node) === undefined ? this.forward.get(node.id) ?? [] : [];
+  }
+
   public retrieve(query: string, depth = maxEvidenceDepth) {
     if (!Number.isInteger(depth) || depth < 0 || depth > maxEvidenceDepth) {throw new RangeError("Invalid evidence depth.");}
     const hits = this.titles.rank(query, this.graph.nodes, true);
@@ -60,7 +71,7 @@ export class FrameworkRetrieval {
         for (const parent of frontier) {
           for (const node of adjacency.get(parent.node.id) ?? []) {
             const step = match === "dependency" ? parent.node : node;
-            if (step.type === "Step" && this.forward.get(step.id)?.length !== 1) {
+            if (this.unresolvedStep(step) !== undefined) {
               ambiguous = true;
               continue;
             }
@@ -84,14 +95,11 @@ export class FrameworkRetrieval {
     const related = [...context.values()].sort((a, b) => b.score - a.score || a.distance - b.distance);
     const results = [...direct, ...related];
     const included = new Set(results.map((hit) => hit.node));
-    const edges = results.flatMap(({ node }) => {
-      const outgoing = this.forward.get(node.id) ?? [];
-      if (node.type === "Step" && outgoing.length !== 1) {return [];}
-      return outgoing.filter((target) => included.has(target)).map((target) => ({ from: node.id, to: target.id }));
-    });
+    const edges = results.flatMap(({ node }) => this.dependencies(node)
+      .filter((target) => included.has(target)).map((target) => ({ from: node.id, to: target.id })));
     const unresolved = results.flatMap(({ node }) => {
-      const count = this.forward.get(node.id)?.length ?? 0;
-      return node.type === "Step" && count !== 1 ? [{ id: node.id, matchingDefinitions: count }] : [];
+      const matchingDefinitions = this.unresolvedStep(node);
+      return matchingDefinitions === undefined ? [] : [{ id: node.id, matchingDefinitions }];
     });
     return { schemaVersion: 1, scope: "evidence", depth, totalMatches: eligible.length, truncated, ambiguous,
       limited: this.titles.limited, unresolved, results, edges };

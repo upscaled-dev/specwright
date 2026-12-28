@@ -26,7 +26,7 @@ function fieldOf(node: MapNode): Field {
   return node.type === "Scenario" || node.type === "Example" ? "title" : node.type;
 }
 
-export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof impactGraph>, "scenarios" | "dependencies">) {
+export function fieldSearch({ scenarios, index }: Pick<ReturnType<typeof impactGraph>, "scenarios" | "index">) {
   const fields = Object.fromEntries(Object.entries(weights).map(([field, weight]) => [
     field, { weight, total: 0, documents: new Map(), postings: new Map() } satisfies FieldIndex,
   ])) as Record<Field, FieldIndex>;
@@ -39,7 +39,7 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
     titles.set(node, indexed);
     return indexed;
   }
-  let remainingWork = 20_000_000;
+  let remainingWork = textIndexLimits.work;
   const spend = (checks: number) => (remainingWork -= checks) >= 0;
 
   function walk(scenario: MapNode, visit: (node: MapNode) => boolean) {
@@ -48,7 +48,7 @@ export function fieldSearch({ scenarios, dependencies }: Pick<ReturnType<typeof 
       if (!spend(1)) {return false;}
       if (seen.has(node)) {return true;}
       seen.add(node);
-      return visit(node) && dependencies(node).every(follow);
+      return visit(node) && index.dependencies(node).every(follow);
     }
     return follow(scenario);
   }

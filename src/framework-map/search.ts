@@ -3,7 +3,7 @@ import type { MapNode } from "../webview/framework-map-protocol";
 const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 // Twenty words per title at the 50,000 node limit cost 0.7 s and 119 MiB of heap when measured, and about twice that if
 // every word sits in a camel-case name. Cost climbs faster beyond that.
-export const textIndexLimits = { titleWords: 1_000_000, tokens: 500_000, vocabulary: 100_000 } as const;
+export const textIndexLimits = { titleWords: 1_000_000, tokens: 500_000, vocabulary: 100_000, work: 20_000_000 } as const;
 
 type WordGroup = [string, ...string[]];
 type WordSelection = "all" | ((whole: string) => boolean);

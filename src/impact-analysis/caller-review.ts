@@ -16,8 +16,8 @@ function callerPaths(graph: MapGraph, ids: string[]) {
   const codeTargets = targets.some(({ node }) => node.type === "Handler" || node.type === "Method" || node.type === "API request"
     || node.type === "Hook" || node.type === "Fixture");
   const routes = callers(targets);
-  const hasUnresolvedStep = (node: MapNode) => (index.forward.get(node.id) ?? [])
-    .some(step => step.type === "Step" && index.forward.get(step.id)?.length !== 1);
+  const hasUnresolvedStep = (node: MapNode) => index.dependencies(node)
+    .some(step => index.unresolvedStep(step) !== undefined);
   const callsWithGaps = () => callGaps && callers(callGaps.nodes.map(node => ({ node, score: 1, terms: [] })));
   return { scenarios, routes, unresolved, hasUnresolvedStep, codeTargets, callGaps: callGaps?.counts, callsWithGaps,
     // Version 2 records available call gaps.

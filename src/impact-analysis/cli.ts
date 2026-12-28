@@ -41,6 +41,10 @@ function readJson(file: string, limit: number, csv = false): unknown {
   }
 }
 
+function tryFormattedReport(report: object) {
+  return tryGraphJson(report) ?? tryGraphJson(report, 0);
+}
+
 function reportJson(...args: Parameters<typeof tryGraphJson>) {
   const text = tryGraphJson(...args);
   if (text === undefined) {
@@ -106,12 +110,19 @@ function replayJson(report: ReplayReport, request: ImpactRequest) {
   return tryGraphJson(reduced, 0) ?? reportJson(reduced);
 }
 
+function compactReportWithWarning(report: object, warning: string): string {
+  const compact = reportJson(report, 0);
+  // The primary report can fill the entire output allowance.
+  process.stderr.write(`${warning}\n`);
+  return compact;
+}
+
 function impactJson(report: ReturnType<typeof analyzeImpact>) {
   const { wordingGroups } = report;
   if (!wordingGroups) {
-    return (report.boolean && (tryGraphJson(report) ?? tryGraphJson(report, 0))) ?? reportJson(report);
+    return (report.boolean && tryFormattedReport(report)) ?? reportJson(report);
   }
-  const text = tryGraphJson(report) ?? tryGraphJson(report, 0);
+  const text = tryFormattedReport(report);
   if (text !== undefined) {return text;}
 
   const warning = wordingGroups.status === "unavailable" ? wordingBudgetWarning : "Wording grouping exceeds the report size limit.";
@@ -125,22 +136,17 @@ function impactJson(report: ReturnType<typeof analyzeImpact>) {
     if (fallback !== undefined) {return fallback;}
   }
 
-  const compact = reportJson(baseline, 0);
-  // The primary report can fill the entire output allowance.
-  process.stderr.write(`${warning}\n`);
-  return compact;
+  return compactReportWithWarning(baseline, warning);
 }
 
 function importReviewJson(report: ReturnType<typeof analyzeImpact>, importReview: ReturnType<typeof reviewImports>) {
   const added = { ...report, importReview };
-  const text = tryGraphJson(added) ?? tryGraphJson(added, 0);
+  const text = tryFormattedReport(added);
   if (text !== undefined) {return text;}
   const warning = "Import review exceeds the report size limit.";
   const fallback = tryGraphJson({ ...report, warnings: [...report.warnings, warning] }, 0);
   if (fallback !== undefined) {return fallback;}
-  const compact = reportJson(report, 0);
-  process.stderr.write(`${warning}\n`);
-  return compact;
+  return compactReportWithWarning(report, warning);
 }
 
 export function run(args: string[]) {

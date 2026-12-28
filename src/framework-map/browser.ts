@@ -153,8 +153,8 @@ export class MapBrowser {
     const scenarioSteps = this.scenarioItems("steps");
     const scenarioSetup = this.scenarioItems("setup");
     const steps = scenarioSteps.slice(0, pageSize).map((step) => {
-      const matches = this.retrieval.forward.get(step.id) ?? [];
-      return { step, count: matches.length, ...(matches.length === 1 && matches[0] ? { target: matches[0] } : {}) };
+      const [target] = this.retrieval.dependencies(step);
+      return { step, count: this.retrieval.unresolvedStep(step) ?? 1, ...(target && { target }) };
     });
     const related = isScenario(selected) ? [] : this.retrieval.forward.get(selected.id) ?? [];
     const matchCounts = new Map(nodes.filter((node) => node.type === "Step")

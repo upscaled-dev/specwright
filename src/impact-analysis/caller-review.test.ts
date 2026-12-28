@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { expect, it } from "vitest";
 import { addFrameworkCalls } from "../framework-map/calls";
 import { buildFrameworkGraph } from "../framework-map/graph";
+import { FrameworkRetrieval } from "../framework-map/retrieval";
 import { graphJson, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../framework-map/storage";
 import { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
@@ -107,6 +108,30 @@ it.each([
       ] },
     ],
     removed: [{ caller: { title: "deferred payment" } }],
+  });
+});
+
+it("follows a unique definition and withholds a caller whose replacement step is ambiguous", async () => {
+  const before = await callSnapshot("a", directCharge);
+  const after = await callSnapshot("b", directCharge, "Given('a delegated {word}', () => {});");
+  const evidence = new FrameworkRetrieval(after.bound.graph).retrieve("Checkout.charge");
+  expect(evidence.ambiguous).toBe(true);
+  expect(evidence.results.filter(({ node }) => node.type === "Scenario")).toMatchObject([
+    { node: { title: "standard payment", file: "checkout.feature", line: 3 }, match: "caller" },
+  ]);
+
+  const impact = analyzeImpact(after.bound, { source: after.reviewed.source, changedNodeIds: after.reviewed.nodeIds });
+  expect(impact).toMatchObject({
+    unresolved: { missing: 0, ambiguous: 1 }, mapped: 1,
+    results: [{ scenario: { title: "standard payment", line: 3 } }],
+  });
+
+  const review = reviewCallers(before.bound, after.bound, { before: before.reviewed, after: after.reviewed });
+  expect(review).toMatchObject({
+    status: "incomplete", reasons: ["unresolved-after-steps", "unresolved-callers"],
+    current: [{ caller: { title: "standard payment" } }],
+    removed: [{ caller: { title: "deferred payment" } }],
+    unresolved: [{ caller: { title: "delegated payment" }, side: "after", reason: "unresolved-path" }],
   });
 });
 

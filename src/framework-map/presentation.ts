@@ -2,8 +2,9 @@ import { isUtf8 } from "node:buffer";
 import { JWT_PLACEHOLDER, scrubJwtLike, truncate } from "../utils/text";
 import type { MapGraph } from "../webview/framework-map-protocol";
 
-const MAX_NODES = 50_000;
-const MAX_EDGES = 100_000;
+export const MAX_NODES = 50_000;
+export const MAX_EDGES = 100_000;
+export const MAX_DEFINITIONS = 50_000;
 export const MAX_STEP_TEXT = 4096;
 const MAX_TITLE = 300;
 export const REDACTED = "[redacted]";

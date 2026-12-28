@@ -4,6 +4,7 @@ import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { Scenario } from "../types";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import type { FrameworkStepDefinition } from "./matching";
+import { MAX_DEFINITIONS, MAX_NODES } from "./presentation";
 import type { HookSite } from "./setup";
 
 export interface GraphJob {
@@ -19,7 +20,7 @@ export type GraphResult = { graph: MapGraph } | { error: string };
 const MAX_MATCHING_INPUT = 16 * 1024 * 1024;
 
 export function matchingDefinitionSize(definitions: readonly FrameworkStepDefinition[]): number {
-  if (definitions.length > 50_000) {throw new Error("Framework Map exceeds the step definition limit.");}
+  if (definitions.length > MAX_DEFINITIONS) {throw new Error("Framework Map exceeds the step definition limit.");}
   let size = 0;
   for (const { filePath, pattern, flags, tags, defaultTags } of definitions) {
     size += filePath.length + pattern.length + (flags?.length ?? 0) + (tags?.length ?? 0) + (defaultTags?.length ?? 0);
@@ -38,7 +39,7 @@ export function matchingInput(job: GraphJob): GraphJob {
     remaining -= length;
     if (remaining < 0) {throw new Error("Framework Map exceeds the matching input limit.");}
   };
-  if (job.hooks && job.hooks.length > 50_000) {throw new Error("Framework Map exceeds the node limit.");}
+  if (job.hooks && job.hooks.length > MAX_NODES) {throw new Error("Framework Map exceeds the node limit.");}
   for (const { node, tags, defaultTags } of job.hooks ?? []) {
     charge(node.id.length + node.file.length + node.title.length + (tags?.length ?? 0) + (defaultTags?.length ?? 0));
   }

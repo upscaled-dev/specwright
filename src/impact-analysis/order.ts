@@ -1,15 +1,10 @@
 import { selectWords, wordGroups } from "../framework-map/search";
 import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import type { MapNode } from "../webview/framework-map-protocol";
-import { exceptionIn } from "./rule-comparison";
+import { blocksActionOrder, exceptionIn } from "./rule-wording";
 
 const keyword = new RegExp(`^(?:${STEP_KEYWORDS})\\s+`, "i");
 const filler = new Set(["i", "the", "must", "should"]);
-const unsupported = new Set(["not", "no", "never", "cannot", "without", "unless", "until", "if", "or", "and"]);
-const workflowUnsupported = new Set([
-  "but", "except", "exception", "exceptions", "otherwise", "else", "either", "neither", "nor",
-  "then", "when", "whenever", "where", "wherever", "while", "provided", "assuming", "once", "although",
-]);
 const maxActions = 16;
 
 // One label with each name split into its words, then with each name whole.
@@ -30,8 +25,7 @@ function action(label: string, glossary: Map<string, string>, workflow = false):
     if (i % 2) {split.push(`"${part}"`); whole.push(`"${part}"`); continue;}
     for (const group of wordGroups(part)) {
       const names = Array.from(selectWords([group]));
-      if (names.some((word) => unsupported.has(word) || word === "before" || word === "after"
-        || (workflow && workflowUnsupported.has(word)))) {return null;}
+      if (names.some((word) => blocksActionOrder(word, workflow))) {return null;}
       const kept = names.filter((word) => !filler.has(word));
       if (!kept.length) {continue;}
       if (workflow && kept.some((word) => /\p{L}/u.test(word))) {hasActionWord = true;}

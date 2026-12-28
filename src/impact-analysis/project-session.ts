@@ -1,11 +1,11 @@
 import { setImmediate as yieldToHost } from "node:timers/promises";
 import { maxGraphBytes } from "../framework-map/storage";
 import {
-  JIRA_RESPONSE_TOO_LARGE, JIRA_UNREACHABLE, jiraAuthSecrets, JiraAccessError, readJira, type JiraConnection,
+  JIRA_RESPONSE_TOO_LARGE, JIRA_UNREACHABLE, jiraAuthSecrets, JiraAccessError, jiraIssueSearchPages, readJira, type JiraConnection,
 } from "../xray/jira-request";
 import { record } from "../webview/protocol-validation";
 import {
-  issueKey, ProjectFailure, projectPage, projectScope, ProjectRecords, ProjectTerms, type ProjectFailureKind, type ProjectIssue,
+  issueKey, maxJiraPages, ProjectFailure, projectPage, projectScope, ProjectRecords, ProjectTerms, type ProjectFailureKind, type ProjectIssue,
 } from "./project-input";
 import { buildProjectIndex } from "./project-worker-client";
 import type { ProjectSearch } from "./project-search";
@@ -120,12 +120,11 @@ export class ProjectSession {
       const batch = new ProjectRecords(project, true);
       const terms = new ProjectTerms();
       const tokens = new Set<string>();
-      let nextPageToken: string | undefined;
       let budget = maxGraphBytes;
-      do {
-        const response = await readJira({ ...connection, signal }, "search/jql", {
-          operation: "jira.issues.read", method: "POST", skipAccessDeniedBody: true, responseLimit: budget,
-          body: { jql: this.jql, fields: projectFields, maxResults: pageSize, nextPageToken },
+      const search = { jql: this.jql, fields: projectFields, maxResults: pageSize };
+      await jiraIssueSearchPages(search, maxJiraPages, async (endpoint, body, lastAllowedPage) => {
+        const response = await readJira({ ...connection, signal }, endpoint, {
+          operation: "jira.issues.read", method: "POST", skipAccessDeniedBody: true, responseLimit: budget, body,
         }, result => {
           if (result.status === 401 || result.status === 403) {this.dispose();}
           if (!result.ok || !result.validUtf8) {
@@ -136,7 +135,7 @@ export class ProjectSession {
         signal.throwIfAborted();
         const { issues, next } = projectPage(response.data, tokens);
         budget -= response.bytes;
-        if (issues.length > pageSize || tokens.size >= 1000) {
+        if (issues.length > pageSize || (next !== undefined && lastAllowedPage)) {
           throw new ProjectFailure("download-limit", "Jira download exceeds the project limit.");
         }
         stage = "issue";
@@ -159,8 +158,9 @@ export class ProjectSession {
         }
         stage = "response";
         key = undefined;
-        nextPageToken = next;
-      } while (nextPageToken);
+        return next;
+      });
+      signal.throwIfAborted();
       stage = "index";
       const index = await this.build(batch.issues, signal);
       if (signal.aborted || index.signal?.aborted) {

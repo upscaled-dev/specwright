@@ -6,6 +6,7 @@ import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { fileVersion } from "../traceability/file-version";
 import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
+import { MAX_EDGES, MAX_NODES } from "./presentation";
 
 export const graphPath = ".specwright/graph.json";
 const stagingPath = ".specwright/.graph.lock";
@@ -79,7 +80,7 @@ function validGraph(value: unknown): value is MapGraph {
     || (value["schemaVersion"] !== 1 && value["schemaVersion"] !== 2) || value["scope"] !== "full") {return false;}
   const nodes = value["nodes"];
   const edges = value["edges"];
-  if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > 50000 || edges.length > 100000) {return false;}
+  if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > MAX_NODES || edges.length > MAX_EDGES) {return false;}
   const types = new Map<string, MapNode["type"]>();
   for (const node of nodes) {
     if (!record(node)) {return false;}

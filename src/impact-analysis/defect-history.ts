@@ -1,5 +1,6 @@
 import { caseLabel, matchesDefectCase } from "../defects/defect-tracking-scope";
 import { TitleSearch, words } from "../framework-map/search";
+import { compareText } from "../utils/text";
 import { trackedExecutionCases, type DefectCase } from "../webview/defects-protocol";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { projectFromKey } from "../xray/xray-adapter";
@@ -25,7 +26,6 @@ type Clue = {
   id: string; key: string; title: string; classification: Report["classification"];
   source: { id: string; key: string }; terms: string[];
 };
-const compareText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 // Compare values independently of JSON field order. Preserve trace order and
 // distinguish runs that share a local ID but carry different observations.

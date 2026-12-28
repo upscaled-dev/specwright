@@ -1,4 +1,5 @@
 import { truncate } from "../utils/text";
+import { exceptionIn, guardWords } from "./rule-wording";
 
 export const maxRulePassageLength = 8_192;
 const units = new Set(["USD", "EUR", "GBP", "CAD", "AUD"]);
@@ -36,7 +37,6 @@ type Value = { value: string; unit: string };
 type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
 
 const numericTail = /(?<op>>=|<=|[><=≥≤]|\b(?:above|below|at\s+least|at\s+most|greater\s+than|more\s+than|less\s+than|equal\s+to)\b)\s*(?:(?<unit>[A-Z]{3}|[$€£¥])\s*)?(?<amount>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/di;
-const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:s|ing|ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
 const vagueTime = /\b(?:quickly|promptly|soon|timely|as soon as possible)\b/i;
 const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|she|him|her|his|i|me|my|this|that|these|those)\b/i;
 
@@ -44,7 +44,6 @@ const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|s
 // makes one wrong. Leave out words that count, negate, hedge or point elsewhere, such as "others", "remainder" and "latter".
 const oneOf = (words: string) => `(?:${words.replaceAll(" ", "|")})`;
 const modals = oneOf("must shall should may");
-const guardWords = oneOf("if when");
 const scopeWords = oneOf("for in within");
 const actors = oneOf("application approver bank buyer cashier clerk customer lender manager merchant partner platform processor "
   + "provider reviewer seller service shop store system teller user vendor");
@@ -77,13 +76,6 @@ function span(source: string, start = 0, end = source.length): Span {
   const trimmed = trimStart.trimEnd();
   const from = start + text.length - trimStart.length;
   return { text: trimmed, start: from, end: from + trimmed.length };
-}
-
-export function exceptionIn(text: string) {
-  for (const match of text.matchAll(exceptionTokens)) {
-    if (match[1]) {return match;}
-  }
-  return undefined;
 }
 
 // Punctuation around a word is not part of it. A percent sign is, because it changes what a number means.

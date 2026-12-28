@@ -1,7 +1,6 @@
 import { textIndexLimits } from "../framework-map/search";
 import { phraseTerms } from "./search-lexicon";
 
-const workLimit = 20_000_000;
 export const wordingBudgetWarning = "Wording grouping limit reached. Narrow the map or request and retry.";
 const budgetExceeded = new Error(wordingBudgetWarning);
 
@@ -10,7 +9,7 @@ type Match = { leader: Leader; similarity: number };
 type Candidate = { node: { title: string } };
 
 export function groupByWording(candidates: readonly Candidate[]) {
-  let remaining = workLimit;
+  let remaining = textIndexLimits.work;
   try {
     return collectMatches(candidates, (amount) => {
       remaining -= amount;

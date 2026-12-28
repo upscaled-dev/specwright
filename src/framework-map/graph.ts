@@ -5,16 +5,15 @@ import { scenarioCaseId, scenarioExampleId } from "../defects/execution-case";
 import { OUTLINE_PLACEHOLDER_RE } from "../parsers/outline-values";
 import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { OutlineExampleRow, Scenario } from "../types";
-import { escapeRegex, replaceBounded } from "../utils/text";
+import { compareText, escapeRegex, replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { pathTags, type FrameworkStepDefinition, type StepRegistration } from "./matching";
-import { MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import { MAX_DEFINITIONS, MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
 import type { HookSite } from "./setup";
 import { portablePath } from "./storage";
 
 const MAX_MATCH_CHECKS = 5_000_000;
 const MAX_SECRET_PATTERNS = 32;
-const MAX_DEFINITIONS = 50_000;
 
 const parameters = new ParameterTypeRegistry();
 
@@ -58,11 +57,19 @@ function workspaceFile(root: string, absolute: string): string | undefined {
 }
 
 export function sourceOrder(a: { file: string; line: number }, b: { file: string; line: number }): number {
-  return a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line;
+  return compareText(a.file, b.file) || a.line - b.line;
 }
 
-function definitionTitle(def: FrameworkStepDefinition, pattern: string): string {
-  return frameworkMapLabel(`${def.keyword} ${pattern}`) || "Step definition";
+export function stepDefinitionId(file: string, line: number): string {
+  return `definition:${file}:${line}`;
+}
+
+export function stepDefinitionTitle(keyword: string, pattern: string): string {
+  return frameworkMapLabel(`${keyword} ${pattern}`) || "Step definition";
+}
+
+export function stepDefinitionNode(file: string, line: number, keyword: string, pattern: string): MapNode {
+  return { id: stepDefinitionId(file, line), type: "Step definition", title: stepDefinitionTitle(keyword, pattern), file, line };
 }
 
 type ExampleValues = NonNullable<OutlineExampleRow["exampleValues"]>;
@@ -126,7 +133,7 @@ export function buildFrameworkGraph(
   for (const definition of definitions) {
     const file = workspaceFile(root, definition.filePath);
     if (!file || !Number.isSafeInteger(definition.line) || definition.line < 0) {continue;}
-    const id = `definition:${file}:${definition.line + 1}`;
+    const id = stepDefinitionId(file, definition.line + 1);
     if (byLocation.has(id)) {continue;}
     if (byLocation.size === MAX_DEFINITIONS) {throw new Error("Framework Map exceeds the step definition limit.");}
     const matcher = compileRegistration(definition, file);
@@ -245,12 +252,11 @@ export function buildFrameworkGraph(
           const generic = match.isRegex || (projection && projection.redact(match.pattern) !== match.pattern);
           ensureFrameworkGraphRoom(graph, known ? 0 : 1, 1);
           if (!known) {
-            const node: MapNode = { id: match.id, type: "Step definition", title: definitionTitle(match, generic ? "step definition" : match.pattern),
-              file: match.file, line: match.line + 1 };
+            const node = stepDefinitionNode(match.file, match.line + 1, match.keyword, generic ? "step definition" : match.pattern);
             definitionNodes.set(match.id, node);
             graph.nodes.push(node);
           } else if (generic) {
-            known.title = definitionTitle(match, "step definition");
+            known.title = stepDefinitionTitle(match.keyword, "step definition");
           }
           graph.edges.push({ from: stepId, to: match.id });
         }

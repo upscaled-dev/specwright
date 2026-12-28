@@ -54,9 +54,12 @@ it("reads only the requested project and dates, retains a complete search on int
   expect(report.results[0]).toMatchObject({ criterion: { text: expect.stringContaining("original receipt") } });
   expect(report.scope).toMatchObject({ issues: 3, stale: false, refreshing: false });
   expect(JSON.stringify(report)).not.toMatch(/user@example|private-value|second/);
-  fetchImpl.mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(first));
-  await expect(session.refresh()).rejects.toThrow(/continuation/);
-  expect(await session.search("SHOP-143 AC2")).toMatchObject({ scope: { stale: true, capturedAt: report.scope.capturedAt }, total: 1 });
+  for (const badPage of [first, { ...last, nextPageToken: "unexpected" }]) {
+    fetchImpl.mockClear().mockResolvedValueOnce(Response.json(first)).mockResolvedValueOnce(Response.json(badPage));
+    await expect(session.refresh()).rejects.toMatchObject({ kind: "response", message: expect.stringMatching(/continuation/) });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(await session.search("SHOP-143 AC2")).toMatchObject({ scope: { stale: true, capturedAt: report.scope.capturedAt }, total: 1 });
+  }
   fetchImpl.mockResolvedValueOnce(Response.json({ isLast: true, issues: [rows[0]] }));
   await session.refresh();
   expect(await session.search("refund")).toMatchObject({ total: 0, scope: { stale: false, issues: 1 } });
@@ -105,6 +108,29 @@ it("rejects invalid scope and oversized or incomplete reads before publishing an
     await expect(session.refresh()).rejects.toThrow(/Jira/);
     await expect(session.search("receipt")).rejects.toThrow();
   }
+});
+
+it("accepts a final page at the download limit and rejects a continuation there", async () => {
+  let requested = 0;
+  let complete = true;
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+    requested++;
+    if (requested === 1000 && complete) {return Response.json(last);}
+    const issues = requested === 1 ? first.issues : requested === 1000 ? [null] : [];
+    return Response.json({ issues, nextPageToken: String(requested) });
+  });
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  try {
+    await session.refresh();
+    expect(requested).toBe(1000);
+    const report = await session.search("SHOP-143 AC2");
+    expect(report.results[0]).toMatchObject({ criterion: { text: expect.stringContaining("original receipt") } });
+    requested = 0;
+    complete = false;
+    await expect(session.refresh()).rejects.toMatchObject({ kind: "download-limit" });
+    expect(requested).toBe(1000);
+    expect(await session.search("SHOP-143 AC2")).toMatchObject({ scope: { capturedAt: report.scope.capturedAt, stale: true }, total: 1 });
+  } finally {session.dispose();}
 });
 
 it("uses the Jira profile's calendar, accepts a continuation without isLast and stops on the first invalid row", async () => {

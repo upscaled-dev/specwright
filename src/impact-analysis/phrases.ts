@@ -54,7 +54,7 @@ export function phraseIndex(nodes: readonly MapNode[]) {
     return { hits };
   }
   return () => {
-    const budget = { remaining: 20_000_000 };
+    const budget = { remaining: textIndexLimits.work };
     return (text: string) => search(text, budget);
   };
 }

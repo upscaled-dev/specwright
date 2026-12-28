@@ -1,7 +1,7 @@
 import { serverText } from "../utils/text";
 import { describeShape } from "./xray-diagnostics";
 import { JiraAccessError, jiraAccessError, JiraAccessMessages } from "./jira-project-search";
-import { readJira, type JiraConnection } from "./jira-request";
+import { jiraIssueSearchPages, readJira, type JiraConnection } from "./jira-request";
 import { jqlString } from "./xray-search";
 import { readString } from "./xray-test-containers";
 
@@ -101,31 +101,29 @@ class JiraIssueSearch {
 
   public async run(): Promise<JiraIssueSearchResult> {
     const issues: JiraIssue[] = [];
-    let nextPageToken: string | undefined;
     let truncated = false;
-    for (let requested = 0; requested < MAX_PAGES; requested++) {
-      const page = await this.requestPage(nextPageToken);
+    const search = { jql: this.jql, maxResults: PAGE_SIZE, fields: ["summary"] };
+    const paging = await jiraIssueSearchPages(search, MAX_PAGES, async (endpoint, body) => {
+      const page = await this.requestPage(endpoint, body);
       for (const issue of page.issues) {
         if (issues.length >= MAX_ISSUES) {
-          return { issues, truncated: true };
+          truncated = true;
+          return undefined;
         }
         issues.push(issue);
       }
       truncated ||= page.incomplete;
       if (issues.length >= MAX_ISSUES) {
-        return { issues, truncated: truncated || !page.isLast && page.nextPageToken !== undefined };
+        truncated ||= !page.isLast && page.nextPageToken !== undefined;
+        return undefined;
       }
-      if (page.isLast || page.nextPageToken === undefined) {
-        return { issues, truncated };
-      }
-      nextPageToken = page.nextPageToken;
-    }
-    return { issues, truncated: true };
+      return page.isLast ? undefined : page.nextPageToken;
+    });
+    return { issues, truncated: truncated || paging === "page-limit" };
   }
 
-  private requestPage(nextPageToken: string | undefined): Promise<IssuePage> {
-    const body = { jql: this.jql, maxResults: PAGE_SIZE, fields: ["summary"], nextPageToken };
-    return readJira(this.deps, "search/jql", { operation: "jira.issues.read", method: "POST", body },
+  private requestPage(endpoint: string, body: object): Promise<IssuePage> {
+    return readJira(this.deps, endpoint, { operation: "jira.issues.read", method: "POST", body },
       ({ ok, status, data, refusal }) => {
         if (!ok) {
           this.deps.logger.error(`Jira issue search failed (HTTP ${status}); response body:\n${serverText(refusal)}`);

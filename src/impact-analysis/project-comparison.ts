@@ -1,23 +1,16 @@
 import { localCriterionId } from "../stories/criterion-id";
 import { contextSpans, criterionWording, type ProjectIssue, type readProject } from "./project-input";
-import { compareRules, exceptionIn, maxRulePassageLength } from "./rule-comparison";
+import { compareRules, maxRulePassageLength } from "./rule-comparison";
+import { restrictionIn } from "./rule-wording";
 
 type Snapshot = ReturnType<typeof readProject>;
-
-const negativeWording = /n['‘’ʼʻ＇]t\b|\b(?:cannot|not|no|never|without)\b/i;
-
-// An unchanged exemption can still exclude the amount that changed.
-function restriction(text: string) {
-  return !!exceptionIn(text) || negativeWording.test(text)
-    || /[\d<>≤≥=]|\b(?:exclude\w*|waiv\w*|skip\w*|override\w*|ignore\w*|if|when|below|above|under|over|minimum|maximum)\b/i.test(text);
-}
 
 function source(snapshot: Snapshot, issue: ProjectIssue, id: string, paired?: string) {
   const { key, id: issueId, updated, summary, description, descriptionIncomplete, criteria } = issue;
   const context = contextSpans(description, criteria).map(({ start, end }) => description.slice(start, end));
   const criterion = criteria.find(item => item.id === id);
   const companion = criteria.filter(item => item.id !== id && item.id !== paired).map(item => criterionWording(item.text));
-  const qualification = [summary, ...context, ...companion].find(restriction);
+  const qualification = [summary, ...context, ...companion].find(restrictionIn);
   const wording = criterion && criterionWording(criterion.text);
   const wordingStart = criterion && wording !== undefined ? criterion.end - wording.length : undefined;
   return { scope: snapshot.scope, key, issueId, updated, summary, context, qualification, criterion, wordingStart, wording,

@@ -20,6 +20,7 @@ export interface ProjectIssue {
 
 export const maxIssues = 10_000;
 export const maxProjectCriteria = 50_000;
+export const maxJiraPages = 1000;
 export const maxTerms = 1_000_000;
 export const maxVocabulary = 100_000;
 const maxText = 65_536;
@@ -245,7 +246,7 @@ export function projectPage(page: unknown, seen: Set<string>) {
 }
 
 function* jiraIssues(pages: unknown) {
-  if (!Array.isArray(pages) || !pages.length || pages.length > 1000) {throw new Error("Invalid Jira pages.");}
+  if (!Array.isArray(pages) || !pages.length || pages.length > maxJiraPages) {throw new Error("Invalid Jira pages.");}
   const seen = new Set<string>();
   let token: string | undefined;
   for (const [i, page] of pages.entries()) {

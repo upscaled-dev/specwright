@@ -185,6 +185,21 @@ export async function requestJira<T>(
   }
 }
 
+/** Page through Jira issue search. The reader validates each page and supplies a continuation if it needs one. */
+export async function jiraIssueSearchPages(
+  search: { jql: string; fields: readonly string[]; maxResults: number },
+  maxPages: number,
+  readPage: (endpoint: string, body: typeof search & { nextPageToken: string | undefined }, lastAllowedPage: boolean)
+    => Promise<string | undefined>,
+): Promise<"stopped" | "page-limit"> {
+  let nextPageToken: string | undefined;
+  for (let page = 1; page <= maxPages; page++) {
+    nextPageToken = await readPage("search/jql", { ...search, nextPageToken }, page === maxPages);
+    if (nextPageToken === undefined) {return "stopped";}
+  }
+  return "page-limit";
+}
+
 // The Xray picker and connection check expose one user-facing error for exhausted transport retries.
 // Defects keeps the retryable error to distinguish offline mode from a permission failure.
 export async function readJira<T>(
