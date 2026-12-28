@@ -1,8 +1,11 @@
 import * as vscode from "vscode";
 import { FeatureParser, isOutlineExampleRow } from "../parsers/feature-parser";
-import { opensScenario, scenarioGherkinSlice, stripCr } from "../parsers/gherkin-slice";
+import { docStringMask, opensScenario, scenarioGherkinSlice, stripCr } from "../parsers/gherkin-slice";
+import { collectTagNames } from "../parsers/tag-regex";
 import { KeyGrammar } from "./contracts";
-import { appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, type LinkEdit } from "./link-scenario";
+import {
+  appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, ownTags, testKeys, type LinkEdit,
+} from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 import type { Logger } from "../utils/logger";
@@ -13,18 +16,34 @@ export type TagWrite<Written extends string> = Written | "unchanged" | "rejected
 // Quiet, because the board's own parse already logged this file and a real Logger opens an output channel.
 const parser = FeatureParser.create({ warn: () => undefined, error: () => undefined } as unknown as Logger);
 
-// The parser built the ref, untitled scenarios included, so the parser says whether the line still declares it.
-function declarationHolds(text: string, ref: ScenarioRef): boolean {
-  return parser.parseFeatureContent(text)?.scenarios.some((scenario) => {
+// Declaration lines, top to bottom, with the steps under each.
+type Declarations = ReadonlyMap<number, readonly string[]>;
+
+// The parser built the ref, untitled scenarios included, so the parser says which lines declare it or a namesake:
+// the same ref but for the line.
+function declarations(text: string, ref: ScenarioRef): Declarations {
+  return new Map(parser.parseFeatureContent(text)?.scenarios.flatMap((scenario): Array<[number, readonly string[]]> => {
     if (ref.kind === "examplesBlock") {
-      return isOutlineExampleRow(scenario) && scenario.examplesBlockLineNumber === ref.line &&
-        (scenario.examplesBlockName ?? "") === (ref.examplesBlockName ?? "") &&
-        (ref.outlineName === undefined || scenario.outlineName === ref.outlineName);
+      return isOutlineExampleRow(scenario) && (scenario.examplesBlockName ?? "") === (ref.examplesBlockName ?? "") &&
+        (ref.outlineName === undefined || scenario.outlineName === ref.outlineName)
+        ? [[scenario.examplesBlockLineNumber, scenario.steps]] : [];
     }
-    return scenario.isScenarioOutline
-      ? ref.kind === "outline" && scenario.outlineLineNumber === ref.line && scenario.outlineName === ref.name
-      : ref.kind === "scenario" && scenario.lineNumber === ref.line && scenario.name === ref.name;
-  }) ?? false;
+    if (scenario.isScenarioOutline) {
+      return ref.kind === "outline" && scenario.outlineName === ref.name ? [[scenario.outlineLineNumber, scenario.steps]] : [];
+    }
+    return ref.kind === "scenario" && scenario.name === ref.name ? [[scenario.lineNumber, scenario.steps]] : [];
+  }));
+}
+
+// Formatting moves a scenario but keeps its name and steps. Twins that share both are told apart by their order,
+// which proves nothing once one is gained or lost.
+function lineAfterSave(before: Declarations, after: Declarations, line: number): number | undefined {
+  const text = (steps: readonly string[] = []): string => steps.map((step) => step.replaceAll(/\s+/g, " ")).join("\n");
+  const twins = (declared: Declarations): number[] =>
+    [...declared.keys()].filter((at) => text(declared.get(at)) === text(before.get(line)));
+  const from = twins(before);
+  const to = twins(after);
+  return to.length === from.length ? to[from.indexOf(line)] : undefined;
 }
 
 // The one guard on a recorded scenario. A remote create asks it first, so no test is made that the tag
@@ -32,13 +51,13 @@ function declarationHolds(text: string, ref: ScenarioRef): boolean {
 export function tagTarget(doc: vscode.TextDocument, scenario: ScenarioRef): { lines: string[] } | { error: string } {
   if (doc.isDirty || doc.isClosed) {return { error: "Save and reopen the feature before trying again." };}
   const text = doc.getText();
-  return declarationHolds(text, scenario) ? { lines: text.split("\n") } : { error: "Feature declaration changed" };
+  return declarations(text, scenario).has(scenario.line) ? { lines: text.split("\n") } : { error: "Feature declaration changed" };
 }
 
 /** Why no test can be named after this scenario: the parser's stand-in name must not become a remote title. */
 export function titleRefusal(doc: vscode.TextDocument, scenario: ScenarioRef): string | undefined {
   const text = doc.getText();
-  return opensScenario(text.split("\n")[scenario.line - 1], "") && declarationHolds(text, scenario)
+  return opensScenario(text.split("\n")[scenario.line - 1], "") && declarations(text, scenario).has(scenario.line)
     ? "Give the scenario a title before creating a test from it." : undefined;
 }
 
@@ -53,17 +72,30 @@ export async function readCreateSource(scenario: ScenarioRef, grammar: KeyGramma
   return { doc, gherkin: scenarioGherkinSlice(target.lines, scenario.line) };
 }
 
+const CHANGED_DURING_EDIT = "the file changed while the tag was being updated. Check the scenario's tags.";
+
+// One test tag per scenario, so a save may not bring in a key that our edit did not leave.
+function addedKeyRefusal(left: ReadonlySet<string>, saved: ReadonlySet<string>): string | undefined {
+  const keys = [...saved];
+  if (keys.every((key) => left.has(key))) {return undefined;}
+  return keys.length === 1 ? `saving the file left the scenario linked to ${keys[0]} through a test tag on it, its Feature or its Rule.`
+    : `saving the file left the scenario with these test tags, including any on its Feature or Rule: ${keys.join(", ")}. Keep the one you want and remove any others.`;
+}
+
 interface TagWriteOptions {
   readonly reviewCurrent?: () => boolean;
   readonly ownsConnection?: () => boolean;
-  // Hears why the guard turned the scenario down, before anything was written.
-  readonly onRefused?: (reason: string) => void;
+  // Hears why the scenario was turned down, or, with `applied`, how a save changed the file after our edit.
+  readonly onRefused?: (reason: string, applied?: boolean) => void;
+  // Hears where the scenario stands once our edit reached the file, kept or refused; undefined when it cannot be found.
+  readonly onMoved?: ((ref: ScenarioRef | undefined) => void) | undefined;
 }
 
 interface PreparedTagEdit {
   readonly edit: vscode.WorkspaceEdit;
   readonly next: ScenarioRef;
-  stillApplied(lines: readonly string[]): boolean;
+  // Why the saved text does not hold what our edit left, or undefined when it does.
+  lost(left: readonly string[], saved: readonly string[], line: number): string | undefined;
   readonly restore?: { readonly original: string; readonly applied: string; readonly edit: vscode.WorkspaceEdit };
 }
 
@@ -88,7 +120,7 @@ async function writeTagEdit<Written extends string>(
   written: Written,
   build: (doc: vscode.TextDocument, uri: vscode.Uri, lines: readonly string[]) => PreparedTagEdit | "rejected" | undefined,
   workspaceTrust: WorkspaceTrust,
-  { reviewCurrent, ownsConnection, onRefused }: TagWriteOptions
+  { reviewCurrent, ownsConnection, onRefused, onMoved }: TagWriteOptions
 ): Promise<TagWrite<Written>> {
   const uri = vscode.Uri.file(scenario.filePath);
   const doc = await vscode.workspace.openTextDocument(uri);
@@ -106,26 +138,44 @@ async function writeTagEdit<Written extends string>(
   if (!change) {return "unchanged";}
   workspaceTrust.require();
   let applied = false;
+  // The text our edit left, once nothing else is known to have changed it.
+  let left: string | undefined;
+  const lineNow = (): number | undefined => {
+    if (left === undefined || doc.isClosed) {return undefined;}
+    return doc.version === version + 1 ? change.next.line
+      : lineAfterSave(declarations(left, change.next), declarations(doc.getText(), change.next), change.next.line);
+  };
   try {
     applied = await vscode.workspace.applyEdit(change.edit);
     if (!applied || (ownsConnection && !ownsConnection())) {return "rejected";}
     // The edit should advance the version once. Concurrent edits and undo can also leave a clean buffer.
-    if (doc.isClosed || doc.version !== version + 1) {return "rejected";}
+    if (doc.isClosed || doc.version !== version + 1) {
+      if (!doc.isClosed && !doc.isDirty) {onRefused?.(CHANGED_DURING_EDIT, true);}
+      return "rejected";
+    }
+    left = doc.getText();
     // Autosave can finish while the edit is pending.
     if (!doc.isDirty) {return written;}
     if (reviewCurrent && !reviewCurrent()) {return "rejected";}
     workspaceTrust.require();
     if (!(await doc.save()) || doc.isClosed || (ownsConnection && !ownsConnection())) {return "rejected";}
     if (doc.version === version + 1) {return written;}
-    // Save participants can change the version. Check the declaration and tag in the saved text.
-    const saved = tagTarget(doc, change.next);
-    return "lines" in saved && change.stillApplied(saved.lines) ? written : "rejected";
+    // Save participants can rewrite the text. Find the scenario again and check its tags there.
+    const line = doc.isDirty ? undefined : lineNow();
+    const reason = line === undefined ? CHANGED_DURING_EDIT : change.lost(left.split("\n"), doc.getText().split("\n"), line);
+    if (reason === undefined) {return written;}
+    onRefused?.(reason, true);
+    return "rejected";
   } catch (error) {
     if (ownsConnection && !ownsConnection()) {return "rejected";}
     throw error;
   } finally {
     if (applied && change.restore && ownsConnection && !ownsConnection()) {
       await restoreOwnTagEdit(doc, version, change.restore, workspaceTrust);
+    }
+    if (applied && onMoved) {
+      const line = lineNow();
+      onMoved(line === undefined ? undefined : { ...change.next, line });
     }
   }
 }
@@ -146,7 +196,7 @@ export function applyTagInsert(
       return "rejected";
     }
     return computeLinkEdit(lines, scenario.line, key, grammar, grammar.testPrefix, override);
-  }, options);
+  }, options, grammar);
 }
 
 // A story may cover several requirements. Add the reviewed tags together without remapping any.
@@ -158,7 +208,7 @@ export function addStoryTags(
 
 function insertTags(
   scenario: ScenarioRef, workspaceTrust: WorkspaceTrust, plan: (lines: readonly string[]) => LinkEdit | "rejected",
-  options: TagWriteOptions
+  options: TagWriteOptions, grammar?: KeyGrammar
 ): Promise<TagWrite<"inserted">> {
   return writeTagEdit(scenario, "inserted", (doc, uri, lines) => {
     const edit = plan(lines);
@@ -180,10 +230,15 @@ function insertTags(
       shift = written.length - (lastLine - edit.line + 1);
     }
     const restore = options.ownsConnection ? prepareTagRestore(uri, lines, edit, doc.eol) : undefined;
+    const next = { ...scenario, line: scenario.line + shift };
     return {
       edit: wsEdit,
-      next: { ...scenario, line: scenario.line + shift },
-      stillApplied: (saved) => written.every((text, i) => saved[edit.line + i]?.trim() === text.trim()),
+      next,
+      lost: (left, saved, line) => {
+        const own = ownTags(saved, line);
+        return (grammar && addedKeyRefusal(testKeys(left, next.line, grammar), testKeys(saved, line, grammar))) ??
+          ([...collectTagNames(written, docStringMask(written))].every((tag) => own.has(tag)) ? undefined : CHANGED_DURING_EDIT);
+      },
       ...(restore ? { restore } : {}),
     };
   }, workspaceTrust, options);
@@ -206,21 +261,21 @@ function prepareTagRestore(uri: vscode.Uri, lines: readonly string[], change: Ex
 
 // The removal twin of applyTagInsert: drops the `@TEST_<key>` tag from the scenario's tag lines as
 // an undoable, git-visible WorkspaceEdit. A lone tag takes its whole line and terminator with it.
-export async function applyTagRemove(
+export function applyTagRemove(
   scenario: ScenarioRef,
   key: string,
   grammar: KeyGrammar,
   workspaceTrust: WorkspaceTrust,
-  onRemoved?: (ref: ScenarioRef) => void,
+  onMoved?: TagWriteOptions["onMoved"],
   options: Pick<TagWriteOptions, "onRefused"> = {}
 ): Promise<TagWrite<"removed">> {
-  let next = scenario;
-  const result = await writeTagEdit(scenario, "removed", (doc, uri, lines) => {
+  return writeTagEdit(scenario, "removed", (doc, uri, lines) => {
     const edit = computeUnlinkEdit(lines, scenario.line, key, grammar);
     if (edit.kind === "unchanged") {
       return undefined;
     }
     const wsEdit = new vscode.WorkspaceEdit();
+    let next = scenario;
     if (edit.kind === "deleteLine") {
       wsEdit.delete(uri, doc.lineAt(edit.line).rangeIncludingLineBreak);
       next = { ...scenario, line: scenario.line - 1 };
@@ -231,9 +286,15 @@ export async function applyTagRemove(
     return {
       edit: wsEdit,
       next,
-      stillApplied: (saved) => computeUnlinkEdit(saved, next.line, key, grammar).kind === "unchanged",
+      lost: (left, saved, line) => {
+        const before = testKeys(left, next.line, grammar);
+        const after = testKeys(saved, line, grammar);
+        const unlinked = grammar.canonicalizeKey(key);
+        // A Feature or Rule that carried the key all along does not undo the unlink.
+        return computeUnlinkEdit(saved, line, key, grammar).kind !== "unchanged" || (after.has(unlinked) && !before.has(unlinked))
+          ? `the scenario still has a test tag for ${key} after the file was saved. Check the tags above the scenario, its Feature and its Rule.`
+          : addedKeyRefusal(before, after);
+      },
     };
-  }, workspaceTrust, options);
-  if (result === "removed") {onRemoved?.(next);}
-  return result;
+  }, workspaceTrust, { ...options, onMoved });
 }

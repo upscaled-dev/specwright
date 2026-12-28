@@ -2114,14 +2114,14 @@ describe("traceability tag edits from a parsed feature", () => {
   afterEach(() => { win.__resetWebviewPanels(); vi.restoreAllMocks(); });
 
   // Parses the source the way the workspace does, then edits it through the board or the picker.
-  async function parsedHarness(source: string) {
+  async function parsedHarness(source: string, remoteSearch?: TraceabilityAdapter["remoteSearch"]) {
     const base = new InMemoryTraceabilityAdapter();
     base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "7", summary: "Seven" }, { key: "9", summary: "Nine" }], []);
     await base.metadata.sync({ testKeys: ["5", "7", "9"] });
     const createTest = vi.fn();
     const adapter: TraceabilityAdapter = {
       id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
-      browseUrl: () => undefined, testAuthoring: { createTest },
+      browseUrl: () => undefined, testAuthoring: { createTest }, ...(remoteSearch ? { remoteSearch } : {}),
     };
     const editor = stubEditableDocument(source);
     const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
@@ -2139,19 +2139,20 @@ describe("traceability tag edits from a parsed feature", () => {
         mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
       } as unknown as TraceabilitySubsystem,
     });
-    const pick = async (node: unknown, message: { type: string; id?: string; key?: string }): Promise<void> => {
+    // Sends each message to one Link session, waiting for every unlink to settle.
+    const pick = async (node: unknown, ...messages: Array<{ type: string; id?: string; key?: string }>): Promise<void> => {
       const pending = traceabilityCommands(manager).linkScenario(node);
       const panel = win.__webviewPanels.at(-1)!;
       if (panel.webview.__posted.length === 0) {await receiveBoard(panel, "shell", { type: "ready" });}
-      if (message.id !== undefined) {await receiveBoard(panel, "link", { type: "search", value: message.id });}
       const settled = (): number => vi.mocked(vscode.window.showErrorMessage).mock.calls.length
         + boardPosts(panel).filter((post) => post.type === "linked").length;
-      const before = settled();
-      await receiveBoard(panel, "link", message);
-      if (message.type === "unlink") {
-        await vi.waitFor(() => expect(settled()).toBeGreaterThan(before));
-        await receiveBoard(panel, "link", { type: "cancel" });
+      for (const message of messages) {
+        if (message.id !== undefined) {await receiveBoard(panel, "link", { type: "search", value: message.id });}
+        const before = settled();
+        await receiveBoard(panel, "link", message);
+        if (message.type === "unlink") {await vi.waitFor(() => expect(settled()).toBeGreaterThan(before));}
       }
+      if (messages.at(-1)?.type === "unlink") {await receiveBoard(panel, "link", { type: "cancel" });}
       await pending;
     };
     return {
@@ -2267,6 +2268,135 @@ describe("traceability tag edits from a parsed feature", () => {
       await h.board.applyUnlink!(scenarioDropId(h.rebuild().links[0]!.scenario), "9");
       expect(h.doc.getText()).toBe(source.replace("@TC-5\n", ""));
       expect(errors).not.toHaveBeenCalled();
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["puts a namesake on its line", "Feature: F\n\n\n\n@TC-5\nScenario: A\n  Given x\nScenario: A\n  Given y\n", /\n{3,}/g, "\n\n"],
+    ["swaps it with a namesake", "Feature: F\n\nScenario: A\n  Given y\n@TC-5\nScenario: A\n  Given x\n", /(Scenario: A\n {2}Given y\n)(Scenario: A\n {2}Given x\n)/g, "$2$1"],
+  ] as const)("links the scenario it unlinked when saving %s", async (_change, source, from, to) => {
+    const h = await parsedHarness(source);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    h.doc.save.mockImplementation(async () => {
+      const formatted = h.doc.getText().replaceAll(from, to);
+      if (formatted !== h.doc.getText()) {h.setText(formatted);}
+      h.doc.isDirty = false;
+      return true;
+    });
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "unlink", key: "5" }, { type: "confirm", id: "9" });
+      expect(errors).not.toHaveBeenCalled();
+      expect(h.doc.getText()).toBe("Feature: F\n\n@TC-9\nScenario: A\n  Given x\nScenario: A\n  Given y\n");
+      expect(h.rebuild().links.map((link) => link.scenario.line)).toEqual([4]);
+    } finally { h.dispose(); }
+  });
+
+  const twoTests = (keys: string): string =>
+    `saving the file left the scenario with these test tags, including any on its Feature or Rule: ${keys}. Keep the one you want and remove any others.`;
+  const stillLinked = "the scenario still has a test tag for 5 after the file was saved. Check the tags above the scenario, its Feature and its Rule.";
+  const linkAgain = "Link the scenario to 9 from the picker if its tag is missing.";
+  const fileChanged = "the file changed while the tag was being updated. Check the scenario's tags.";
+
+  it.each([
+    ["a picked link", "tags the Feature", "Feature: F", "@TC-7\nFeature: F", `Could not link 9: ${twoTests("9, 7")}`],
+    ["a dropped link", "tags the Feature", "Feature: F", "@TC-7\nFeature: F", `Could not link 9: ${twoTests("9, 7")}`],
+    ["a create", "tags the Feature", "Feature: F", "@TC-7\nFeature: F", `9 was created, but ${twoTests("9, 7")} ${linkAgain}`],
+    ["a create", "removes the tag", "@TC-9\nScenario: A", "Scenario: A", `9 was created, but ${fileChanged} ${linkAgain}`],
+    ["a picked unlink", "tags the Feature", "Feature: F", "@TC-5\nFeature: F", `Could not unlink the test tag: ${stillLinked}`],
+    ["a board unlink", "tags the Feature", "Feature: F", "@TC-5\nFeature: F", `Could not unlink 5: ${stillLinked}`],
+  ] as const)("says what the file holds when saving %s %s", async (action, _change, from, to, message) => {
+    const mergeKeys = vi.fn().mockResolvedValue(undefined);
+    const h = await parsedHarness("Feature: F\n\nScenario: A\n  Given x\n\n@TC-5\nScenario: B\n  Given y\n\n@TC-9\nScenario: C\n  Given z\n",
+      { search: async () => ({ tests: [], complete: true }), mergeKeys });
+    const untraced = h.snapshot().untraced[0]!;
+    const link = h.snapshot().links.find(({ testKey }) => testKey === "5")!;
+    h.createTest.mockResolvedValue({ key: "9", warnings: [] });
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+    h.doc.save.mockImplementationOnce(async () => {
+      expect(h.doc.getText()).toContain(from);
+      h.setText(h.doc.getText().replace(from, to));
+      h.doc.isDirty = false;
+      return true;
+    });
+    try {
+      if (action === "a picked link") {await h.pick({ kind: "untraced", item: untraced }, { type: "confirm", id: "9" });}
+      if (action === "a dropped link") {await h.board.applyDrop!(scenarioDropId(untraced.scenario), "9");}
+      if (action === "a create") {await h.pick({ kind: "untraced", item: untraced }, { type: "confirm", id: " create" });}
+      if (action === "a picked unlink") {await h.pick({ kind: "link", link }, { type: "unlink", key: "5" });}
+      if (action === "a board unlink") {await h.board.applyUnlink!(scenarioDropId(link.scenario), "5");}
+      expect(errors).toHaveBeenCalledExactlyOnceWith(message);
+      expect(h.doc.save).toHaveBeenCalledOnce();
+      expect(h.createTest).toHaveBeenCalledTimes(action === "a create" ? 1 : 0);
+      if (action === "a create") {await vi.waitFor(() => expect(mergeKeys).toHaveBeenCalledExactlyOnceWith(["9"]));}
+    } finally { h.dispose(); }
+  });
+
+  const NAMESAKE_ABOVE = "Feature: F\nScenario: A\n  Given s2\n@TC-5\nScenario: A\n  Given s1\n";
+
+  it("follows a scenario whose unlink was refused when a namesake takes its line", async () => {
+    const h = await parsedHarness(NAMESAKE_ABOVE);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    h.doc.save.mockImplementationOnce(async () => {
+      h.setText("Feature: F\n\n\n\nScenario: A\n  Given s2\n@TC-8\nScenario: A\n  Given s1\n");
+      h.doc.isDirty = false;
+      return true;
+    });
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "unlink", key: "5" }, { type: "confirm", id: "9" });
+      expect(h.doc.getText()).toBe("Feature: F\n\n\n\nScenario: A\n  Given s2\n@TC-9\nScenario: A\n  Given s1\n");
+      expect(errors).toHaveBeenCalledExactlyOnceWith("Could not unlink the test tag: " +
+        "saving the file left the scenario linked to 8 through a test tag on it, its Feature or its Rule.");
+    } finally { h.dispose(); }
+  });
+
+  it.each([
+    ["link", "a save", { type: "confirm", id: "9" }, "Could not link 9"],
+    ["link", "an autosave during the edit", { type: "confirm", id: "9" }, "Could not link 9"],
+    ["unlink", "a save", { type: "unlink", key: "5" }, "Could not unlink the test tag"],
+    ["create", "a save", { type: "confirm", id: " create" }, "Could not create the In-Memory test"],
+  ] as const)("refuses to %s from a picker that lost its scenario to %s", async (_next, when, message, refused) => {
+    const h = await parsedHarness(NAMESAKE_ABOVE);
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const ask = vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+    const rewritten = "Feature: F\n\n\n\nScenario: A\n  Given s2\nScenario: A\n  Given s1 again\n";
+    const rewrite = async (): Promise<boolean> => {
+      h.setText(rewritten);
+      h.doc.isDirty = false;
+      return true;
+    };
+    if (when === "a save") {h.doc.save.mockImplementationOnce(rewrite);} else {
+      h.apply.mockImplementationOnce(async (edit) => {
+        h.applyEdit(edit);
+        return rewrite();
+      });
+    }
+    try {
+      await h.pick({ kind: "link", link: h.snapshot().links[0] }, { type: "unlink", key: "5" }, message);
+      expect(h.doc.getText()).toBe(rewritten);
+      expect(h.apply).toHaveBeenCalledOnce();
+      expect(ask).not.toHaveBeenCalled();
+      expect(h.createTest).not.toHaveBeenCalled();
+      expect(errors.mock.calls.map(([text]) => text)).toEqual([
+        `Could not unlink the test tag: ${fileChanged}`,
+        `${refused}: the scenario could not be found after the file changed. Reopen the picker from its current row.`,
+      ]);
+    } finally { h.dispose(); }
+  });
+
+  it("asks for the tag by hand when a create finds unsaved edits in the feature", async () => {
+    const h = await parsedHarness("Feature: F\n\nScenario: A\n  Given x\n");
+    h.createTest.mockImplementation(async () => {
+      h.setText(`${h.doc.getText()}  And z\n`);
+      return { key: "9", warnings: [] };
+    });
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    vi.spyOn(vscode.window, "showWarningMessage").mockResolvedValue("Create test" as never);
+    try {
+      await h.pick({ kind: "untraced", item: h.snapshot().untraced[0] }, { type: "confirm", id: " create" });
+      expect(errors).toHaveBeenCalledExactlyOnceWith(
+        "9 was created, but the feature file edit was not applied. Add @TC-9 to the scenario by hand, or link it to 9 from the picker.");
+      expect(h.apply).not.toHaveBeenCalled();
     } finally { h.dispose(); }
   });
 

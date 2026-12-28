@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Show Xray's own reason when a publish is refused. Publish no longer offers to send results again when Xray's response names no execution key or cannot be read.
 - Show new feature files in traceability without a delay of up to five minutes.
 - Unlink a test tag that is separated from its scenario by blank, comment or description lines. If the tag is above `Feature:`, Specwright tells you to remove it by hand. Scenarios without a title can be linked and unlinked, and creating a test from one asks for a title first.
+- Linking or unlinking a scenario no longer reports a failure when a formatter moves the scenario or rearranges its tags on save.
+- After an unlink, the next pick in the link picker follows the scenario when a formatter moves it on save, instead of tagging another scenario with the same name. If Specwright cannot find the scenario, it asks you to reopen the picker.
+- When saving the file adds another test tag that applies to the scenario, Specwright names the test tags instead of reporting the link as done.
 - Find Matrix rows by feature file name in the board search. Each Matrix file header counts all of the file's matching rows, and issue keys sort by number, so CALC-2 comes before CALC-10.
 - Keep Test Sets visible when the Repository tab reaches its row limit. Each tab now has its own limit.
 - Name the feature file or limit that prevents Defects from checking case IDs in the current checkout. Jira issues with more than 30 case labels keep their associations after a refresh.

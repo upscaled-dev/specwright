@@ -1,8 +1,8 @@
 import { AuthoredTest, KeyGrammar, NewTestSpec, RemoteMetadataSnapshot } from "./contracts";
 import { keyForPrefix, stateless } from "./tag-extraction";
-import { docStringMask, stripCr } from "../parsers/gherkin-slice";
+import { docStringMask, scenarioOutlineLines, stripCr } from "../parsers/gherkin-slice";
 import { EXAMPLES_KEYWORDS, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_BLOCK_KEYWORDS } from "../parsers/gherkin-keywords";
-import { tagLineContent, tagTokens } from "../parsers/tag-regex";
+import { collectTagNames, tagLineContent, tagTokens } from "../parsers/tag-regex";
 import { providerWarnings } from "./provider-warnings";
 
 export interface LinkScenarioPick {
@@ -74,16 +74,25 @@ function tagsAbove(lines: readonly string[], blockLine: number, prefix: string, 
   );
 }
 
+// The name of each tag on the block's own lines, whatever its family; one inherited from a Feature or Rule is not its own.
+export function ownTags(lines: readonly string[], blockLine: number): Set<string> {
+  return collectTagNames(tagLinesAbove(lines, blockLine).map((line) => lines[line] ?? ""));
+}
+
 // The key of each test tag on the scenario's own lines, repeats included.
 export function ownTestKeys(lines: readonly string[], scenarioLine: number, grammar: KeyGrammar): string[] {
   return tagsAbove(lines, scenarioLine, grammar.testPrefix, grammar).map((tag) => tag.key);
 }
 
+function opensExamples(lines: readonly string[], line: number): boolean {
+  const target = lines[line - 1]?.trimStart() ?? "";
+  return EXAMPLES_KEYWORDS.some((keyword) => target.startsWith(keyword));
+}
+
 function inheritedKeys(
   lines: readonly string[], line: number, prefix: string, grammar: KeyGrammar, includeFeature = true
 ): string[] {
-  const target = lines[line - 1]?.trimStart() ?? "";
-  if (prefix === grammar.testPrefix && EXAMPLES_KEYWORDS.some((keyword) => target.startsWith(keyword))) {
+  if (prefix === grammar.testPrefix && opensExamples(lines, line)) {
     return [];
   }
   const fenced = docStringMask(lines);
@@ -98,6 +107,16 @@ function inheritedKeys(
   return [...new Set([featureLine, ruleLine].flatMap((header) =>
     tagsAbove(lines, header, prefix, grammar).map(({ key }) => key)
   ))];
+}
+
+// Every test the scenario is linked to: its own, then those of its Feature and Rule. An Examples block with none
+// of its own takes its outline's.
+export function testKeys(lines: readonly string[], line: number, grammar: KeyGrammar): Set<string> {
+  const own = ownTestKeys(lines, line, grammar);
+  const outline = own.length === 0 && opensExamples(lines, line)
+    ? [...scenarioOutlineLines(lines, docStringMask(lines))].filter((at) => at < line).at(-1) : undefined;
+  return outline === undefined ? new Set([...own, ...inheritedKeys(lines, line, grammar.testPrefix, grammar)])
+    : testKeys(lines, outline + 1, grammar);
 }
 
 export function inheritedTestRefusal(

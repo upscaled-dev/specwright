@@ -38,6 +38,8 @@ import { associateCreatedTests, prepareTestCreateAssociations, testCreateAssocia
 const REJECTED_WRITE = "the feature file edit was not applied";
 const TAG_NOT_ON_SCENARIO =
   "its tag is not directly above this scenario. If the scenario inherits a tag above Feature: or Rule:, edit that tag by hand";
+const SCENARIO_LOST =
+  "the scenario could not be found after the file changed. Reopen the picker from its current row.";
 
 // Carries its own toast text out of the create flow. The remote test exists, so the generic create
 // failure wording would invite a duplicate-creating retry.
@@ -100,11 +102,15 @@ function unchangedSince(doc: vscode.TextDocument): () => boolean {
 
 // Runs one tag write and pairs its outcome with the reason to show should it be a refusal.
 async function withRefusal<Outcome>(
-  write: (onRefused: (reason: string) => void) => Promise<Outcome>
-): Promise<{ outcome: Outcome; refusal: string }> {
+  write: (onRefused: (reason: string, applied?: boolean) => void) => Promise<Outcome>
+): Promise<{ outcome: Outcome; refusal: string; applied: boolean }> {
   let refusal = REJECTED_WRITE;
-  const outcome = await write((reason) => {refusal = reason;});
-  return { outcome, refusal };
+  let applied = false;
+  const outcome = await write((reason, reached = false) => {
+    refusal = reason;
+    applied = reached;
+  });
+  return { outcome, refusal, applied };
 }
 
 export class TraceabilityLinkCommands {
@@ -185,7 +191,11 @@ export class TraceabilityLinkCommands {
       title: `Link scenario to ${adapter.label} test`,
       searchPlaceholder: `Search ${adapter.label} tests`,
     });
-    let target = scenario;
+    // An unlink moves the scenario, and can leave it where nothing tells it from a namesake.
+    let target: ScenarioRef | undefined = scenario;
+    const refuseLost = (action: string): void => {
+      vscode.window.showErrorMessage(`${action}: ${SCENARIO_LOST}`);
+    };
     await runLinkPickerFlow({
       ui,
       linkedTests,
@@ -199,14 +209,21 @@ export class TraceabilityLinkCommands {
         ? { createLabel: `Create new ${adapter.label} test from this scenario…` }
         : {}),
       ...(adapter.remoteSearch ? { remoteSearch: adapter.remoteSearch } : {}),
-      linkExisting: (key, synced) => this.linkExisting(target, key, synced, adapter, connection),
-      createNew: () => this.createTestFromScenario(adapter, target, connection),
+      linkExisting: async (key, synced) => {
+        if (!target) {refuseLost(`Could not link ${key}`); return;}
+        await this.linkExisting(target, key, synced, adapter, connection);
+      },
+      createNew: async () => {
+        if (!target) {refuseLost(`Could not create the ${adapter.label} test`); return;}
+        await this.createTestFromScenario(adapter, target, connection);
+      },
       openLinked: (key) => {
         this.browseIssue(adapter, key).catch((error) => {
           this.logger.warn("Opening the linked issue failed", { error: errMsg(error) });
         });
       },
       unlink: async (key) => {
+        if (!target) {throw new Error(SCENARIO_LOST);}
         await this.applyTagRemove(target, key, adapter.keyGrammar, (ref) => {target = ref;});
       },
       logSearchError: (error) =>
@@ -291,11 +308,11 @@ export class TraceabilityLinkCommands {
     scenario: ScenarioRef,
     key: string,
     grammar: KeyGrammar,
-    onRemoved?: (ref: ScenarioRef) => void
+    onMoved?: (ref: ScenarioRef | undefined) => void
   ): Promise<"removed"> {
     this.deps.workspaceTrust.require();
     const { outcome, refusal } = await withRefusal((onRefused) =>
-      removeTag(scenario, key, grammar, this.deps.workspaceTrust, onRemoved, { onRefused }));
+      removeTag(scenario, key, grammar, this.deps.workspaceTrust, onMoved, { onRefused }));
     if (outcome === "removed") {return outcome;}
     throw new Error(outcome === "unchanged" ? TAG_NOT_ON_SCENARIO : refusal);
   }
@@ -361,11 +378,12 @@ export class TraceabilityLinkCommands {
           return authored;
         },
         insertTag: async (key) => {
-          if ((await this.applyTagInsert(scenario, key, adapter.keyGrammar, { sourceCurrent, ownsConnection: connectionCurrent })) === "rejected") {
+          const { outcome, refusal, applied } = await withRefusal((onRefused) =>
+            this.applyTagInsert(scenario, key, adapter.keyGrammar, { sourceCurrent, ownsConnection: connectionCurrent, onRefused }));
+          if (outcome === "rejected") {
             merge(key);
-            throw new TagWriteRejected(
-              `${key} was created, but ${REJECTED_WRITE}. Add ${buildTestTag(adapter.keyGrammar, key)} to the scenario by hand, or link it to ${key} from the picker.`
-            );
+            throw new TagWriteRejected(`${key} was created, but ${applied ? `${refusal} Link the scenario to ${key} from the picker if its tag is missing.`
+              : `${REJECTED_WRITE}. Add ${buildTestTag(adapter.keyGrammar, key)} to the scenario by hand, or link it to ${key} from the picker.`}`);
           }
         },
         merge,
