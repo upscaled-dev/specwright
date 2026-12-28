@@ -219,7 +219,7 @@ describe("Defects Jira transport", () => {
     [401, {}, "Jira authentication failed"],
     [403, {}, "Jira denied permission"],
     [404, {}, "Jira could not find the selected project"],
-    [429, {}, "HTTP 429"],
+    [429, {}, "Jira refused the write because of rate limiting (HTTP 429): try again later."],
   ])("reports a definite HTTP %s rejection without retrying creation", async (status, body, message) => {
     const transport = vi.fn(async (_url: string, init: RequestInit) => {
       expect(init.redirect).toBe("error");
@@ -236,6 +236,7 @@ describe("Defects Jira transport", () => {
     [201, "x".repeat(300 * 1024)],
     [408, "Request timeout"],
     [502, "Bad gateway"],
+    [503, "Unavailable"],
   ])("treats an ambiguous HTTP %s response as a single unknown create", async (status, body) => {
     const transport = vi.fn(async () => new Response(body, { status }));
     await expect(createJiraBug({ ...connection, fetchImpl: transport }, draft)).rejects.toMatchObject({ code: "REMOTE_OUTCOME_UNKNOWN" });

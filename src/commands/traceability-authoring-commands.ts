@@ -157,13 +157,14 @@ export class TraceabilityAuthoringCommands {
     const recovery = !current && last && !result.created.some(({ scenario }) => scenario === last.scenario)
       ? ` ${last.test.key ?? `Issue id ${last.test.issueId ?? "unreadable"}`} was created${site ? ` on ${site}` : ""}. Check the feature file and reconnect to that site before linking again.`
       : "";
-    const skipped = (result.uncertain || !current) && targets.length > 0
+    const stopped = result.uncertain !== undefined || result.rateLimit !== undefined;
+    const skipped = (stopped || !current) && targets.length > 0
       ? ` Association not attempted for ${testCreateAssociationTargets(targets)}.` : "";
     // Counted against the selection, not the resolved list, so the scenarios that dropped out above
     // are named in the summary instead of vanishing from it.
     this.report(result, { selected: ids.length, dropped: ids.length - scenarios.length - untitled.length }, providerLabel, untitledNote + recovery + skipped);
     if (!current) {return;}
-    if (!result.uncertain) {
+    if (!stopped) {
       await associateCreatedTests(adapter, targets, result.authored.map(({ test }) => test), project, this.logger, this.deps.workspaceTrust, controller.signal);
     }
     if (connectionCurrent()) {
@@ -766,7 +767,8 @@ export class TraceabilityAuthoringCommands {
     }
     const unknownNote = ambiguity
       ? ` The create outcome is unknown for “${ambiguity.scenario.ref.name}”. ${ambiguity.error.recoveryMessage}` : "";
-    const summary = `${parts.join(", ")}.${unknownNote}${recovery}`;
+    const waitNote = result.rateLimit === undefined ? "" : ` ${result.rateLimit}`;
+    const summary = `${parts.join(", ")}.${unknownNote}${waitNote}${recovery}`;
     if (parts.length === 1 && !ambiguity && recovery === "") {
       vscode.window.showInformationMessage(summary);
       return;

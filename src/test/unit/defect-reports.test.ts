@@ -178,6 +178,93 @@ describe("Jira defect associations", () => {
     }
   });
 
+  // The shapes Node gives a fetch failure: a system error with its syscall, undici's own timeout without one, and
+  // an aggregate for a host with several addresses, which copies the first inner code but no syscall.
+  interface Fault { readonly code: string; readonly syscall?: string }
+  const fault = (shape: Fault): Error => Object.assign(new Error("transport"), shape);
+  const addresses = (...faults: Error[]): Error => Object.assign(new AggregateError(faults, ""), { code: "ECONNREFUSED" });
+  const fetchFailure = (cause?: Error): Error => new TypeError("fetch failed", cause && { cause });
+  const refused = fault({ code: "ECONNREFUSED", syscall: "connect" });
+  const reset = fault({ code: "ECONNRESET", syscall: "read" });
+  const NOTHING_CREATED = "Could not reach Jira, so nothing was created. Check your network connection and try again.";
+  const failWith = (cause?: Error) => async (): Promise<Response> => {throw fetchFailure(cause);};
+
+  it.each([
+    ...[
+      { code: "ENOTFOUND", syscall: "getaddrinfo" }, { code: "EAI_AGAIN", syscall: "getaddrinfo" },
+      { code: "ECONNREFUSED", syscall: "connect" }, { code: "ENETUNREACH", syscall: "connect" },
+      { code: "EHOSTUNREACH", syscall: "connect" }, { code: "UND_ERR_CONNECT_TIMEOUT" },
+    ].map((shape): [string, FetchLike, string] => [`the connection fails with ${shape.code}`, failWith(fault(shape)), NOTHING_CREATED]),
+    ["every address refuses the connection", failWith(addresses(refused, refused)), NOTHING_CREATED],
+    ["Jira limits the rate", async () => new Response("", { status: 429, headers: { "Retry-After": "30" } }),
+      "Jira refused the write because of rate limiting (HTTP 429): try again in 1 minute."],
+  ] satisfies [string, FetchLike, string][])("releases the create and lets a second one through when %s", async (_label, refuse, message) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defects-not-sent-"));
+    try {
+      const { history, runId, getFailure, logger } = await historyWithFailure(root);
+      await history.editFailure(runId, getFailure().id, (failure) => ({
+        ...failure, draft: { ...failure.draft, skipped: failure.evidence.map(({ id }) => id) },
+      }));
+      const transport = vi.fn<FetchLike>(refuse);
+      const connection = { site, credentials, logger, signal: new AbortController().signal, fetchImpl: transport };
+      const reports = new DefectReports(history);
+      await expect(reports.submit(connection, { runId, failure: getFailure() }, "create", "")).rejects.toThrow(message);
+      expect(transport).toHaveBeenCalledOnce();
+      expect(getFailure().report).toBeUndefined();
+
+      transport.mockImplementation(async () => Response.json({ key: "SHOP-7" }, { status: 201 }));
+      await expect(reports.submit(connection, { runId, failure: getFailure() }, "create", "")).resolves.toBe("Created SHOP-7.");
+      history.dispose();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  const passDeadline = (): void => {vi.advanceTimersByTime(20_000);};
+  type Answer = (signal: AbortSignal, cancel: () => void) => Promise<Response>;
+  it.each([
+    ["the connection is reset", failWith(reset)],
+    ["the operating system times out the connection", failWith(fault({ code: "ETIMEDOUT", syscall: "connect" }))],
+    ["an open connection loses its route", failWith(fault({ code: "EHOSTUNREACH", syscall: "write" }))],
+    ["a system code comes without its syscall", failWith(fault({ code: "EHOSTUNREACH" }))],
+    ["only some addresses failed to connect", failWith(addresses(refused, reset))],
+    ["an aggregate names no inner failure", failWith(addresses())],
+    ["an inner aggregate hides a reset", failWith(addresses(refused, addresses(refused, reset)))],
+    ["the failure code is unknown", failWith(fault({ code: "ERR_SOMETHING_ELSE", syscall: "connect" }))],
+    ["the failure has no cause", failWith()],
+    ["no answer arrives before the deadline", (signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true });
+      passDeadline();
+    })],
+    ["a refused connection follows the deadline", async () => {passDeadline(); throw fetchFailure(refused);}],
+    ["a failed lookup follows a cancellation", async (_signal, cancel) => {
+      cancel();
+      throw fetchFailure(fault({ code: "ENOTFOUND", syscall: "getaddrinfo" }));
+    }],
+    ["the answer breaks off after Jira has responded", async () => new Response(
+      new ReadableStream({ pull: (body) => body.error(fetchFailure(refused)) }), { status: 201 })],
+  ] satisfies [string, Answer][])("keeps the create locked when %s", async (_label, answer) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defects-maybe-sent-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { history, runId, getFailure, logger } = await historyWithFailure(root);
+      const caller = new AbortController();
+      const transport = vi.fn<FetchLike>((_url, init) => answer(init.signal!, () => caller.abort()));
+      const connection = { site, credentials, logger, signal: caller.signal, fetchImpl: transport };
+      const reports = new DefectReports(history);
+      await expect(reports.submit(connection, { runId, failure: getFailure() }, "create", ""))
+        .rejects.toThrow("Jira may have created this bug.");
+      expect(getFailure().report).toEqual({ site, kind: "creating" });
+      await expect(reports.submit({ ...connection, signal: new AbortController().signal }, { runId, failure: getFailure() }, "create", ""))
+        .rejects.toThrow("Check the existing Jira association");
+      expect(transport).toHaveBeenCalledOnce();
+      history.dispose();
+    } finally {
+      vi.useRealTimers();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("blocks an ambiguous attachment across reload while allowing undispatched files to upload", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-defects-ambiguous-file-"));
     try {

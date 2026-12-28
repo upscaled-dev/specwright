@@ -18,7 +18,7 @@ import {
 import { normalizeProjectKeys } from "./project-scope";
 import { IntegrationAdapterError } from "./adapter-contract";
 import { remoteOutcomeUnknown, RemoteOutcomeUnknownError } from "../core/workspace-trust";
-import { errMsg, scrubJwtLike } from "../utils/text";
+import { errMsg, plural, scrubJwtLike } from "../utils/text";
 import { isJiraAttachmentFilenameAllowed } from "../webview/jira-attachment-policy";
 import {
   defaultPublishSummary,
@@ -141,10 +141,15 @@ export interface AttachmentUploadResult {
     readonly operationId: string;
     readonly undispatched: readonly PendingAttachment[];
   } | undefined;
+  // A rate-limited batch stops at the refused file, which is the last one in `failed`.
+  readonly rateLimited?: {
+    readonly reason: string;
+    readonly undispatched: readonly PendingAttachment[];
+  } | undefined;
 }
 
 export function pendingAttachmentRetry(result: AttachmentUploadResult): PendingAttachment[] {
-  return [...result.failed, ...result.cancelled, ...(result.unknown?.undispatched ?? [])];
+  return [...result.failed, ...result.cancelled, ...(result.unknown?.undispatched ?? []), ...(result.rateLimited?.undispatched ?? [])];
 }
 
 export function pendingAttachmentsFor(result: AttachmentUploadResult): PendingAttachment[] {
@@ -157,6 +162,10 @@ export function attachmentUploadNotes(result: AttachmentUploadResult): string[] 
   if (result.unknown !== undefined) {
     const { file, operationId } = result.unknown;
     notes.push(`${file.name} upload outcome unknown. Check the Jira issue for this file. Reference ${operationId}.`);
+  }
+  if (result.rateLimited !== undefined) {
+    const { reason, undispatched: { length } } = result.rateLimited;
+    notes.push(`${reason} ${length > 0 ? `The refused file and ${length} unsent ${plural(length, "file")} stay` : "The refused file stays"} pending.`);
   }
   return notes;
 }

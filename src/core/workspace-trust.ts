@@ -35,15 +35,34 @@ export class RemoteOutcomeUnknownError extends Error {
   }
 }
 
-export function remoteOutcomeUnknown(error: unknown): RemoteOutcomeUnknownError | undefined {
+// The shared base of `JiraAccessError` and `XrayMutationError`: a remote call that did not complete as asked.
+// Only `rateLimit`, when set, says the service refused the request because of rate limiting. It holds the wording
+// to show, and tells a batch to stop instead of sending its next write.
+export class RemoteRefusalError extends Error {
+  constructor(message: string, public readonly rateLimit?: string | undefined) {
+    super(message);
+    this.name = "RemoteRefusalError";
+  }
+}
+
+function inCauses<T>(error: unknown, find: (candidate: Error) => T | undefined): T | undefined {
   let current: unknown = error;
   const seen = new Set<Error>();
   while (current instanceof Error && !seen.has(current)) {
-    if (current instanceof RemoteOutcomeUnknownError) {return current;}
+    const found = find(current);
+    if (found !== undefined) {return found;}
     seen.add(current);
     current = current.cause;
   }
   return undefined;
+}
+
+export function remoteOutcomeUnknown(error: unknown): RemoteOutcomeUnknownError | undefined {
+  return inCauses(error, (candidate) => (candidate instanceof RemoteOutcomeUnknownError ? candidate : undefined));
+}
+
+export function rateLimitRefusal(error: unknown): string | undefined {
+  return inCauses(error, (candidate) => (candidate instanceof RemoteRefusalError ? candidate.rateLimit : undefined));
 }
 
 export function isTrustRevocation(signal: AbortSignal | undefined): boolean {

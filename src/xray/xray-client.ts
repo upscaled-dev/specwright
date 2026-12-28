@@ -1,5 +1,5 @@
 import { Logger } from "../utils/logger";
-import { isTrustRevocation, RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { isTrustRevocation, RemoteOutcomeUnknownError, RemoteRefusalError } from "../core/workspace-trust";
 import { errMsg, maskValues, scrubJwtLike, serverMessageOf, serverText } from "../utils/text";
 import { AddTestsToContainerResult, NormalizedStatus, TestContainerKind, TestContainerTarget } from "../traceability/contracts";
 import { JIRA_KEY_SHAPE, projectFromKey } from "./xray-adapter";
@@ -10,6 +10,7 @@ import { ambiguousReceipt, issueLabel, parseCreated, receiptLabel, responseRecor
 import { buildKeysJql, jqlString } from "./xray-search";
 import {
   abortableRemoteSleep,
+  describeRefusal,
   operationIdentity,
   REMOTE_OPERATION_POLICY,
   retryAfterMilliseconds,
@@ -118,9 +119,9 @@ export class XrayAuthError extends Error {
 }
 
 // A definite GraphQL write refusal, such as an invalid project or a permission denial.
-export class XrayMutationError extends Error {
-  constructor(message: string) {
-    super(message);
+export class XrayMutationError extends RemoteRefusalError {
+  constructor(message: string, rateLimit?: string) {
+    super(message, rateLimit);
     this.name = "XrayMutationError";
   }
 }
@@ -154,6 +155,8 @@ interface TimedResponse {
   bodyText: string;
   headers: Headers;
   retryAfterMs?: number | undefined;
+  // Set on a rate-limited write.
+  refusal?: string | undefined;
 }
 
 export function parseBody(bodyText: string): unknown {
@@ -724,10 +727,10 @@ export class XrayClient {
       (response) => {
         if (!response.ok) {
           const body = parseBody(response.bodyText);
-          const reason = graphqlErrorSummaries(body).join("; ") || serverMessageOf(body);
+          const reason = response.refusal ?? (graphqlErrorSummaries(body).join("; ") || serverMessageOf(body));
           const message = `${read ? "Query" : "Mutation"} failed (HTTP ${response.status})${reason ? `: ${reason}` : "."}`;
           this.deps.logger.error(`GraphQL: ${message}`);
-          throw read ? new XrayQueryError(message) : new XrayMutationError(message);
+          throw read ? new XrayQueryError(message) : new XrayMutationError(message, response.refusal);
         }
         return decode(parseBody(response.bodyText));
       },
@@ -738,13 +741,13 @@ export class XrayClient {
   // Import execution results as Xray JSON (append via top-level `testExecutionKey`, or create via `info`).
   // A thin sibling of graphql: same bearer, riding the shared policy/timeout/abort
   // layers. Returns `{status, ok, body}` so a non-2xx (e.g. 400 "No execution results…") reaches the
-  // importer intact; the server message is never stripped here.
+  // importer intact; the server message is never stripped here. `refusal` words a rate-limited write.
   public async postJson(
     path: string,
     body: unknown,
     signal?: AbortSignal,
     operationId?: string
-  ): Promise<{ status: number; ok: boolean; body: unknown }> {
+  ): Promise<{ status: number; ok: boolean; body: unknown; refusal?: string | undefined }> {
     const response = await this.sendAuthorized(
       `${this.base}${path}`,
       (jwt) => ({
@@ -757,7 +760,7 @@ export class XrayClient {
       (received) => received
     );
     this.logImport(path, response);
-    return { status: response.status, ok: response.ok, body: parseBody(response.bodyText) };
+    return { status: response.status, ok: response.ok, body: parseBody(response.bodyText), refusal: response.refusal };
   }
 
   // Import Cucumber results as multipart/form-data. `results` and `info` ride as `application/json` file
@@ -767,7 +770,7 @@ export class XrayClient {
     parts: MultipartParts,
     signal?: AbortSignal,
     operationId?: string
-  ): Promise<{ status: number; ok: boolean; body: unknown }> {
+  ): Promise<{ status: number; ok: boolean; body: unknown; refusal?: string | undefined }> {
     const response = await this.sendAuthorized(
       `${this.base}${path}`,
       (jwt) => {
@@ -781,7 +784,7 @@ export class XrayClient {
       (received) => received
     );
     this.logImport(path, response);
-    return { status: response.status, ok: response.ok, body: parseBody(response.bodyText) };
+    return { status: response.status, ok: response.ok, body: parseBody(response.bodyText), refusal: response.refusal };
   }
 
   // A rejected import is the one place the server explains itself, so its body goes to the output
@@ -893,9 +896,10 @@ export class XrayClient {
         let received: T;
         try {
           if (!response.ok) {inspectRejection?.(response);}
-          if (response.status === 429 || response.status >= 500) {
+          if ((response.status === 429 && !write) || response.status >= 500) {
             throw new RetryableError(`HTTP ${response.status}`, response.retryAfterMs, response.status);
           }
+          if (response.status === 429) {response.refusal = describeRefusal(identity.name, 429, response.retryAfterMs);}
           received = receive(response);
         } catch (error) {
           if (write && (error instanceof RemoteOutcomeUnknownError || error instanceof RetryableError)) {

@@ -1,5 +1,5 @@
 import type { AuthoredTest, NewTestSpec } from "./contracts";
-import { remoteOutcomeUnknown, type RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { rateLimitRefusal, remoteOutcomeUnknown, type RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { errMsg } from "../utils/text";
 import { createAndTagTest } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
@@ -28,6 +28,8 @@ export interface BulkCreateResult {
   readonly failed: ReadonlyArray<{ scenario: BulkCreateScenario; reason: string }>;
   readonly authored: ReadonlyArray<{ scenario: BulkCreateScenario; test: AuthoredTest }>;
   readonly uncertain?: { readonly scenario: BulkCreateScenario; readonly error: RemoteOutcomeUnknownError };
+  // Why the batch stopped early. The refused scenario is in `failed`; the ones after it were never sent.
+  readonly rateLimit?: string | undefined;
 }
 
 /**
@@ -92,6 +94,8 @@ export async function runBulkCreate(
       const ambiguity = remoteOutcomeUnknown(error);
       if (ambiguity) {return { created, failed, authored, uncertain: { scenario, error: ambiguity } };}
       failed.push({ scenario, reason: errMsg(error) });
+      const rateLimit = rateLimitRefusal(error);
+      if (rateLimit !== undefined) {return { created, failed, authored, rateLimit };}
     }
   }
   return { created, failed, authored };

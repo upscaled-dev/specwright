@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
+import { rateLimitRefusal, remoteOutcomeUnknown, type WorkspaceTrust } from "../core/workspace-trust";
 import { describeContainerAdd } from "../traceability/container-add-flow";
 import type { AuthoredTest, TestContainerKind, TestContainerTarget, TraceabilityAdapter } from "../traceability/contracts";
 import { providerWarnings } from "../traceability/provider-warnings";
@@ -114,7 +114,8 @@ export async function associateCreatedTests(
         return;
       }
       reportContainerAddFailure(noun, target.key, project, error, logger, prefix);
-      if (error instanceof RemoteWriteCancellation || remoteOutcomeUnknown(error) || stopReason() !== undefined) {
+      if (error instanceof RemoteWriteCancellation || remoteOutcomeUnknown(error) || rateLimitRefusal(error) !== undefined
+        || stopReason() !== undefined) {
         reportUnattempted(targets.slice(index + 1), stopReason() ?? (error instanceof RemoteWriteCancellation ? "Association cancelled. " : ""));
         return;
       }

@@ -1,9 +1,10 @@
 import { isUtf8 } from "node:buffer";
 import type { Logger } from "../utils/logger";
 import { maskValues, scrubJwtLike } from "../utils/text";
+import { RemoteRefusalError } from "../core/workspace-trust";
 import type { XrayJiraCredentials } from "./xray-credential-store";
 import {
-  abortableRemoteSleep, operationIdentity, REMOTE_OPERATION_POLICY, RetryableRemoteError,
+  abortableRemoteSleep, describeRefusal, operationIdentity, REMOTE_OPERATION_POLICY, RetryableRemoteError,
   retryAfterMilliseconds, runRemoteOperation, type RemoteOperationName,
 } from "./remote-operation";
 
@@ -21,11 +22,16 @@ export interface JiraConnection {
   readonly signal?: AbortSignal | undefined;
 }
 
-export class JiraAccessError extends Error {
-  constructor(message: string) {
-    super(message);
+export class JiraAccessError extends RemoteRefusalError {
+  constructor(message: string, rateLimit?: string) {
+    super(message, rateLimit);
     this.name = "JiraAccessError";
   }
+}
+
+export function jiraRateLimit(operation: RemoteOperationName, response: Response): JiraAccessError {
+  const wording = describeRefusal(operation, 429, retryAfterMilliseconds(response.headers.get("retry-after")));
+  return new JiraAccessError(wording, wording);
 }
 
 export const JIRA_UNREACHABLE = "Could not reach Jira: check your network connection.";
@@ -75,6 +81,17 @@ async function readBody(response: Response, signal: AbortSignal) {
   }
 }
 
+const NO_CONNECTION: ReadonlySet<unknown> = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH"]);
+
+// Whether the cause of a fetch failure proves that no connection opened, so no byte of the request can have left.
+function neverConnected(cause: unknown): boolean {
+  // A host with several addresses fails as an aggregate that copies only its first error's code.
+  if (cause instanceof AggregateError) {return cause.errors.length > 0 && cause.errors.every(neverConnected);}
+  const { code, syscall } = (cause ?? {}) as { code?: unknown; syscall?: unknown };
+  // An open socket that loses its route fails with the same system codes, but from a read or a write.
+  return code === "UND_ERR_CONNECT_TIMEOUT" || (NO_CONNECTION.has(code) && (syscall === "connect" || syscall === "getaddrinfo"));
+}
+
 interface JiraResponse {
   readonly status: number;
   readonly ok: boolean;
@@ -107,7 +124,7 @@ export async function requestJira<T>(
   try {
     return await runRemoteOperation(async () => {
       fault = new RetryableRemoteError(JIRA_UNREACHABLE);
-      let response: Response;
+      let response: Response | undefined;
       let body: Awaited<ReturnType<typeof readBody>>;
       try {
         response = await fetchImpl(url.href, {
@@ -140,8 +157,14 @@ export async function requestJira<T>(
         if (!writing) {
           signal.throwIfAborted();
           if (error instanceof JiraAccessError) {throw error;}
+        } else if (response === undefined && !signal.aborted && error instanceof Error && neverConnected(error.cause)) {
+          const effect = options.operation === "jira.issue.create" ? "nothing was created" : "the change was not sent";
+          throw new JiraAccessError(`Could not reach Jira, so ${effect}. Check your network connection and try again.`);
         }
         throw error instanceof RetryableRemoteError ? error : new RetryableRemoteError(JIRA_UNREACHABLE);
+      }
+      if (writing && response.status === 429) {
+        throw jiraRateLimit(options.operation, response);
       }
       const { text, bytes, validUtf8 } = body;
       const refusal = response.ok ? "" : scrubJwtLike(maskValues(text, jiraSecrets(credentials)));

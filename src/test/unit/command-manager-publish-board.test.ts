@@ -951,8 +951,9 @@ describe("traceability publishLastRun: Publish tab", () => {
     { failedUploads: 1, retriesAccepted: 0, attempts: 1, pending: 1, openInJira: true, extraFile: false },
     { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 1, openInJira: false, extraFile: true },
     { failedUploads: 1, retriesAccepted: 0, attempts: 2, pending: 2, openInJira: false, extraFile: true, ambiguous: true },
+    { failedUploads: 1, retriesAccepted: 0, attempts: 1, pending: 2, openInJira: false, extraFile: true, rateLimited: true },
     { failedUploads: 0, retriesAccepted: 0, attempts: 1, pending: 0, openInJira: false, extraFile: false, fallback: true },
-  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile, ambiguous, fallback }) => {
+  ])("carries Browse files into Jira with $retriesAccepted accepted retries, $pending pending files, and open $openInJira", async ({ failedUploads, retriesAccepted, attempts, pending, openInJira, extraFile, ambiguous, fallback, rateLimited }) => {
     const fixture = writeTempFeature("Feature: Evidence\nScenario: publishes\n  Given evidence\n");
     const chosen = path.join(path.dirname(fixture), "browser-evidence.json");
     const pauseMidstream = failedUploads === 0 && retriesAccepted === 0 && !extraFile && !ambiguous && !fallback;
@@ -1019,7 +1020,7 @@ describe("traceability publishLastRun: Publish tab", () => {
         const file = (await new Response(Buffer.concat(parts), { headers: new Headers(init.headers) }).formData()).get("file") as File;
         uploads.push({ url, name: file.name, contents: await file.text() });
         if (uploads.length <= failedUploads) {
-          return new Response("Attachment rejected", { status: 400 });
+          return new Response("Attachment rejected", { status: rateLimited ? 429 : 400, headers: { "Retry-After": "30" } });
         }
         if (ambiguous && file.name === path.basename(second)) {
           return new Response("Attachment gateway unavailable", { status: 503 });
@@ -1107,7 +1108,10 @@ describe("traceability publishLastRun: Publish tab", () => {
       if (failedUploads > 0) {
         await vi.waitFor(() => expect(uploads).toHaveLength(attempts));
         expect(warning).toHaveBeenCalledWith(
-          expect.stringContaining(extraFile && !ambiguous
+          expect.stringContaining(rateLimited
+            ? "1 attachment failed · Jira refused the write because of rate limiting (HTTP 429): try again in 1 minute."
+              + " The refused file and 1 unsent file stay pending."
+            : extraFile && !ambiguous
             ? "1 file attached · 1 attachment failed"
             : "1 attachment failed"), "Retry",
           ...(openInJira ? ["Open in Jira"] : [])
@@ -1142,6 +1146,7 @@ describe("traceability publishLastRun: Publish tab", () => {
         : expect.arrayContaining([
           expect.objectContaining({ name: "browser-evidence.json", size: 15 }),
           ...(ambiguous ? [expect.objectContaining({ name: "tail.zip" })] : []),
+          ...(rateLimited ? [expect.objectContaining({ name: "second-evidence.txt" })] : []),
         ]));
       browser.dom.window.close();
     } finally {
@@ -2204,6 +2209,18 @@ describe("traceability publishLastRun: Publish tab", () => {
     expect(error).toHaveBeenCalledWith("Publish failed: Project CALC is not permitted");
     expect(logged).toHaveBeenCalledWith("Publish failed", { status: 400, message: "Project CALC is not permitted" });
     expect(duringImport).toMatchObject({ kind: "outcome-unknown", mode: "create-new" });
+    expect(retryOffers).toBe(1);
+    expect(entries).toEqual([]);
+  });
+
+  it("tells the user how long to wait when Xray rate-limits an import, and records nothing", async () => {
+    const { imports, error, warning, retryOffers, entries } = await publishThroughXray(() =>
+      new Response("slow down", { status: 429, headers: { "Retry-After": "30" } }));
+
+    expect(imports).toHaveBeenCalledOnce();
+    expect(error).toHaveBeenCalledWith(
+      "Publish failed: Xray refused the write because of rate limiting (HTTP 429): try again in 1 minute.");
+    expect(warning).not.toHaveBeenCalled();
     expect(retryOffers).toBe(1);
     expect(entries).toEqual([]);
   });

@@ -335,6 +335,20 @@ describe("scoped Jira results", () => {
     expect(settle).toHaveBeenCalledTimes(2);
   });
 
+  it("releases the receipt of a transition that never reached Jira", async () => {
+    const issue = wireIssue();
+    const connection = jira(async (url, init) => {
+      if (init.method === "POST") {throw new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo"), { code: "ENOTFOUND", syscall: "getaddrinfo" }) });}
+      return new URL(url).pathname.endsWith("/transitions")
+        ? Response.json({ transitions: [{ id: "11", to: { id: "2" }, name: "Resolve", fields: {} }] }) : Response.json(issue);
+    });
+    const review = await reviewDefectTransitions(connection, scope, issue.id);
+    const settle = vi.fn().mockResolvedValue(undefined);
+    await expect(applyDefectTransition(connection, scope, review, review.transitions[0]!, undefined, async () => settle))
+      .rejects.toThrow("Could not reach Jira, so the change was not sent.");
+    expect(settle).toHaveBeenCalledOnce();
+  });
+
   it("does not dispatch a transition after cancellation while writing its receipt", async () => {
     const issue = wireIssue();
     const controller = new AbortController();

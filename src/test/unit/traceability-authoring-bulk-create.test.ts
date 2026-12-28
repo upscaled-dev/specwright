@@ -16,6 +16,10 @@ import { FeatureParser } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
 import { editableDocument, EditEntry } from "./helpers/workspace-edit";
 import { RemoteOutcomeUnknownError } from "../../core/workspace-trust";
+import { createXrayAdapterFactory } from "../../xray/xray-adapter-factory";
+import { TraceabilityAdapterRegistry } from "../../traceability/adapter-registry";
+import { memento } from "./helpers/command-manager-harness";
+import { connected, configWith, mapCredentialStore } from "./helpers/xray-setup-driver";
 
 const FEATURE = "/ws/a.feature";
 const SOURCE = [
@@ -899,6 +903,74 @@ describe("TraceabilityAuthoringCommands.bulkCreateTests", () => {
     expect(associations.addTestsToContainer).toHaveBeenCalledOnce();
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Created tests remain: CALC-9, CALC-9. The outcome of adding tests to Test Set CALC-111 is unknown"));
     expect(warning).toHaveBeenCalledWith(expect.stringContaining("Association not attempted for Test Plan CALC-222"));
+  });
+
+  // The real client and adapter boundary, with only the network replaced.
+  async function rateLimitedAfter(accepted: number, options: RigOptions = {}) {
+    const site = "acme.atlassian.net";
+    const { store: credentials } = mapCredentialStore();
+    await credentials.setCredentials(site, "client", "secret");
+    const registry = new TraceabilityAdapterRegistry();
+    registry.register(createXrayAdapterFactory(credentials, () => Promise.resolve(connected(site)), memento(),
+      { createStepResolver: () => () => undefined, workspaceRootFor: () => undefined }, trustedWorkspace()));
+    const live = (await registry.activate("xray", { config: configWith({ "xray.siteUrl": site }), logger: Logger.create() }))!;
+    let writes = 0;
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (url.endsWith("/authenticate")) {return Response.json("test.jwt.token");}
+      writes += 1;
+      return writes > accepted ? new Response("slow down", { status: 429, headers: { "Retry-After": "30" } })
+        : Response.json({ data: { createTest: { test: { issueId: "45678", jira: { key: "CALC-9" } }, warnings: [] } } });
+    });
+    const refs = [LOGIN, CHECKOUT, REFUND];
+    const { commands } = rig({
+      snapshot: snapshot(refs), selected: refs.map(scenarioDropId),
+      ...(options.associations ? { associations: {
+        ...options.associations, addTestsToContainer: live.testAuthoring!.addTestsToContainer!.bind(live.testAuthoring),
+      } } : {}),
+      create: (spec) => live.testAuthoring!.createTest(spec),
+    });
+    try {
+      await commands.bulkCreateTests();
+    } finally {
+      vi.unstubAllGlobals();
+      await live.dispose?.();
+      credentials.dispose();
+    }
+    return writes;
+  }
+
+  it("stops at the first rate-limited create, shows the wait, and leaves the rest not attempted", async () => {
+    const workspace = fakeWorkspace();
+    acceptConfirm();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    expect(await rateLimitedAfter(0)).toBe(1);
+    expect(workspace.applied).toEqual([]);
+    expect(warning).toHaveBeenLastCalledWith(
+      "Created 0 Xray tests, 1 scenario failed, 2 not attempted. Xray refused the write because of rate limiting (HTTP 429): try again in 1 minute.",
+      "Show Output");
+  });
+
+  it("keeps the test created before a rate limit and sends no membership request", async () => {
+    const workspace = fakeWorkspace();
+    acceptConfirm();
+    const associations = associationSetup();
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    expect(await rateLimitedAfter(1, { associations })).toBe(2);
+    expect(workspace.text()).toContain("@TEST_CALC-9\nScenario: Refund");
+    const summary = String(warning.mock.calls.at(-1)?.[0]);
+    expect(summary).toContain("Created 1 Xray test, 1 scenario failed, 1 not attempted. Xray refused the write");
+    expect(summary).toContain("Association not attempted for Test Set CALC-111 and Test Plan CALC-222.");
+  });
+
+  it("sends no Test Plan request after the Test Set request is rate limited", async () => {
+    fakeWorkspace();
+    acceptConfirm();
+    const associations = associationSetup();
+    const error = vi.spyOn(vscode.window, "showErrorMessage");
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    expect(await rateLimitedAfter(3, { associations })).toBe(4);
+    expect(String(error.mock.calls.at(-1)?.[0])).toMatch(/Could not add tests to Test Set CALC-111: .*rate limiting \(HTTP 429\): try again in 1 minute\./);
+    expect(warning).toHaveBeenLastCalledWith(expect.stringContaining("Association not attempted for Test Plan CALC-222."));
   });
 
   it("keeps the first created test and tag while cancellation prevents all membership writes", async () => {

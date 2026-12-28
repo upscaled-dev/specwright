@@ -666,7 +666,7 @@ describe("traceability linkScenario command", () => {
   });
 
   it.each([
-    "single create only", "single associated", "bulk associated", "single membership failed", "single tag rejected",
+    "single create only", "single associated", "bulk associated", "single membership failed", "single membership rate limited", "single tag rejected",
     "single missing receipt", "single empty issue receipt", "single mixed receipt", "bulk mixed receipt", "bulk mixed second receipt",
     "single adapter disposed during confirmation", "single site changed during tag open", "single site changed with a failed tag open",
     "single site changed while picker open", "single site changed during confirmation", "bulk site changed during tag open",
@@ -692,6 +692,7 @@ describe("traceability linkScenario command", () => {
     const issueIdOnly = mode.includes("issue id receipt");
     const associated = mode !== "single create only";
     const membershipFailed = mode === "single membership failed";
+    const rateLimited = mode === "single membership rate limited";
     const tagRejected = mode === "single tag rejected";
     const count = malformed !== undefined ? 3 : bulk ? 2 : 1;
     const settings = {
@@ -765,6 +766,9 @@ describe("traceability linkScenario command", () => {
         }
         if (query.includes("createTest(") && emptyReceipt) {
           return Promise.resolve(Response.json({ data: { createTest: { test: {}, warnings: [] } } }));
+        }
+        if (rateLimited && query.includes("addTestsToTestSet(")) {
+          return Promise.resolve(new Response("slow down", { status: 429, headers: { "Retry-After": "30" } }));
         }
         const body = query.includes("getTestSets(")
           ? { data: { getTestSets: query.includes("CALC-111")
@@ -969,6 +973,12 @@ describe("traceability linkScenario command", () => {
         expect(queries.filter((query) => query.includes("addTestsToTestSet("))).toEqual([
           `mutation { addTestsToTestSet(issueId: "set-111", testIssueIds: [${ids}]) { addedTests warning } }`,
         ]);
+        if (rateLimited) {
+          expect(queries.some((query) => query.includes("addTestsToTestPlan("))).toBe(false);
+          expect(error).toHaveBeenCalledWith(expect.stringMatching(/CALC-111: .*rate limiting \(HTTP 429\): try again in 1 minute\./));
+          expect(confirm).toHaveBeenLastCalledWith("Created tests remain: CALC-9. Association not attempted for Test Plan CALC-222.");
+          return;
+        }
         expect(queries.filter((query) => query.includes("addTestsToTestPlan("))).toEqual([
           `mutation { addTestsToTestPlan(issueId: "plan-222", testIssueIds: [${ids}]) { addedTests warning } }`,
         ]);

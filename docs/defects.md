@@ -132,6 +132,8 @@ Cleanup removes local drafts and review records. Test output files, published re
 | The saved Jira issue ID is invalid | Open the saved issue in Jira to update it. The local association and evidence stay available in Defects. |
 | **Tracking pending** | The issue already exists. Check that Jira allows editing Labels. **Retry tracking** retries labels only. Use **Attach selected** afterwards for pending files, or **Keep local association** to stop retrying tracking. |
 | **Check Jira** or an uncertain result | Inspect the issue before retrying. For an uncertain create, find the issue and use **Link existing** with its key. For an uncertain upload, check the filename in Jira. For a status change, review Jira activity before choosing **I checked Jira**. |
+| Jira could not be reached, so nothing was created | The request never left your machine. Check your network or VPN connection, then choose **Create bug** again. If the connection drops after the request may have been sent, Specwright keeps the create locked as an uncertain result. |
+| Jira refused the write because of rate limiting | Jira did not make the change. Wait for the time shown, if any, then retry. Specwright does not retry it for you. |
 | A file is unavailable | A rerun may have removed or replaced it. Review the current file before adding it again. Defects accepts 16 files per failure, up to 5 MiB each and 25 MiB per export or upload batch. Jira may impose a smaller limit. |
 | Jira is offline or access is denied | Continue editing or exporting locally. Offline, a saved list for the same account and scope can be restored for up to seven days. Jira changes are disabled until the connection recovers. Access denial clears cached issue details. |
 

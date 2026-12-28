@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release script no longer starts a real release from `--type=minor --dry-run` or `npm run release --dry-run`. If the version bump, a source check or the release commit fails, it restores `package.json`, `package-lock.json` and `CHANGELOG.md`. If one of them holds your own edit, it restores nothing and prints the command to run. It also stops before the release commit when one of those files changed during the run or something else was staged.
 - The release script checks the packaged extension against the release commit and version. `npm run package:vsix` adds `-dirty` to the file name only when the tree had changes before its own version bump.
 - Impact analysis in Git mode no longer stops when a commit touches a lockfile, image, symbolic link or submodule. It analyzes the source files and names each unsupported file that was added, edited or removed in a warning.
+- A write that Jira or Xray rejects because of rate limiting (HTTP 429) is reported as refused, with the wait when the service gives one, instead of as an unknown outcome. During an attachment upload, the refused file and the files not yet sent stay pending.
+- **Create tests** stops at the first rate-limit refusal. The remaining scenarios are reported as not attempted, and nothing is added to a Test Set or Test Plan after one.
+- **Create bug** can be chosen again when the request never reached Jira, for example with no network connection. Before, the failure stayed locked as an uncertain result although no bug could exist.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

@@ -30,6 +30,8 @@ export interface ImportResponse {
   readonly status: number;
   readonly ok: boolean;
   readonly body: unknown;
+  // The transport's own wording for a rate-limited import, shown instead of the server message.
+  readonly refusal?: string | undefined;
 }
 
 // The transport seam the importers write through, structurally satisfied by XrayClient. Kept as a local
@@ -91,7 +93,7 @@ export interface ExecutionImporter<Input, Payload> {
 // otherwise returns the allowlisted {id, key, self} diagnostics, which 3b turns into the toast.
 function handleImportResponse(response: ImportResponse, operationId?: string): ExecutionImportResponse {
   if (!response.ok) {
-    const message = serverMessageOf(response.body);
+    const message = response.refusal ?? serverMessageOf(response.body);
     throw message !== undefined ? new XrayImportError(response.status, message) : new XrayImportError(response.status);
   }
   const parsed = parseImportResponse(response.body);

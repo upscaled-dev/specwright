@@ -4,9 +4,9 @@ import { errMsg, maskValues, scrubJwtLike, serverText } from "../utils/text";
 import { XrayJiraCredentials } from "./xray-credential-store";
 import { contentTypeForFile, EVIDENCE_MAX_FILE_BYTES } from "../traceability/evidence-resolution";
 import { describeShape } from "./xray-diagnostics";
-import { FetchLike, JiraAccessError, jiraBasicAuthHeader, jiraSecrets, readJira, type JiraConnection } from "./jira-request";
+import { FetchLike, JiraAccessError, jiraBasicAuthHeader, jiraRateLimit, jiraSecrets, readJira, type JiraConnection } from "./jira-request";
 import { abortableSleep, RetryableError, XrayAbortError } from "./xray-client";
-import { RemoteOutcomeUnknownError } from "../core/workspace-trust";
+import { rateLimitRefusal, RemoteOutcomeUnknownError } from "../core/workspace-trust";
 import { JIRA_ATTACHMENT_MAX_BYTES, jiraAttachmentProblem } from "../webview/jira-attachment-policy";
 import { AttachmentSnapshotError, AttachmentSpool } from "../traceability/attachment-spool";
 import type { PendingAttachment } from "../traceability/publish-ledger";
@@ -206,6 +206,10 @@ class JiraAttachmentUpload {
           return { ...batch(), cancelled: eligible.slice(index) };
         } else {
           failed.push(file);
+          // Sending the rest now would only be refused as well.
+          if (one.rateLimit !== undefined) {
+            return { ...batch(), cancelled: [], rateLimited: { reason: one.rateLimit, undispatched: eligible.slice(index + 1) } };
+          }
         }
       } catch (error) {
         if (!(error instanceof RemoteOutcomeUnknownError)) {throw error;}
@@ -232,7 +236,11 @@ class JiraAttachmentUpload {
   private async uploadOne(
     file: PendingAttachment,
     report: (phase: JiraAttachmentUploadProgress["phase"], fileBytes: number) => void,
-  ): Promise<{ readonly outcome: "uploaded" | "failed" | "cancelled" | "unrecoverable"; readonly streamedBytes: number }> {
+  ): Promise<{
+    readonly outcome: "uploaded" | "failed" | "cancelled" | "unrecoverable";
+    readonly streamedBytes: number;
+    readonly rateLimit?: string | undefined;
+  }> {
     const { spool, signal } = this.deps;
     let snapshot: Awaited<ReturnType<AttachmentSpool["openSnapshot"]>>;
     try {
@@ -293,7 +301,7 @@ class JiraAttachmentUpload {
           outcome: error instanceof JiraAccessError ? "refused" : "transport",
         });
         await reservation?.restore();
-        return { outcome: "failed", streamedBytes };
+        return { outcome: "failed", streamedBytes, rateLimit: rateLimitRefusal(error) };
       }
       // A local checkpoint failure after Jira accepted the upload must never restore it to pending.
       try {
@@ -362,9 +370,10 @@ class JiraAttachmentUpload {
         signal: controller.signal,
       };
       const response = await this.fetchImpl(this.url, init);
-      if (response.status === 429 || response.status >= 500) {
+      if (response.status >= 500) {
         throw new RetryableError(`HTTP ${response.status}`);
       }
+      if (response.status === 429) {throw jiraRateLimit("jira.attachment.upload", response);}
       if (!response.ok) {
         throw new JiraAccessError(`Attachment upload failed (HTTP ${response.status}).`);
       }

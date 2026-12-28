@@ -108,16 +108,19 @@ function delayFor(attempt: number, random: () => number, retryAfterMs?: number):
 }
 
 function retryAdvice(retryAfterMs: number | undefined): string {
-  if (!retryAfterMs) {return "try again later";}
+  if (!retryAfterMs || !Number.isFinite(retryAfterMs)) {return "try again later";}
   const minutes = Math.ceil(retryAfterMs / 60_000);
   const [count, unit] = minutes < 60 ? [minutes, "minute"] : [Math.ceil(minutes / 60), "hour"];
   return `try again in ${count} ${plural(count, unit)}`;
 }
 
-// The wording a surface shows if this refusal is the last answer. Reads only: a write must not invite a retry.
-function describeRefusal(name: RemoteOperationName, status: number, retryAfterMs: number | undefined): string {
+// The wording a surface shows if this refusal is the last answer. A write comes here only for a 429,
+// which means the server took nothing. Any other retryable status leaves its outcome unknown.
+export function describeRefusal(name: RemoteOperationName, status: number, retryAfterMs: number | undefined): string {
   const service = name.startsWith("jira.") ? "Jira" : "Xray";
-  const problem = status === 429 ? "rate-limited the request" : "is temporarily unavailable";
+  const limited = REMOTE_OPERATION_POLICY[name].class === "read"
+    ? "rate-limited the request" : "refused the write because of rate limiting";
+  const problem = status === 429 ? limited : "is temporarily unavailable";
   return `${service} ${problem} (HTTP ${status}): ${retryAdvice(retryAfterMs)}.`;
 }
 

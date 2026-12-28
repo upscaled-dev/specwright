@@ -15,6 +15,7 @@ import { formatAttachmentSize, JIRA_ATTACHMENT_MAX_BYTES } from "../../webview/j
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import { AttachmentSnapshotError, AttachmentSpool, type AttachmentSnapshot } from "../../traceability/attachment-spool";
 import { PublishLedger } from "../../traceability/publish-ledger";
+import { retryPendingAttachments } from "../../traceability/publish-flow";
 
 const EMAIL = "me@example.com";
 const TOKEN = "jira-api-token-must-never-be-logged";
@@ -315,14 +316,44 @@ describe("uploadJiraAttachments", () => {
     expect(emitted).not.toContain(TOKEN);
   });
 
-  it("does not replay a 429 because the upload may already have committed", async () => {
-    let calls = 0;
-    const fetchImpl: FetchLike = () => {
-      calls += 1;
-      return Promise.resolve(calls === 1 ? response(429, "rate limited") : response(200, [{ id: "1" }]));
-    };
-    await expect(upload({ fetchImpl })).resolves.toMatchObject({ unknown: { name: "report.zip" } });
-    expect(calls).toBe(1);
+  it("stops a replay at a 429, says how long to wait, and keeps every file pending in the ledger", async () => {
+    const files = ["a", "b"].map((name, index): AttachmentSnapshot => ({
+      ref: `0000000${index}-0000-4000-8000-000000000000`, name: `${name}.zip`, size: 5, sha256: "a".repeat(64), createdAt: 1,
+    }));
+    const stored = new Map<string, unknown>();
+    const memento = {
+      get: <T>(key: string) => stored.get(key) as T | undefined,
+      update: async (key: string, value: unknown) => {stored.set(key, value);},
+    } as unknown as vscode.Memento;
+    const { logger } = capturingLogger();
+    const ledger = new PublishLedger(memento, logger);
+    await ledger.record({ artifactId: "run-1", executionRef: "XNP-9", site: SITE, account: "client", publishedAt: 1,
+      publicationId: "publish-1", pendingAttachments: files });
+    const fetchImpl = vi.fn<FetchLike>(async () =>
+      new Response("rate limited", { status: 429, headers: { "Retry-After": "30" } }));
+    const replay = () => retryPendingAttachments({
+      ledger, entry: ledger.find("run-1", SITE)!, discard: () => undefined,
+      upload: (pending, reserveRetry) => uploadJiraAttachments({
+        site: SITE, credentials: { email: EMAIL, token: TOKEN }, issueKey: "XNP-9", files: pending, logger, reserveRetry, fetchImpl,
+        spool: {
+          openSnapshot: async () => ({ async *chunks() {yield Buffer.from("bytes");}, close: async () => undefined }),
+          discard: () => 1,
+        } as unknown as AttachmentSpool,
+      }),
+    });
+
+    await expect(replay()).resolves.toEqual({
+      remaining: 2, uploaded: 0, retryable: 2,
+      notes: ["Jira refused the write because of rate limiting (HTTP 429): try again in 1 minute."
+        + " The refused file and 1 unsent file stay pending."],
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    const entry = new PublishLedger(memento, logger).find("run-1", SITE);
+    expect(entry?.pendingAttachments.map(({ name }) => name).sort()).toEqual(["a.zip", "b.zip"]);
+    expect(entry?.inFlightAttachments ?? []).toEqual([]);
+
+    fetchImpl.mockImplementation(async () => response(200, [{ id: "1" }]));
+    await expect(replay()).resolves.toMatchObject({ remaining: 0, uploaded: 2, notes: [] });
   });
 
   it("does not replay a 503 because the upload may already have committed", async () => {
@@ -523,7 +554,7 @@ describe("uploadJiraAttachments: cancellation", () => {
     let calls = 0;
     const fetchImpl: FetchLike = () => {
       calls += 1;
-      return Promise.resolve(response(429, "rate limited"));
+      return Promise.resolve(response(503, "unavailable"));
     };
     const sleepSignals: (AbortSignal | undefined)[] = [];
     const sleep = (_ms: number, signal?: AbortSignal): Promise<void> => {

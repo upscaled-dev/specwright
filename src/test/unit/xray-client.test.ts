@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import * as vscode from "vscode";
 import { Logger, LogLevel } from "../../utils/logger";
 import { INTEGRATION_ADAPTER_RESPONSE_LIMITS } from "../../traceability/adapter-contract";
+import { XrayImportError, XrayJsonImporter } from "../../xray/execution-importers";
 import { abortableSleep, FetchLike, XrayAbortError, XrayAuthError, XrayClient, XrayMutationError } from "../../xray/xray-client";
 import { XrayCredentials } from "../../xray/xray-credential-store";
 import {
@@ -1376,6 +1377,34 @@ describe("XrayClient response normalization", () => {
     await expect(client.createTest({ project: "CALC", summary: "S", gherkin: "Scenario: S" }))
       .rejects.toThrow("Mutation failed (HTTP 400): bad request");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  const importJson = (client: XrayClient): Promise<unknown> =>
+    new XrayJsonImporter().import(client, { testExecutionKey: "CALC-1", tests: [{ testKey: "CALC-2", status: "PASSED" }] });
+
+  it.each([
+    ["a create", (client: XrayClient) => client.createTestExecution("CALC", "Nightly"), XrayMutationError],
+    ["an import", importJson, XrayImportError],
+  ])("reports %s answered with a 429 as refused, with the wait, after one request", async (_label, write, refused) => {
+    const headers = { "retry-after": "30" };
+    const fetchImpl = vi.fn<FetchLike>(async (url) => url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT)) : new Response("slow down", { status: 429, headers }));
+    const error = await write(makeClient({ fetchImpl })).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(refused);
+    expect((error as Error).message).toContain("Xray refused the write because of rate limiting (HTTP 429): try again in 1 minute.");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([undefined, "0", "soon", "1e308"])("names no wait for a refused write whose Retry-After is %s", async (retryAfter) => {
+    const fetchImpl: FetchLike = async (url) => url.endsWith("/authenticate") ? response(200, JSON.stringify(JWT))
+      : new Response("", { status: 429, ...(retryAfter === undefined ? {} : { headers: { "retry-after": retryAfter } }) });
+    await expect(makeClient({ fetchImpl }).createTestExecution("CALC", "Nightly")).rejects.toThrow("(HTTP 429): try again later.");
+  });
+
+  it("keeps an import answered with a 503 as an unknown outcome", async () => {
+    const fetchImpl: FetchLike = async (url) => url.endsWith("/authenticate")
+      ? response(200, JSON.stringify(JWT)) : new Response("busy", { status: 503, headers: { "retry-after": "30" } });
+    await expect(importJson(makeClient({ fetchImpl }))).rejects.toBeInstanceOf(RemoteOutcomeUnknownError);
   });
 
   it("directs recovery to the previous site when a dispatched write aborts after a switch", async () => {
