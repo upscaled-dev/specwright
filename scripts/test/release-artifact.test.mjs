@@ -489,32 +489,75 @@ test("verifyReleaseArtifact binds the candidate commit, version, and SBOM", () =
   }
 });
 
-test("the verify command binds commit and version in both flag forms and rejects misspelt flags", () => {
+function withArtifactCli(runTest) {
   const directory = mkdtempSync(resolve(tmpdir(), "specwright-artifact-test-"));
-  const artifact = resolve(directory, "specwright.vsix");
-  const sbom = resolve(directory, "specwright.sbom.cdx.json");
-  // --verify is always passed: without it this command packages.
-  const verify = (...args) => spawnSync(
-    process.execPath,
-    [resolve(REPO_ROOT, "scripts", "release-artifact.mjs"), "--verify", ...args],
-    { cwd: REPO_ROOT, encoding: "utf8" }
-  );
   try {
-    writeFileSync(artifact, "tested");
-    writeReleaseSbom(sbom);
-    const digest = sha256(artifact);
-    writeFileSync(`${artifact}.sha256`, `${digest}  specwright.vsix\n`);
-    writeFileSync(resolve(directory, "specwright.artifact-set.json"), JSON.stringify({
-      schemaVersion: 2,
-      source: { commit: "abc123" },
-      components: [{
-        kind: "vscode-extension",
-        version: "1.2.3",
-        artifact: { file: "specwright.vsix", sha256: digest },
-        sbom: { file: "specwright.sbom.cdx.json", sha256: sha256(sbom) },
-      }],
-    }));
+    mkdirSync(resolve(directory, "scripts"));
+    copyFileSync(resolve(REPO_ROOT, "scripts/release-artifact.mjs"), resolve(directory, "scripts/release-artifact.mjs"));
+    const packagePath = resolve(directory, "package.json");
+    writeFileSync(packagePath, JSON.stringify({ name: "fixture", publisher: "test", version: "1.2.3" }));
+    writeFileSync(resolve(directory, "scripts/package-contents.json"), '["extension.js"]');
+    writeReleaseSbom(resolve(directory, "fixture.sbom.json"));
+    // Double the external commands and keep the artifact writer and reader real.
+    writeFileSync(resolve(directory, "build-fixture.mjs"), `
+      import childProcess from "node:child_process";
+      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      childProcess.execFileSync = (file, args) => {
+        if (file === "git" && args[0] === "rev-parse") return "abc123";
+        if (file === "git" && args[0] === "status") return "";
+        if (file === "npm" && args[0] === "sbom") return readFileSync("fixture.sbom.json", "utf8");
+        if (file === process.execPath && args[1] === "ls") return "extension.js";
+        if (file === process.execPath && args[1] === "package") {
+          const output = args.at(-1);
+          writeFileSync(output, existsSync(output) ? "rebuilt candidate" : "tested candidate");
+          return;
+        }
+        throw new Error("Unexpected command: " + file + " " + args.join(" "));
+      };
+      syncBuiltinESMExports();
+    `);
+    const invoke = (...args) => spawnSync(
+      process.execPath,
+      ["--import", "./build-fixture.mjs", "scripts/release-artifact.mjs", ...args],
+      { cwd: directory, encoding: "utf8" }
+    );
+    const paths = pathsFor("1.2.3", resolve(directory, "RC 1.vsix"));
+    const built = invoke("--out", paths.vsixPath);
+    assert.equal(built.status, 0, built.stderr);
+    assert.ok(built.stdout.includes(`release artifact: ${paths.vsixPath}`), built.stdout);
+    runTest({ invoke, packagePath, paths });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
 
+test("artifact creation rejects verification bindings without --verify before reads and writes", () => {
+  withArtifactCli(({ invoke, packagePath, paths }) => {
+    const files = Object.values(paths);
+    const before = files.map((path) => readFileSync(path));
+    for (const [flag, value] of [["commit", "other"], ["version", "2.0.0"]]) {
+      for (const args of [[`--${flag}`, value], [`--${flag}=${value}`]]) {
+        const result = invoke("--out", paths.vsixPath, ...args);
+        assert.equal(result.status, 1, result.stdout);
+        assert.equal(result.stderr.trim(), `--${flag} requires --verify`);
+        assert.equal(result.stdout, "");
+        assert.deepEqual(files.map((path) => readFileSync(path)), before);
+      }
+    }
+
+    rmSync(packagePath);
+    const result = invoke(`--out=${paths.vsixPath}`, "--commit=other", "--version=2.0.0");
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr.trim(), "--commit requires --verify");
+    assert.deepEqual(files.map((path) => readFileSync(path)), before);
+  });
+});
+
+test("the verify command binds commit and version in both flag forms and rejects misspelt flags", () => {
+  withArtifactCli(({ invoke, paths: { vsixPath: artifact, checksumPath } }) => {
+    const verify = (...args) => invoke("--verify", ...args);
+    const digest = sha256(artifact);
     for (const args of [
       ["--out", artifact, "--commit", "abc123", "--version", "1.2.3"],
       [`--out=${artifact}`, "--commit=abc123", "--version=1.2.3"],
@@ -544,9 +587,22 @@ test("the verify command binds commit and version in both flag forms and rejects
       assert.match(rejected.stderr, message);
       assert.doesNotMatch(rejected.stdout, /verified/u);
     }
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+
+    const checksum = readFileSync(checksumPath, "utf8");
+    assert.equal(checksum, `${digest}  RC 1.vsix\n`);
+    writeFileSync(checksumPath, checksum.replace("\n", "\r\n"));
+    const windows = verify("--out", artifact, "--commit", "abc123", "--version", "1.2.3");
+    assert.equal(windows.status, 0, windows.stderr);
+    assert.equal(windows.stdout.trim(), `verified sha256: ${digest} (commit abc123, version 1.2.3)`);
+
+    for (const invalid of [checksum.replace("RC 1.vsix", "RC 2.vsix"), checksum + checksum, checksum + "\n"]) {
+      writeFileSync(checksumPath, invalid);
+      const rejected = verify("--out", artifact);
+      assert.equal(rejected.status, 1, invalid);
+      assert.equal(rejected.stderr.trim(), 'VSIX checksum mismatch: expected a single checksum record naming "RC 1.vsix"');
+      assert.equal(rejected.stdout, "");
+    }
+  });
 });
 
 test("the release scripts run when invoked through a symlinked path", () => {

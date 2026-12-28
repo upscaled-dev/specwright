@@ -154,11 +154,19 @@ function releaseCommit() {
   return assertReleaseSource(status, commit);
 }
 
+function checksumRecord(digest, vsixPath) {
+  return `${digest}  ${basename(vsixPath)}`;
+}
+
 export function verifyReleaseArtifact(vsixPath, expected = {}) {
-  const [expectedDigest, checksumFile] = readFileSync(`${vsixPath}.sha256`, "utf8").trim().split(/\s+/u);
+  const checksum = readFileSync(`${vsixPath}.sha256`, "utf8").replace(/\r?\n$/u, "");
   const actual = sha256(vsixPath);
-  if (!expectedDigest || checksumFile !== basename(vsixPath) || actual !== expectedDigest) {
-    throw new Error(`VSIX checksum mismatch: expected ${expectedDigest ?? "missing"}, received ${actual}`);
+  if (checksum !== checksumRecord(actual, vsixPath)) {
+    const [expectedDigest] = checksum.split(/\s+/u, 1);
+    if (expectedDigest === actual) {
+      throw new Error(`VSIX checksum mismatch: expected a single checksum record naming ${JSON.stringify(basename(vsixPath))}`);
+    }
+    throw new Error(`VSIX checksum mismatch: expected ${expectedDigest || "missing"}, received ${actual}`);
   }
   const stem = vsixPath.endsWith(".vsix") ? vsixPath.slice(0, -5) : vsixPath;
   const manifest = JSON.parse(readFileSync(`${stem}.artifact-set.json`, "utf8"));
@@ -205,7 +213,7 @@ export function createReleaseArtifact(requestedPath) {
     const sbom = productionSbom();
     writeFileSync(paths.sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
     const sbomDigest = sha256(paths.sbomPath);
-    writeFileSync(paths.checksumPath, `${digest}  ${basename(paths.vsixPath)}\n`);
+    writeFileSync(paths.checksumPath, `${checksumRecord(digest, paths.vsixPath)}\n`);
     writeFileSync(
       paths.manifestPath,
       `${JSON.stringify(artifactSet({
@@ -306,6 +314,10 @@ function parseArtifactArgs(argv) {
   const empty = Object.keys(values).find((name) => values[name] === "");
   if (empty) {
     throw new Error(`--${empty} needs a value`);
+  }
+  const binding = ["commit", "version"].find((name) => values[name] !== undefined);
+  if (!values.verify && binding) {
+    throw new Error(`--${binding} requires --verify`);
   }
   return values;
 }
