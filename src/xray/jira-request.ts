@@ -53,7 +53,7 @@ export function jiraSecrets(credentials: XrayJiraCredentials): string[] {
   return [...jiraAuthSecrets(credentials), credentials.email];
 }
 
-async function readBody(response: Response, signal: AbortSignal) {
+async function readBody(response: Response, signal: AbortSignal, limit = RESPONSE_LIMIT) {
   const reader = response.body?.getReader();
   if (!reader) {return { text: "", bytes: 0, validUtf8: true };}
   const cancel = (): void => {reader.cancel().catch(() => undefined);};
@@ -69,7 +69,7 @@ async function readBody(response: Response, signal: AbortSignal) {
         return { text: buffer.toString("utf8"), bytes: total, validUtf8: isUtf8(buffer) };
       }
       total += value.byteLength;
-      if (total > RESPONSE_LIMIT) {
+      if (total > limit) {
         cancel();
         throw new JiraAccessError(JIRA_RESPONSE_TOO_LARGE);
       }
@@ -107,7 +107,10 @@ type AccessDeniedBodyPolicy = boolean | "includingNotFound";
 export async function requestJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined; skipAccessDeniedBody?: AccessDeniedBodyPolicy },
+  options: {
+    operation: RemoteOperationName; method?: "POST" | "PUT" | undefined; body?: object | undefined;
+    skipAccessDeniedBody?: AccessDeniedBodyPolicy; responseLimit?: number;
+  },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   const { site, credentials, fetchImpl = fetch } = deps;
@@ -150,8 +153,9 @@ export async function requestJira<T>(
             fault = new RetryableRemoteError(`HTTP ${response.status}`, retryAfterMilliseconds(response.headers.get("retry-after")), response.status);
             throw fault;
           }
-          // A terminal refusal remains authoritative even when its diagnostic body is unreadable.
-          body = response.ok ? await readBody(response, signal) : await readBody(response, signal).catch(() => ({ text: "", bytes: 0, validUtf8: true }));
+          // A terminal refusal remains authoritative even when its diagnostic body is unreadable. Masking it runs
+          // regular expressions over the whole body, so a caller's larger limit applies only to a successful response.
+          body = response.ok ? await readBody(response, signal, options.responseLimit) : await readBody(response, signal).catch(() => ({ text: "", bytes: 0, validUtf8: true }));
         }
       } catch (error) {
         if (!writing) {
@@ -186,7 +190,10 @@ export async function requestJira<T>(
 export async function readJira<T>(
   deps: JiraConnection,
   endpoint: string,
-  options: { operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object; skipAccessDeniedBody?: AccessDeniedBodyPolicy },
+  options: {
+    operation: Extract<RemoteOperationName, `jira.${string}.read`>; method?: "POST"; body?: object;
+    skipAccessDeniedBody?: AccessDeniedBodyPolicy; responseLimit?: number;
+  },
   parse: (response: JiraResponse) => T
 ): Promise<T> {
   try {

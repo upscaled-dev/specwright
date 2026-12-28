@@ -24,7 +24,7 @@ export const maxTerms = 1_000_000;
 export const maxVocabulary = 100_000;
 const maxText = 65_536;
 
-export type ProjectFailureKind = "unreachable" | "unavailable" | "refused" | "response" | "page-limit" | "download-limit" | "record-limit"
+export type ProjectFailureKind = "unreachable" | "unavailable" | "refused" | "response" | "download-limit" | "record-limit"
   | "term-limit" | "issue" | "revision" | "private-data" | "private-project" | "index";
 
 export class ProjectFailure extends Error {

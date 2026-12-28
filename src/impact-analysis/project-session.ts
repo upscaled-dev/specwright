@@ -1,3 +1,4 @@
+import { setImmediate as yieldToHost } from "node:timers/promises";
 import { maxGraphBytes } from "../framework-map/storage";
 import {
   JIRA_RESPONSE_TOO_LARGE, JIRA_UNREACHABLE, jiraAuthSecrets, JiraAccessError, readJira, type JiraConnection,
@@ -39,7 +40,7 @@ function projectFailure(error: unknown, stage: ProjectFailureKind, issue: string
   if (error instanceof ProjectFailure) {return error;}
   const message = error instanceof Error ? error.message : "Jira project download failed.";
   if (error instanceof JiraAccessError) {
-    const kind = message === JIRA_UNREACHABLE ? "unreachable" : message === JIRA_RESPONSE_TOO_LARGE ? "page-limit" : "unavailable";
+    const kind = message === JIRA_UNREACHABLE ? "unreachable" : message === JIRA_RESPONSE_TOO_LARGE ? "download-limit" : "unavailable";
     return new ProjectFailure(kind, message);
   }
   return new ProjectFailure(stage, message, issue);
@@ -123,7 +124,7 @@ export class ProjectSession {
       let budget = maxGraphBytes;
       do {
         const response = await readJira({ ...connection, signal }, "search/jql", {
-          operation: "jira.issues.read", method: "POST", skipAccessDeniedBody: true,
+          operation: "jira.issues.read", method: "POST", skipAccessDeniedBody: true, responseLimit: budget,
           body: { jql: this.jql, fields: projectFields, maxResults: pageSize, nextPageToken },
         }, result => {
           if (result.status === 401 || result.status === 403) {this.dispose();}
@@ -135,11 +136,14 @@ export class ProjectSession {
         signal.throwIfAborted();
         const { issues, next } = projectPage(response.data, tokens);
         budget -= response.bytes;
-        if (issues.length > pageSize || budget < 0 || tokens.size >= 1000) {
+        if (issues.length > pageSize || tokens.size >= 1000) {
           throw new ProjectFailure("download-limit", "Jira download exceeds the project limit.");
         }
         stage = "issue";
         for (const row of issues) {
+          // Reading every issue of a page near the download limit in one turn can block the host for over half a second.
+          await yieldToHost();
+          signal.throwIfAborted();
           const named = record(row) ? issueKey(row["key"], project) : undefined;
           key = named && !isPrivate(named) ? named : undefined;
           const issue = batch.add(row);

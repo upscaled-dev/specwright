@@ -51,7 +51,6 @@ const failureReasons: Record<ProjectFailureKind, (issue: string | undefined, mes
   unavailable: (_, message) => message,
   refused: () => "Jira rejected the request. Check the project key and your access to it.",
   response: () => "Jira returned an incomplete or invalid page.",
-  "page-limit": () => "Jira returned a page over the 256 KiB limit.",
   "download-limit": () => "The scope exceeds the download limit of 16 MiB or 1,000 pages. Choose a shorter date range.",
   "record-limit": () => `The scope exceeds ${count(maxIssues)} issues or ${count(maxProjectCriteria)} criteria. Choose a shorter date range.`,
   "term-limit": () =>

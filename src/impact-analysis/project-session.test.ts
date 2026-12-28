@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { Logger } from "../utils/logger";
 import { jiraBasicAuthHeader } from "../xray/jira-request";
+import { ProjectRecords } from "./project-input";
 import { ProjectSearch } from "./project-search";
 import { ProjectSession, type BuildIndex } from "./project-session";
 import project from "./example/project.json";
@@ -269,4 +270,89 @@ it("stops downloading at the page that passes the index term limit", async () =>
   await expect(session.refresh()).rejects.toMatchObject({ kind: "term-limit", message: expect.stringContaining("index term limit") });
   expect(fetchImpl).toHaveBeenCalledTimes(11);
   expect(build).not.toHaveBeenCalled();
+});
+
+const cell = { type: "tableCell", attrs: { colspan: 1, rowspan: 1, colwidth: [140] }, content: [{ type: "paragraph", content: [{ type: "text", text: "paid on time" }] }] };
+const table = (height: number, width: number) => ({ type: "doc", content: [{ type: "table", content: Array.from({ length: height }, () => (
+  { type: "tableRow", content: Array.from({ length: width }, () => cell) })) }] });
+const issueWith = (number: number, description: unknown) =>
+  ({ id: String(number), key: `SHOP-${number}`, fields: { summary: "Order", description, updated: "2026-11-24T12:00:00.000Z" } });
+
+it.each([
+  ["one issue with a large table", [issueWith(1, table(400, 5))]],
+  ["25 issues with a table each", Array.from({ length: 25 }, (_, i) => issueWith(i + 1, table(18, 4)))],
+])("downloads a page over 256 KiB: %s", async (_, issues) => {
+  const body = JSON.stringify({ isLast: true, issues });
+  expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+  const session = new ProjectSession({ ...connection, fetchImpl: async () => new Response(body) }, selection, inline);
+  await session.refresh();
+  expect(await session.search("paid")).toMatchObject({ total: issues.length, scope: { issues: issues.length, stale: false } });
+});
+
+// Produces bytes for as long as someone reads them.
+function endless(status = 200) {
+  const cancel = vi.fn();
+  const sent = { bytes: 0 };
+  const chunk = new Uint8Array(64 * 1024).fill(32);
+  const body = new ReadableStream({ pull(controller) {sent.bytes += chunk.length; controller.enqueue(chunk);}, cancel });
+  return { response: new Response(body, { status }), sent, cancel };
+}
+
+it.each([["first", []], ["second", [250_000]], ["third", [6_000_000, 4_000_000]]])(
+  "stops reading at the download limit on the %s page and keeps the previous snapshot", async (_, sizes) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(all));
+    const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+    await session.refresh();
+    for (const [i, size] of sizes.entries()) {
+      fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ issues: [], nextPageToken: String(i) }).padEnd(size)));
+    }
+    const { response, sent, cancel } = endless();
+    fetchImpl.mockResolvedValueOnce(response);
+    await expect(session.refresh()).rejects.toMatchObject({ kind: "download-limit" });
+    const left = 16 * 1024 * 1024 - sizes.reduce((sum, size) => sum + size, 0);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(sent.bytes).toBeGreaterThan(left);
+    expect(sent.bytes).toBeLessThanOrEqual(left + 3 * 64 * 1024);
+    expect(await session.search("SHOP-142")).toMatchObject({ total: 2, scope: { issues: 3, stale: true } });
+  });
+
+it.each([["first", []], ["second", [6_000_000]]])("accepts exactly the bytes left on the %s page and refuses one more", async (_, sizes) => {
+  const fetchImpl = vi.fn<typeof fetch>();
+  const session = new ProjectSession({ ...connection, fetchImpl }, selection, inline);
+  const left = 16 * 1024 * 1024 - sizes.reduce((sum, size) => sum + size, 0);
+  const respond = (bytes: number) => {
+    for (const [i, size] of sizes.entries()) {
+      fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify({ issues: [], nextPageToken: String(i) }).padEnd(size)));
+    }
+    fetchImpl.mockResolvedValueOnce(new Response(JSON.stringify(all).padEnd(bytes)));
+  };
+  respond(left);
+  await session.refresh();
+  expect(session.snapshot).toMatchObject({ issues: 3, stale: false });
+  respond(left + 1);
+  await expect(session.refresh()).rejects.toMatchObject({ kind: "download-limit" });
+  expect(session.snapshot).toMatchObject({ issues: 3, stale: true });
+});
+
+it("reads no more than 256 KiB of a refusal", async () => {
+  const { response, sent, cancel } = endless(400);
+  const session = new ProjectSession({ ...connection, fetchImpl: async () => response }, selection, inline);
+  await expect(session.refresh()).rejects.toMatchObject({ kind: "refused" });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(sent.bytes).toBeLessThanOrEqual((256 + 3 * 64) * 1024);
+});
+
+it("lets a cancellation in between the issues of one page and rejects with its reason", async () => {
+  const cancel = new AbortController();
+  const reason = new Error("closed search panel");
+  const read = ProjectRecords.prototype.add;
+  const add = vi.spyOn(ProjectRecords.prototype, "add").mockImplementation(function (this: ProjectRecords, row) {
+    setImmediate(() => cancel.abort(reason));
+    return read.call(this, row);
+  });
+  try {
+    const session = new ProjectSession({ ...connection, fetchImpl: async () => Response.json(all) }, selection, inline);
+    await expect(session.refresh(cancel.signal)).rejects.toBe(reason);
+    expect(add).toHaveBeenCalledTimes(1);
+  } finally {add.mockRestore();}
 });
