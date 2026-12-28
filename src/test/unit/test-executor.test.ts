@@ -244,7 +244,10 @@ describe("TestExecutor temporary report lifetime", () => {
         throw new Error("spawn failed");
       }
       if (jsonPath !== undefined) {
-        fs.writeFileSync(jsonPath, outcome === "parse failure" ? "{broken" : JSON.stringify({ suites: [] }));
+        const report = outcome === "success" || outcome === "cancellation"
+          ? reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "passed" }])
+          : outcome === "parse failure" ? "{broken" : JSON.stringify({ suites: [] });
+        fs.writeFileSync(jsonPath, report);
       }
       return outcome === "runner failure"
         ? { success: false, output: "", error: "runner failed", returnCode: 1 }
@@ -261,10 +264,15 @@ describe("TestExecutor temporary report lifetime", () => {
     expect(livePath).toBeDefined();
     expect(nodePath.dirname(jsonPath!)).toBe(nodePath.dirname(livePath!));
     expect(fs.existsSync(nodePath.dirname(jsonPath!))).toBe(false);
-    if (outcome === "spawn failure") {
+    if (outcome === "success") {
+      expect(result.scenarioDetails).toMatchObject([
+        { scenarioName: "Passing scenario", lineNumber: 4, status: "passed", durationMs: 5 },
+      ]);
+    } else if (outcome === "spawn failure") {
       expect(result.error).toContain("spawn failed");
     } else if (outcome === "cancellation") {
       expect(result.error).toBe("Cancelled");
+      expect(result.scenarioDetails).toBeUndefined();
     } else if (outcome === "runner failure") {
       expect(result.error).toBe("runner failed");
     }

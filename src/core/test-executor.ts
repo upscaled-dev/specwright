@@ -25,7 +25,8 @@ import {
   toPathFilterRegex,
   workspaceFolderRootFor,
 } from "../utils/working-dir";
-import { BreakpointMirror } from "./breakpoint-mirror";
+import type { BreakpointMirror } from "./breakpoint-mirror";
+import { PlaywrightDebugSession } from "./playwright-debug-session";
 import {
   captureFileVersions,
   scopeArtifactDetails,
@@ -199,16 +200,19 @@ export class TestExecutor {
   private readonly logger: Logger;
   private readonly workspace: typeof vscode.workspace;
   private readonly window: typeof vscode.window;
-  private readonly debug: typeof vscode.debug;
   private readonly playwrightJsonParser: PlaywrightJsonParser;
   private context?: PlaywrightBddExtensionContext;
   private readonly defaultShellRunner: ShellRunner;
   private shellRunner: ShellRunner;
   private readonly shutdown = new AbortController();
-  private readonly mirror: BreakpointMirror;
+  private readonly debugSession: PlaywrightDebugSession;
   private readonly artifactSinks = new Map<number, Pick<RunArtifactStore, "contributeShard">>();
   /** One extension-session generation only. Never trusts specs produced before this executor ran bddgen. */
   private readonly generatedSpecReuse = new GeneratedSpecReuse();
+
+  /** Test hooks: shrink the debug watchdog timings so tests don't wait seconds. */
+  public debugWatchdogPollMs = 1000;
+  public debugWatchdogGraceMs = 5000;
 
   public static create(
     workspace?: typeof vscode.workspace,
@@ -243,20 +247,17 @@ export class TestExecutor {
     playwrightJsonParser?: PlaywrightJsonParser,
     shellRunner?: ShellRunner,
     mirror?: BreakpointMirror,
-    private readonly commandResolver: ExecutableCommandResolver = resolveExecutableCommand
+    commandResolver: ExecutableCommandResolver = resolveExecutableCommand
   ) {
     this.workspace = workspace;
     this.window = window;
-    this.debug = _debug;
     this.config = config ?? ExtensionConfig.create();
     this.logger = logger ?? Logger.create();
     this.playwrightJsonParser = playwrightJsonParser ?? PlaywrightJsonParser.create(this.logger);
     this.defaultShellRunner = (command, workingDir, extraEnv, signal, onOutput, shell) =>
       this.spawnCommand(command, workingDir, extraEnv, signal, onOutput, shell);
     this.shellRunner = shellRunner ?? this.defaultShellRunner;
-    // Eager, not lazy: constructing the mirror subscribes to onDidChangeBreakpoints, which
-    // forces VS Code to initialize its lazily-populated `debug.breakpoints` before first use.
-    this.mirror = mirror ?? BreakpointMirror.create(this.debug);
+    this.debugSession = new PlaywrightDebugSession(_debug, this.logger, this, commandResolver, mirror);
   }
 
   public setContext(context: PlaywrightBddExtensionContext): void {
@@ -310,53 +311,45 @@ export class TestExecutor {
 
   private async launchDebugScenario(options: TestExecutionOptions): Promise<TerminationLease | undefined> {
     this.generatedSpecReuse.clear();
-    let mirrorId: string | undefined;
-    try {
-      // Run the targeted playwright command under VS Code's JS debugger with a structured runtime
-      // executable and arguments. Child-process auto-attach reaches Playwright's worker processes,
-      // so breakpoints in the user's step-definition .ts files are actually hit. We deliberately
-      // avoid Playwright's `--debug` (Inspector) flag here: that pauses in the Inspector, not VS Code.
-      //
-      // bddgen runs separately FIRST (not chained into the debugged command) so the generated
-      // specs exist before we mirror feature-file breakpoints into them.
-      const workingDir = this.getWorkingDirectory(options.filePath);
-      const preRunFailure = await this.runPreRunHook(workingDir, options.signal, options.progress);
-      if (preRunFailure) {
-        if (preRunFailure.terminationLease) {return preRunFailure.terminationLease;}
-        if (options.signal?.aborted) {return undefined;}
-        throw new Error(preRunFailure.failure);
-      }
+    // bddgen runs separately first, so generated specs exist before feature breakpoints are mirrored.
+    const workingDir = this.getWorkingDirectory(options.filePath);
+    const preRunFailure = await this.runPreRunHook(workingDir, options.signal, options.progress);
+    if (preRunFailure) {
+      if (preRunFailure.terminationLease) {return preRunFailure.terminationLease;}
       if (options.signal?.aborted) {return undefined;}
-      const { bddgenCommand } = this.commandBuilder().buildDebugCommandParts(options);
+      throw new Error(preRunFailure.failure);
+    }
+    if (options.signal?.aborted) {return undefined;}
+    const { bddgenCommand } = this.commandBuilder().buildDebugCommandParts(options);
 
-      if (bddgenCommand !== undefined) {
-        reportRunProgress(options.progress, { phase: "generating" });
-        const result = await this.shellRunner(
-          bddgenCommand,
-          workingDir,
-          undefined,
-          options.signal,
-          options.progress?.onOutput
-        );
-        reportRunProgress(options.progress, { phase: "preparing" });
-        // A cancelled bddgen reports failure like any other non-zero exit; stopping is not an error.
-        if (result.terminationLease) {return result.terminationLease;}
-        if (options.signal?.aborted) {return undefined;}
-        if (!result.success) {
-          const detail = result.error.trim() === "" ? result.output : result.error;
-          throw new Error(`bddgen failed (exit code ${result.returnCode}): ${detail}`);
-        }
+    if (bddgenCommand !== undefined) {
+      reportRunProgress(options.progress, { phase: "generating" });
+      const result = await this.shellRunner(
+        bddgenCommand,
+        workingDir,
+        undefined,
+        options.signal,
+        options.progress?.onOutput
+      );
+      reportRunProgress(options.progress, { phase: "preparing" });
+      // A cancelled bddgen reports failure like any other non-zero exit; stopping is not an error.
+      if (result.terminationLease) {return result.terminationLease;}
+      if (options.signal?.aborted) {return undefined;}
+      if (!result.success) {
+        const detail = result.error.trim() === "" ? result.output : result.error;
+        throw new Error(`bddgen failed (exit code ${result.returnCode}): ${detail}`);
       }
-      if (bddgenCommand === undefined && this.needsFreshGeneratedSpecs(options, workingDir)) {
-        throw new Error(generationRequiredFailure());
-      }
+    }
+    if (bddgenCommand === undefined && this.needsFreshGeneratedSpecs(options, workingDir)) {
+      throw new Error(generationRequiredFailure());
+    }
 
-      const specPaths = this.resolveSpecPaths(workingDir, options.filePath);
-      if (specPaths.length === 0) {
-        throw new Error(missingGeneratedSpecsFailure(options.filePath, "launched"));
-      }
-      mirrorId = this.mirror.mirrorBreakpoints(options.filePath, specPaths);
+    const specPaths = this.resolveSpecPaths(workingDir, options.filePath);
+    if (specPaths.length === 0) {
+      throw new Error(missingGeneratedSpecsFailure(options.filePath, "launched"));
+    }
 
+    await this.debugSession.launch(options, workingDir, specPaths, () => {
       // Resolve the precise spec target from the freshly generated spec (bddgen just ran), so a
       // single Scenario Outline row debugs exactly one test instead of grepping its title. The
       // same exact-target contract as a run: a plain scenario whose line cannot be recovered
@@ -384,48 +377,9 @@ export class TestExecutor {
       const folder =
         this.workspace.workspaceFolders?.find((f) => isSameOrInsideDir(workingDir, f.uri.fsPath)) ??
         this.workspace.workspaceFolders?.[0];
-
-      // Cancelled before launch: nothing will ever terminate, so release the mirror here.
-      if (options.signal?.aborted) {
-        this.mirror.release(mirrorId);
-        return undefined;
-      }
-
-      const debugCommand = this.commandResolver(playwrightCommand, workingDir);
-      reportRunProgress(options.progress, { phase: "running" });
-      const started = await this.debug.startDebugging(folder, {
-        type: "node",
-        request: "launch",
-        name: "Debug Playwright-BDD Scenario",
-        runtimeExecutable: debugCommand.executable,
-        runtimeArgs: [...debugCommand.args],
-        console: "integratedTerminal",
-        autoAttachChildProcesses: true,
-        cwd: workingDir,
-        ...(options.jsonReportPath
-          ? { env: { PLAYWRIGHT_JSON_OUTPUT_NAME: options.jsonReportPath } }
-          : {}),
-        [BreakpointMirror.SESSION_KEY]: mirrorId,
-      });
-
-      if (!started) {
-        throw new Error("VS Code declined to start the debug session");
-      }
-
-      if (options.waitForSessionEnd) {
-        // The testing service treats a Debug-kind run as finished when its handler resolves;
-        // resolving at session start tears the run down before the debuggee attaches.
-        await this.waitForDebugCompletion(mirrorId, options.jsonReportPath, options.signal);
-      }
-      return undefined;
-    } catch (error) {
-      // No session will ever terminate for a failed launch, so the mirror must be released
-      // here or the mirrored breakpoints leak until deactivation.
-      if (mirrorId !== undefined) {
-        this.mirror.release(mirrorId);
-      }
-      throw error;
-    }
+      return { playwrightCommand, folder };
+    });
+    return undefined;
   }
 
   public async runScenarioWithOutput(
@@ -774,70 +728,55 @@ export class TestExecutor {
         result: allowSelectedBatchSplit ? { ...result, selectedBatchTooLarge: true } : result,
       };
     }
-    // Created inside the try so a tmpdir failure becomes a failed result, not a rejection.
-    let report: TemporaryReport | undefined;
-    let live: LiveRunHandle | undefined;
-
-    try {
-      try {requireSourceSnapshots(options.sourceSnapshots);}
-      catch (error) {
-        return {
-          result: infrastructureResult(start, errMsg(error)),
-          command,
-          exitCode: 1,
-        };
-      }
-      report = this.createTemporaryReport();
-      reportRunProgress(progress, { phase: "running" });
-      live = this.openLiveRun(report.livePath, progress, signal);
-      let commandResult: CommandResult;
-      try {
-        commandResult = await this.shellRunner(
-          reportCommand,
-          workingDir,
-          { PLAYWRIGHT_JSON_OUTPUT_NAME: report.jsonPath, ...(live?.env ?? {}) },
-          signal,
-          progress?.onOutput
-        );
-      } finally {
-        live?.stream.finish();
-      }
-      const result = withBinaryHint(commandResult);
-      const sourcesCurrent = sourceSnapshotsCurrent(options.sourceSnapshots);
-      if (signal?.aborted) {
-        return {
-          result: this.cancelledResult(
-            start,
-            workingDir,
-            sourcesCurrent ? live?.recoverResults([]) : [],
-            result.output,
-            result.outputStreamed,
-            result.terminationFailure,
-            result.terminationLease
-          ),
-          command,
-          exitCode: result.returnCode,
-        };
-      }
-      if (!sourcesCurrent) {
-        return {
-          result: infrastructureResult(
-            start,
-            SELECTED_SOURCE_CHANGED_MESSAGE,
-            result.output,
-            result.outputStreamed,
-            result.terminationLease !== undefined || result.terminationFailure !== undefined,
-            result.terminationLease
-          ),
-          command,
-          exitCode: result.returnCode,
-        };
-      }
-      if (result.terminationLease !== undefined || result.terminationFailure !== undefined) {
+    try {requireSourceSnapshots(options.sourceSnapshots);}
+    catch (error) {
+      return {
+        result: infrastructureResult(start, errMsg(error)),
+        command,
+        exitCode: 1,
+      };
+    }
+    return this.invokePlaywrightWithReport(
+      reportCommand, workingDir, signal, progress,
+      async (result, reportPath, live) => {
+        const sourcesCurrent = sourceSnapshotsCurrent(options.sourceSnapshots);
+        if (signal?.aborted) {
+          return {
+            result: this.cancelledResult(
+              start,
+              workingDir,
+              sourcesCurrent ? live?.recoverResults([]) : [],
+              result.output,
+              result.outputStreamed,
+              result.terminationFailure,
+              result.terminationLease
+            ),
+            command,
+            exitCode: result.returnCode,
+          };
+        }
+        if (!sourcesCurrent) {
+          return {
+            result: infrastructureResult(
+              start,
+              SELECTED_SOURCE_CHANGED_MESSAGE,
+              result.output,
+              result.outputStreamed,
+              result.terminationLease !== undefined || result.terminationFailure !== undefined,
+              result.terminationLease
+            ),
+            command,
+            exitCode: result.returnCode,
+          };
+        }
+        // Delegated generation failures update Problems with the Playwright result.
+        if (result.terminationLease === undefined && result.terminationFailure === undefined) {
+          this.publishBddgenDiagnostics(result, workingDir);
+        }
         return {
           result: await this.buildOutputResult(
             result,
-            report.jsonPath,
+            reportPath,
             workingDir,
             start,
             command,
@@ -846,38 +785,22 @@ export class TestExecutor {
           command,
           exitCode: result.returnCode,
         };
-      }
-      // Delegated generation errors surface with the Playwright result. publish() is a no-op on
-      // other failures, so this is the one shared Problems-panel path.
-      this.publishBddgenDiagnostics(result, workingDir);
-      return {
-        result: await this.buildOutputResult(
-          result,
-          report.jsonPath,
-          workingDir,
-          start,
-          command,
-          undefined, live, signal
-        ),
-        command,
-        exitCode: result.returnCode,
-      };
-    } catch (error) {
-      if (signal?.aborted) {
+      },
+      (error, live) => {
+        if (signal?.aborted) {
+          return {
+            result: this.cancelledResult(start, workingDir, live?.recoverResults([])),
+            command,
+            exitCode: 1,
+          };
+        }
         return {
-          result: this.cancelledResult(start, workingDir, live?.recoverResults([])),
+          result: infrastructureResult(start, errMsg(error)),
           command,
           exitCode: 1,
         };
       }
-      return {
-        result: infrastructureResult(start, errMsg(error)),
-        command,
-        exitCode: 1,
-      };
-    } finally {
-      report?.dispose();
-    }
+    );
   }
 
   public async runAllTestsWithTagsOutput(
@@ -1034,12 +957,7 @@ export class TestExecutor {
 
   public async dispose(): Promise<void> {
     this.shutdown.abort();
-    const results = await this.mirror.shutdown();
-    for (const result of results) {
-      if (!result.confirmed) {
-        this.logger.error(result.failure);
-      }
-    }
+    await this.debugSession.dispose();
   }
 
   /**
@@ -1218,66 +1136,8 @@ export class TestExecutor {
         return this.generationFailure(start, generation, workingDir, commands.bddgenCommand, artifactBatch);
       }
     }
-    // Created inside the try so a tmpdir failure becomes a failed result, not a rejection.
     let command = this.config.playwrightCommand;
-    let report: TemporaryReport | undefined;
-    let live: LiveRunHandle | undefined;
-
-    try {
-      const playwright = "scopedPlaywright" in commands ? await commands.scopedPlaywright(workingDir) : commands;
-      const { playwrightCommand, reportCommand } = playwright;
-      command = playwrightCommand;
-      if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(reportCommand)) {
-        throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
-      }
-      report = this.createTemporaryReport();
-      reportRunProgress(progress, { phase: "running" });
-      live = this.openLiveRun(report.livePath, progress, signal);
-      let commandResult: CommandResult;
-      try {
-        commandResult = await this.shellRunner(
-          reportCommand,
-          workingDir,
-          { PLAYWRIGHT_JSON_OUTPUT_NAME: report.jsonPath, ...(live?.env ?? {}) },
-          signal,
-          progress?.onOutput
-        );
-      } finally {
-        live?.stream.finish();
-      }
-      const result = withBinaryHint(commandResult);
-      if (signal?.aborted) {
-        const cancelled = this.cancelledResult(
-          start,
-          workingDir,
-          live?.recoverResults([]),
-          result.output,
-          result.outputStreamed,
-          result.terminationFailure,
-          result.terminationLease
-        );
-        await this.contributeArtifactShard(
-          artifactBatch,
-          workingDir,
-          command,
-          false,
-          result.returnCode,
-          cancelled.scenarioDetails ?? [],
-          undefined,
-          cancelled.terminationLease
-        );
-        return cancelled;
-      }
-      this.publishBddgenDiagnostics(result, workingDir);
-      return await this.buildOutputResult(
-        result,
-        report.jsonPath,
-        workingDir,
-        start,
-        command,
-        artifactBatch, live, signal
-      );
-    } catch (error) {
+    const failed = async (error: unknown, live?: LiveRunHandle): Promise<RunOutputResult> => {
       if (signal?.aborted) {
         const cancelled = this.cancelledResult(start, workingDir, live?.recoverResults([]));
         await this.contributeArtifactShard(
@@ -1292,6 +1152,88 @@ export class TestExecutor {
       }
       await this.contributeArtifactShard(artifactBatch, workingDir, command, false, 1, []);
       return infrastructureResult(start, errMsg(error));
+    };
+
+    let reportCommand: string;
+    try {
+      const playwright = "scopedPlaywright" in commands ? await commands.scopedPlaywright(workingDir) : commands;
+      command = playwright.playwrightCommand;
+      reportCommand = playwright.reportCommand;
+      if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(reportCommand)) {
+        throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
+      }
+    } catch (error) {
+      return failed(error);
+    }
+
+    return this.invokePlaywrightWithReport(
+      reportCommand, workingDir, signal, progress,
+      async (result, reportPath, live) => {
+        if (signal?.aborted) {
+          const cancelled = this.cancelledResult(
+            start,
+            workingDir,
+            live?.recoverResults([]),
+            result.output,
+            result.outputStreamed,
+            result.terminationFailure,
+            result.terminationLease
+          );
+          await this.contributeArtifactShard(
+            artifactBatch,
+            workingDir,
+            command,
+            false,
+            result.returnCode,
+            cancelled.scenarioDetails ?? [],
+            undefined,
+            cancelled.terminationLease
+          );
+          return cancelled;
+        }
+        this.publishBddgenDiagnostics(result, workingDir);
+        return this.buildOutputResult(
+          result,
+          reportPath,
+          workingDir,
+          start,
+          command,
+          artifactBatch, live, signal
+        );
+      },
+      failed
+    );
+  }
+
+  private async invokePlaywrightWithReport<Result>(
+    reportCommand: string,
+    workingDir: string,
+    signal: AbortSignal | undefined,
+    progress: RunProgressObserver | undefined,
+    complete: (result: CommandResult, reportPath: string, live: LiveRunHandle | undefined) => Promise<Result>,
+    failed: (error: unknown, live: LiveRunHandle | undefined) => Result | Promise<Result>
+  ): Promise<Result> {
+    let report: TemporaryReport | undefined;
+    let live: LiveRunHandle | undefined;
+    try {
+      report = this.createTemporaryReport();
+      reportRunProgress(progress, { phase: "running" });
+      live = this.openLiveRun(report.livePath, progress, signal);
+      let result: CommandResult;
+      try {
+        result = await this.shellRunner(
+          reportCommand,
+          workingDir,
+          { PLAYWRIGHT_JSON_OUTPUT_NAME: report.jsonPath, ...(live?.env ?? {}) },
+          signal,
+          progress?.onOutput
+        );
+      } finally {
+        live?.stream.finish();
+      }
+      return await complete(withBinaryHint(result), report.jsonPath, live);
+    } catch (error) {
+      return await failed(error, live);
     } finally {
       report?.dispose();
     }
@@ -1563,96 +1505,6 @@ export class TestExecutor {
       );
     }
     return report;
-  }
-
-  /** Test hooks: shrink the debug watchdog timings so tests don't wait seconds. */
-  public debugWatchdogPollMs = 1000;
-  public debugWatchdogGraceMs = 5000;
-
-  /**
-   * Wait for the debug session to settle. Normally the mirror releases when the last
-   * child debug session terminates. That chain can wedge; pnpm process trees leave a
-   * debug-attached child (web server, extra node layer) alive, or no child session
-   * ever attaches, so when a JSON report path is in play, watch for the report file:
-   * Playwright writes it only AFTER the tests finish (a paused breakpoint delays it,
-   * so the watchdog can never fire mid-debug). Once it appears, give natural teardown
-   * a grace period, then force the session down.
-   */
-  private async waitForDebugCompletion(
-    mirrorId: string,
-    reportPath: string | undefined,
-    signal?: AbortSignal
-  ): Promise<void> {
-    let finished = false;
-    // A debug session names no process a later probe could find, so it never blocks admission.
-    const settle = (result: Awaited<ReturnType<BreakpointMirror["forceStop"]>>): void => {
-      if (!result.confirmed) {this.releaseUnconfirmed(result.failure);}
-    };
-    const released = this.mirror.waitForRelease(mirrorId).then((result) => {
-      finished = true;
-      settle(result);
-    });
-    let force: Promise<void> | undefined;
-    const forceStop = (): Promise<void> => {
-      force ??= this.mirror.forceStop(mirrorId).then(settle);
-      return force;
-    };
-    let resolveAbort: (() => void) | undefined;
-    const aborted = new Promise<void>((resolve) => {
-      resolveAbort = () => {
-        forceStop().then(resolve, (error) => {
-          this.releaseUnconfirmed(`Debug-session termination failed: ${errMsg(error)}`);
-          resolve();
-        });
-      };
-      signal?.addEventListener("abort", resolveAbort, { once: true });
-      if (signal?.aborted) {resolveAbort();}
-    });
-    if (!reportPath) {
-      try {await Promise.race([released, aborted]); return;}
-      finally {
-        finished = true;
-        if (resolveAbort) {signal?.removeEventListener("abort", resolveAbort);}
-      }
-    }
-
-    const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-    const reportExists = async (): Promise<boolean> => {
-      try {
-        await fs.promises.access(reportPath);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const watchdog = (async (): Promise<void> => {
-      while (true) {
-        if (finished) {return;}
-        if (await reportExists()) {break;}
-        if (finished) {return;}
-        await delay(this.debugWatchdogPollMs);
-      }
-      if (finished) {return;}
-      await delay(this.debugWatchdogGraceMs);
-      if (finished) {return;}
-      this.logger.info(
-        "Debug session did not settle after the JSON report was written; forcing teardown",
-        { mirrorId, reportPath }
-      );
-      return forceStop();
-    })();
-    try {
-      await Promise.race([released, aborted, watchdog]);
-    } finally {
-      finished = true;
-      if (resolveAbort) {signal?.removeEventListener("abort", resolveAbort);}
-    }
-  }
-
-  /** Only a proven survivor blocks admission; anything less is released with its reason logged. */
-  private releaseUnconfirmed(failure: string): void {
-    this.logger.warn(`${failure} Test execution was not blocked because no leftover process could ` +
-      "be identified. If Playwright or debug processes remain, end them before the next run.");
   }
 
   private async runPreRunHook(

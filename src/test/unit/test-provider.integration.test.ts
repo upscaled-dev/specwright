@@ -36,7 +36,7 @@ import { ExecutionAdmissionBlockedError } from "../../core/execution-admission";
 import { LegacyExecutionDiscovery } from "../../core/legacy-discovery";
 import { LegacyArtifactGateway } from "../../ui/legacy-artifact-gateway";
 import { WorkspaceTrust } from "../../core/workspace-trust";
-import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
+import { FakeTestController, FakeTestItem, FakeTestRun } from "./helpers/fake-test-controller";
 import { parseExecutableCommand } from "../../core/bounded-command-runner";
 
 const EXECUTION_IDENTITY = { engine: "legacy-direct", schemaProfile: "legacy.v1" } as const;
@@ -723,6 +723,26 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
   });
 
   it.each([
+    { selection: "scenario", fallback: "1 test failed" },
+    { selection: "feature", fallback: "Test failed" },
+  ])("shows the $selection fallback for a named report failure without details", async ({ selection, fallback }) => {
+    const shell: ShellRunner = async (_cmd, _dir, env) => {
+      fs.writeFileSync(env!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, reportJson(fixture, [
+        { title: "Passing scenario", line: 6, status: "failed" },
+      ]));
+      return { success: false, output: "", error: "1 test failed", returnCode: 1 };
+    };
+    const { provider, controller } = buildProvider(shell);
+    await provider.discoverTests();
+    const leafId = `${fixture.featurePath}:4`;
+    await runItem(controller, controller.find(selection === "feature" ? fixture.featurePath : leafId)!);
+
+    const run = controller.runs.at(-1)!.outcome;
+    expect(run.failed).toContainEqual({ id: leafId, message: fallback });
+    expect(run.durations[leafId]).toBe(5);
+  });
+
+  it.each([
     { order: "failure first", entries: [["failed"], ["passed"]], failed: true },
     { order: "failure last", entries: [["passed"], ["failed"]], failed: true },
     { order: "successful retry", entries: [["failed", "passed"]], failed: false },
@@ -827,16 +847,20 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     );
   });
 
-  it("shows a failed scenario's assertion and step stack in the Test Results failure", async () => {
+  it.each(["relative", "absolute"])("links a reported assertion and stack to the %s annotated source", async (pathKind) => {
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const report = JSON.parse(reportJson(fixture, [
         { title: "Passing scenario", line: 6, status: "failed" },
       ])) as {
         suites: Array<{ specs: Array<{ tests: Array<{
+          annotations?: Array<{ type: string }>;
           results: Array<{ error?: { message: string; stack: string } }>;
         }> }> }>;
       };
-      report.suites[0]!.specs[0]!.tests[0]!.results[0]!.error = {
+      const test = report.suites[0]!.specs[0]!.tests[0]!;
+      const sourcePath = pathKind === "relative" ? path.relative(fixture.root, fixture.featurePath) : fixture.featurePath;
+      test.annotations = [{ type: `${sourcePath}:4` }];
+      test.results[0]!.error = {
         message: "Expected checkout total to be 42",
         stack: "Error: expected 42\n    at checkout.steps.ts:9:3",
       };
@@ -848,13 +872,21 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     const { provider, controller } = buildProvider(shell);
     await provider.discoverTests();
 
-    await runItem(controller, controller.find(`${fixture.featurePath}:4`)!);
-
-    const failure = controller.runs.at(-1)!.outcome.failed.find(
-      ({ id }) => id === `${fixture.featurePath}:4`
-    );
-    expect(failure?.message).toContain("Expected checkout total to be 42");
-    expect(failure?.message).toContain("at checkout.steps.ts:9:3");
+    const item = controller.find(`${fixture.featurePath}:4`)!;
+    const failed = vi.spyOn(FakeTestRun.prototype, "failed");
+    try {
+      await runItem(controller, item);
+      expect(failed).toHaveBeenCalledExactlyOnceWith(item, expect.objectContaining({
+        message: expect.stringContaining("Expected checkout total to be 42"),
+        location: expect.objectContaining({
+          uri: expect.objectContaining({ fsPath: fixture.featurePath }),
+          range: expect.objectContaining({ start: expect.objectContaining({ line: 3, character: 0 }) }),
+        }),
+      }), 5);
+      expect(failed.mock.lastCall?.[1].message).toContain("at checkout.steps.ts:9:3");
+    } finally {
+      failed.mockRestore();
+    }
   });
 
   it.each([

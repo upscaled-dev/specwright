@@ -22,11 +22,7 @@ import { errMsg } from "../utils/text";
 import { ExecutionAdmissionBlockedError } from "../core/execution-admission";
 import type { TestDiscoveryManager } from "../core/test-discovery-manager";
 import type { TestOrganizationManager } from "../core/test-organization";
-import {
-  ScenarioStatus,
-  ScenarioResult,
-  normalizePathKey,
-} from "../utils/playwright-json-parser";
+import { normalizePathKey } from "../utils/playwright-json-parser";
 import type { CommandBuilder } from "../core/command-builder";
 import {
   ensureWorkerCount,
@@ -47,6 +43,7 @@ import {
   requestedTestItems,
   testExplorerRunIntent,
 } from "./test-explorer-run-plan";
+import { TestRunProjection } from "./test-run-projection";
 import { runGatewayTestRequest } from "./gateway-test-run";
 import { isUnderExcludedDir, workspaceExcludeFragments } from "../utils/discovery-excludes";
 import { TestDiscoveryLifecycle } from "./test-discovery-lifecycle";
@@ -91,15 +88,6 @@ type RunStatus = "started" | "passed" | "failed";
 /** workspaceState key under which the chosen organization strategy type is persisted. */
 const ORG_STRATEGY_STATE_KEY = "playwrightBddRunner.organizationStrategyType";
 
-/** Invariants of one applyMappedStatus recursion; skippedLeaves accumulates across the walk. */
-interface MappedStatusContext {
-  readonly run: vscode.TestRun;
-  readonly result: RunOutputResult;
-  readonly filePath: string;
-  readonly skippedLeaves: vscode.TestItem[];
-  readonly live?: LiveTestRunProgress | undefined;
-}
-
 interface FeaturePresentation {
   readonly filePath: string;
   readonly item: vscode.TestItem;
@@ -127,7 +115,12 @@ export class PlaywrightBddTestProvider {
   private readonly discoveredTests: Map<string, vscode.TestItem>;
   private readonly context: PlaywrightBddExtensionContext;
   private readonly workspaceState: vscode.Memento | undefined;
-  private testStatusCache: Map<string, RunStatus> = new Map();
+  private readonly testStatusCache = new Map<string, RunStatus>();
+  private readonly runProjection = new TestRunProjection(
+    this.testStatusCache,
+    (item, result, filePath) => this.evidenceForItem(item, result, filePath),
+    (run, items) => this.appendSkipReasons(run, items)
+  );
   private overviewCounts: ReturnType<typeof countScenarios> | undefined;
   private readonly discoveryChanged = new vscode.EventEmitter<void>();
   public readonly onDidChangeDiscovery = this.discoveryChanged.event;
@@ -901,60 +894,7 @@ export class PlaywrightBddTestProvider {
       this.markChangedItems(parent, run, result.error);
       return;
     }
-    let anyFailed = false;
-    let anyPassed = false;
-    const skippedLeaves: vscode.TestItem[] = [];
-
-    const walk = (item: vscode.TestItem): void => {
-      if (item.children.size === 0) {
-        const evidence = this.evidenceForItem(item, result, fallbackFeaturePath);
-        const status = evidence?.status ?? live?.statusFor(item);
-        const detail = evidence?.detail;
-        const durationMs = detail?.durationMs;
-        if (status === "passed") {
-          if (!live || live.shouldApplyFinal(item, status, detail)) {run.passed(item, durationMs);}
-          this.testStatusCache.set(item.id, "passed");
-          anyPassed = true;
-        } else if (status === "failed") {
-          if (!live || live.shouldApplyFinal(item, status, detail)) {
-            run.failed(item, this.failureMessage(item, detail, "Test failed"), durationMs);
-          }
-          this.testStatusCache.set(item.id, "failed");
-          anyFailed = true;
-        } else {
-          if (!live || live.shouldApplyFinal(item, "skipped", detail)) {run.skipped(item);}
-          // A completed run that lands on skipped retires the cached verdict: restoring the
-          // older pass/fail would claim a result this run just declined to confirm.
-          this.testStatusCache.delete(item.id);
-          skippedLeaves.push(item);
-        }
-        return;
-      }
-      run.started(item);
-      item.children.forEach((child) => walk(child));
-    };
-
-    parent.children.forEach((child) => walk(child));
-    this.appendSkipReasons(run, skippedLeaves);
-
-    if (anyFailed) {
-      run.failed(parent, new vscode.TestMessage("One or more scenarios failed"));
-      this.testStatusCache.set(parent.id, "failed");
-    } else if (anyPassed) {
-      run.passed(parent);
-      this.testStatusCache.set(parent.id, "passed");
-    } else if (this.failedWithoutEvidence(result, singleTarget)) {
-      // No child resolved a status yet the run failed with nothing to show for it: a bddgen/compile
-      // error produced no per-scenario results anywhere, so blanket-skipping the subtree would hide
-      // the failure entirely. Fail the parent (children stay skipped), but not for the deliberate
-      // "no tests found" out-of-scope case, which outOfScopeWarning already explains as skipped.
-      const message = result.error?.trim() ? result.error : "Test failed: see the Test Results output panel.";
-      run.failed(parent, new vscode.TestMessage(message));
-      this.testStatusCache.set(parent.id, "failed");
-    } else {
-      run.skipped(parent);
-      this.testStatusCache.delete(parent.id);
-    }
+    this.runProjection.applyResultsToChildren(parent, run, result, singleTarget, fallbackFeaturePath, live);
   }
 
   private applyStatusToItem(
@@ -969,25 +909,7 @@ export class PlaywrightBddTestProvider {
       this.markChangedItems(item, run, result.error);
       return;
     }
-    const evidence = this.evidenceForItem(item, result, featurePath);
-    const status = evidence?.status ?? live?.statusFor(item) ?? this.statusWithoutEvidence(result, singleTarget);
-    const detail = evidence?.detail;
-    const durationMs = detail?.durationMs;
-
-    if (status === "passed") {
-      if (!live || live.shouldApplyFinal(item, status, detail)) {run.passed(item, durationMs);}
-      this.testStatusCache.set(item.id, "passed");
-    } else if (status === "failed") {
-      const fallback = result.error?.trim() ? result.error : "Test failed: see the Test Results output panel.";
-      if (!live || live.shouldApplyFinal(item, status, detail)) {
-        run.failed(item, this.failureMessage(item, detail, fallback), durationMs);
-      }
-      this.testStatusCache.set(item.id, "failed");
-    } else {
-      if (!live || live.shouldApplyFinal(item, status, detail)) {run.skipped(item);}
-      this.testStatusCache.delete(item.id);
-      if (evidence) {this.appendSkipReasons(run, [item]);}
-    }
+    this.runProjection.applyStatusToItem(item, run, result, singleTarget, featurePath, live);
   }
 
   private sourceChangedDuringRun(result: RunOutputResult): boolean {
@@ -1044,48 +966,6 @@ export class PlaywrightBddTestProvider {
         item
       );
     }
-  }
-
-  // A run that stopped early leaves later targets untouched: their items ran nothing, so their own
-  // outcome is unknown. Only a failure that produced no results anywhere is attributable to them.
-  private failedWithoutEvidence(result: RunOutputResult, singleTarget: boolean): boolean {
-    if (result.success !== false || (result.scenarioDetails?.length ?? 0) > 0) {return false;}
-    // "no tests found" excuses an out-of-scope feature, but the output belongs to the whole run: in a
-    // multi-target run it may be another target's, and it must not mask this one's failure.
-    const outOfScope = singleTarget &&
-      /no tests found/i.test(`${result.output ?? ""}\n${result.error ?? ""}`);
-    return !outOfScope;
-  }
-
-  private statusWithoutEvidence(result: RunOutputResult, singleTarget: boolean): ScenarioStatus {
-    if (result.success && !result.scenarioDetails?.length && !result.scenarioResults) {return "passed";}
-    return this.failedWithoutEvidence(result, singleTarget) ? "failed" : "skipped";
-  }
-
-  /**
-   * Build a failure TestMessage carrying the parsed Playwright error (ANSI already stripped) and
-   * a source location so VS Code can decorate the failing scenario inline. Falls back to a
-   * generic message when no matching scenario result was parsed.
-   */
-  private failureMessage(
-    item: vscode.TestItem,
-    detail: ScenarioResult | undefined,
-    fallback: string
-  ): vscode.TestMessage {
-    const base = detail?.errorMessage?.trim() ? detail.errorMessage : fallback;
-    // Append the stack so the failure peek shows clickable frames into the step-definition code.
-    const text = detail?.errorStack?.trim() ? `${base}\n\n${detail.errorStack}` : base;
-    const message = new vscode.TestMessage(text);
-
-    if (detail?.featurePath && detail.lineNumber) {
-      message.location = new vscode.Location(
-        vscode.Uri.file(detail.featurePath),
-        new vscode.Range(detail.lineNumber - 1, 0, detail.lineNumber - 1, 0)
-      );
-    } else if (item.uri && item.range) {
-      message.location = new vscode.Location(item.uri, item.range);
-    }
-    return message;
   }
 
   private evidenceForItem(item: vscode.TestItem, result: RunOutputResult, fallbackFeaturePath?: string) {
@@ -1176,78 +1056,7 @@ export class PlaywrightBddTestProvider {
       this.markExternalSourceChanged(originalRoots, filePath, target?.lineNumber, run, result.error);
       return;
     }
-    const results = result.scenarioResults ?? {};
-    if (Object.keys(results).length === 0) {
-      // The report had no parseable scenarios (e.g. bddgen/compile failure before any test
-      // ran). Fall back to a blanket status on the targeted item so the icon isn't left stale.
-      this.applyBlanketStatus(filePath, run, result, target?.lineNumber, live);
-      return;
-    }
-    const context: MappedStatusContext = {
-      run,
-      result,
-      filePath,
-      skippedLeaves: [],
-      live,
-    };
-    this.testController.items.forEach((item) => this.applyMappedStatus(item, context));
-    this.appendSkipReasons(run, context.skippedLeaves);
-  }
-
-  /** Recursively apply mapped statuses to a subtree; returns the rolled-up status of file items. */
-  private applyMappedStatus(
-    item: vscode.TestItem,
-    context: MappedStatusContext
-  ): ScenarioStatus | undefined {
-    const { run, result, filePath, live } = context;
-    if (item.children.size === 0) {
-      if (item.uri?.fsPath !== filePath) {return undefined;}
-      const evidence = this.evidenceForItem(item, result, filePath);
-      const status = evidence?.status ?? live?.statusFor(item);
-      const detail = evidence?.detail;
-      const durationMs = detail?.durationMs;
-      if (status === "passed") {
-        if (!live || live.shouldApplyFinal(item, status, detail)) {run.passed(item, durationMs);}
-        this.testStatusCache.set(item.id, "passed");
-      } else if (status === "failed") {
-        if (!live || live.shouldApplyFinal(item, status, detail)) {
-          run.failed(item, this.failureMessage(item, detail, "Test failed"), durationMs);
-        }
-        this.testStatusCache.set(item.id, "failed");
-      } else if (status === "skipped") {
-        if (!live || live.shouldApplyFinal(item, status, detail)) {run.skipped(item);}
-        this.testStatusCache.delete(item.id);
-        context.skippedLeaves.push(item);
-      }
-      return status;
-    }
-
-    let anyFailed = false;
-    let anyPassed = false;
-    let anySkipped = false;
-    item.children.forEach((child) => {
-      const childStatus = this.applyMappedStatus(child, context);
-      if (childStatus === "failed") {anyFailed = true;}
-      else if (childStatus === "passed") {anyPassed = true;}
-      else if (childStatus === "skipped") {anySkipped = true;}
-    });
-
-    // Only roll up parents that belong to this feature file (the feature node, outline nodes).
-    // Group/tag nodes (no uri) may span files, so leave their aggregate to a full Explorer run.
-    if (item.uri?.fsPath !== filePath || !(anyFailed || anyPassed || anySkipped)) {return undefined;}
-    if (anyFailed) {
-      run.failed(item, new vscode.TestMessage("One or more scenarios failed"));
-      this.testStatusCache.set(item.id, "failed");
-      return "failed";
-    }
-    if (anyPassed) {
-      run.passed(item);
-      this.testStatusCache.set(item.id, "passed");
-      return "passed";
-    }
-    run.skipped(item);
-    this.testStatusCache.delete(item.id);
-    return "skipped";
+    this.runProjection.applyExternalResult(this.testController.items, run, filePath, result, target, live);
   }
 
   /** Fail only the external exact target, never unrelated leaves that happened to retain a live pass. */
@@ -1274,55 +1083,6 @@ export class PlaywrightBddTestProvider {
       return matched;
     };
     this.testController.items.forEach((item) => {visit(item);});
-  }
-
-  /** Blanket pass/fail for the targeted item when no per-scenario results could be parsed. */
-  private applyBlanketStatus(
-    filePath: string,
-    run: vscode.TestRun,
-    result: RunOutputResult,
-    lineNumber?: number,
-    live?: LiveTestRunProgress
-  ): void {
-    const parentStatus = (statuses: readonly ScenarioStatus[]): ScenarioStatus => {
-      if (!result.success || statuses.includes("failed")) {return "failed";}
-      if (statuses.includes("passed")) {return "passed";}
-      return "skipped";
-    };
-    const mark = (item: vscode.TestItem): ScenarioStatus => {
-      const childStatuses: ScenarioStatus[] = [];
-      item.children.forEach((child) => childStatuses.push(mark(child)));
-      const status = item.children.size === 0
-        ? live?.statusFor(item) ?? (result.success ? "passed" : "failed")
-        : parentStatus(childStatuses);
-      const detail = this.evidenceForItem(item, result, filePath)?.detail;
-      const apply = item.children.size > 0 || !live || live.shouldApplyFinal(item, status, detail);
-      if (status === "passed") {
-        if (apply) {run.passed(item);}
-        this.testStatusCache.set(item.id, "passed");
-      } else if (status === "failed") {
-        const fallback = result.error?.trim() ? result.error : "Test failed: see the Test Results output panel.";
-        if (apply) {run.failed(item, this.failureMessage(item, detail, fallback));}
-        this.testStatusCache.set(item.id, "failed");
-      } else {
-        if (apply) {run.skipped(item);}
-        this.testStatusCache.delete(item.id);
-      }
-      return status;
-    };
-
-    const visit = (item: vscode.TestItem): boolean => {
-      const isTarget = item.uri?.fsPath === filePath &&
-        (lineNumber === undefined || item.range?.start.line === lineNumber - 1);
-      if (isTarget) {
-        mark(item);
-        return true;
-      }
-      let handled = false;
-      item.children.forEach((child) => { handled = visit(child) || handled; });
-      return handled;
-    };
-    this.testController.items.forEach((item) => visit(item));
   }
 
   private async debugTests(request: vscode.TestRunRequest, token: vscode.CancellationToken): Promise<void> {
