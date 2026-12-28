@@ -828,6 +828,7 @@ test("release orchestration keeps artifact gates mandatory and ordered", () => {
 
 test("release gates preserve concurrent edits and commits and tag only the tested commit", async (t) => {
   const script = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8");
+  const npmVersionCommand = /^▸ \$ npm version --no-git-tag-version /mu;
   // npm version rewrites a whole JSON file, so a release must not depend on how the file was formatted.
   const reformatted = {
     "releases a package.json with an object on one line": { "package.json": (text) => text.replace('"scripts"', '"items": { "type": "string" },\n  "scripts"') },
@@ -840,6 +841,8 @@ test("release gates preserve concurrent edits and commits and tag only the teste
     "real Unreleased heading with LF": notesWithDuplicateDefinitions,
     "real Unreleased heading with CRLF": notesWithDuplicateDefinitions.replaceAll("\n", "\r\n"),
     "open dialog entry": "## [Unreleased]\n\n<dialog open>Visible note.</dialog>\n",
+    "entry after a canvas fallback heading": "## [Unreleased]\n\n<div><canvas><h2>Fallback heading</h2></canvas></div>\n\n- Visible note.\n",
+    "entry beside iframe fallback": "## [Unreleased]\n\n- <iframe>Fallback text</iframe> Visible note.\n",
   };
   const rejectedNotes = {
     "reference definition only": "## Unreleased\n\n[issue]: https://example.org/\n",
@@ -852,6 +855,8 @@ test("release gates preserve concurrent edits and commits and tag only the teste
     "closed dialog only": "## Unreleased\n\n<dialog>Not shown</dialog>\n\n## [1.0.0]\n\n- Old.\n",
     "closed popover only": "## Unreleased\n\n<div popover>Not shown</div>\n",
     "ruby fallback only": "## Unreleased\n\n<rp>Not shown</rp>\n",
+    "canvas fallback only": "## Unreleased\n\n<div><canvas><span>Fallback text</span></canvas></div>\n",
+    "iframe fallback only": "## Unreleased\n\n- <iframe>Fallback text</iframe>\n",
   };
   const changelogs = {
     ...rejectedNotes,
@@ -923,7 +928,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
         symlinkSync(resolve(REPO_ROOT, "node_modules", name), resolve(cwd, "node_modules", name), "junction");
       }
       writeFileSync(resolve(cwd, ".gitignore"), "/node_modules/\n");
-      const fixture = script.replace('  log(`$ ${cmd}`);', `
+      const fixture = script.replace('  log(`$ ${cmd}`);', `$&
         if (cmd.startsWith("npm version")) {
           saveEdit(cmd);
           execSync(cmd, { cwd: REPO_ROOT, stdio: "ignore" });
@@ -1015,7 +1020,7 @@ test("release gates preserve concurrent edits and commits and tag only the teste
         env: change === "npm-kept-upper" ? { ...process.env, NPM_CONFIG_DRY_RUN: "true" } : process.env,
       });
       if (rejectedNotes[change]) {
-        assert.doesNotMatch(result.stdout, /npm version/u);
+        assert.doesNotMatch(result.stdout, npmVersionCommand);
         assert.equal(result.status, 1, result.stderr);
         assert.match(result.stderr, /no (?:entries under Unreleased|'## Unreleased')/u);
         assert.equal(git("status", "--porcelain"), "");
@@ -1086,7 +1091,10 @@ test("release gates preserve concurrent edits and commits and tag only the teste
       }
       assert.equal(result.status, released[change] ? 0 : ["switch", "success-commit"].includes(change) ? 2 : 1, result.stderr);
       assert.equal(git("tag"), released[change] ?? "");
-      if (released[change]) assert.equal(git("rev-parse", `${released[change]}^{}`), git("rev-parse", "HEAD"));
+      if (released[change]) {
+        assert.match(result.stdout, npmVersionCommand);
+        assert.equal(git("rev-parse", `${released[change]}^{}`), git("rev-parse", "HEAD"));
+      }
       if (releaseNotes[change]) {
         const newline = releaseNotes[change].includes("\r\n") ? "\r\n" : "\n";
         const committed = execFileSync("git", ["show", "HEAD:CHANGELOG.md"], { cwd, encoding: "utf8" });

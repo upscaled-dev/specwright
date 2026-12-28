@@ -156,8 +156,8 @@ function hasEntryAfter(heading, window) {
     pending.push(node.nextSibling);
     if (node.nodeType === node.TEXT_NODE && /[^\s\p{Default_Ignorable_Code_Point}]/u.test(node.textContent)
       && showsText(window.getComputedStyle(node.parentElement))) return true;
-    // The inert parser shows noscript fallback text, which the Markdown preview hides.
-    if (node.nodeType !== node.ELEMENT_NODE || node.localName === "noscript") continue;
+    // The inert parser retains fallback content that browsers hide.
+    if (node.nodeType !== node.ELEMENT_NODE || node.matches("noscript, canvas, iframe")) continue;
     const style = window.getComputedStyle(node);
     if (hidesContents(style)) continue;
     if (node.matches("h1, h2") && showsText(style)) return false;
