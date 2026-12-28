@@ -69,7 +69,9 @@ Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step a
 
 The feature file does not change. `I have 42 items` stays as written and still matches the definition, whose pattern becomes `I have {int} items`. Review the edited definition, use the new argument in the handler and save the file.
 
-The new argument follows the fixtures argument, as in the step definitions Specwright generates. A handler that takes only captured values gets it in pattern order.
+The new argument follows the fixtures argument, as in the step definitions Specwright generates. A handler that takes only captured values gets it in pattern order. When a literal repeats, put the cursor on the occurrence you want to convert.
+
+In TypeScript, Specwright skips a conversion that would place the new required argument after an optional argument marked with `?`. A default value still allows a required argument to follow.
 
 The action is not offered for a literal that is already a parameter, optional text or an alternative in the pattern, when the change would alter another captured value, directly after `$` in a template literal, or in a file that does not parse. It also needs an inline handler with a parenthesized parameter list and an argument for each earlier parameter in the pattern. A `function` with no parameters is left alone because Specwright cannot tell whether it receives fixtures. If the pattern uses a custom parameter type, check the edited definition: the type's own expression can capture different text at run time than Specwright expects.
 

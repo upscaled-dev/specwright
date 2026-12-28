@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { CucumberExpression, ParameterTypeRegistry } from "@cucumber/cucumber-expressions";
+import ts from "typescript";
 import * as vscode from "vscode";
 import { StepLiteralPromotionProvider } from "../../providers/step-literal-promotion-provider";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
@@ -77,6 +79,21 @@ const featurePath = "/ws/features/sample.feature";
 
 function makeRange(line: number, char: number): vscode.Range {
   return new vscode.Range(line, char, line, char);
+}
+
+function definitionDiagnostics(definition: string): number[] {
+  const file = "/ws/steps/cart.ts";
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, types: [], skipLibCheck: true };
+  const source = ts.createSourceFile(file, [
+    "declare function Given(pattern: string, handler: (...args: never[]) => unknown): void;",
+    definition,
+  ].join("\n"), options.target!);
+  const host = ts.createCompilerHost(options);
+  const program = ts.createProgram([file], options, {
+    ...host,
+    getSourceFile: (path, languageVersion) => path === file ? source : host.getSourceFile(path, languageVersion),
+  });
+  return [...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source)].map(({ code }) => code);
 }
 
 describe("StepLiteralPromotionProvider", () => {
@@ -399,6 +416,99 @@ describe("StepLiteralPromotionProvider applied to a definition file", () => {
     );
   });
 
+  it("withholds an insertion that would put a required argument after a TypeScript optional argument", async () => {
+    const source = "Given(\n  'I pack {string} 17 times', async ({}, item?: string) => {});";
+    expect(definitionDiagnostics(source)).toEqual([]);
+    expect(definitionDiagnostics(source.replace("item?: string", "item?: string, count: number"))).toContain(1016);
+    const { actions } = await promote('I pack "tins" 17 times', "17", source);
+    expect(actions).toEqual([]);
+
+    const withRest = source.replace("item?: string", "item?: string, ...rest: string[]");
+    expect(definitionDiagnostics(withRest)).toEqual([]);
+    expect((await promote('I pack "tins" 17 times', "17", withRest)).actions).toEqual([]);
+  });
+
+  it.each([
+    ["after a required argument", 'I pack "tins" 17 times', "I pack {string} 17 times", "item: string", "item: string, count: number", "I pack {string} {int} times", ["tins", 17]],
+    ["after a defaulted argument", 'I pack "tins" 17 times', "I pack {string} 17 times", 'item = "tea"', 'item = "tea", count: number', "I pack {string} {int} times", ["tins", 17]],
+    ["before an optional argument", 'I pack 17 "tins"', "I pack 17 {string}", "item?: string", "count: number, item?: string", "I pack {int} {string}", [17, "tins"]],
+  ])("compiles and captures values when adding a required argument %s", async (
+    _name, step, pattern, params, promotedParams, promotedPattern, values
+  ) => {
+    const source = `Given(\n  '${pattern}', async ({}, ${params}) => {});`;
+    const { definition, featureText, feature } = await promote(step, "17", source);
+
+    expect(definition).toBe(`Given(\n  '${promotedPattern}', async ({}, ${promotedParams}) => {});`);
+    expect(definitionDiagnostics(definition!)).toEqual([]);
+    const [edited] = extractStepDefsFromSource(definition!);
+    const expression = new CucumberExpression(edited!.pattern, new ParameterTypeRegistry());
+    expect(expression.match(step)?.map((arg) => arg.getValue(null))).toEqual(values);
+    expect(featureText).toBe(feature.join("\n"));
+  });
+
+  it.each([false, true])("validates repeated occurrences once with an existing capture: %s", { timeout: 12_000 }, async (withCapture) => {
+    const repetitions = Array<string>(100).fill("1").join(" ");
+    const step = `row ${repetitions}`;
+    const pattern = withCapture ? step.replace("1", "{int}") : step;
+    const params = withCapture ? "{}, count: number" : "{}";
+    const source = `Given('${pattern}', async (${params}) => {});`;
+    const positions = [...source.matchAll(/1/g)].map(({ index }) => index);
+    const match = vi.spyOn(CucumberExpression.prototype, "match");
+    const { actions } = await promote(step, "Given", source);
+
+    expect(actions).toHaveLength(positions.length);
+    expect(match.mock.calls.length).toBeLessThanOrEqual(100);
+    expect(actions!.map((action) => {
+      const [replace] = (action.edit as unknown as { __entries: RecordedEntry[] }).__entries;
+      return replace!.range!.start.character;
+    })).toEqual(positions);
+
+    match.mockClear();
+    const { actions: selected, definition, featureText, feature } = await promote(
+      step, "1", source, undefined, `    Given ${step}`.lastIndexOf("1")
+    );
+    expect(selected).toHaveLength(1);
+    expect(match.mock.calls.length).toBeLessThanOrEqual(withCapture ? 99 : 1);
+    const name = withCapture ? "count2" : "count";
+    expect(definition).toBe(`Given('${pattern.slice(0, -1)}{int}', async (${params}, ${name}: number) => {});`);
+    const [edited] = extractStepDefsFromSource(definition!);
+    const expression = new CucumberExpression(edited!.pattern, new ParameterTypeRegistry());
+    expect(expression.match(step)?.map((arg) => arg.getValue(null))).toEqual(withCapture ? [1, 1] : [1]);
+    expect(featureText).toBe(feature.join("\n"));
+  });
+
+  it("does not validate numeric substrings of larger required values", { timeout: 12_000 }, async () => {
+    const rest = Array<string>(99).fill("111111").join(" ");
+    const step = `row 1 ${rest}`;
+    const source = `Given('row {int} ${rest}', async ({}, count: number) => {});`;
+    const match = vi.spyOn(CucumberExpression.prototype, "match");
+
+    expect((await promote(step, "1", source)).actions).toEqual([]);
+    expect(match).not.toHaveBeenCalled();
+
+    const { actions, definition, featureText, feature } = await promote(step, "Given", source);
+    expect(actions).toHaveLength(99);
+    expect(match.mock.calls.length).toBeLessThanOrEqual(99);
+    expect(definition).toBe(source.replace("111111", "{int}").replace("count: number", "count: number, count2: number"));
+    expect(featureText).toBe(feature.join("\n"));
+  });
+
+  it.each([
+    ['"Unprocessed carton"', 100],
+    ["8", 400],
+  ])("validates repeated exact literals independently of the step length: %s", { timeout: 12_000 }, async (literal, count) => {
+    const step = `row ${Array<string>(count).fill(literal).join(" ")}`;
+    const source = `Given('${step}', async ({}) => {});`;
+    const match = vi.spyOn(CucumberExpression.prototype, "match");
+    const { actions, definition, featureText, feature } = await promote(step, "Given", source);
+
+    expect(actions).toHaveLength(count);
+    expect(match.mock.calls).toEqual([[literal]]);
+    const placeholder = literal.startsWith('"') ? "{string}" : "{int}";
+    expect(extractStepDefsFromSource(definition!)[0]?.pattern).toBe(step.replace(literal, placeholder));
+    expect(featureText).toBe(feature.join("\n"));
+  });
+
   it.each([
     ["function (this: World, item: string) {}", "function (this: World, item: string, count: number) {}"],
     ["(item: string) => {}", "(item: string, count: number) => {}"],
@@ -491,6 +601,8 @@ describe("StepLiteralPromotionProvider applied to a definition file", () => {
     ["is a function without parameters", "I have 42 items", "Given('I have 42 items', async function () {});"],
     ["has only a world parameter", "I have 42 items", "Given('I have 42 items', function (this: World) {});"],
     ["has an unexplained first parameter", "I have 42 items", "Given('I have 42 items', async (table) => {});"],
+    ["has an optional object binding", "I have 42 items", "Given('I have 42 items', async ({}?: unknown) => {});"],
+    ["has an optional array binding", "I have 42 items", "Given('I have 42 items', async ([]?: unknown) => {});"],
     ["is not in a file that parses", "I have 42 items", "Given('I have 42 items', async () => {});\nconst = 1;"],
   ])("offers nothing when the handler %s", async (_name, step, source) => {
     expect((await promote(step, "42", source)).actions ?? []).toEqual([]);
@@ -515,6 +627,130 @@ describe("StepLiteralPromotionProvider when source or definitions change", () =>
     ]);
     return { resolver, provider, document };
   }
+
+  it("checks cancellation before reading the feature or loading definitions", async () => {
+    const { resolver, provider, document } = ready("I have 42 items");
+    const read = vi.spyOn(document, "getText");
+    const load = vi.spyOn(resolver, "loadAllStepDefs");
+    const cancellation = new vscode.CancellationTokenSource();
+    cancellation.cancel();
+
+    await expect(provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token))
+      .resolves.toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it("stops before matching or reading a definition if cancelled while loading definitions", async () => {
+    const { resolver, provider, document } = ready("I have 42 items");
+    const cancellation = new vscode.CancellationTokenSource();
+    const load = vi.spyOn(resolver, "loadAllStepDefs").mockImplementation(async () => {
+      await Promise.resolve();
+      cancellation.cancel();
+      return resolver.defs;
+    });
+    const find = vi.spyOn(resolver, "findStepMatches");
+    const open = vi.spyOn(vscode.workspace, "openTextDocument");
+
+    await expect(provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token))
+      .resolves.toBeUndefined();
+    expect(load).toHaveBeenCalledOnce();
+    expect(find).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("observes cancellation queued after matching, with an existing capture: %s", { timeout: 12_000 }, async (withCapture) => {
+    const step = `row ${Array<string>(100).fill('"Unprocessed carton"').join(" ")}`;
+    const pattern = withCapture ? step.replace('"Unprocessed carton"', "{string}") : step;
+    const source = `Given('${pattern}', async (${withCapture ? "{}, item: string" : "{}"}) => {});`;
+    const { resolver, provider, document } = ready(step, source);
+    resolver.defs = extractStepDefsFromSource(source).map((def) => ({ ...def, filePath: defPath }));
+    const cancellation = new vscode.CancellationTokenSource();
+    const findStepMatches = resolver.findStepMatches.bind(resolver);
+    const find = vi.spyOn(resolver, "findStepMatches").mockImplementation((text, defs) => {
+      setImmediate(() => cancellation.cancel());
+      return findStepMatches(text, defs);
+    });
+    const match = vi.spyOn(CucumberExpression.prototype, "match");
+    const open = vi.spyOn(vscode.workspace, "openTextDocument");
+
+    const actions = await provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token);
+    expect(find).toHaveBeenCalledOnce();
+    expect(cancellation.token.isCancellationRequested).toBe(true);
+    expect(match).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(actions).toBeUndefined();
+  });
+
+  it("observes cancellation between validation attempts without opening the definition", async () => {
+    const step = "row 2 and 7 and 11";
+    const source = "Given('row {int} and 7 and 11', async ({}, first: number) => {});";
+    const { resolver, provider, document } = ready(step, source);
+    resolver.defs = extractStepDefsFromSource(source).map((def) => ({ ...def, filePath: defPath }));
+    const cancellation = new vscode.CancellationTokenSource();
+    const cucumberMatch = CucumberExpression.prototype.match;
+    const match = vi.spyOn(CucumberExpression.prototype, "match").mockImplementationOnce(function (
+      this: CucumberExpression, text: string
+    ) {
+      setImmediate(() => cancellation.cancel());
+      vi.spyOn(performance, "now").mockReturnValue(performance.now() + 100);
+      return cucumberMatch.call(this, text);
+    });
+    const open = vi.spyOn(vscode.workspace, "openTextDocument");
+
+    const actions = await provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token);
+    expect(match).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    expect(actions).toBeUndefined();
+  });
+
+  it("stops before parsing the definition if cancelled while opening it", async () => {
+    const step = "I have 42 items";
+    const { provider, document } = ready(step);
+    const definition = makeStubDocument(vscode.Uri.file(defPath), [`Given('${step}', async () => {});`]);
+    const read = vi.spyOn(definition, "getText");
+    const cancellation = new vscode.CancellationTokenSource();
+    vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async () => {
+      await Promise.resolve();
+      cancellation.cancel();
+      return definition;
+    });
+
+    await expect(provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token))
+      .resolves.toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not build edits if cancelled while reading the definition to parse it", async () => {
+    const step = "I have 42 items";
+    const { provider, document } = ready(step);
+    const source = `Given('${step}', async () => {});`;
+    const definition = makeStubDocument(vscode.Uri.file(defPath), [source]);
+    const position = vi.spyOn(definition, "positionAt");
+    const cancellation = new vscode.CancellationTokenSource();
+    vi.spyOn(definition, "getText").mockImplementation(() => {
+      cancellation.cancel();
+      return source;
+    });
+    vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(definition);
+
+    await expect(provider.provideCodeActions(document, makeRange(2, 4), undefined, cancellation.token))
+      .resolves.toBeUndefined();
+    expect(position).not.toHaveBeenCalled();
+  });
+
+  it.each([" ", "     "])("uses the exact cursor position after %j whitespace", async (space) => {
+    const { provider } = ready("42 and 42");
+    const line = `    Given${space}42 and 42`;
+    const document = makeStubDocument(vscode.Uri.file(featurePath), ["Feature: x", "  Scenario: y", line]);
+
+    for (const col of [line.indexOf("42"), line.lastIndexOf("42")]) {
+      const actions = await provider.provideCodeActions(document, makeRange(2, col));
+      expect(actions).toHaveLength(1);
+      const [replace] = (actions![0]!.edit as unknown as { __entries: RecordedEntry[] }).__entries;
+      expect(replace?.range?.start.character).toBe(col - line.indexOf("42") + "Given('".length);
+    }
+  });
 
   it("does not offer an edit when the cursor line stopped being a step", async () => {
     const { provider } = ready("I have 42 items");

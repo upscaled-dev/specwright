@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   captureCount,
   findLiteralCandidates,
-  findLiteralInPattern,
+  placeLiterals,
 } from "../../providers/step-literal-promotion-helpers";
 
 describe("findLiteralCandidates", () => {
@@ -76,10 +76,10 @@ describe("findLiteralCandidates", () => {
   });
 });
 
-describe("findLiteralInPattern", () => {
-  function find(step: string, literal: string, pattern: string, from = 0): string | undefined {
+describe("placeLiterals", () => {
+  async function find(step: string, literal: string, pattern: string, from = 0): Promise<string | undefined> {
     const candidate = findLiteralCandidates(step).find((c) => c.text === literal && c.stepStart >= from)!;
-    const at = findLiteralInPattern(step, candidate, pattern);
+    const [at] = await placeLiterals(step, [candidate], pattern);
     return at && `${pattern.slice(0, at.start)}[${pattern.slice(at.start, at.end)}]${pattern.slice(at.end)}`;
   }
 
@@ -87,18 +87,19 @@ describe("findLiteralInPattern", () => {
     ["a plain pattern", 'I press "login"', '"login"', 'I press "login"', 'I press ["login"]'],
     ["text after a placeholder", 'I see "tea" 42 times', "42", "I see {string} 42 times", "I see {string} [42] times"],
     ["text after a custom parameter type", "I paint red 42 times", "42", "I paint {color} 42 times", "I paint {color} [42] times"],
+    ["a value separated from a capture by a minus sign", "I move 9-42", "42", "I move {int}-42", "I move {int}-[42]"],
     ["text after escaped braces", "I see {a} and 42 items", "42", String.raw`I see \\{a\\} and 42 items`, String.raw`I see \\{a\\} and [42] items`],
     ["text before an alternative, past an emoji", "\u{1F600}\u{1F600} 42 a", "42", "\u{1F600}\u{1F600} 42 a/b", "\u{1F600}\u{1F600} [42] a/b"],
     ["text beside a greedy placeholder", "I see 2 2 2", "2", "I see {} 2", undefined],
-  ])("aligns the step with %s", (_name, step, literal, pattern, expected) => {
-    expect(find(step, literal, pattern)).toBe(expected);
+  ])("aligns the step with %s", async (_name, step, literal, pattern, expected) => {
+    expect(await find(step, literal, pattern)).toBe(expected);
   });
 
-  it("tells repeated literals apart by their place in the step", () => {
-    expect(find("I move 5 by 5", "5", "I move 5 by 5")).toBe("I move [5] by 5");
-    expect(find("I move 5 by 5", "5", "I move 5 by 5", 8)).toBe("I move 5 by [5]");
-    expect(find("I move 5 by 5", "5", "I move {int} by 5")).toBeUndefined();
-    expect(find("I move 5 by 5", "5", "I move {int} by 5", 8)).toBe("I move {int} by [5]");
+  it("tells repeated literals apart by their place in the step", async () => {
+    expect(await find("I move 5 by 5", "5", "I move 5 by 5")).toBe("I move [5] by 5");
+    expect(await find("I move 5 by 5", "5", "I move 5 by 5", 8)).toBe("I move 5 by [5]");
+    expect(await find("I move 5 by 5", "5", "I move {int} by 5")).toBeUndefined();
+    expect(await find("I move 5 by 5", "5", "I move {int} by 5", 8)).toBe("I move {int} by [5]");
   });
 
   it.each([
@@ -113,8 +114,8 @@ describe("findLiteralInPattern", () => {
     ["an alternative that ends in optional text", "I pick b:2-x", "2", "I pick b:2-x(s)/a"],
     ["an alternative joined to text", "I pay A:42 now", "42", "I pay A:42/43 now"],
     ["an alternative", "I have 42 items", "42", "I have 42/43 items"],
-  ])("finds nothing when the literal is %s", (_name, step, literal, pattern) => {
-    expect(find(step, literal, pattern)).toBeUndefined();
+  ])("finds nothing when the literal is %s", async (_name, step, literal, pattern) => {
+    expect(await find(step, literal, pattern)).toBeUndefined();
   });
 });
 
