@@ -1,8 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
+  captureCount,
   findLiteralCandidates,
-  findLiteralInDefPattern,
-  literalOccurrenceOrdinal,
+  findLiteralInPattern,
 } from "../../providers/step-literal-promotion-helpers";
 
 describe("findLiteralCandidates", () => {
@@ -76,58 +76,56 @@ describe("findLiteralCandidates", () => {
   });
 });
 
-describe("findLiteralInDefPattern", () => {
-  it("does not treat an unfinished placeholder as a complete parameter", () => {
-    expect(findLiteralInDefPattern("I send {unfinished", "unfinished", 0)).toEqual({ start: 8, end: 18 });
-    expect(findLiteralInDefPattern("{int} apples", "apples", 0)).toEqual({ start: 6, end: 12 });
+describe("findLiteralInPattern", () => {
+  function find(step: string, literal: string, pattern: string, from = 0): string | undefined {
+    const candidate = findLiteralCandidates(step).find((c) => c.text === literal && c.stepStart >= from)!;
+    const at = findLiteralInPattern(step, candidate, pattern);
+    return at && `${pattern.slice(0, at.start)}[${pattern.slice(at.start, at.end)}]${pattern.slice(at.end)}`;
+  }
+
+  it.each([
+    ["a plain pattern", 'I press "login"', '"login"', 'I press "login"', 'I press ["login"]'],
+    ["text after a placeholder", 'I see "tea" 42 times', "42", "I see {string} 42 times", "I see {string} [42] times"],
+    ["text after a custom parameter type", "I paint red 42 times", "42", "I paint {color} 42 times", "I paint {color} [42] times"],
+    ["text after escaped braces", "I see {a} and 42 items", "42", String.raw`I see \\{a\\} and 42 items`, String.raw`I see \\{a\\} and [42] items`],
+    ["text before an alternative, past an emoji", "\u{1F600}\u{1F600} 42 a", "42", "\u{1F600}\u{1F600} 42 a/b", "\u{1F600}\u{1F600} [42] a/b"],
+    ["text beside a greedy placeholder", "I see 2 2 2", "2", "I see {} 2", undefined],
+  ])("aligns the step with %s", (_name, step, literal, pattern, expected) => {
+    expect(find(step, literal, pattern)).toBe(expected);
   });
 
-  it("finds a literal in a plain pattern", () => {
-    const pos = findLiteralInDefPattern("I press login", "login", 0);
-    expect(pos).toEqual({ start: 8, end: 13 });
+  it("tells repeated literals apart by their place in the step", () => {
+    expect(find("I move 5 by 5", "5", "I move 5 by 5")).toBe("I move [5] by 5");
+    expect(find("I move 5 by 5", "5", "I move 5 by 5", 8)).toBe("I move 5 by [5]");
+    expect(find("I move 5 by 5", "5", "I move {int} by 5")).toBeUndefined();
+    expect(find("I move 5 by 5", "5", "I move {int} by 5", 8)).toBe("I move {int} by [5]");
   });
 
-  it("finds a literal in a segment between placeholders", () => {
-    const pos = findLiteralInDefPattern("I add {int} apples to {string}", "apples", 0);
-    expect(pos).toBeDefined();
-    expect("I add {int} apples to {string}".slice(pos!.start, pos!.end)).toBe("apples");
-  });
-
-  it("returns undefined when the literal only appears inside a placeholder name", () => {
-    expect(findLiteralInDefPattern("I have {string}", "string", 0)).toBeUndefined();
-  });
-
-  it("returns undefined when the literal is absent", () => {
-    expect(findLiteralInDefPattern("I have a thing", "missing", 0)).toBeUndefined();
-  });
-
-  it("treats escaped braces as literal content (not placeholders)", () => {
-    const pos = findLiteralInDefPattern(String.raw`I send \{token\}`, "token", 0);
-    expect(pos).toBeDefined();
-  });
-
-  it("locates a literal in the trailing segment after a placeholder", () => {
-    const pos = findLiteralInDefPattern("I see {string} at home", "home", 0);
-    expect(pos).toBeDefined();
-    expect("I see {string} at home".slice(pos!.start, pos!.end)).toBe("home");
-  });
-
-  it("finds the Nth occurrence when the literal repeats", () => {
-    expect(findLiteralInDefPattern("I move 5 by 5", "5", 0)).toEqual({ start: 7, end: 8 });
-    expect(findLiteralInDefPattern("I move 5 by 5", "5", 1)).toEqual({ start: 12, end: 13 });
-  });
-
-  it("returns undefined when the requested occurrence does not exist", () => {
-    expect(findLiteralInDefPattern("I move 5 by 5", "5", 2)).toBeUndefined();
+  it.each([
+    ["captured", "I have 2 apples and 12 pears", "2", "I have {int} apples and 12 pears"],
+    ["optional", "I have 42 items", "42", "I have (42) items"],
+    ["quoted around a placeholder", 'I send body "{}"', '"{}"', 'I send body "{}"'],
+    ["joined to a greedy placeholder", "I see #42 times", "42", "I see {}42 times"],
+    ["the start of a longer number between greedy placeholders", "I list 422 42", "42", "I list {}422{}"],
+    ["in a pattern the library rejects", "I see 5 a", "5", "I see 5 a/"],
+    ["between greedy placeholders", "a 2 b 3 c", "2", "{} 2 {}"],
+    ["an alternative before a greedy placeholder", "I pick a:2", "2", "I pick a:/b:2{}"],
+    ["an alternative that ends in optional text", "I pick b:2-x", "2", "I pick b:2-x(s)/a"],
+    ["an alternative joined to text", "I pay A:42 now", "42", "I pay A:42/43 now"],
+    ["an alternative", "I have 42 items", "42", "I have 42/43 items"],
+  ])("finds nothing when the literal is %s", (_name, step, literal, pattern) => {
+    expect(find(step, literal, pattern)).toBeUndefined();
   });
 });
 
-describe("literalOccurrenceOrdinal", () => {
-  it("returns 0 for the first occurrence", () => {
-    expect(literalOccurrenceOrdinal("I move 5 by 5", "5", 7)).toBe(0);
-  });
-
-  it("counts occurrences strictly before the literal start", () => {
-    expect(literalOccurrenceOrdinal("I move 5 by 5", "5", 12)).toBe(1);
+describe("captureCount", () => {
+  it.each([
+    ["I have 42 items", 0],
+    ["I add {string} {int} times", 2],
+    [String.raw`I see \\{a\\} and {int}`, 1],
+    [String.raw`I see \\\\{int}`, 1],
+    ["I send {unfinished", 0],
+  ])("counts the values %j passes on", (pattern, count) => {
+    expect(captureCount(pattern)).toBe(count);
   });
 });

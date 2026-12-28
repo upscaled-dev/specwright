@@ -30,7 +30,7 @@ const REGISTRATIONS = new Set(["Given", "When", "Then", "Step"]);
 const REQUEST_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const MAX_CODE_READS = 12_000;
 const MAX_PARSED_CHARACTERS = 8 * 1024 * 1024;
-const parserOptions: ParserOptions = { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false };
+export const parserOptions: ParserOptions = { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false };
 
 function staticProperty(object: t.ObjectExpression, name: string): t.Node | null | undefined {
   for (let index = object.properties.length - 1; index >= 0; index--) {
@@ -114,7 +114,7 @@ function registration(call: t.CallExpression, source: string, bindings: Bindings
   return undefined;
 }
 
-function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers" | "localHandlers"> {
+export function inspectModule(program: t.Program, source: string, definitions: Map<t.Node, StepRegistration>): Omit<ModuleSource, "namedHandlers" | "localHandlers"> {
   const bindings: Bindings = new Map();
   const exports = new Map<string, string>();
   const handlers: ModuleSource["handlers"] = new Map();

@@ -59,7 +59,7 @@ From a step definition, use VS Code's **Find All References** to list matching G
 
 ### Promote a literal to a parameter
 
-Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step and use the Code Action lightbulb. **Promote literal** updates the feature step and its matching definition together, replacing the literal with the appropriate Cucumber-expression parameter:
+Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step and use the Code Action lightbulb. **Convert … to … parameter** edits the matching definition: the literal in its pattern becomes a Cucumber-expression parameter, and the handler gains an argument for the value:
 
 | Literal | Parameter |
 | --- | --- |
@@ -67,7 +67,11 @@ Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step a
 | `42` | `{int}` |
 | `3.14` | `{float}` |
 
-Use this refactor when a one-off step needs to become reusable without manually changing two files.
+The feature file does not change. `I have 42 items` stays as written and still matches the definition, whose pattern becomes `I have {int} items`. Review the edited definition, use the new argument in the handler and save the file.
+
+The new argument follows the fixtures argument, as in the step definitions Specwright generates. A handler that takes only captured values gets it in pattern order.
+
+The action is not offered for a literal that is already a parameter, optional text or an alternative in the pattern, when the change would alter another captured value, directly after `$` in a template literal, or in a file that does not parse. It also needs an inline handler with a parenthesized parameter list and an argument for each earlier parameter in the pattern. A `function` with no parameters is left alone because Specwright cannot tell whether it receives fixtures. If the pattern uses a custom parameter type, check the edited definition: the type's own expression can capture different text at run time than Specwright expects.
 
 ## Generate step definitions
 

@@ -199,21 +199,12 @@ function parseFirstArgument(rest: string): StepArg | undefined {
 
 const FIRST_STRING_RE = /^(['"`])((?:\\.|(?!\1).)*)\1/;
 
-/**
- * Pull the first quoted string from a JS/TS expression. Supports `'`, `"`, and `` ` ``
- * (no interpolation handling; template literals with `${...}` will not parse).
- */
-export function extractFirstString(expr: string): string | undefined {
-  const m = FIRST_STRING_RE.exec(expr);
-  return m?.[2];
-}
-
 const JS_ESCAPE_RE =
   /\\(?:u\{(0*(?:10|[0-9a-fA-F])?[0-9a-fA-F]{1,4})\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|(.))/g;
 const CONTROL_ESCAPES: Record<string, string> = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" };
 
 /** The runtime value of a JS string literal's source text (without its delimiters). */
-function decodeStringLiteral(source: string): string {
+export function decodeStringLiteral(source: string): string {
   return source.replaceAll(JS_ESCAPE_RE, (_match, codePoint?: string, unicode?: string, hex?: string, char = "") => {
     const digits = codePoint ?? unicode ?? hex;
     return digits ? String.fromCodePoint(Number.parseInt(digits, 16)) : CONTROL_ESCAPES[char] ?? char;

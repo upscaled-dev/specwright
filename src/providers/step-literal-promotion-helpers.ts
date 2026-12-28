@@ -1,3 +1,6 @@
+import { CucumberExpression, NodeType, ParameterType, ParameterTypeRegistry } from "@cucumber/cucumber-expressions";
+import { decodeStringLiteral } from "./step-definition-provider";
+
 export interface LiteralCandidate {
   kind: "string" | "int" | "float";
   text: string;
@@ -6,6 +9,8 @@ export interface LiteralCandidate {
   stepEnd: number;
 }
 
+// Consumes escapes first, so `\{` never opens a placeholder.
+const PLACEHOLDER_RE = /\\.|\{([^}]*)\}/g;
 const STRING_LITERAL_RE = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const NUMERIC_LITERAL_RE = /(?<![A-Za-z0-9_."'])(-?\d+\.\d+|-?\d+)(?![A-Za-z0-9_."'])/g;
 
@@ -51,73 +56,52 @@ export function findLiteralCandidates(stepText: string): LiteralCandidate[] {
   return candidates;
 }
 
-export function findLiteralInDefPattern(
-  pattern: string,
-  literal: string,
-  occurrence: number
-): { start: number; end: number } | undefined {
-  const segments = splitPatternByPlaceholders(pattern);
-  let remaining = occurrence;
-  for (const segment of segments) {
-    let idx = segment.text.indexOf(literal);
-    while (idx !== -1) {
-      if (remaining === 0) {
-        return { start: segment.start + idx, end: segment.start + idx + literal.length };
+function compile(pattern: string): CucumberExpression | undefined {
+  const expression = decodeStringLiteral(pattern);
+  const registry = new ParameterTypeRegistry();
+  try {
+    for (const [, name = ""] of expression.matchAll(PLACEHOLDER_RE)) {
+      // A workspace's own parameter type is as unknown here as it is to the step matcher.
+      if (!registry.lookupByTypeName(name)) {
+        registry.defineParameterType(new ParameterType(name, /.+?/, null, String, false, false));
       }
-      remaining -= 1;
-      idx = segment.text.indexOf(literal, idx + 1);
     }
+    return new CucumberExpression(expression, registry);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where `pattern`, as written in the source, spells out this literal of the step as plain text. Undefined
+ * when a placeholder, optional text or an alternative holds it, or its placeholder would capture anything else.
+ */
+export function findLiteralInPattern(
+  stepText: string,
+  { text, stepStart, placeholder }: LiteralCandidate,
+  pattern: string
+): { start: number; end: number } | undefined {
+  const syntax = compile(pattern)?.ast.nodes;
+  if (!syntax) {return undefined;}
+  // The library counts its offsets in code points.
+  const lengthOf = (source: string): number => [...decodeStringLiteral(source)].length;
+  for (let start = pattern.indexOf(text); start !== -1; start = pattern.indexOf(text, start + 1)) {
+    const end = start + text.length;
+    const before = pattern.slice(0, start);
+    const from = lengthOf(before);
+    const to = from + lengthOf(text);
+    if (syntax.some((node) => node.type !== NodeType.text && node.start < to && node.end > from)) {continue;}
+    // Plain text swapped for a placeholder that captures the same span cannot move any other captured value.
+    const edited = compile(before + placeholder + pattern.slice(end))?.match(stepText);
+    const added = edited?.[captureCount(before)]?.group;
+    if (added?.start === stepStart && added.value === text) {return { start, end };}
   }
   return undefined;
 }
 
-/** How many occurrences of `literal` appear in `text` strictly before `literalStart`. */
-export function literalOccurrenceOrdinal(
-  text: string,
-  literal: string,
-  literalStart: number
-): number {
-  let count = 0;
-  let idx = text.indexOf(literal);
-  while (idx !== -1 && idx < literalStart) {
-    count += 1;
-    idx = text.indexOf(literal, idx + 1);
-  }
-  return count;
-}
-
-interface PatternSegment {
-  text: string;
-  start: number;
-}
-
-function splitPatternByPlaceholders(pattern: string): PatternSegment[] {
-  const segments: PatternSegment[] = [];
-  let segStart = 0;
-  let buf = "";
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === "\\" && (pattern[i + 1] === "{" || pattern[i + 1] === "}")) {
-      buf += pattern[i + 1];
-      i += 2;
-      continue;
-    }
-    if (ch === "{") {
-      const close = pattern.indexOf("}", i + 1);
-      if (close !== -1) {
-        if (buf.length > 0) {segments.push({ text: buf, start: segStart });}
-        buf = "";
-        i = close + 1;
-        segStart = i;
-        continue;
-      }
-    }
-    buf += ch ?? "";
-    i += 1;
-  }
-  if (buf.length > 0) {segments.push({ text: buf, start: segStart });}
-  return segments;
+/** How many values the pattern, as written in the source, passes to its handler. */
+export function captureCount(pattern: string): number {
+  return [...decodeStringLiteral(pattern).matchAll(PLACEHOLDER_RE)].filter(([, name]) => name !== undefined).length;
 }
 
 function isInsideAnySpan(

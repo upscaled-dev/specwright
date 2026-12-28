@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release script stops before changing any file when `CHANGELOG.md` has no entries under Unreleased. It also refuses unknown or repeated flags, and its own flags when npm kept them because they came before `--`, and says which flags to add after `--`. Use `npm run release:minor -- --dry-run`.
 - Write a line to the Specwright log when a background process left by `playwrightBddRunner.preRunCommand` is stopped on macOS or Linux. If your tests need that process, start it outside the hook, for example with Playwright's `webServer`.
 - Replay and pilot forms from an earlier build must be generated again if their Git comparison includes an unsupported file, even one that was deleted or only changed its executable bit.
+- **Convert … to … parameter** is no longer offered where its edit could be wrong: for optional text or an alternative in the pattern, directly after `$` in a template literal, in a definition file that does not parse, or for a handler it cannot extend safely.
 
 ### Fixed
 
@@ -76,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Create tests** stops at the first rate-limit refusal. The remaining scenarios are reported as not attempted, and nothing is added to a Test Set or Test Plan after one.
 - **Create bug** can be chosen again when the request never reached Jira, for example with no network connection. Before, the failure stayed locked as an uncertain result although no bug could exist.
 - Defects: when Jira does not confirm a **Create bug** request and shows no bug, **Release this failure…** unlocks Create for that failure after you confirm that you checked Jira. Before, Create stayed locked for good.
+- Promoting a literal from a Gherkin step (**Convert … to … parameter**) no longer rewrites the feature step to the placeholder text, which left the step without a match. It edits the pattern and handler of the matching definition, and the step keeps its literal.
 
 ## [0.12.0] - 2026-12-23
 ### Changed

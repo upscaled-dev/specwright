@@ -1,18 +1,23 @@
 import * as vscode from "vscode";
+import type * as t from "@babel/types";
+import { inferParameters } from "../generators/step-stub-generator";
+import type { InlineHandler } from "../framework-map/bindings";
+import { inspectModule, parserOptions } from "../framework-map/calls";
+import { syntax } from "../framework-map/handlers";
+import type { StepRegistration } from "../framework-map/matching";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { StepResolver, ParsedStepDefWithFile, ParsedFeatureStep } from "./step-resolver";
-import { extractFirstString } from "./step-definition-provider";
 import { STEP_KEYWORDS } from "./step-keywords";
 import {
+  captureCount,
   findLiteralCandidates,
-  findLiteralInDefPattern,
-  literalOccurrenceOrdinal,
+  findLiteralInPattern,
   LiteralCandidate,
 } from "./step-literal-promotion-helpers";
 
+const TYPESCRIPT_FILE_RE = /\.[cm]?ts$/i;
 const STEP_LINE_RE = new RegExp(String.raw`^(\s*)(${STEP_KEYWORDS})\s+(.+?)\s*$`);
-const STEP_CALL_RE = /(^|[^A-Za-z0-9_$.])(Given|When|Then|Step)\s*\(\s*([\s\S]*)$/;
 
 export class StepLiteralPromotionProvider implements vscode.CodeActionProvider {
   public static readonly providedCodeActionKinds = [vscode.CodeActionKind.RefactorRewrite];
@@ -56,34 +61,42 @@ export class StepLiteralPromotionProvider implements vscode.CodeActionProvider {
       stepTextStartCol
     );
     if (candidates.length === 0) {return undefined;}
+    const placed = candidates.flatMap((candidate) => {
+      const inPattern = findLiteralInPattern(step.text, candidate, match.pattern);
+      return inPattern ? [{ candidate, inPattern }] : [];
+    });
+    if (placed.length === 0) {return [];}
 
     const defDoc = await this.safeOpenDef(match.filePath);
     if (!defDoc) {return undefined;}
-    const defLineText = defDoc.lineAt(match.line).text;
-    const defStringRange = findFirstStringRange(defLineText);
-    if (!defStringRange) {return undefined;}
+    const definition = await this.safeFindDefinition(defDoc, match);
+    if (!definition) {return undefined;}
 
     const actions: vscode.CodeAction[] = [];
-    for (const candidate of candidates) {
+    for (const { candidate, inPattern } of placed) {
+      // In a template literal the placeholder would complete a `${...}` interpolation.
+      if (defDoc.getText()[definition.patternStart - 1] === "`" && match.pattern[inPattern.start - 1] === "$") {continue;}
       // For string candidates the quotes are part of the literal: cucumber's
       // {string} consumes them, so the def edit must replace the quoted span.
-      const ordinal = literalOccurrenceOrdinal(step.text, candidate.text, candidate.stepStart);
-      const inPattern = findLiteralInDefPattern(match.pattern, candidate.text, ordinal);
-      if (!inPattern) {continue;}
+      const parameter = parameterInsertion(definition, {
+        before: captureCount(match.pattern.slice(0, inPattern.start)),
+        total: captureCount(match.pattern),
+      }, parameterFor(definition.handler, candidate, defDoc.uri.fsPath));
+      if (!parameter) {continue;}
 
-      const defLiteralStart = defStringRange.contentStart + inPattern.start;
-      const defLiteralEnd = defStringRange.contentStart + inPattern.end;
-
-      const action = buildAction({
-        candidate,
-        featureUri: document.uri,
-        featureLine: cursorLine,
-        featureStepTextStartCol: stepTextStartCol,
-        defUri: defDoc.uri,
-        defLine: match.line,
-        defLiteralStart,
-        defLiteralEnd,
-      });
+      const at = (offset: number): vscode.Position => defDoc.positionAt(offset);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        defDoc.uri,
+        new vscode.Range(at(definition.patternStart + inPattern.start), at(definition.patternStart + inPattern.end)),
+        candidate.placeholder
+      );
+      edit.insert(defDoc.uri, at(parameter.offset), parameter.text);
+      const action = new vscode.CodeAction(
+        `Convert ${candidate.text} to ${candidate.placeholder} parameter`,
+        vscode.CodeActionKind.RefactorRewrite
+      );
+      action.edit = edit;
       actions.push(action);
     }
     return actions;
@@ -111,6 +124,22 @@ export class StepLiteralPromotionProvider implements vscode.CodeActionProvider {
       return undefined;
     }
   }
+
+  private async safeFindDefinition(
+    defDoc: vscode.TextDocument,
+    match: ParsedStepDefWithFile
+  ): Promise<InlineDefinition | undefined> {
+    try {
+      const { parse } = await import("@babel/parser");
+      return findInlineDefinition(defDoc.getText(), parse, match);
+    } catch (error) {
+      this.logger.warn("StepLiteralPromotionProvider: failed to parse def file", {
+        filePath: match.filePath,
+        error: errMsg(error),
+      });
+      return undefined;
+    }
+  }
 }
 
 function findFeatureStep(steps: ParsedFeatureStep[], line: number): ParsedFeatureStep | undefined {
@@ -131,62 +160,82 @@ function filterCandidatesByCursor(
   return hit ? [hit] : candidates;
 }
 
-interface BuildActionArgs {
-  candidate: LiteralCandidate;
-  featureUri: vscode.Uri;
-  featureLine: number;
-  featureStepTextStartCol: number;
-  defUri: vscode.Uri;
-  defLine: number;
-  defLiteralStart: number;
-  defLiteralEnd: number;
+interface InlineDefinition {
+  /** Offset of the pattern's first character, inside the quotes. */
+  patternStart: number;
+  handler: InlineHandler;
+  /** Offsets of the opening parenthesis of the handler's parameter list. */
+  open: { start: number; end: number };
 }
 
-function buildAction(args: BuildActionArgs): vscode.CodeAction {
-  const { candidate } = args;
-  const title = `Convert ${candidate.text} to ${candidate.placeholder} parameter`;
-  const action = new vscode.CodeAction(title, vscode.CodeActionKind.RefactorRewrite);
-
-  const featureStart = args.featureStepTextStartCol + candidate.stepStart;
-  const featureEnd = args.featureStepTextStartCol + candidate.stepEnd;
-  const featureRange = new vscode.Range(args.featureLine, featureStart, args.featureLine, featureEnd);
-  const featureReplacement = featureReplacementText(candidate);
-
-  const defRange = new vscode.Range(args.defLine, args.defLiteralStart, args.defLine, args.defLiteralEnd);
-
-  const edit = new vscode.WorkspaceEdit();
-  edit.replace(args.featureUri, featureRange, featureReplacement);
-  edit.replace(args.defUri, defRange, candidate.placeholder);
-  action.edit = edit;
-  return action;
-}
-
-function featureReplacementText(candidate: LiteralCandidate): string {
-  if (candidate.kind === "string") {
-    const quote = candidate.text[0] ?? '"';
-    return `${quote}${candidate.placeholder}${quote}`;
+// A named handler is left out: other definitions may share it, so its parameters are not this step's to change.
+function findInlineDefinition(
+  source: string,
+  parse: typeof import("@babel/parser").parse,
+  { line, pattern }: ParsedStepDefWithFile
+): InlineDefinition | undefined {
+  const { program, tokens } = parse(source, { ...parserOptions, tokens: true });
+  const registrations = new Map<t.Node, StepRegistration>();
+  inspectModule(program, source, registrations);
+  const found = [...registrations].flatMap(([call, definition]) => {
+    if (call.type !== "CallExpression" || definition.line !== line) {return [];}
+    const patternStart = (call.arguments[0]?.start ?? 0) + 1;
+    const raw = source.slice(patternStart, (call.arguments[0]?.end ?? 0) - 1);
+    return raw === pattern ? [{ patternStart, handler: call.arguments.at(-1) }] : [];
+  });
+  const [only] = found;
+  const handler = only?.handler;
+  if (!only || found.length > 1 || (handler?.type !== "ArrowFunctionExpression" && handler?.type !== "FunctionExpression")) {
+    return undefined;
   }
-  return candidate.placeholder;
+  const from = handler.typeParameters?.end ?? handler.start ?? 0;
+  const open = tokens?.find((token) => token.start >= from && token.type.label === "(");
+  return open && { patternStart: only.patternStart, handler, open };
 }
 
-interface StringRange {
-  contentStart: number;
-  contentEnd: number;
+function parameterFor(handler: InlineHandler, candidate: LiteralCandidate, filePath: string): string {
+  const [inferred] = inferParameters(candidate.text).params;
+  const name = unusedName(handler, inferred?.name ?? "value");
+  return inferred && TYPESCRIPT_FILE_RE.test(filePath) ? `${name}: ${inferred.type}` : name;
 }
 
-function findFirstStringRange(lineText: string): StringRange | undefined {
-  const callMatch = STEP_CALL_RE.exec(lineText);
-  if (!callMatch) {return undefined;}
-  const restOffset = (callMatch.index ?? 0) + (callMatch[1]?.length ?? 0) + (callMatch[2]?.length ?? 0);
-  const afterParen = lineText.indexOf("(", restOffset);
-  if (afterParen === -1) {return undefined;}
-  let i = afterParen + 1;
-  while (i < lineText.length && /\s/.test(lineText[i] ?? "")) {i += 1;}
-  const quote = lineText[i];
-  if (quote !== "'" && quote !== '"' && quote !== "`") {return undefined;}
-  const remainder = lineText.slice(i);
-  const extracted = extractFirstString(remainder);
-  if (extracted === undefined) {return undefined;}
-  const contentStart = i + 1;
-  return { contentStart, contentEnd: contentStart + extracted.length };
+/**
+ * Where the promoted value joins the handler: captured values arrive in pattern order, after the fixtures
+ * object if the handler takes one. Undefined when the handler does not show which of the two it takes, or
+ * skips an earlier capture whose value the new parameter would then receive.
+ */
+function parameterInsertion(
+  { handler, open }: InlineDefinition,
+  captures: { before: number; total: number },
+  parameter: string
+): { offset: number; text: string } | undefined {
+  const params = handler.params.filter((param) => param.type !== "Identifier" || param.name !== "this");
+  const [first] = params;
+  if (!first) {
+    return captures.total === 0 && handler.type === "ArrowFunctionExpression"
+      ? { offset: open.end, text: `{}, ${parameter}` }
+      : undefined;
+  }
+  // `value => ...` has no parentheses to add a second parameter to.
+  if (open.start > (first.start ?? 0)) {return undefined;}
+
+  const fixtures = (first.type === "AssignmentPattern" ? first.left : first).type === "ObjectPattern";
+  // playwright-bdd rejects a fixtures argument that is not destructured, so any other first parameter is a value.
+  if (!fixtures && params.length !== captures.total) {return undefined;}
+  const index = (fixtures ? 1 : 0) + captures.before;
+  const next = params[index];
+  if (next) {return { offset: next.start ?? 0, text: `${parameter}, ` };}
+  const last = params.at(-1);
+  if (params.length < index || !last || last.type === "RestElement") {return undefined;}
+  return { offset: last.end ?? 0, text: `, ${parameter}` };
+}
+
+function unusedName(handler: t.Node, base: string): string {
+  const used = new Set<string>();
+  for (const node of syntax(handler, () => true)) {
+    if (node.type === "Identifier") {used.add(node.name);}
+  }
+  let name = base;
+  for (let suffix = 2; used.has(name); suffix += 1) {name = `${base}${suffix}`;}
+  return name;
 }
