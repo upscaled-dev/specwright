@@ -55,22 +55,51 @@ it("prevents comparisons across sites, projects or reversed snapshots", () => {
   expect(() => run(["--compare"])).toThrow(/Usage/);
 });
 
-it("shows unchanged exclusions in a summary, preamble or sibling and withholds inapplicable amounts", () => {
-  const exemption = "Payouts of exactly USD 5,000 are exempt.";
-  for (const place of ["summary", "preamble", "companion"]) {
-    const qualify = (snapshot: typeof initial) => {
-      const issue = snapshot.issues[0]!;
-      const summary = place === "summary" ? exemption : issue.summary;
-      const description = place === "preamble" ? issue.description.replace("Domestic transfers only.", exemption)
-        : place === "companion" ? issue.description + "\nAC3- " + exemption : issue.description;
-      return readProject({ ...snapshot, issues: [{ ...issue, summary, description }] });
-    };
-    const report = compareProjectRules(qualify(initial), qualify(changed), "SHOP-142", "AC1");
-    expect(report).toMatchObject({
-      status: "confirmation-required", before: { qualification: expect.stringContaining(exemption) },
-      comparison: { changes: [{ field: "boundary" }], evidence: { overlap: "unknown" } },
-    });
-  }
+it.each(["Payouts of exactly USD 5,000 are exempt.", "This policy exempts payouts."])(
+  "withholds applicability evidence when the summary, preamble or companion says %s", exemption => {
+    for (const place of ["summary", "preamble", "companion"]) {
+      const qualify = (snapshot: typeof initial) => {
+        const issue = snapshot.issues[0]!;
+        const summary = place === "summary" ? exemption : issue.summary;
+        const description = place === "preamble" ? issue.description.replace("Domestic transfers only.", exemption)
+          : place === "companion" ? issue.description + "\nAC3- " + exemption : issue.description;
+        return readProject({ ...snapshot, issues: [{ ...issue, summary, description }] });
+      };
+      const report = compareProjectRules(qualify(initial), qualify(changed), "SHOP-142", "AC1");
+      expect(report).toMatchObject({
+        status: "confirmation-required", before: { qualification: expect.stringContaining(exemption) },
+        comparison: { changes: [{ field: "boundary" }] },
+      });
+      expect(report).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+    }
+  },
+);
+
+it("withholds a conflict for an exemption and reads quoted exemption words as text", () => {
+  const description = "AC1- The bank must review refunds above USD 100.\nAC2- The bank must not review refunds above USD 100.";
+  const check = (summary: string) => checkProjectRules(readProject({
+    ...initial, issues: [{ ...initial.issues[0]!, summary, description }],
+  }), "SHOP-142", "AC1", "AC2");
+  const restricted = check("This policy exempts refunds.");
+  expect(restricted.status).toBe("confirmation-required");
+  expect(restricted).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+  expect(check('The phrase "exempts refunds" appears in the glossary.')).toMatchObject({
+    status: "compared", comparison: { evidence: { conflict: { witness: { unit: "USD", value: "100.01" } } } },
+  });
+});
+
+it.each([
+  ["below USD 100", []],
+  ["above EUR 100", ["units"]],
+  ["above USD 100.001", ["units"]],
+] as const)("preserves which questions are asked under an exemption when the second rule says %s", (range, kinds) => {
+  const summary = "This policy exempts refunds.";
+  const description = `AC1- The bank must review refunds above USD 100.\nAC2- The bank should not review refunds ${range}.`;
+  const snapshot = readProject({ ...initial, issues: [{ ...initial.issues[0]!, summary, description }] });
+  const report = checkProjectRules(snapshot, "SHOP-142", "AC1", "AC2");
+  expect(report.status).toBe("confirmation-required");
+  expect(report).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+  expect(report).toHaveProperty("comparison.questions", kinds.map(kind => expect.objectContaining({ kind })));
 });
 
 it("shows local wording changes under an unchanged contextual qualifier only for current revisions", () => {
@@ -114,24 +143,31 @@ it("keeps the original passages and asks for review beyond the rule comparison l
   expect(checkProjectRules(partial, "SHOP-142", "AC1", "AC2")).toMatchObject({ question: expect.stringContaining("incomplete") });
 });
 
-it("withholds conflicts for an incomplete Jira description", () => {
+it("withholds conflicts and questions about shared cases for an incomplete Jira description", () => {
   const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
-  const description = { type: "doc", content: [
-    paragraph("Domestic transfers only."),
-    paragraph("AC1- The bank must review payouts at least USD 5,000."),
-    paragraph("AC2- The bank must not review payouts at least USD 5,000."),
-    { type: "rule" },
-  ] };
-  const partial = readProject({ ...changed, issues: [{ ...issue, description }] });
+  const snapshot = (obligation: string) => readProject({ ...changed, issues: [{ ...issue, description: {
+    type: "doc", content: [
+      paragraph("Domestic transfers only."),
+      paragraph("AC1- The bank must review payouts at least USD 5,000."),
+      paragraph(`AC2- The bank ${obligation} review payouts at least USD 5,000.`),
+      { type: "rule" },
+    ],
+  } }] });
+  const partial = snapshot("must not");
   const changedContext = compareProjectRules(before, partial, "SHOP-142", "AC1");
   const pair = checkProjectRules(partial, "SHOP-142", "AC1", "AC2");
-  for (const result of [changedContext, pair]) {
+  const mixed = checkProjectRules(snapshot("should not"), "SHOP-142", "AC1", "AC2");
+  for (const result of [changedContext, pair, mixed]) {
     expect(result).toMatchObject({
       status: "confirmation-required", question: expect.stringContaining("incomplete"), after: { descriptionIncomplete: true },
     });
   }
   expect(changedContext).not.toHaveProperty("comparison");
   expect(pair).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+  expect(mixed).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+  expect(mixed).toHaveProperty("comparison.questions", [expect.objectContaining({
+    prompt: 'The passages say "must" and "should not". Is that difference intended?',
+  })]);
 });
 
 it("shows the changed amount beside the question when a Jira description is incomplete", () => {

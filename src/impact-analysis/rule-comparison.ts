@@ -36,7 +36,7 @@ type Value = { value: string; unit: string };
 type Boundary = Value & { beforeApplies: boolean; afterApplies: boolean };
 
 const numericTail = /(?<op>>=|<=|[><=≥≤]|\b(?:above|below|at\s+least|at\s+most|greater\s+than|more\s+than|less\s+than|equal\s+to)\b)\s*(?:(?<unit>[A-Z]{3}|[$€£¥])\s*)?(?<amount>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$/di;
-const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
+const exceptionTokens = /"[^"]*(?:"|$)|“[^”]*(?:”|$)|(?<![\p{L}\p{N}])'[^']*(?:'|$)|‘[^’]*(?:’|$)|(\b(?:unless|except(?:ing|ion(?:s)?)?|exempt(?:s|ing|ions?|ed)?|excluding|other\s+than|subject\s+to|provided\s+that)\b)/giu;
 const vagueTime = /\b(?:quickly|promptly|soon|timely|as soon as possible)\b/i;
 const unresolvedReference = /\b(?:it|its|they|their|them|you|your|we|our|us|he|she|him|her|his|i|me|my|this|that|these|those)\b/i;
 
@@ -292,7 +292,7 @@ function render(amount: bigint, unit: string): Value {
   return { value, unit };
 }
 
-function changedBoundaries(first: Interval, second: Interval, candidates: readonly bigint[], unit: string) {
+function changedBoundaries(first: Interval, second: Interval, candidates: readonly bigint[], unit: string): { boundary?: Boundary; boundaries?: Boundary[] } {
   const changed = candidates.flatMap(value => {
     const beforeApplies = contains(first, value);
     const afterApplies = contains(second, value);
@@ -308,7 +308,7 @@ function changedBoundaries(first: Interval, second: Interval, candidates: readon
   return { boundaries: [witness(lowest), witness(highest)] };
 }
 
-export function compareRules(before: string, after: string) {
+export function compareRules(before: string, after: string, { scopeUncertain = false } = {}) {
   if ([before, after].some(text => typeof text !== "string" || text.length > maxRulePassageLength || !text.trim())) {
     throw new Error(`Expected two nonempty rule passages of at most ${maxRulePassageLength.toLocaleString("en-US")} characters.`);
   }
@@ -389,13 +389,18 @@ export function compareRules(before: string, after: string) {
     } else {
       const [first, second] = ([[before, a], [after, b]] as const).map(([source, rule]) =>
         span(source, spanFor(rule, "obligation")?.start, (spanFor(rule, "polarity") ?? spanFor(rule, "obligation"))?.end));
+      const shared = witness ? `cases they share, such as ${witness.unit} ${witness.value}` : "the same cases";
+      const about = scopeUncertain ? "" : ` about ${shared}`;
       ask("ambiguity", `The passages say "${normalize(first?.text ?? "")}" and "${normalize(second?.text ?? "")
-      }" about ${witness ? `cases they share, such as ${witness.unit} ${witness.value}` : "the same cases"}. Is that difference intended?`, first, second);
+      }"${about}. Is that difference intended?`, first, second);
       overlap = "unknown";
     }
   }
   return {
     before, after, spans: { before: spans(a), after: spans(b) }, changes, questions,
-    evidence: { overlap, ...boundaries, ...(conflict && { conflict }) },
+    evidence: {
+      overlap: scopeUncertain ? "unknown" : overlap,
+      ...(!scopeUncertain && { ...boundaries, ...(conflict && { conflict }) }),
+    },
   };
 }

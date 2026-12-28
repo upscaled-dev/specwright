@@ -1366,6 +1366,53 @@ it("finds a named Jira criterion in a fresh process and rejects an incomplete pr
   } finally {rmSync(dir, { recursive: true, force: true });}
 });
 
+it("keeps the rule changes and asks for confirmation when a Jira exemption could change applicability", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "project-comparison-"));
+  try {
+    const cli = buildCli(dir);
+    const writeProject = (name: string, capturedAt: string, summary: string, description: string) => {
+      const file = path.join(dir, `${name}.json`);
+      writeFileSync(file, JSON.stringify({ version: 1, site: "example.atlassian.net", project: "SHOP", capturedAt, complete: true,
+        issues: [{ id: "10001", key: "SHOP-142", summary, description }],
+      }));
+      return file;
+    };
+    const report = (...args: string[]) => {
+      const result = spawnSync(process.execPath, [cli, ...args], { cwd: dir, encoding: "utf8", timeout: 10000 });
+      expect(result).toMatchObject({ status: 0, stderr: "" });
+      return JSON.parse(result.stdout);
+    };
+    const required = "The bank must review refunds above USD 100.";
+    const advised = "The bank should not review refunds above USD 100.";
+    const firstCapture = "2026-12-01T12:00:00.000Z";
+    const checked = report("--check", writeProject("checked", firstCapture, "Refunds of USD 100.01 are exempt.",
+      `AC1- ${required}\nAC2- ${advised}`), "SHOP-142", "AC1", "AC2");
+    expect(checked).toMatchObject({ status: "confirmation-required", mode: "same-snapshot",
+      question: "Does the surrounding restriction or exemption apply to this rule?",
+      comparison: {
+        changes: [{ field: "obligation", before: { text: "must" }, after: { text: "should" } },
+          { field: "polarity", before: null, after: { text: "not" } }],
+        questions: [{ kind: "ambiguity", prompt: 'The passages say "must" and "should not". Is that difference intended?',
+          before: { text: "must" }, after: { text: "should not" } }],
+      },
+    });
+    expect(checked.comparison.evidence).toEqual({ overlap: "unknown" });
+
+    const exemption = "This policy exempts refunds.";
+    const before = writeProject("before", firstCapture, exemption, `AC1- ${required}`);
+    const after = writeProject("after", "2026-12-02T12:00:00.000Z", exemption, `AC1- ${required.replace("above", "at least")}`);
+    const compared = report("--compare", before, after, "SHOP-142", "AC1");
+    expect(compared).toMatchObject({ status: "confirmation-required", mode: "revisions",
+      before: { qualification: exemption }, after: { qualification: exemption },
+      comparison: {
+        changes: [{ field: "boundary", before: { text: "above USD 100" }, after: { text: "at least USD 100" } }],
+        spans: { before: { boundary: { start: required.indexOf("above"), end: required.length - 1, text: "above USD 100" } } },
+      },
+    });
+    expect(compared.comparison.evidence).toEqual({ overlap: "unknown" });
+  } finally {rmSync(dir, { recursive: true, force: true });}
+});
+
 it("keeps the original Visa failure and its verification together without linking Amex through wording", () => {
   const file = path.join(__dirname, "example", "history.json");
   const history = (...args: string[]) => JSON.parse(runImpact(["--history", file, ...args]));

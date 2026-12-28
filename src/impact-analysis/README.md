@@ -159,7 +159,7 @@ Amounts are exact to the cent in USD, EUR, GBP, CAD and AUD. Two steps such as �
 
 A change in one direction returns a single `evidence.boundary`. Switching from “above GBP 19” to “below GBP 19” returns two examples in `evidence.boundaries`, one for each direction.
 
-When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If an unchanged part of the story might limit the rule, `confirmation-required` includes the local changes with unknown overlap. An incomplete description is handled the same way, with a question to check the criteria in Jira. An uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
+When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If the summary, context or another criterion might limit the rule, `confirmation-required` includes the local changes with unknown overlap. An incomplete description prompts you to check the criteria in Jira. In both cases, questions can flag differences in wording and leave applicability open. An uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
 
 ## Review defect history
 

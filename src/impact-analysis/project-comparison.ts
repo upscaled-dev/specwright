@@ -71,14 +71,10 @@ function compare(before: Snapshot, after: Snapshot, key: string, criterion: stri
     return { ...confirm(incomplete ?? `Review the original criteria. One or both rule passages exceed the ${
       maxRulePassageLength.toLocaleString("en-US")}-character comparison limit.`), mode };
   }
-  const comparison = compareRules(left.wording, right.wording);
-  if (incomplete || left.qualification || right.qualification) {
-    return {
-      ...confirm(incomplete ?? "Does the surrounding restriction or exemption apply to this rule?"),
-      mode,
-      comparison: { ...comparison, evidence: { overlap: "unknown" as const } },
-    };
-  }
+  const question = incomplete ?? (left.qualification || right.qualification
+    ? "Does the surrounding restriction or exemption apply to this rule?" : undefined);
+  const comparison = compareRules(left.wording, right.wording, { scopeUncertain: !!question });
+  if (question) {return { ...confirm(question), mode, comparison };}
   // A reversal across revisions is a change. Only simultaneous rules can conflict.
   if (!paired) {delete comparison.evidence.conflict;}
   return { status: "compared", mode, before: left, after: right, comparison };
