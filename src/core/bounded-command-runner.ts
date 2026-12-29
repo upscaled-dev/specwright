@@ -7,6 +7,7 @@ import { errMsg, plural } from "../utils/text";
 import { tokenizeExecutableCommand } from "../utils/shell";
 import type { Logger } from "../utils/logger";
 import type { TerminationLease } from "./execution-admission";
+import { possibleLateOrphan, readPosixProcesses, type PosixProcess } from "./posix-process-tree";
 import { playwrightCliInvocation, stopPlaywrightCli, PLAYWRIGHT_STOP_GRACE_MS } from "./playwright-cli-cancellation";
 import {
   readProcessIdentity,
@@ -119,7 +120,7 @@ export interface BoundedCommandResult {
   readonly returnCode: number;
   readonly outputStreamed?: boolean;
   readonly missingExecutable?: string;
-  /** A recorded process outlived termination. Set only together with terminationLease. */
+  /** Teardown could not be confirmed. Set together with terminationLease. */
   readonly terminationFailure?: string | undefined;
   readonly terminationLease?: TerminationLease | undefined;
 }
@@ -279,9 +280,8 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         env: { ...process.env, ...(extraEnv ?? {}) },
         stdio: cooperative ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       });
-      // Windows terminates the tree only on cancellation, and only an identity captured while the
-      // process is alive lets the later survivor probe tell this tree from a reused pid. The query
-      // runs beside the command and is never awaited on the run path.
+      // Capture the Windows root while the process is alive so later inventories can rule out a
+      // reused pid. This query runs beside the command and is only awaited on cancellation.
       const windowsIdentity = process.platform === "win32" &&
         cancellation !== undefined &&
         child.pid !== undefined
@@ -380,19 +380,11 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         // holds something the hook left behind, on Linux possibly an exited process not yet reaped.
         const hookLeftovers = shell && exitCode === 0 && process.platform !== "win32" &&
           child.pid !== undefined && processGroupExists(child.pid);
-        termination = (cancelled && cooperative !== undefined
-          // A clean stop proves only the CLI's own exit; on POSIX its group is still checked, as it
-          // is after a normal exit.
-          ? stopPlaywrightCli(child, shutdown).then((stopped) => (stopped && process.platform === "win32"
-            ? undefined
-            : terminateOwnedTree(child, logger, windowsIdentity, shutdown)))
-          : terminateOwnedTree(child, logger, windowsIdentity, shutdown))
+        const stopCli = cancelled && cooperative !== undefined ? () => stopPlaywrightCli(child, shutdown) : undefined;
+        termination = terminateOwnedTree(child, logger, windowsIdentity, cancelled, shutdown, stopCli)
           // Bookkeeping that throws proves nothing about the tree, and a run left unsettled would
           // hold the execution slot for the rest of the session.
-          .catch((error: unknown) => releaseUnproven(
-            logger,
-            `Process termination could not be confirmed: ${errMsg(error)}.`
-          ))
+          .catch((error: unknown) => unconfirmedStop(`Process termination could not be confirmed: ${errMsg(error)}.`))
           .then((outcome) => {
             if (outcome !== undefined) {
               logger.error(outcome.failure, { command, workingDir });
@@ -536,12 +528,56 @@ async function terminatePosixTree(pid: number, logger: Logger, shutdown?: AbortS
   return { failure, lease: { kind: "posix-group", pgid: pid, failure } };
 }
 
-/** Proof or release: an unproven termination frees the slot and logs why. */
-function releaseUnproven(logger: Logger, reason: string): undefined {
-  const monitor = process.platform === "win32" ? "Task Manager" : "your system's process monitor";
-  logger.warn(`${reason} Cancellation was released without that proof. If Playwright or browser ` +
-    `processes remain, end them in ${monitor}.`);
-  return undefined;
+function unconfirmedStop(failure: string): TerminationOutcome {
+  return { failure, lease: { kind: "unconfirmed-stop", failure } };
+}
+
+async function cancelPosixTree(
+  child: ChildProcess,
+  pid: number,
+  logger: Logger,
+  shutdown: AbortSignal | undefined,
+  stopCli: (() => Promise<boolean>) | undefined
+): Promise<TerminationOutcome | undefined> {
+  let before: readonly PosixProcess[];
+  try {before = await readPosixProcesses();}
+  catch (error) {
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    return unconfirmedStop(`Process-tree termination could not be confirmed: ${errMsg(error)}.`);
+  }
+  const root = before.find((row) => row.pid === pid && row.parentPid === process.pid && row.groupId === pid);
+  if (!root) {
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    return unconfirmedStop("Process-tree termination could not be confirmed: the owned POSIX root was not in the inventory.");
+  }
+  const tracked = treeMembers(before, [root]);
+  await stopCli?.();
+  const group = await terminatePosixTree(pid, logger, shutdown);
+
+  // After the group exits, surviving detached children may have been reparented. Check each
+  // recorded creation identity against a fresh inventory before signaling its individual pid.
+  let current = (await readPosixProcesses()).filter(({ running }) => running);
+  const owned = treeMembers(current, survivingMembers(current, tracked));
+  const otherGroups = new Set(current.filter((row) => row.groupId !== pid).map((row) => row.pid));
+  const remaining = owned.filter((member) => otherGroups.has(member.pid));
+  for (const member of remaining) {
+    try {process.kill(member.pid, "SIGKILL");}
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+        logger.warn(`Could not stop a detached process: ${errMsg(error)}.`);
+      }
+    }
+  }
+  if (remaining.length > 0) {
+    await delay(PROCESS_GROUP_POLL_MS);
+    current = (await readPosixProcesses()).filter(({ running }) => running);
+    const survivors = survivingMembers(current, remaining);
+    if (survivors.length > 0) {return unconfirmedStop(survivorFailure(survivors));}
+  }
+  if (await possibleLateOrphan(root, before, current, owned, tracked)) {
+    return unconfirmedStop("Process-tree termination could not be confirmed: a process detached during Stop and its ownership could not be verified.");
+  }
+  return group;
 }
 
 /** taskkill's own verdict on one attempt: undefined when it reported the tree terminated. */
@@ -606,14 +642,15 @@ function unpinned(reason: string): string {
 
 /** A table to confirm against, or the reason this attempt has none. Read at the moment it fails. */
 type TableProbe =
-  | { readonly kind: "table"; readonly rows: readonly ProcessEntry[] }
+  | { readonly kind: "table"; readonly rows: readonly ProcessEntry[]; readonly queriedAt: number }
   | { readonly kind: "unconfirmed"; readonly failure: string };
 
 async function probeTable(deadline: number): Promise<TableProbe> {
-  const remaining = deadline - Date.now();
+  const queriedAt = Date.now();
+  const remaining = deadline - queriedAt;
   if (remaining <= 0) {return { kind: "unconfirmed", failure: WINDOW_ELAPSED };}
   const probe = await withDeadline(readProcessTable().then(
-    (rows): TableProbe => ({ kind: "table", rows }),
+    (rows): TableProbe => ({ kind: "table", rows, queriedAt }),
     (error: unknown): TableProbe => ({
       kind: "unconfirmed",
       failure: "Process-tree termination could not be confirmed: the Windows process table could " +
@@ -660,19 +697,47 @@ function unprovenFailure(reason: string, members: readonly ProcessMember[]): str
     `${plural(members.length, "process", "processes")} remain unproven: ${listedPids(members)}.`;
 }
 
+function trackWindowsTree(
+  before: Extract<TableProbe, { kind: "table" }>,
+  root: ProcessIdentity
+): (probe: Extract<TableProbe, { kind: "table" }>) => { members: readonly ProcessMember[]; ambiguous: boolean } {
+  let observed = treeMembers(before.rows, [root]);
+  const pinnedThrough = new Map(observed.filter(({ creationDate }) => creationDate !== undefined)
+    .map(({ pid }) => [pid, before.queriedAt]));
+  return (probe) => {
+    observed = treeMembers(probe.rows, observed, (parent, child) => {
+      // Windows retains the original parent PID. If it has since vanished, follow the link only
+      // when the child started before an inventory that still showed the pinned parent alive.
+      const seen = pinnedThrough.get(parent.pid);
+      return seen !== undefined && child.creationDate !== undefined && child.creationDate < seen;
+    });
+    const survivors = survivingMembers(probe.rows, observed);
+    const rows = new Map(probe.rows.map((row) => [row.pid, row]));
+    const known = new Map(survivors.map((member) => [member.pid, member]));
+    const observedAt = Date.now();
+    const ambiguous = probe.rows.some(({ pid, parentPid, creationDate }) => {
+      const seen = pinnedThrough.get(parentPid);
+      return seen !== undefined && !rows.has(parentPid) && !known.has(pid) &&
+        (creationDate === undefined || (creationDate >= seen && creationDate <= observedAt));
+    });
+    for (const { pid, creationDate } of survivors) {
+      if (creationDate !== undefined && rows.get(pid)?.creationDate === creationDate) {
+        pinnedThrough.set(pid, probe.queriedAt);
+      }
+    }
+    return { members: survivors, ambiguous };
+  };
+}
+
 /**
- * Membership is fixed from a snapshot taken before the kill, because a killed tree can no longer be
- * walked; afterwards each recorded identity is checked for itself. Only a recorded member that a
- * live table still lists after cleanup blocks the run. An unreadable first confirmation releases
- * without proof; once a survivor is confirmed, later unreadable probes retain its identity.
- * Membership is therefore only as complete as that snapshot: a process whose own parent had
- * already exited is not enrolled, because nothing links it to this run any more. Leaving that tail
- * out is the price of never enrolling a stranger's process.
+ * Pin the tree before stopping it and recheck recorded identities and provable descendants from
+ * each fresh table. Unreadable confirmation keeps the tracked identities blocked.
  */
 async function terminateWindowsTree(
   child: ChildProcess,
   identity: Promise<RootCapture>,
-  logger: Logger
+  logger: Logger,
+  stopCli?: () => Promise<boolean>
 ): Promise<TerminationOutcome | undefined> {
   const pid = child.pid;
   if (pid === undefined) {return undefined;}
@@ -681,51 +746,69 @@ async function terminateWindowsTree(
     { reason: "the identity query did not answer within the confirmation window" };
   // Without a captured identity nothing can tell this tree from a reused pid afterwards.
   if (!("identity" in capture)) {
-    stopOwnedRoot(child, logger);
-    return releaseUnproven(logger, unpinned(capture.reason));
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    return unconfirmedStop(unpinned(capture.reason));
   }
   const root = capture.identity;
   const before = await probeTable(deadline);
   if (before.kind === "unconfirmed") {
-    stopOwnedRoot(child, logger);
-    return releaseUnproven(logger, before.failure);
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    return unconfirmedStop(before.failure);
   }
   if (!rootMatches(before.rows, root)) {
-    stopOwnedRoot(child, logger);
-    return releaseUnproven(logger, "The owned root no longer has its captured identity in the Windows process table.");
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    return unconfirmedStop("The owned root no longer has its captured identity in the Windows process table.");
   }
-  let members = treeMembers(before.rows, [root]);
+  const track = trackWindowsTree(before, root);
+  let { members, ambiguous } = track(before);
+  const blocked = (failure: string): TerminationOutcome => (ambiguous
+    ? unconfirmedStop("Process-tree termination could not be confirmed: a process appeared during Stop and its ownership could not be verified.")
+    : { failure, lease: { kind: "windows-tree", pid, root, survivors: members, failure } });
+  const settled = (): TerminationOutcome | undefined => (members.length || ambiguous ? blocked(survivorFailure(members)) : undefined);
+  if (stopCli) {
+    // The IPC acknowledgement and close establish only the CLI's exit. Confirm the earlier
+    // inventory before releasing, and check the root again before sending any numeric kill.
+    const stopped = await stopCli();
+    const after = await probeTable(deadline);
+    if (after.kind === "unconfirmed") {
+      if (!stopped) {stopOwnedRoot(child, logger);}
+      const failure = unprovenFailure(after.failure, members);
+      return blocked(failure);
+    }
+    ({ members, ambiguous } = track(after));
+    if (members.length === 0) {return settled();}
+    if (!rootMatches(after.rows, root)) {
+      if (!stopped) {stopOwnedRoot(child, logger);}
+      return settled();
+    }
+  }
   const first = await killAndProbe(pid, deadline);
   if (first.probe.kind === "unconfirmed") {
-    return releaseUnproven(logger, detailed(unprovenFailure(first.probe.failure, members), first.killed));
+    const failure = detailed(unprovenFailure(first.probe.failure, members), first.killed);
+    return blocked(failure);
   }
-  const remaining = survivingMembers(first.probe.rows, members);
+  ({ members, ambiguous } = track(first.probe));
   // A confirmed-empty tree is released whatever taskkill reported: exit code 128 means it found
   // nothing left to kill, which is exactly the state the probe just proved.
-  if (remaining.length === 0) {return undefined;}
-  members = treeMembers(first.probe.rows, remaining);
+  if (members.length === 0) {return settled();}
   // A fresh retry inventory prevents taskkill from targeting a reused numeric root PID.
   const retry = await probeTable(deadline);
   if (retry.kind === "unconfirmed") {
     const failure = unprovenFailure(retry.failure, members);
-    return { failure, lease: { kind: "windows-tree", pid, root, survivors: members, failure } };
+    return blocked(failure);
   }
-  const retrySurvivors = survivingMembers(retry.rows, members);
-  if (retrySurvivors.length === 0) {return undefined;}
-  members = treeMembers(retry.rows, retrySurvivors);
+  ({ members, ambiguous } = track(retry));
+  if (members.length === 0) {return settled();}
   if (!rootMatches(retry.rows, root)) {
-    const failure = survivorFailure(members);
-    return { failure, lease: { kind: "windows-tree", pid, root, survivors: members, failure } };
+    return settled();
   }
   const second = await killAndProbe(pid, deadline);
   if (second.probe.kind === "unconfirmed") {
     const failure = detailed(unprovenFailure(second.probe.failure, members), second.killed);
-    return { failure, lease: { kind: "windows-tree", pid, root, survivors: members, failure } };
+    return blocked(failure);
   }
-  const survivors = survivingMembers(second.probe.rows, members);
-  if (survivors.length === 0) {return undefined;}
-  const failure = detailed(survivorFailure(survivors), second.killed);
-  return { failure, lease: { kind: "windows-tree", pid, root, survivors, failure } };
+  ({ members, ambiguous } = track(second.probe));
+  return members.length || ambiguous ? blocked(detailed(survivorFailure(members), second.killed)) : undefined;
 }
 
 function detailed(failure: string, killed: string | undefined): string {
@@ -737,10 +820,12 @@ function terminateOwnedTree(
   child: ChildProcess,
   logger: Logger,
   identity: Promise<RootCapture>,
-  shutdown?: AbortSignal
+  cancelled: boolean,
+  shutdown?: AbortSignal,
+  stopCli?: () => Promise<boolean>
 ): Promise<TerminationOutcome | undefined> {
   if (child.pid === undefined) {return Promise.resolve(undefined);}
   return process.platform === "win32"
-    ? terminateWindowsTree(child, identity, logger)
-    : terminatePosixTree(child.pid, logger, shutdown);
+    ? terminateWindowsTree(child, identity, logger, stopCli)
+    : cancelled ? cancelPosixTree(child, child.pid, logger, shutdown, stopCli) : terminatePosixTree(child.pid, logger, shutdown);
 }

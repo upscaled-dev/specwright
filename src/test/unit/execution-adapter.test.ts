@@ -125,8 +125,10 @@ describe("runIntentWithObserver", () => {
     const onBegin = vi.fn();
     const onTestEnd = vi.fn();
     const result = completion();
+    const retry = { ...result.results[0]!, outcome: "failed" as const };
     const events: ExecutionEvent[] = [
       { kind: "begin", total: 3 },
+      { kind: "case-finished", result: retry, completed: 1, total: 3, provisional: true },
       { kind: "case-finished", result: result.results[0]!, completed: 1, total: 3 },
     ];
 
@@ -140,7 +142,8 @@ describe("runIntentWithObserver", () => {
     );
 
     expect(onBegin).toHaveBeenCalledWith(3);
-    expect(onTestEnd).toHaveBeenCalledWith(
+    expect(onTestEnd).toHaveBeenNthCalledWith(1, scenarioResultFromExecution(retry), 1, 3, true);
+    expect(onTestEnd).toHaveBeenNthCalledWith(2,
       scenarioResultFromExecution(result.results[0]!),
       1,
       3

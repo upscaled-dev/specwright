@@ -35,9 +35,12 @@ function targetSpecLines(data: BddFileData, gherkinLine: number): number[] {
 }
 
 interface ChildTracking {
-  childIds: Set<string>;
+  children: Map<string, vscode.DebugSession>;
   expectedRootId?: string;
   rootSession?: vscode.DebugSession;
+  rootTerminated?: true;
+  rootStop?: Promise<DebugTerminationResult>;
+  childStop?: Promise<DebugTerminationResult>;
 }
 
 export type DebugTerminationResult =
@@ -70,7 +73,7 @@ export class BreakpointMirror {
     Array<(result: DebugTerminationResult) => void>
   >();
   private readonly completed = new Map<string, DebugTerminationResult>();
-  private readonly stoppingNaturally = new Set<string>();
+  private readonly stopOnStart = new Set<string>();
   private disposed = false;
   private counter = 0;
   private readonly subscriptions: vscode.Disposable[];
@@ -99,7 +102,7 @@ export class BreakpointMirror {
           const existing = this.childSessions.get(ownId);
           if (!existing) {
             this.childSessions.set(ownId, {
-              childIds: new Set(),
+              children: new Map(),
               expectedRootId: session.id,
               rootSession: session,
             });
@@ -110,6 +113,9 @@ export class BreakpointMirror {
             existing.expectedRootId = session.id;
             existing.rootSession = session;
           }
+          if (this.childSessions.get(ownId)?.rootSession?.id === session.id && this.stopOnStart.delete(ownId)) {
+            this.stopNaturally(ownId);
+          }
           return;
         }
         const tracked = this.findTrackedAncestor(session);
@@ -118,10 +124,10 @@ export class BreakpointMirror {
         }
         let tracking = this.childSessions.get(tracked.mirrorId);
         if (!tracking) {
-          tracking = { childIds: new Set(), expectedRootId: tracked.rootSession.id };
+          tracking = { children: new Map(), expectedRootId: tracked.rootSession.id };
           this.childSessions.set(tracked.mirrorId, tracking);
         }
-        tracking.childIds.add(session.id);
+        tracking.children.set(session.id, session);
       }),
       debugApi.onDidTerminateDebugSession((session) => {
         const ownId = session.configuration?.[BreakpointMirror.SESSION_KEY] as unknown;
@@ -130,7 +136,10 @@ export class BreakpointMirror {
           // A copied mirror key is not identity. Only the exact root id recorded by the root's own
           // start event can prove that this mirror's debug session terminated.
           if (tracking?.rootSession?.id === session.id) {
-            this.release(ownId);
+            if (tracking.rootTerminated) {return;}
+            tracking.rootTerminated = true;
+            if (tracking.children.size === 0) {this.release(ownId);}
+            else {this.stopNaturally(ownId);}
             return;
           }
         }
@@ -139,14 +148,14 @@ export class BreakpointMirror {
           return;
         }
         const tracking = this.childSessions.get(tracked.mirrorId);
-        if (!tracking) {
+        if (!tracking?.children.delete(session.id)) {
           return;
         }
-        tracking.childIds.delete(session.id);
-        if (tracking.childIds.size > 0 || tracking.rootSession === undefined) {
+        if (tracking.children.size > 0 || tracking.rootSession === undefined) {
           return;
         }
-        this.stopNaturally(tracked.mirrorId);
+        if (tracking.rootTerminated) {this.release(tracked.mirrorId);}
+        else {this.stopNaturally(tracked.mirrorId);}
       }),
       // VS Code initializes `debug.breakpoints` lazily; without a listener it can read as empty
       // until the breakpoints API activates, so the first debug after a window reload would
@@ -264,6 +273,10 @@ export class BreakpointMirror {
     return result;
   }
 
+  public hasTrackedSessions(mirrorId: string): boolean {
+    return this.childSessions.has(mirrorId);
+  }
+
   public async shutdown(): Promise<DebugTerminationResult[]> {
     const mirrorIds = [...this.mirrors.keys()];
     const results = await Promise.all(mirrorIds.map((mirrorId) => this.forceStop(mirrorId)));
@@ -282,25 +295,24 @@ export class BreakpointMirror {
     const tracking = this.childSessions.get(mirrorId);
     const root = tracking?.rootSession;
     if (!root) {
+      // A launch may still attach after cancellation. Keep its mirror so its own root can be stopped.
+      this.stopOnStart.add(mirrorId);
       return {
         confirmed: false,
         failure: "Debug-session termination could not be confirmed because no tracked root session was available.",
       };
     }
-    // stopDebugging resolving confirms that VS Code accepted the request, not that the debug
-    // adapter and its descendants have terminated. The root termination event is the release proof.
+    const phase = tracking.rootTerminated ? "childStop" : "rootStop";
+    const sessions = tracking.rootTerminated ? [...tracking.children.values()] : [root];
+    return tracking[phase] ??= this.stopSessions(mirrorId, sessions);
+  }
+
+  private async stopSessions(mirrorId: string, sessions: readonly vscode.DebugSession[]): Promise<DebugTerminationResult> {
+    // The stop request confirms acceptance. Each tracked session must report termination.
     const terminated = this.waitForRelease(mirrorId);
-    let stop: Promise<void>;
-    try {
-      stop = Promise.resolve(this.debugApi.stopDebugging(root));
-    } catch (error) {
-      return {
-        confirmed: false,
-        failure: `Debug-session termination failed: ${errorMessage(error)}`,
-      };
-    }
+    const stop = Promise.resolve().then(() => Promise.all(sessions.map(async (session) => this.debugApi.stopDebugging(session))));
     const rejected = stop.then<never, DebugTerminationResult>(
-      () => new Promise<never>(() => { /* wait for the root termination event */ }),
+      () => new Promise<never>(() => { /* wait for the tracked termination events */ }),
       (error: unknown) => ({
         confirmed: false,
         failure: `Debug-session termination failed: ${errorMessage(error)}`,
@@ -322,8 +334,6 @@ export class BreakpointMirror {
   }
 
   private stopNaturally(mirrorId: string): void {
-    if (this.stoppingNaturally.has(mirrorId)) {return;}
-    this.stoppingNaturally.add(mirrorId);
     this.stopTrackedRoot(mirrorId).then(
       (result) => {
         if (result.confirmed) {
@@ -366,7 +376,7 @@ export class BreakpointMirror {
     result: DebugTerminationResult = { confirmed: true }
   ): void {
     this.childSessions.delete(mirrorId);
-    this.stoppingNaturally.delete(mirrorId);
+    this.stopOnStart.delete(mirrorId);
     this.complete(mirrorId, result);
     const keys = this.mirrors.get(mirrorId);
     if (!keys) {
@@ -419,7 +429,7 @@ export class BreakpointMirror {
     }
     this.releaseWaiters.clear();
     this.completed.clear();
-    this.stoppingNaturally.clear();
+    this.stopOnStart.clear();
     this.childSessions.clear();
     const all = [...this.sharedByLine.values()].map((shared) => shared.breakpoint);
     if (all.length > 0) {

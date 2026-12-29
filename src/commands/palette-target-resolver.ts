@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { discoveryWarning } from "../ui/discovery-warnings";
 import { isOutlineExampleRow, scenarioDisplayName } from "../parsers/feature-parser";
 import { scenarioScope } from "../parsers/gherkin-slice";
 import type { OutlineExampleRow, ParsedFeature, PlaywrightBddExtensionContext } from "../types";
@@ -19,8 +20,7 @@ interface ParsedFeatureTarget extends FeatureTarget {
   parsed: ParsedFeature;
 }
 
-// An outline header names the whole outline and carries no line: a declaration line has no generated
-// spec line to target, so the runner greps the outline title and runs every row.
+// An outline declaration line identifies the owned rows, including when titles repeat across rules.
 interface PaletteScenarioTarget {
   filePath: string;
   lineNumber?: number | undefined;
@@ -33,7 +33,6 @@ interface ScenarioScope {
   end: number;
   target: PaletteScenarioTarget;
   rows: OutlineExampleRow[];
-  outlineLineNumber?: number;
 }
 
 function activeFeatureEditor(): vscode.TextEditor | undefined {
@@ -64,6 +63,8 @@ async function pickFeatureTarget(
     vscode.window.showInformationMessage("No feature files were discovered.");
     return undefined;
   }
+  const warning = discoveryWarning(discovery.diagnostics);
+  if (warning) {vscode.window.showWarningMessage(warning);}
   const picked = await vscode.window.showQuickPick(
     files.map((filePath) => ({
       label: path.basename(filePath),
@@ -131,15 +132,14 @@ function scenarioScopes(target: ParsedFeatureTarget): ScenarioScope[] {
   for (const [lineNumber, { outlineName, rows }] of outlines) {
     scopes.push({
       ...scenarioScope(lines, lineNumber),
-      target: { filePath: target.filePath, scenarioName: outlineName, outlineName },
+      target: { filePath: target.filePath, lineNumber, scenarioName: outlineName, outlineName },
       rows,
-      outlineLineNumber: lineNumber,
     });
   }
   return scopes;
 }
 
-function scenarioAtCursor(target: ParsedFeatureTarget, exactOutline = false): PaletteScenarioTarget | undefined {
+function scenarioAtCursor(target: ParsedFeatureTarget): PaletteScenarioTarget | undefined {
   const cursorLine = target.cursorLine;
   if (cursorLine === undefined) {return undefined;}
   const scopes = scenarioScopes(target);
@@ -154,10 +154,7 @@ function scenarioAtCursor(target: ParsedFeatureTarget, exactOutline = false): Pa
       };
     }
   }
-  const scope = scopes.find((scope) => scope.start <= cursorLine && cursorLine <= scope.end);
-  return exactOutline && scope?.outlineLineNumber !== undefined
-    ? { ...scope.target, lineNumber: scope.outlineLineNumber }
-    : scope?.target;
+  return scopes.find((scope) => scope.start <= cursorLine && cursorLine <= scope.end)?.target;
 }
 
 export function resolveContextScenario(
@@ -172,7 +169,7 @@ export function resolveContextScenario(
     cursorLine: editor.selection.active.line,
     text,
     parsed,
-  }, true);
+  });
   return target ? { ...target, sourceFingerprint: sourceTextFingerprint(text) } : undefined;
 }
 

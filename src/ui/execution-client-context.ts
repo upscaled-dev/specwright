@@ -1,4 +1,7 @@
 import { snapshotRunIntent, type RunIntent } from "../core/run-contracts";
+import type { ImpactRunReview } from "../impact-analysis/run-review";
+import type { RuntimeObservationRequest } from "../core/runtime-observation-capture";
+import type { SuiteBenchmarkTrial } from "../core/suite-benchmark-trial";
 import type { BatchSelection, PreflightDecision } from "../traceability/contracts";
 import type { ScenarioRef } from "../traceability/scenario-ref";
 
@@ -17,6 +20,14 @@ export interface ExecutionClientContext {
   readonly initiatedBy?: RunInitiator | undefined;
   readonly artifactOwnership?: readonly ScenarioRef[] | undefined;
   readonly preflightCurrent?: () => boolean;
+  readonly impact?: ImpactExecutionCapture;
+  readonly suiteBenchmark?: SuiteBenchmarkTrial;
+}
+
+export interface ImpactExecutionCapture {
+  readonly review: ImpactRunReview;
+  readonly verify: (signal: AbortSignal) => Promise<void>;
+  readonly runtime?: RuntimeObservationRequest;
 }
 
 export interface ClientRunIntent extends RunIntent {

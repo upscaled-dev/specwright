@@ -40,6 +40,7 @@ describe("WorkspaceOverview", () => {
     const ensure = vi.fn().mockResolvedValue(true);
     const provider = Object.assign(Object.create(PlaywrightBddTestProvider.prototype), {
       discoveryLifecycle: { ensure },
+      discoveryWarnings: { message: undefined },
       scenarioByTestId: new Map([
         ["plain", { name: "Plain", filePath: "/ws/a.feature", isScenarioOutline: false }],
         ["row-1", { name: "Row one", filePath: "/ws/a.feature", lineNumber: 12, isScenarioOutline: true, outlineLineNumber: 8, examplesBlockLineNumber: 12 }],
@@ -145,7 +146,7 @@ describe("WorkspaceOverview", () => {
     const pending = new Promise<{ definitions: number; unmatched: number }>((resolve) => {release = resolve;});
     const registry = { onDidChangeStepHealth: health.event, stepsPanelActive: true,
       cachedStepUsageSummary: vi.fn().mockReturnValueOnce(pending).mockResolvedValue({ definitions: 2, unmatched: 1 }) };
-    const snapshot = vi.fn().mockResolvedValueOnce({ features: 1, scenarios: 1, examples: 32 })
+    const snapshot = vi.fn().mockResolvedValueOnce({ features: 1, scenarios: 1, examples: 32, warning: "Skipped <bad>.feature" })
       .mockResolvedValue({ features: 2, scenarios: 2, examples: 32 });
     const history = vi.fn().mockResolvedValue({ recent: [completeRun], totals: summarizeInsightRun(completeRun), notice: "" });
     const changed = new vscode.EventEmitter<"recorded" | "changed">();
@@ -157,6 +158,7 @@ describe("WorkspaceOverview", () => {
       overview.open();
       await vi.waitFor(() => expect(panel().webview.html).toContain("Pass rate: 80.0%"));
       expect(panel().webview.html).toContain(">32</strong>Examples");
+      expect(panel().webview.html).toContain("Skipped &lt;bad&gt;.feature");
       expect(panel().webview.html).toContain("Loading…");
       expect(panel().webview.html).toContain("Local failure evidence is unavailable");
       expect(panel().webview.html).toContain("Browse Steps");
@@ -168,6 +170,7 @@ describe("WorkspaceOverview", () => {
       await vi.waitFor(() => expect(panel().webview.html).toContain("1 unmatched step"));
       expect(panel().webview.html).toContain(">2</strong>Scenarios");
       expect(panel().webview.html).not.toContain("Browse Steps");
+      expect(panel().webview.html).not.toContain("Skipped");
       expect(snapshot).toHaveBeenCalledTimes(2);
       expect(snapshot).toHaveBeenLastCalledWith("presentation");
       expect(registry.cachedStepUsageSummary).toHaveBeenCalledTimes(2);

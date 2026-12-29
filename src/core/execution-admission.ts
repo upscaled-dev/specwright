@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "../utils/logger";
-import { errorMessage, plural } from "../utils/text";
+import { errorMessage, plural, truncate } from "../utils/text";
 import { isCanonicalBootId, systemBootId } from "./system-boot-id";
 import {
   readProcessTable,
@@ -13,6 +13,8 @@ import {
   type ProcessMember,
 } from "./windows-process-tree";
 import { processGroupExists } from "./bounded-command-runner";
+import { executionStorageRoot } from "./execution-namespace";
+import { LEGACY_SCHEMA_PROFILE } from "./run-contracts";
 
 const MAX_ADMISSION_ENTRIES = 256;
 const MAX_ADMISSION_RECORDS = 64;
@@ -26,10 +28,15 @@ const END_LEFTOVER_PROCESSES =
   "End the leftover processes in Task Manager, then run again. If they cannot be ended, restart " +
   "the computer to terminate them, then try again.";
 const STORAGE_REPAIR =
-  "close every VS Code window, move the execution-admission directory out of this extension's " +
-  "globalStorage directory as a backup, then reopen VS Code and retry.";
+  "close every VS Code window, move the execution-admission directory and its copy under " +
+  `${executionStorageRoot("", { engine: "legacy-direct", schemaProfile: LEGACY_SCHEMA_PROFILE })} ` +
+  "out of this extension's globalStorage as a backup, then reopen VS Code and retry.";
 
 export type TerminationLease = (
+  | {
+      readonly kind: "unconfirmed-stop";
+      readonly failure: string;
+    }
   | {
       readonly kind: "posix-group";
       readonly pgid: number;
@@ -41,8 +48,8 @@ export type TerminationLease = (
       /** The spawned root pinned to its creation instant. Diagnostic. */
       readonly root?: ProcessIdentity | undefined;
       /**
-       * The tree members a live process table still listed after the second kill, never empty.
-       * The lease clears once a fresh table shows none of them.
+       * Tracked tree members whose termination has not been confirmed. The lease clears
+       * once a fresh table shows none of them.
        */
       readonly survivors: readonly ProcessMember[];
       readonly failure: string;
@@ -120,6 +127,7 @@ function readLease(value: unknown): StoredLease | "unprovable" | undefined {
   if (candidate["bootId"] !== undefined && !isCanonicalBootId(candidate["bootId"])) {return undefined;}
   if (candidate["cohort"] !== undefined &&
     (candidate["kind"] !== "windows-tree" || !readsAsCohort(candidate["cohort"]))) {return undefined;}
+  if (candidate["kind"] === "unconfirmed-stop") {return candidate as StoredLease;}
   if (candidate["kind"] === "posix-group") {
     return isPid(candidate["pgid"]) ? candidate as StoredLease : undefined;
   }
@@ -271,9 +279,14 @@ const RECOVERY_TEXT: Record<AdmissionRecovery, string> = {
   repair: `To repair execution admission storage, ${STORAGE_REPAIR}`,
 };
 
-function recoveryPolicy(lease: TerminationLease | undefined): AdmissionRecovery {
-  if (lease === undefined) {return "repair";}
-  return lease.kind === "posix-group" ? "process" : "windows-tree";
+function recoveryText(lease: TerminationLease | undefined): string {
+  if (lease === undefined) {return RECOVERY_TEXT.repair;}
+  if (lease.kind === "unconfirmed-stop") {
+    return lease.bootId === undefined
+      ? `Restart the computer to stop any leftover processes. Then ${STORAGE_REPAIR}`
+      : `Restart the computer, then try again. If Specwright cannot verify the restart, ${STORAGE_REPAIR}`;
+  }
+  return RECOVERY_TEXT[lease.kind === "posix-group" ? "process" : "windows-tree"];
 }
 
 export class ExecutionAdmissionBlockedError extends Error {
@@ -285,7 +298,7 @@ export class ExecutionAdmissionBlockedError extends Error {
     super(`Test execution remains blocked: ${lease?.failure ?? blocker}`);
     this.name = "ExecutionAdmissionBlockedError";
     this.lease = lease;
-    this.recovery = RECOVERY_TEXT[recoveryPolicy(lease)];
+    this.recovery = recoveryText(lease);
   }
 }
 
@@ -322,10 +335,10 @@ function leaseGroups(leases: ReadonlyMap<string, StoredLease>): readonly LeaseRe
 }
 
 function needsBootScope(lease: TerminationLease): boolean {
-  return lease.kind === "posix-group" || lease.survivors.some((member) => member.creationDate === undefined);
+  return lease.kind !== "windows-tree" || lease.survivors.some((member) => member.creationDate === undefined);
 }
 
-/** Durable admission lock for a process tree proven to have survived termination. */
+/** Keeps execution blocked until termination can be established or the record is recovered. */
 export class ExecutionAdmission {
   private leases = new Map<string, StoredLease>();
   /** Leases written by this host, including one that persistence failed to save. */
@@ -362,9 +375,12 @@ export class ExecutionAdmission {
   }
 
   public async block(lease: TerminationLease): Promise<void> {
-    const weak = needsBootScope(lease);
-    const bootId = weak ? this.bootId() : undefined;
-    const scoped = weak ? { ...lease, bootId } : lease;
+    const bootScoped = needsBootScope(lease);
+    const bootId = bootScoped ? this.bootId() : undefined;
+    const unscoped = bootScoped && bootId === undefined;
+    const scoped: TerminationLease = lease.kind === "unconfirmed-stop" || unscoped
+      ? { kind: "unconfirmed-stop", bootId, failure: truncate(lease.failure, 1_024) }
+      : bootScoped ? { ...lease, bootId } : lease;
     const chunks: TerminationLease[] = [];
     if (scoped.kind === "windows-tree") {
       for (let index = 0; index < scoped.survivors.length; index += MAX_WINDOWS_MEMBERS_PER_RECORD) {
@@ -380,17 +396,13 @@ export class ExecutionAdmission {
       this.leases.set(record.id, record.lease);
       this.localLeases.set(record.id, record.lease);
     }
-    const durableRecords = weak && bootId === undefined ? [] : records;
-    if (durableRecords.length !== records.length) {
-      this.logger?.warn("Execution admission could not identify this boot; weak process identities remain blocked in this host only.");
-    }
     try {
       if (this.store === undefined) {return;}
       const persisted = await this.store.readAll();
-      if (persisted.length + durableRecords.length > MAX_ADMISSION_RECORDS) {
+      if (persisted.length + records.length > MAX_ADMISSION_RECORDS) {
         throw new Error(`more than ${MAX_ADMISSION_RECORDS} records require repair`);
       }
-      for (const record of durableRecords) {await this.store.write({ id: record.id, value: record.lease });}
+      for (const record of records) {await this.store.write({ id: record.id, value: record.lease });}
     } catch (error) {
       throw new Error(`Execution admission could not persist its termination lease: ${errorMessage(error)}`);
     }
@@ -413,7 +425,8 @@ export class ExecutionAdmission {
           `record ${record.id} is corrupt; execution remains blocked`
         );
       }
-      if (lease !== "unprovable" && !(needsBootScope(lease) && lease.bootId === undefined)) {
+      if (lease !== "unprovable" &&
+          (lease.kind === "unconfirmed-stop" || !needsBootScope(lease) || lease.bootId !== undefined)) {
         persisted.set(record.id, lease);
         continue;
       }
@@ -474,12 +487,12 @@ export class ExecutionAdmission {
         }
       }
     } finally {
-      // A failed inventory must preserve every already confirmed survivor record.
+      // A failed inventory must preserve the records for all tracked identities.
       const answer = await table;
       if (answer !== undefined && "reason" in answer && retainedTrees > 0) {
         this.logger?.warn(`Retained ${retainedTrees} test execution ` +
           `${plural(retainedTrees, "block", "blocks")} because the Windows process table could not ` +
-          `be read (${answer.reason}). Previously confirmed survivors remain blocked.`);
+          `be read (${answer.reason}). Tracked process identities remain blocked.`);
       }
     }
   }
@@ -488,6 +501,7 @@ export class ExecutionAdmission {
     lease: TerminationLease,
     processTable: () => Promise<TableAnswer>
   ): Promise<boolean> {
+    if (lease.kind === "unconfirmed-stop") {return false;}
     if (lease.kind === "posix-group") {return !this.groupExists(lease.pgid);}
     const answer = await processTable();
     return "rows" in answer && survivingMembers(answer.rows, lease.survivors).length === 0;

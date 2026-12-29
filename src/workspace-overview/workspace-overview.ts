@@ -272,8 +272,9 @@ function renderDocument({ discovery, health, insights, failure, stepsPanelActive
       ? `<article class="overview-metric"><strong>${discovery === null ? "Loading…" : "Unavailable"}</strong>${label}</article>`
       : `<a class="overview-metric overview-metric-link" href="${escapeHtml(commandUri("playwrightBddRunner.openTesting"))}"><strong>${value.toLocaleString()}</strong>${label}</a>`;
   };
-  const discoveryNotice = discovery !== undefined ? "" : '<p class="workspace-status">Discovery could not be completed. Refresh Overview to retry.</p>';
-  const freshCheckout = discovery?.features === 0 && insights?.recent.length === 0 && !insights.notice
+  const notice = discovery === undefined ? "Discovery could not be completed. Refresh Overview to retry." : discovery?.warning;
+  const discoveryNotice = notice ? `<p class="workspace-status">${escapeHtml(notice)}</p>` : "";
+  const freshCheckout = !notice && discovery?.features === 0 && insights?.recent.length === 0 && !insights.notice
     ? `<section class="workspace-panel">
         <h2>Start collecting local evidence</h2>
         <p>No scenarios discovered. Check the feature paths and Gherkin syntax, then refresh Testing.</p>

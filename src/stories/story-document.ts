@@ -75,6 +75,7 @@ ${renderWorkspaceHeader("Specwright", "Workspace / Story Explorer", '<button typ
     <div class="intro">
       <div><h1 id="heading" tabindex="-1">Story Explorer</h1><p id="summary" class="reading-note"></p></div>
       <div class="workspace-actions">
+        <button type="button" id="saved-impact" class="workspace-action" hidden>Saved impact runs</button>
         <button type="button" id="linkStory" class="workspace-action" hidden>Link to story</button>
         <button type="button" id="linkCriterion" class="workspace-action" hidden>Link to acceptance criterion</button>
         <button type="button" id="jira" class="workspace-action" hidden>Load Jira details</button>

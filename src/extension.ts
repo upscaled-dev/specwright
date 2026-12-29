@@ -22,6 +22,7 @@ import { DefectsPanel } from "./defects/defects-panel";
 import { ProjectPanel } from "./stories/project-panel";
 import { StoryPanel } from "./stories/story-panel";
 import { FrameworkMapPanel } from "./framework-map/panel";
+import { ObservationImportStore } from "./impact-analysis/observation-import-store";
 import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
 import { ConnectionsPanel } from "./connections/connections-panel";
 import { TestInsights } from "./test-insights/panel";
@@ -92,6 +93,7 @@ export interface ExtensionApi {
         readonly commandBuilder: CommandBuilder;
         /** @internal — integration-test hooks for the run→status path. */
         getFeatureItem(filePath: string): vscode.TestItem | undefined;
+        getRootTestItem(id: string): vscode.TestItem | undefined;
         getItemStatus(id: string): "started" | "passed" | "failed" | undefined;
         overrideShellRunner(runner: ShellRunner): void;
         restoreShellRunner(): void;
@@ -208,6 +210,7 @@ function buildApi(
       get registeredRunProfiles() { return provider.registeredRunProfiles; },
       get commandBuilder() { return provider.commandBuilder; },
       getFeatureItem: (filePath: string) => provider.getDiscoveredTests().get(filePath),
+      getRootTestItem: (id: string) => provider.getRootTestItem(id),
       getItemStatus: (id: string) => provider.getItemStatus(id),
       overrideShellRunner: (runner: ShellRunner) => provider.overrideShellRunner(runner),
       restoreShellRunner: () => provider.restoreShellRunner(),
@@ -454,6 +457,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     traceabilityAdapter,
     runResultStore,
     runArtifactStore: artifactCatalog,
+    ...(context.storageUri?.scheme === "file" && { observationImports: new ObservationImportStore(context.storageUri.fsPath) }),
   };
 
   testExecutor.setContext(sharedContext);
@@ -490,6 +494,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     const stories = new StoryPanel({
       context, shared: sharedContext, provider: testProvider, controller: testController,
       traceability: traceabilitySubsystem, defects: defectHistory, credentials: credentialStore,
+      openSavedImpact: scope => commandManager?.openSavedImpact(scope),
     });
     const projectSearch = new ProjectPanel({ context, shared: sharedContext, credentials: credentialStore });
     sharedContext.projectSearch = projectSearch;
@@ -582,7 +587,7 @@ export async function deactivate(): Promise<void> {
 
   try {
     // Start all cancellations before the host disposes subscriptions. Keep awaiting the gateway
-    // until it has confirmed termination or finished recording a proven survivor.
+    // until it has confirmed termination or durably recorded the unconfirmed stop.
     const execution = settleCleanup("execution gateway", disposeExecutionGateway, false);
     const executor = settleCleanup("test executor", disposeTestExecutor);
     const traceability = settleCleanup("traceability subsystem", () => traceabilitySubsystem?.shutdown());

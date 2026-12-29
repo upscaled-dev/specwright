@@ -13,6 +13,7 @@ import { ExecutionFailure } from "../core/execution-gateway";
 
 function statusOf(result: ExecutionCaseResult): ScenarioResult["status"] {
   if (result.outcome === "passed" || result.outcome === "skipped") {return result.outcome;}
+  if (result.outcome === "interrupted") {return "skipped";}
   return "failed";
 }
 
@@ -32,6 +33,9 @@ export function scenarioResultFromExecution(result: ExecutionCaseResult): Scenar
     ...(result.flaky ? { flaky: true } : {}),
     ...(result.multipleProjects ? { multipleProjects: true } : {}),
     ...(result.steps ? { steps: [...result.steps] } : {}),
+    ...(result.caseIdentity ? { caseIdentity: result.caseIdentity } : {}),
+    ...(result.sourceVersion ? { sourceVersion: result.sourceVersion } : {}),
+    ...(result.sourceBinding ? { sourceBinding: result.sourceBinding } : {}),
   };
 }
 
@@ -52,6 +56,7 @@ export function runOutputFromCompletion(
           ? { error: `${completion.failed} ${completion.failed === 1 ? "test failed" : "tests failed"}` }
           : {}),
     duration: completion.durationMs,
+    ...(completion.sourceInvalidated ? { sourceInvalidated: true } : {}),
     scenarioDetails,
     scenarioResults: parser.toStatusMap(scenarioDetails, workingDir),
   };
@@ -73,11 +78,11 @@ export async function runIntentWithObserver(
         if (event.kind === "started") {
           reportRunProgress(progress, { phase: "running" });
         } else if (event.kind === "case-finished") {
-          progress.onTestEnd?.(
-            scenarioResultFromExecution(event.result),
-            event.completed,
-            event.total
-          );
+          const result = scenarioResultFromExecution(event.result);
+          if (event.provisional && !progress.onTestEnd) {
+            reportRunProgress(progress, { phase: "running", completed: event.completed, total: event.total });
+          } else if (event.provisional) {progress.onTestEnd?.(result, event.completed, event.total, true);}
+          else {progress.onTestEnd?.(result, event.completed, event.total);}
         } else if (event.kind === "output") {
           progress.onOutput?.(event.stream, event.text);
         } else if (event.kind === "begin") {

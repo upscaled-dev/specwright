@@ -171,12 +171,12 @@ describe("PlaywrightJsonParser", () => {
     expect(r?.flaky).toBeUndefined();
   });
 
-  it("keeps a finer outcome for timed-out and interrupted while status stays failed", () => {
+  it("keeps timed-out and interrupted outcomes with the appropriate Testing status", () => {
     const outcomeFor = (raw: string): ScenarioResult | undefined => parser.parse(JSON.stringify({
       suites: [{ specs: [{ title: raw, tests: [{ results: [{ status: raw }] }] }] }],
     }))[0];
     expect(outcomeFor("timedout")).toMatchObject({ status: "failed", outcome: "timed-out" });
-    expect(outcomeFor("interrupted")).toMatchObject({ status: "failed", outcome: "interrupted" });
+    expect(outcomeFor("interrupted")).toMatchObject({ status: "skipped", outcome: "interrupted" });
     expect(outcomeFor("failed")?.outcome).toBeUndefined();
   });
 
@@ -549,7 +549,7 @@ describe("PlaywrightJsonParser", () => {
           { title: "Unexpected pass", tests: [{ expectedStatus: "failed", results: [{ status: "passed" }, { status: "passed" }] }] },
         ] }],
       }));
-      expect(results.map((result) => result.status)).toEqual(["passed", "passed", "failed", "failed", "failed"]);
+      expect(results.map((result) => result.status)).toEqual(["passed", "passed", "failed", "skipped", "failed"]);
       const out = plain(parser.formatResults(results));
       expect(out).not.toContain("Passed on attempt");
       expect(out).not.toContain("Passed after retries");

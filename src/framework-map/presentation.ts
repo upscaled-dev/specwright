@@ -74,6 +74,10 @@ export function redactFrameworkMapText(text: string): string {
     .replace(/[\s\x00-\x1f\x7f]+/g, " ").trim());
 }
 
+export function redactSharedEvidenceText(text: string): string {
+  return redactFrameworkMapText(text.replace(/(\b[a-z][a-z\d+.-]*:\/\/)[^\s/?#]+@/giu, "$1[redacted]@"));
+}
+
 export function frameworkMapLabel(text: string): string {
   if (text.length > MAX_STEP_TEXT) {return "[long label]";}
   return truncate(redactFrameworkMapText(text), MAX_TITLE);

@@ -1,6 +1,7 @@
-import { chromium, expect, type Locator } from "@playwright/test";
+import { chromium, expect, type Locator, type Page } from "@playwright/test";
 
 interface ProgressUi {
+  readonly page: Page;
   expectStatus(text: string): Promise<void>;
   expectNotification(text: string | RegExp, surface?: "toast" | "center"): Promise<Locator>;
   dispose(): Promise<void>;
@@ -23,6 +24,7 @@ export async function connectProgressUi(): Promise<ProgressUi | undefined> {
     throw new Error("UI acceptance could not find the VS Code workbench");
   }
   return {
+    page,
     expectStatus: async (text) => {
       const item = page.locator(".part.statusbar .statusbar-item")
         .filter({ hasText: "Specwright:" });

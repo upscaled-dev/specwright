@@ -104,7 +104,7 @@ async function runPreparedGatewayTestRequest(gateway: ExecutionGateway, options:
         if (event.kind === "started") {
           live.reportProgress({ phase: "running" });
         } else if (event.kind === "case-finished") {
-          live.apply(scenarioResultFromExecution(event.result), event.completed, event.total);
+          live.apply(scenarioResultFromExecution(event.result), event.completed, event.total, event.provisional);
         } else if (event.kind === "output") {
           live.appendOutput(event.stream, event.text);
         } else if (event.kind === "progress") {
@@ -131,10 +131,8 @@ async function runPreparedGatewayTestRequest(gateway: ExecutionGateway, options:
         appendFailureLine(live, completion);
       }
       live.finishOutput();
-      if (unrecoverable !== undefined || completion?.state === "cancelled") {
-        live.publishPendingFailures();
-      }
       if (unrecoverable !== undefined) {
+        live.publishPendingFailures();
         const message = new vscode.TestMessage(unrecoverable);
         options.roots.forEach((root) => run.failed(root, message));
       } else if (!sourceSnapshotsCurrent(options.intent.sourceSnapshots)) {
@@ -150,6 +148,8 @@ async function runPreparedGatewayTestRequest(gateway: ExecutionGateway, options:
         options.summarize(run, result, options.roots);
         options.roots.forEach((root) => options.apply(root, run, live, result));
       } else if (completion?.state === "cancelled") {
+        for (const result of completion.results) {live.apply(scenarioResultFromExecution(result));}
+        live.publishPendingFailures();
         options.roots.forEach((root) => options.cancel(root, run, live));
       } else if (completion !== undefined) {
         const result = runOutputFromCompletion(completion, options.parser, options.workingDir);

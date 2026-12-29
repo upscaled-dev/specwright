@@ -27,6 +27,17 @@ export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?
   return rankIndexed(graph, source, impactGraph(graph), parsed);
 }
 
+/** The committed criterion scanner already resolved these exact graph IDs from local feature tags. */
+export function rankDerivedCriterion(input: ImpactGraph, request: ImpactRequest, revision: ImpactRevision, linked: readonly string[]) {
+  const parsed = impactRequest(request);
+  const [criterion] = parsed.requirements;
+  if (!criterion || parsed.requirements.length !== 1 || criterion.linked?.length) {
+    throw new Error("Expected one locally resolved criterion.");
+  }
+  const { graph, source } = resolveImpactGraph(input, parsed.source, true, revision);
+  return rankIndexed(graph, source, impactGraph(graph), { ...parsed, requirements: [{ ...criterion, linked: [...linked] }] });
+}
+
 export function prepareImpactRanking(input: ImpactGraph) {
   const { graph, source } = resolveImpactGraph(structuredClone(input), undefined, false);
   for (const node of graph.nodes) {
@@ -62,7 +73,7 @@ function rankIndexed(
     if (!node) {throw new Error("Unknown node ID in the impact graph.");}
     return node;
   };
-  const { diff, warningEvidence } = inspectSourceChanges(index.nodes, changes);
+  const { diff, warningEvidence, ranges } = inspectSourceChanges(index.nodes, changes);
   const warnings = [...diff.warnings];
   const changed = [...new Set([...changedNodeIds, ...diff.ids])].map(nodeFor);
   const routes = callers(changed.map((node) => ({ node, score: 1, terms: [] })));
@@ -190,7 +201,7 @@ function rankIndexed(
     compareSuggestions: () => (boolean?.status === "unavailable" || (requirements.length && !search)
       ? unavailableSuggestions("retrieval") : compareSuggestions(candidates.filter(({ mapped }) => !mapped))),
     boolean, constraintEvidence: filter?.explain,
-    sourceWarnings: diff.warnings, warningEvidence, unresolvedChangedFiles: diff.unresolvedChangedFiles,
+    sourceWarnings: diff.warnings, warningEvidence, changedRanges: ranges, unresolvedChangedFiles: diff.unresolvedChangedFiles,
   };
 }
 

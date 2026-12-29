@@ -1,4 +1,5 @@
 import type { ScenarioRef } from "./scenario-ref";
+import type { ExecutionSourceEvidence } from "../core/execution-source";
 
 // Structural host ports keep integration-adapter contracts usable without importing VS Code.
 export interface DisposableLike {
@@ -224,7 +225,7 @@ export type RunArtifactOutcome = "passed" | "failed" | "skipped" | "timed-out" |
 export type RunArtifactState = "complete" | "partial" | "cancelled";
 
 // One example row of a Scenario Outline run.
-export interface RunArtifactIteration {
+export interface RunArtifactIteration extends ExecutionSourceEvidence {
   readonly sourceLine?: number;
   readonly evidenceRefs?: readonly string[] | undefined;
   readonly steps?: readonly RunStep[] | undefined;
@@ -239,9 +240,8 @@ export interface RunStep {
   readonly durationMs?: number | undefined;
 }
 
-export interface RunArtifactResult {
+export interface RunArtifactResult extends ExecutionSourceEvidence {
   readonly steps?: readonly RunStep[] | undefined;
-  readonly sourceVersion?: string | undefined;
   readonly evidenceRoot?: string | undefined;
   readonly evidenceVersions?: Readonly<Record<string, string>> | undefined;
   // Absent means an unmapped scenario ran anyway; the scenario→key join lands with preflight (2c).
@@ -287,6 +287,9 @@ export interface RunArtifact {
   readonly selection: BatchSelection;
   // The recorded resolutions for every non-`ready` scenario in the batch; empty when all were ready.
   readonly preflight: readonly PreflightDecision[];
+  readonly impact?: import("../impact-analysis/run-review").ImpactRunReview & {
+    readonly runtime?: import("../impact-analysis/runtime-observations").StoredRuntimeObservations;
+  };
   // Exceptions to the recorded selection's local evidence scope, frozen when the run starts.
   readonly coverage?: {
     readonly scenarios?: readonly ScenarioRef[];

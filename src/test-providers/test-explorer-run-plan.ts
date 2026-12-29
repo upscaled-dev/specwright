@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import type { RunIntent, RunTarget } from "../core/run-contracts";
+import type { SuiteBenchmarkTrial } from "../core/suite-benchmark-trial";
 import { batchSelectionFromScenarios } from "../traceability/batch-selection";
 import {
   normalizePath,
@@ -12,8 +13,20 @@ import type { Scenario, SourceSnapshot } from "../types";
 import {
   withExecutionClientContext,
   type ClientRunIntent,
+  type ImpactExecutionCapture,
 } from "../ui/execution-client-context";
 import { OUTLINE_ID_SEPARATOR } from "./constants";
+
+const impactRequests = new WeakMap<vscode.TestRunRequest, ImpactExecutionCapture>();
+const benchmarkRequests = new WeakMap<vscode.TestRunRequest, SuiteBenchmarkTrial>();
+
+export function bindImpactRunRequest(request: vscode.TestRunRequest, capture: ImpactExecutionCapture): void {
+  impactRequests.set(request, capture);
+}
+
+export function bindSuiteBenchmarkRequest(request: vscode.TestRunRequest, trial: SuiteBenchmarkTrial): void {
+  benchmarkRequests.set(request, trial);
+}
 
 function hasExcludedDescendant(
   item: vscode.TestItem,
@@ -128,21 +141,24 @@ interface RunPlanOptions {
   readonly maxWorkers?: number | undefined;
 }
 
-function sourceSnapshotsUnder({ roots, scenarioFor, isFeatureFile, sourceSnapshotFor }: RunPlanOptions): SourceSnapshot[] {
-  if (sourceSnapshotFor === undefined) {return [];}
+function sourceSnapshotsUnder(options: RunPlanOptions): SourceSnapshot[] {
   const snapshots = new Map<string, SourceSnapshot>();
   const visit = (item: vscode.TestItem): void => {
     // A selected feature owns a broad path target. Its descendants are not exact selections.
-    if (item.uri && isFeatureFile(item.id)) {return;}
-    if (item.uri && (scenarioFor(item.id) !== undefined || item.children.size === 0)) {
-      const snapshot = sourceSnapshotFor(item);
+    if (item.uri && options.isFeatureFile(item.id)) {return;}
+    const scenario = options.scenarioFor(item.id);
+    if (item.uri && (scenario !== undefined || item.children.size === 0)) {
+      const snapshot = options.sourceSnapshotFor?.(item);
       // A stale and a refreshed TestItem can coexist briefly while the Testing tree updates.
       // Keep each version, so one naturally rejects instead of silently making the old item current.
-      if (snapshot) {snapshots.set(`${normalizePath(snapshot.filePath)}\0${snapshot.version}`, snapshot);}
+      if (snapshot && (options.mode === "run" || snapshot.sourceBinding || scenario?.caseIdentity)) {
+        const binding = snapshot.sourceBinding;
+        snapshots.set(`${normalizePath(snapshot.filePath)}\0${snapshot.version}\0${binding?.repositoryId ?? ""}\0${binding?.revision ?? ""}`, snapshot);
+      }
     }
     item.children.forEach(visit);
   };
-  roots.forEach(visit);
+  options.roots.forEach(visit);
   return [...snapshots.values()];
 }
 
@@ -196,9 +212,11 @@ export function testExplorerRunIntent(options: RunPlanOptions): ClientRunIntent 
       : runTargets(options);
   const seen = new Set<string>();
   const selection = selectionFor(options, wholeSuite, only);
-  const sourceSnapshots = options.mode === "run" && !wholeSuite
-    ? sourceSnapshotsUnder(options)
-    : [];
+  const sourceSnapshots = wholeSuite ? [] : sourceSnapshotsUnder(options);
+  const impact = impactRequests.get(options.request);
+  impactRequests.delete(options.request);
+  const suiteBenchmark = benchmarkRequests.get(options.request);
+  benchmarkRequests.delete(options.request);
   return withExecutionClientContext({
     mode: options.mode,
     targets: targets.filter((target) => {
@@ -210,5 +228,5 @@ export function testExplorerRunIntent(options: RunPlanOptions): ClientRunIntent 
     ...(options.maxWorkers !== undefined ? { maxWorkers: options.maxWorkers } : {}),
     ...(options.mode === "run" && !wholeSuite ? { batchSelectedTests: true } : {}),
     ...(sourceSnapshots.length > 0 ? { sourceSnapshots } : {}),
-  }, { selection, initiatedBy: "test-explorer" });
+  }, { selection, initiatedBy: "test-explorer", ...(impact && { impact }), ...(suiteBenchmark && { suiteBenchmark }) });
 }

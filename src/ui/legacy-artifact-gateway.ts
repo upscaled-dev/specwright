@@ -4,6 +4,7 @@ import {
 } from "../core/execution-gateway";
 import type {
   ExecutionDiagnostic,
+  ExecutionCaseResult,
   ExecutionDiscovery,
   ExecutionEvent,
   ExecutionGateway,
@@ -14,19 +15,25 @@ import type {
 } from "../core/run-contracts";
 import { scenarioSelectionRefs, separatelyOwnedBlockLines } from "../traceability/batch-selection";
 import type { RunArtifact, RunArtifactState } from "../traceability/contracts";
-import { normalizePath, refIdentity, type ScenarioRef } from "../traceability/scenario-ref";
+import { normalizePath, refIdentity, reportIdentity, type ScenarioRef } from "../traceability/scenario-ref";
 import type { RunArtifactStore } from "../traceability/run-artifact-store";
 import { errorMessage } from "../utils/text";
 import type { Logger } from "../utils/logger";
 import type { TestExecutor } from "../core/test-executor";
+import type { ExecutionSourceEvidence } from "../core/execution-source";
+import { RuntimeObservationCapture } from "../core/runtime-observation-capture";
+import { matchesImpactResults, matchesImpactTargets } from "../impact-analysis/run-review";
+import type { RuntimeObservations } from "../webview/impact-protocol";
 import {
   executionClientContext,
   executionClientContextForCapture,
   type ArtifactOwnershipResolver,
   type ClientRunIntent,
   type ExecutionClientContext,
+  type ImpactExecutionCapture,
 } from "./execution-client-context";
 import { randomUUID } from "node:crypto";
+
 
 function captureCoverage(intent: RunIntent, capture: ExecutionClientContext): RunArtifact["coverage"] {
   const refs: ScenarioRef[] = [];
@@ -159,9 +166,29 @@ export class LegacyArtifactGateway implements ExecutionGateway {
       }
     }
     let handle: number;
+    const impactSignal = options?.signal ?? new AbortController().signal;
+    const suiteBenchmark = capture.suiteBenchmark;
     try {
       if (capture.preflightCurrent && !capture.preflightCurrent()) {
         throw new Error("Traceability changed during preflight. Review the selection and run again.");
+      }
+      if (capture.impact) {
+        const targets = prepared.intent.targets.flatMap(target => (target.kind === "scenario" ? [target.scenario] : []));
+        if (targets.length !== prepared.intent.targets.length || !matchesImpactTargets(capture.impact.review, targets)) {
+          throw new Error("The approved impact tests changed. Review the selection and run again.");
+        }
+        if (!matchesImpactResults(capture.impact.review, targets)) {
+          throw new Error("The approved tests have no verified source at the reviewed commit. Refresh Testing and review the change again.");
+        }
+        if (!impactSignal.aborted) {
+          await capture.impact.verify(impactSignal).catch(error => {if (!impactSignal.aborted) {throw error;}});
+        }
+      }
+      if (suiteBenchmark) {
+        if (mode !== "run" || prepared.intent.targets.length !== 1 || prepared.intent.targets[0]?.kind !== "suite") {
+          throw new Error("The benchmark requires the complete suite.");
+        }
+        if (!impactSignal.aborted) {await suiteBenchmark.verify(impactSignal);}
       }
       const decisions = capture.decisions ?? [];
       const coverage = captureCoverage(prepared.intent, capture);
@@ -176,20 +203,30 @@ export class LegacyArtifactGateway implements ExecutionGateway {
       this.logLifecycle(prepared, mode, startedAt, "sink-rejected", "captured", "failed", undefined, capture, artifactId);
       throw error;
     }
+    const impact = capture.impact;
+    const runtime = impact?.runtime && new RuntimeObservationCapture(impact.runtime, impact.review.root, impact.review.rows);
     try {
       const completion = await this.engine.executeWithArtifactBatch(
         { ...prepared.intent, mode },
-        forwarded,
+        impact ? { ...forwarded, ...(runtime && { runtimeObservations: runtime }),
+          verifyCheckout: impact.verify, verifyResults: (results: readonly ExecutionCaseResult[]) => {
+          if (!matchesImpactResults(impact.review, results.map(({ scenario, sourceBinding }) => ({ ...scenario, sourceBinding })))) {
+            throw new Error("The run evidence did not verify the approved impact tests and commit. Review the selection and run again.");
+          }
+        } } : suiteBenchmark ? { ...forwarded, suiteBenchmark, verifyCheckout: suiteBenchmark.verify,
+          ...(suiteBenchmark.runtime && { runtimeObservations: suiteBenchmark.runtime }) } : forwarded,
         handle,
         capture.artifactOwnership
       );
-      const sealed = this.withArtifact(completion, handle);
+      if (suiteBenchmark && (completion.state !== "complete" || completion.sourceInvalidated)) {suiteBenchmark.sample = undefined;}
+      const sealed = this.withArtifact(completion, handle, impact, runtime);
       this.logLifecycle(prepared, mode, startedAt, sealed.state, "captured", "confirmed", sealed, capture);
       this.emit({ kind: "finished", completion: sealed }, options?.onEvent);
       return sealed;
     } catch (error) {
+      if (suiteBenchmark) {suiteBenchmark.sample = undefined;}
       if (error instanceof ExecutionFailure) {
-        const sealed = this.withArtifact(error.completion, handle);
+        const sealed = this.withArtifact(error.completion, handle, impact, runtime);
         this.logLifecycle(prepared, mode, startedAt, sealed.state, "captured", "failed", sealed, capture);
         this.emit({ kind: "finished", completion: sealed }, options?.onEvent);
         throw new ExecutionFailure(sealed);
@@ -240,14 +277,33 @@ export class LegacyArtifactGateway implements ExecutionGateway {
     }
   }
 
-  private withArtifact(completion: RunCompletion, handle: number): RunCompletion {
-    const artifactId = this.seal(handle, completion.state);
+  private withArtifact(completion: RunCompletion, handle: number, capture: ImpactExecutionCapture | undefined,
+    runtime: RuntimeObservationCapture | undefined): RunCompletion {
+    const impact = completion.state !== "cancelled" && !completion.sourceInvalidated ? capture?.review : undefined;
+    const sources = new Map<string, ExecutionSourceEvidence>();
+    for (const { scenario, caseIdentity, sourceBinding, sourceVersion } of completion.results) {
+      if (!sourceVersion) {continue;}
+      sources.set(reportIdentity(scenario), {
+        sourceVersion,
+        ...(caseIdentity ? { caseIdentity } : {}),
+        ...(sourceBinding ? { sourceBinding } : {}),
+      });
+    }
+    const observations = impact && runtime?.snapshot(completion.state === "complete");
+    const artifactId = this.seal(handle, completion.state, sources, completion.sourceInvalidated, impact, observations);
     return Object.freeze({ ...completion, ...(artifactId ? { artifactId } : {}) });
   }
 
-  private seal(handle: number, state: RunArtifactState): string | undefined {
+  private seal(handle: number, state: RunArtifactState, sources?: ReadonlyMap<string, ExecutionSourceEvidence>, discardResults?: true,
+    impact?: RunArtifact["impact"], runtime?: RuntimeObservations): string | undefined {
     try {
-      const artifact = this.artifacts.sealBatch(handle, state);
+      const sourceFor = sources?.size ? (ref: ScenarioRef) => sources.get(reportIdentity(ref)) : undefined;
+      const artifact = discardResults
+        ? this.artifacts.sealBatch(handle, state, undefined, true)
+        : impact ? this.artifacts.sealBatch(handle, state, sourceFor, false, impact, runtime)
+        : sourceFor
+          ? this.artifacts.sealBatch(handle, state, sourceFor)
+        : this.artifacts.sealBatch(handle, state);
       if (artifact === undefined) {return undefined;}
       if (artifact.state !== state) {
         this.logger.warn("The sealed run artifact disagrees with the run outcome", {

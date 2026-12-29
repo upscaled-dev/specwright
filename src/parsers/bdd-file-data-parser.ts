@@ -32,6 +32,7 @@ export interface BddFileData {
    * is intentional, so what remains is the skip-scenario fallback for undefined steps.
    */
   missingStepPickleLines: Set<number>;
+  gherkinLinesByTest?: Map<number, Map<number, number | undefined>>;
 }
 
 function deliberatelySkipped(tags: readonly string[] | undefined): boolean {
@@ -46,6 +47,7 @@ export interface BddSourceData {
   featurePath: string;
   lineNumbers: Map<number, number>;
   isExampleRow(line: number): boolean;
+  gherkinStepLine(testLine: number, stepLine: number): number | undefined;
 }
 
 /** Non-placeholder outline rows have generic titles whose identity comes from their suite. */
@@ -70,7 +72,7 @@ export function bddOutlineName(
  * `// bdd-data-start` and `// bdd-data-end` markers. Returns undefined (never throws) when
  * the markers are missing or the payload has invalid or ambiguous line mappings.
  */
-export function parseBddFileData(specText: string): BddFileData | undefined {
+export function parseBddFileData(specText: string, captureSteps = false): BddFileData | undefined {
   const start = specText.indexOf(START_MARKER);
   const end = specText.indexOf(END_MARKER);
   if (start === -1 || end === -1 || end <= start) {
@@ -102,6 +104,7 @@ export function parseBddFileData(specText: string): BddFileData | undefined {
   const testLines = new Map<number, number>();
   const pickleLines = new Map<number, number>();
   const missingStepPickleLines = new Set<number>();
+  const gherkinLinesByTest = captureSteps ? new Map<number, Map<number, number | undefined>>() : undefined;
   for (const entry of entries) {
     if (
       !entry || !isLineNumber(entry.pickleLine) || !isLineNumber(entry.pwTestLine) ||
@@ -116,6 +119,7 @@ export function parseBddFileData(specText: string): BddFileData | undefined {
     if (entry.skipped === true && !deliberatelySkipped(entry.tags)) {
       missingStepPickleLines.add(entry.pickleLine);
     }
+    const ownedSteps = gherkinLinesByTest && new Map<number, number | undefined>();
     for (const step of entry.steps ?? []) {
       if (!step || !isLineNumber(step.gherkinStepLine) || !isLineNumber(step.pwStepLine)) {
         return undefined;
@@ -126,14 +130,19 @@ export function parseBddFileData(specText: string): BddFileData | undefined {
         stepLineSets.set(step.gherkinStepLine, set);
       }
       set.add(step.pwStepLine);
+      if (ownedSteps) {
+        const previous = ownedSteps.has(step.pwStepLine) ? ownedSteps.get(step.pwStepLine) : step.gherkinStepLine;
+        ownedSteps.set(step.pwStepLine, previous === step.gherkinStepLine ? previous : undefined);
+      }
     }
+    if (ownedSteps) {gherkinLinesByTest?.set(entry.pwTestLine, ownedSteps);}
   }
 
   const stepLines = new Map<number, number[]>();
   for (const [gherkinLine, pwLines] of stepLineSets) {
     stepLines.set(gherkinLine, [...pwLines].sort((a, b) => a - b));
   }
-  return { stepLines, testLines, pickleLines, missingStepPickleLines };
+  return { stepLines, testLines, pickleLines, missingStepPickleLines, ...(gherkinLinesByTest && { gherkinLinesByTest }) };
 }
 
 /** Resolve the source identity without decoding the generated test mapping. */
@@ -143,10 +152,12 @@ export function parseBddSourcePath(specText: string, projectDir: string): string
 }
 
 /** Parse the source feature and the complete generated-test line map once for reuse. */
-export function parseBddSourceData(specText: string, projectDir: string): BddSourceData | undefined {
+export function parseBddSourceData(specText: string, projectDir: string, captureSteps = false): BddSourceData | undefined {
   const featurePath = parseBddSourcePath(specText, projectDir);
   if (featurePath === undefined) {return undefined;}
-  const lineNumbers = parseBddFileData(specText)?.pickleLines ?? looseSourceLineMap(specText);
+  const data = parseBddFileData(specText, captureSteps);
+  const lineNumbers = data?.pickleLines ?? looseSourceLineMap(specText);
+  const gherkinLinesByTest = data?.gherkinLinesByTest;
   let rows: Set<number> | undefined;
   return {
     featurePath,
@@ -154,6 +165,9 @@ export function parseBddSourceData(specText: string, projectDir: string): BddSou
     isExampleRow(line) {
       rows ??= exampleRowLines(featurePath, lineNumbers.values());
       return rows.has(line);
+    },
+    gherkinStepLine(testLine, stepLine) {
+      return gherkinLinesByTest?.get(testLine)?.get(stepLine);
     },
   };
 }

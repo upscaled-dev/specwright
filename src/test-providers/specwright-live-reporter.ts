@@ -9,6 +9,8 @@ import type {
 } from "@playwright/test/reporter";
 import { bddExampleOutlineName, parseBddSourceData, type BddSourceData } from "../parsers/bdd-file-data-parser";
 import { resolveTestStatus, type LogicalTestStatus } from "../core/test-result-status";
+import { RUNTIME_REPORT_ENV } from "../core/runtime-report-protocol";
+import { RuntimeObservationReporter } from "./runtime-observation-reporter";
 import {
   LIVE_REPORT_FILE_ENV,
   liveScenarioGroup,
@@ -17,10 +19,11 @@ import {
   type LiveTestEndRecord,
 } from "../core/live-reporter-protocol";
 
-const STATUS_SEVERITY: Record<LogicalTestStatus, number> = {
+const STATUS_SEVERITY: Record<LogicalTestStatus | "interrupted", number> = {
   passed: 0,
   skipped: 1,
-  failed: 2,
+  interrupted: 2,
+  failed: 3,
 };
 
 interface LiveScenarioGroup {
@@ -49,6 +52,7 @@ export class SpecwrightLiveReporter implements Reporter {
   private total = 0;
   private completed = 0;
   private writable = true;
+  private runtime: RuntimeObservationReporter | undefined;
   private readonly groupByTestId = new Map<string, LiveScenarioGroup>();
   private readonly sourceBySpecPath = new Map<string, BddSourceData | undefined>();
   private readonly activeRetries = new Set<string>();
@@ -58,6 +62,8 @@ export class SpecwrightLiveReporter implements Reporter {
   }
 
   public onBegin(config: FullConfig, suite: Suite): void {
+    const runtimeFile = process.env[RUNTIME_REPORT_ENV];
+    this.runtime = runtimeFile && this.reportFile ? new RuntimeObservationReporter(runtimeFile, config.rootDir) : undefined;
     this.groupByTestId.clear();
     this.sourceBySpecPath.clear();
     this.activeRetries.clear();
@@ -101,10 +107,12 @@ export class SpecwrightLiveReporter implements Reporter {
   }
 
   public onEnd(): void {
+    this.runtime?.finish();
     this.write({ kind: "run-end" });
   }
 
   public onTestEnd(test: TestCase, result: TestResult): void {
+    this.runtime?.capture(test, result, this.sourceBySpecPath.get(test.location.file));
     if (this.activeRetries.delete(test.id)) {
       this.write({ kind: "run-progress", retrying: this.activeRetries.size });
     }
@@ -146,7 +154,7 @@ export class SpecwrightLiveReporter implements Reporter {
     if (!this.sourceBySpecPath.has(specPath)) {
       let source: BddSourceData | undefined;
       try {
-        source = parseBddSourceData(fs.readFileSync(specPath, "utf8"), projectDir);
+        source = parseBddSourceData(fs.readFileSync(specPath, "utf8"), projectDir, this.runtime !== undefined);
       } catch {
         source = undefined;
       }
@@ -167,9 +175,13 @@ export class SpecwrightLiveReporter implements Reporter {
 }
 
 function worseResult(current: LiveTestEndRecord, candidate: LiveTestEndRecord): LiveTestEndRecord {
-  const severity = STATUS_SEVERITY[recordStatus(candidate)] - STATUS_SEVERITY[recordStatus(current)];
+  const severity = resultSeverity(candidate) - resultSeverity(current);
   if (severity > 0 || (severity === 0 && candidate.retry > current.retry)) {return candidate;}
   return current;
+}
+
+function resultSeverity(record: LiveTestEndRecord): number {
+  return STATUS_SEVERITY[record.status === "interrupted" ? "interrupted" : recordStatus(record)];
 }
 
 function recordStatus(record: LiveTestEndRecord): LogicalTestStatus {
@@ -179,6 +191,7 @@ function recordStatus(record: LiveTestEndRecord): LogicalTestStatus {
 function sameAggregate(previous: LiveTestEndRecord, current: LiveTestEndRecord): boolean {
   const status = recordStatus(current);
   if (recordStatus(previous) !== status) {return false;}
+  if (status === "skipped") {return previous.status === current.status;}
   if (status !== "failed") {return true;}
   return previous.status === current.status &&
     previous.projectName === current.projectName &&

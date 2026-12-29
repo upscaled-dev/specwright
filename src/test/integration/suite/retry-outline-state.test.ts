@@ -1,9 +1,12 @@
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import * as vscode from "vscode";
 import { OUTLINE_ID_SEPARATOR } from "../../../test-providers/constants";
 import { isOutlineExampleRow } from "../../../parsers/feature-parser";
 import { activateExtension, activatedTestProvider, waitUntil } from "./fixture-host";
+import { connectProgressUi } from "./progress-ui";
 import { openTestRunOutput, savedTestRuns, type SavedRun } from "./native-test-results";
 
 const OUTLINE_NAME = "Native retry state <row>";
@@ -184,7 +187,8 @@ suite("retrying outline state in VS Code Test Results", () => {
     }
   });
 
-  test("Debug completes the selected first row through the native debugger without running siblings", async () => {
+  test("Debug stops the selected worker from Testing and the debugger, then reruns only that row", async function () {
+    this.timeout(120_000);
     const { provider, rows } = await retryOutline();
     const name = "Native retry state first";
     const selected = rows.find((row) => {
@@ -197,28 +201,70 @@ suite("retrying outline state in VS Code Test Results", () => {
     const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
     const previousCommand = settings.inspect<string>("playwrightCommand")?.workspaceValue;
     const previousEnv = process.env[RETRY_ENV];
-    const previousRuns = new Set(savedTestRuns().map((run) => run.id));
-    const startedAt = Date.now();
+    const ui = await connectProgressUi();
     const token = new vscode.CancellationTokenSource();
     let session: vscode.DebugSession | undefined;
-    const terminated = new Set<string>();
+    const events: string[] = [];
     const startedListener = vscode.debug.onDidStartDebugSession((started) => {
-      if (started.name === "Debug Playwright-BDD Scenario") {session = started;}
+      if (started.name === "Debug Playwright-BDD Scenario") {session = started; events.push("started");}
     });
-    const endedListener = vscode.debug.onDidTerminateDebugSession((ended) => terminated.add(ended.id));
+    const endedListener = vscode.debug.onDidTerminateDebugSession((ended) => {
+      if (ended.id === session?.id) {events.push("terminated");}
+    });
     try {
       process.env[RETRY_ENV] = "1";
       await settings.update("playwrightCommand", "npx playwright test", vscode.ConfigurationTarget.Workspace);
-      await Promise.resolve(profile.runHandler(new vscode.TestRunRequest([selected], undefined, profile), token.token));
-      await waitUntil(() => session !== undefined && terminated.has(session.id),
+      const workspace = vscode.workspace.workspaceFolders?.[0];
+      assert.ok(workspace);
+      const gate = path.join(workspace.uri.fsPath, ".debug-stop");
+      const worker = path.join(gate, "worker");
+      const request = () => new vscode.TestRunRequest([selected], undefined, profile);
+      const completedResult = async (previousIds: Set<string>): Promise<SavedRun> => {
+        let saved: SavedRun | undefined;
+        await waitUntil(() => {
+          saved = savedTestRuns().find((run) => !previousIds.has(run.id) && run.completedAt !== undefined &&
+            run.items?.some((item) => item.item.extId.endsWith(`\0${selected.id}`)));
+          return saved !== undefined;
+        }, 15_000, "the completed native Debug Test Results record");
+        assert.ok(saved?.items);
+        return saved;
+      };
+      for (const control of ["Testing", "Debugger"]) {
+        const previous = new Set(savedTestRuns().map(run => run.id));
+        fs.mkdirSync(gate);
+        const stop = new vscode.CancellationTokenSource();
+        const running = Promise.resolve(profile.runHandler(request(), stop.token));
+        try {
+          await waitUntil(() => fs.existsSync(worker) && !!fs.readFileSync(worker, "utf8"),
+            30_000, control + " to reach the running Playwright worker");
+          assert.ok(session);
+          await ui?.expectStatus("Running");
+          if (control === "Debugger") {await vscode.debug.stopDebugging(session);}
+          else {stop.cancel();}
+          await running;
+          assert.deepEqual(events, ["started", "terminated"], control);
+          const pid = Number(fs.readFileSync(worker, "utf8"));
+          assert.throws(() => process.kill(pid, 0), (error: NodeJS.ErrnoException) => error.code === "ESRCH",
+            control + " left the Playwright worker alive");
+          const stopped = await completedResult(previous);
+          if (control === "Testing") {
+            assert.equal(stopped.items?.find(row => row.item.extId.endsWith(`\0${selected.id}`))?.tasks[0]?.state, 5);
+          }
+        } finally {
+          stop.cancel();
+          stop.dispose();
+          await running.finally(() => fs.rmSync(gate, { recursive: true, force: true }));
+        }
+        session = undefined;
+        events.length = 0;
+      }
+      const previousRuns = new Set(savedTestRuns().map((run) => run.id));
+      await profile.runHandler(request(), token.token);
+      events.push("returned");
+      await waitUntil(() => events.includes("terminated"),
         15_000, "the actual native Debug session completing");
-      let saved: SavedRun | undefined;
-      await waitUntil(() => {
-        saved = savedTestRuns().find((run) => !previousRuns.has(run.id) && run.completedAt !== undefined && run.completedAt >= startedAt
-          && run.items?.some((item) => item.item.extId.endsWith(`\0${selected.id}`)));
-        return saved !== undefined;
-      }, 15_000, "the completed native Debug Test Results record");
-      assert.ok(saved?.items);
+      assert.deepEqual(events, ["started", "terminated", "returned"]);
+      const saved = await completedResult(previousRuns);
       const stateFor = (row: vscode.TestItem) => saved?.items?.find(
         (item) => item.item.extId.endsWith(`\0${row.id}`)
       );
@@ -241,6 +287,7 @@ suite("retrying outline state in VS Code Test Results", () => {
       token.dispose();
       startedListener.dispose();
       endedListener.dispose();
+      await ui?.dispose();
       await settings.update("playwrightCommand", previousCommand, vscode.ConfigurationTarget.Workspace);
       if (previousEnv === undefined) {delete process.env[RETRY_ENV];}
       else {process.env[RETRY_ENV] = previousEnv;}

@@ -22,6 +22,7 @@ import { ExtensionConfig } from "../../core/extension-config";
 import { Logger } from "../../utils/logger";
 import { PlaywrightBddExtensionContext } from "../../types";
 import { RunArtifactStore } from "../../traceability/run-artifact-store";
+import { RunResultStore } from "../../traceability/run-result-store";
 import type { ScenarioRef } from "../../traceability/scenario-ref";
 import type {
   ExecutionEvent,
@@ -34,11 +35,13 @@ import type {
 import { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
 import { LegacyExecutionDiscovery } from "../../core/legacy-discovery";
 import { LegacyArtifactGateway } from "../../ui/legacy-artifact-gateway";
-import { executionClientContext } from "../../ui/execution-client-context";
+import { executionClientContext, withExecutionClientContext } from "../../ui/execution-client-context";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
 import { captureHandlers } from "./helpers/command-manager-harness";
+import { runGatewayWithProgress } from "../../commands/captured-run-progress";
 import { parseExecutableCommand } from "../../core/bounded-command-runner";
+import { fixtureGit, recordFixtureHead } from "./helpers/git-worktree-fixture";
 import {
   LIVE_REPORT_FILE_ENV,
   type LiveRunBeginRecord,
@@ -63,14 +66,8 @@ function testGateway(
   };
 }
 
-function passingLiveRecords(fixture: Fixture, total = 3): string {
-  const begin: LiveRunBeginRecord = {
-    kind: "run-begin",
-    rootDir: path.dirname(fixture.genSpecPath),
-    configFile: path.join(fixture.root, "playwright.config.ts"),
-    total,
-  };
-  const result: LiveTestEndRecord = {
+function passingLiveResult(fixture: Fixture, total: number): LiveTestEndRecord {
+  return {
     kind: "test-end",
     file: fixture.genSpecPath,
     line: 6,
@@ -85,9 +82,21 @@ function passingLiveRecords(fixture: Fixture, total = 3): string {
     completed: 1,
     total,
   };
+}
+
+function liveRecords(fixture: Fixture, result: LiveTestEndRecord): string {
+  const begin: LiveRunBeginRecord = {
+    kind: "run-begin",
+    rootDir: path.dirname(fixture.genSpecPath),
+    configFile: path.join(fixture.root, "playwright.config.ts"),
+    total: result.total,
+  };
   return `${JSON.stringify(begin)}\n${JSON.stringify(result)}\n`;
 }
 
+function passingLiveRecords(fixture: Fixture, total = 3): string {
+  return liveRecords(fixture, passingLiveResult(fixture, total));
+}
 
 describe("PlaywrightBddTestProvider: discover → run → status (integration)", () => {
   let fixture: Fixture;
@@ -123,6 +132,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     controller: FakeTestController;
     executor: TestExecutor;
     artifactStore: RunArtifactStore;
+    badgeStore: RunResultStore;
     gateway: ExecutionGateway;
     config: ExtensionConfig;
     context: PlaywrightBddExtensionContext;
@@ -155,6 +165,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       clearCache: vi.fn(),
     };
     const artifactStore = new RunArtifactStore(fakeMemento(), logger);
+    const badgeStore = new RunResultStore();
     const featureParser = FeatureParser.create(logger);
     const workspaceTrust = new WorkspaceTrust(() => true);
     const gateway = executionGateway ?? new LegacyArtifactGateway(
@@ -184,6 +195,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       workspaceTrust,
       traceabilityAdapter: {} as PlaywrightBddExtensionContext["traceabilityAdapter"],
       runArtifactStore: artifactStore,
+      runResultStore: badgeStore,
     };
     executor.setContext(context);
 
@@ -194,7 +206,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       undefined,
       () => options.localCapability?.() ?? executionGateway === undefined
     );
-    return { provider, controller, executor, artifactStore, gateway, discoveryManager, config, context };
+    return { provider, controller, executor, artifactStore, badgeStore, gateway, discoveryManager, config, context };
   }
 
   async function runItem(
@@ -471,6 +483,59 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(controller.runs.at(-1)!.outcome.ended).toBe(true);
   });
 
+  it.each(["checkout", "feature"])("withholds all pass credit when the %s changes after a streamed pass", async (change) => {
+    const tagged = fs.readFileSync(fixture.featurePath, "utf8").replace("Sample feature\n\n", "Sample feature\n@SW_CASE_checkout\n");
+    fs.writeFileSync(fixture.featurePath, tagged);
+    if (change === "checkout") {
+      fixtureGit(fixture.root, ["init", "--quiet"]);
+      recordFixtureHead(fixture.root, tagged, "initial");
+    }
+    let finishShell: (() => void) | undefined;
+    const shell: ShellRunner = (_command, _cwd, env) => new Promise((resolve) => {
+      const reportPath = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
+      const livePath = env?.[LIVE_REPORT_FILE_ENV];
+      if (!reportPath || !livePath) {throw new Error("Missing report paths");}
+      fs.appendFileSync(livePath, passingLiveRecords(fixture, 1));
+      finishShell = () => {
+        fs.writeFileSync(reportPath, reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "passed" }]));
+        resolve({ success: true, output: "", error: "", returnCode: 0 });
+      };
+    });
+    const { provider, controller, gateway, artifactStore, badgeStore } = buildProvider(shell);
+    const events: ExecutionEvent[] = [];
+    if (!(gateway instanceof LegacyArtifactGateway)) {throw new Error("Expected the production gateway");}
+    const sub = gateway.onEvent((event) => events.push(event));
+    await provider.discoverTests();
+    const id = `${fixture.featurePath}:4`;
+    expect(provider.testIdToScenarioMap.get(id)?.caseIdentity).toEqual({ id: "checkout" });
+    const pending = runItem(controller, controller.find(id)!);
+    try {
+      await vi.waitFor(() => expect(events.find((event) => event.kind === "case-finished" && event.provisional))
+        .toMatchObject({ result: { outcome: "passed" } }));
+      expect(controller.runs.at(-1)?.outcome.output.join("")).toContain("[1 / 1] Passing scenario: passed");
+      expect(controller.runs.at(-1)?.outcome.passed).toEqual([]);
+      expect(badgeStore.statusMap()).toEqual({});
+      if (change === "checkout") {recordFixtureHead(fixture.root, tagged, "changed during Playwright");}
+      else {fs.appendFileSync(fixture.featurePath, "\n# updated while executing\n");}
+    } finally {
+      finishShell?.();
+      await pending;
+      sub.dispose();
+      provider.dispose();
+    }
+    const caseEvents = events.filter((event) => event.kind === "case-finished");
+    expect(caseEvents).toHaveLength(1);
+    expect(caseEvents[0]).toMatchObject({ provisional: true });
+    expect(caseEvents[0]).not.toHaveProperty("result.caseIdentity");
+    expect(caseEvents[0]).not.toHaveProperty("result.sourceBinding");
+    expect(events.at(-1)).toMatchObject({ kind: "finished", completion: { state: "partial", sourceInvalidated: true, results: [] } });
+    expect(controller.runs.at(-1)?.outcome.passed).toEqual([]);
+    expect(controller.runs.at(-1)?.outcome.output.join("").match(/\[1 \/ 1\] Passing scenario: passed/g)).toHaveLength(1);
+    expect(controller.runs.at(-1)?.outcome.failed).toEqual([{ id, message: expect.stringContaining(change === "checkout" ? "Git checkout" : "selected source") }]);
+    expect(badgeStore.statusMap()).toEqual({});
+    expect(artifactStore.latest()).toMatchObject({ state: "partial", results: [] });
+  });
+
   it("recovers a completed live case into one partial completion and artifact", async () => {
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const reportPath = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
@@ -559,6 +624,51 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     const summaries = run.outcome.output.filter((text) => text.includes("Passed on attempt 2"));
     expect(summaries).toHaveLength(1);
     expect(summaries[0]).toContain("Scenario: Passing scenario");
+  });
+
+  it("cancels an editor-run gateway from its Testing Stop token and disposes the listener", async () => {
+    const source = new vscode.CancellationTokenSource();
+    const subscribed = source.token.onCancellationRequested.bind(source.token);
+    const dispose = vi.fn();
+    vi.spyOn(source.token, "onCancellationRequested").mockImplementation((listener) => {
+      const subscription = subscribed(listener);
+      return { dispose: () => {subscription.dispose(); dispose();} };
+    });
+    let reportReady!: () => void;
+    const ready = new Promise<void>((resolve) => {reportReady = resolve;});
+    const shell: ShellRunner = (_cmd, _dir, env, signal) => new Promise((resolve) => {
+      const live = env?.[LIVE_REPORT_FILE_ENV];
+      if (!live || !signal) {throw new Error("Missing live run context");}
+      signal.addEventListener("abort", () => {
+        fs.appendFileSync(live, liveRecords(fixture, { ...passingLiveResult(fixture, 1), status: "interrupted" }));
+        resolve({ success: false, output: "", error: "Cancelled", returnCode: 130 });
+      }, { once: true });
+      reportReady();
+    });
+    const { provider, controller, gateway, context, artifactStore } = buildProvider(shell);
+    const create = controller.createTestRun.bind(controller);
+    vi.spyOn(controller, "createTestRun").mockImplementation((request) => Object.assign(create(request), { token: source.token }));
+    await provider.discoverTests();
+    const session = provider.beginExternalRun(fixture.featurePath);
+    const scenario: ScenarioRef = { filePath: fixture.featurePath, line: 4, name: "Passing scenario", kind: "scenario" };
+    const intent = withExecutionClientContext({ mode: "run", targets: [{ kind: "scenario", scenario }] }, {
+      selection: { kind: "scenario", scenario },
+    });
+    const running = runGatewayWithProgress("Running feature", session, gateway, intent,
+      context.playwrightJsonParser, fixture.root, context.logger);
+    try {
+      await ready;
+      source.cancel();
+      await expect(running).resolves.toMatchObject({ error: "Cancelled" });
+      expect(controller.runs.at(-1)?.outcome).toMatchObject({
+        ended: true, failed: [], skipped: expect.arrayContaining([`${fixture.featurePath}:4`]),
+      });
+      expect(artifactStore.latest()).toMatchObject({ state: "cancelled", results: [{ outcome: "interrupted" }] });
+      expect(dispose).toHaveBeenCalledOnce();
+    } finally {
+      source.dispose();
+      provider.dispose();
+    }
   });
 
   it("keeps an all-skipped live feature skipped when the final report is empty", async () => {
@@ -656,13 +766,23 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(run.outcome.ended).toBe(true);
   });
 
-  it("does not overwrite a completed live scenario when the rest of the run is cancelled", async () => {
+  it("shows a cancelled scenario as skipped while retaining completed and timed-out results", async () => {
     const source = new vscode.CancellationTokenSource();
     const shell: ShellRunner = (_cmd, _dir, env, signal) => new Promise((resolve) => {
       const livePath = env?.[LIVE_REPORT_FILE_ENV];
       if (!livePath) {throw new Error("Live report path was not provided");}
       fs.appendFileSync(livePath, passingLiveRecords(fixture));
       signal?.addEventListener("abort", () => {
+        const firstAttempt = passingLiveResult(fixture, 3);
+        const endingAttempts = [
+          { line: 18, row: 1, status: "timedOut", errorMessage: "The genuine test timeout" },
+          { line: 24, row: 2, status: "interrupted", errorMessage: "Test was interrupted" },
+        ];
+        for (const { line, row, status, errorMessage } of endingAttempts) {
+          const title = `Example #${row}`;
+          fs.appendFileSync(livePath, `${JSON.stringify({ ...firstAttempt, line, title, status, errorMessage,
+            titlePath: [...firstAttempt.titlePath.slice(0, -1), "Math", title], completed: row + 1 })}\n`);
+        }
         resolve({ success: false, output: "", error: "Cancelled", returnCode: 130 });
       }, { once: true });
     });
@@ -689,21 +809,115 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       subscription?.dispose();
     }
     expect(run.outcome.skipped).not.toContain(`${fixture.featurePath}:4`);
-    expect(run.outcome.skipped).toContain(`${fixture.featurePath}:12`);
+    expect(run.outcome.failed).toEqual([{ id: `${fixture.featurePath}:12`, message: "The genuine test timeout" }]);
     expect(run.outcome.skipped).toContain(`${fixture.featurePath}:13`);
+    expect(run.outcome.passed).not.toContain(`${fixture.featurePath}:13`);
+    expect(run.outcome.output.join("")).toContain(`${controller.find(`${fixture.featurePath}:13`)!.label}: interrupted`);
+    expect(provider.getItemStatus(`${fixture.featurePath}:13`)).toBeUndefined();
     expect(run.outcome.ended).toBe(true);
     expect(events.at(-1)).toMatchObject({
       kind: "finished",
       completion: {
         state: "cancelled",
         passed: 1,
-        results: [expect.objectContaining({ outcome: "passed" })],
+        failed: 1,
+        results: [expect.objectContaining({ outcome: "passed" }), expect.objectContaining({ outcome: "timed-out" }),
+          expect.objectContaining({ outcome: "interrupted" })],
       },
     });
     expect(artifactStore.latest()).toMatchObject({
       state: "cancelled",
-      results: [expect.objectContaining({ outcome: "passed" })],
+      results: [{ outcome: "passed", scenario: { line: 4 } }, { outcome: "timed-out", scenario: { line: 12 } },
+        { outcome: "interrupted", scenario: { line: 13 } }],
     });
+  });
+
+  it.each(["feature", "bound row"] as const)("keeps a cancelled %s retry unconfirmed and retires its earlier pass", async (selection) => {
+    if (selection === "bound row") {
+      fixtureGit(fixture.root, ["init", "--quiet"]);
+      recordFixtureHead(fixture.root, fs.readFileSync(fixture.featurePath, "utf8"), "initial");
+    }
+    const source = new vscode.CancellationTokenSource();
+    let runningRetry = false;
+    const shell: ShellRunner = async (_cmd, _dir, env, signal) => {
+      if (!runningRetry) {
+        const report = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
+        if (!report) {throw new Error("Missing report path");}
+        fs.writeFileSync(report, reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "passed" }]));
+        return { success: true, output: "", error: "", returnCode: 0 };
+      }
+      const live = env?.[LIVE_REPORT_FILE_ENV];
+      if (!live || !signal) {throw new Error("Missing live runner context");}
+      const attempt: LiveTestEndRecord = {
+        ...passingLiveResult(fixture, 1), status: "failed", errorMessage: "An attempt failed", retries: 1,
+      };
+      fs.appendFileSync(live, liveRecords(fixture, attempt));
+      return await new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          fs.appendFileSync(live, `${JSON.stringify({ ...attempt, retry: 1, status: "interrupted" })}\n`);
+          resolve({ success: false, output: "", error: "Cancelled", returnCode: 130 });
+        }, { once: true });
+      });
+    };
+    const { provider, controller, artifactStore } = buildProvider(shell);
+    await provider.discoverTests();
+    const id = `${fixture.featurePath}:4`;
+    const leaf = controller.find(id)!;
+    if (selection === "bound row") {expect(provider.testIdToScenarioMap.get(id)?.sourceBinding).toBeDefined();}
+    await runItem(controller, leaf);
+    expect(provider.getItemStatus(id)).toBe("passed");
+    runningRetry = true;
+    const item = selection === "feature" ? controller.find(fixture.featurePath)! : leaf;
+    const pending = runItem(controller, item, source.token);
+    try {
+      await vi.waitFor(() => expect(controller.runs.at(-1)?.outcome.output.join("")).toContain("Passing scenario: failed"));
+    } finally {
+      source.cancel();
+      await pending;
+      source.dispose();
+      provider.dispose();
+    }
+    const run = controller.runs.at(-1)!;
+    expect(run.outcome.passed).toEqual([]);
+    expect(run.outcome.failed).toEqual([]);
+    expect(run.outcome.skipped).toContain(id);
+    expect(run.outcome.output.join("")).toContain("Passing scenario: interrupted");
+    expect(provider.getItemStatus(id)).toBeUndefined();
+    expect(artifactStore.latest()).toMatchObject({ state: "cancelled", results: [{ outcome: "interrupted" }] });
+  });
+
+  it("reports a JSON interruption as incomplete even when the runner exits successfully", async () => {
+    const shell: ShellRunner = async (_cmd, _dir, env) => {
+      const report = env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"];
+      if (!report) {throw new Error("Missing report path");}
+      fs.writeFileSync(report, reportJson(fixture, [
+        { title: "Passing scenario", line: 6, status: "passed" },
+        { title: "Example #1", line: 18, status: "interrupted" },
+        { title: "Example #2", line: 24, status: "skipped" },
+      ]));
+      return { success: true, output: "", error: "", returnCode: 0 };
+    };
+    const { provider, controller, artifactStore, gateway } = buildProvider(shell);
+    if (!(gateway instanceof LegacyArtifactGateway)) {throw new Error("Expected the production gateway");}
+    const events: ExecutionEvent[] = [];
+    const subscription = gateway.onEvent((event) => events.push(event));
+    await provider.discoverTests();
+    try {
+      await runItem(controller, controller.find(fixture.featurePath)!);
+    } finally {
+      subscription.dispose();
+      provider.dispose();
+    }
+    expect(events.at(-1)).toMatchObject({ kind: "finished", completion: { state: "partial", failed: 0, passed: 1 } });
+    const run = controller.runs.at(-1)!;
+    expect(run.outcome.failed).toEqual([]);
+    expect(run.outcome.passed).toEqual([`${fixture.featurePath}:4`]);
+    expect(run.outcome.skipped).toContain(`${fixture.featurePath}:12`);
+    expect(run.outcome.skipped).toContain(fixture.featurePath);
+    expect(run.outcome.output.join("")).toContain("1 interrupted");
+    expect(artifactStore.latest()).toMatchObject({ state: "partial", results: [
+      { outcome: "passed" }, { outcome: "interrupted" }, { outcome: "skipped" },
+    ] });
   });
 
   it("passes the parsed scenario duration to run.passed", async () => {

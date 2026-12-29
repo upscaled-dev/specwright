@@ -313,4 +313,10 @@ describe("artifactCaptureTarget", () => {
     expect(artifactCaptureTarget({ ...outline, line: 3 }, rows, []).resultLines).toEqual([8, 9]);
     expect(artifactCaptureTarget({ ...outline, line: 0 }, rows, []).resultLines).toEqual([8, 9]);
   });
+
+  it("requires a declaration when the same outline title owns rows under two rules", () => {
+    const repeated = [...rows, { ...row(16, 14), outlineLineNumber: 11 }];
+    expect(artifactCaptureTarget({ ...outline, line: 11 }, repeated, []).resultLines).toEqual([16]);
+    expect(() => artifactCaptureTarget({ ...outline, line: 0 }, repeated, [])).toThrow("More than one outline");
+  });
 });

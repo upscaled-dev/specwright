@@ -35,6 +35,12 @@ type ChangedHandler = {
   line: number;
 };
 
+type SourceRange = { start: number; end: number };
+
+function sourceRanges(...nodes: Node[]): SourceRange[] {
+  return nodes.flatMap(({ loc }) => (loc ? [{ start: loc.start.line, end: loc.end.line }] : []));
+}
+
 const parserMetadata = new Set(["start", "end", "loc", "extra"]);
 const warningMessages = {
   "file-removed": (file: string) => `Source file ${file} was removed. The after graph may omit its former callers.`,
@@ -238,6 +244,7 @@ function overlapsMap(change: SourceChange, graphNodes: ReadonlyMap<string, MapNo
 function compareFile(change: SourceChange, graphNodes: ReadonlyMap<string, MapNode>) {
   const { file } = change;
   const ids: string[] = [];
+  const ranges = new Map<string, SourceRange[]>();
   const warnings: ReturnType<typeof sourceWarning>[] = [];
   const warn = (rule: SourceWarningRule) => warnings.push(sourceWarning(rule, file));
   const handlers: ChangedHandler[] = [];
@@ -251,7 +258,7 @@ function compareFile(change: SourceChange, graphNodes: ReadonlyMap<string, MapNo
   if (!before || !after) {
     if (!before) {warn("parse-before");}
     if (!after) {warn("parse-after");}
-    return { ids, warnings, handlers };
+    return { ids, warnings, handlers, ranges };
   }
 
   const keys = new Set([...before.byKey.keys(), ...after.byKey.keys()]);
@@ -292,6 +299,7 @@ function compareFile(change: SourceChange, graphNodes: ReadonlyMap<string, MapNo
     const { site, genericTitle } = match;
     if (graphSiteMatches(graphNodes.get(site.id), site, genericTitle)) {
       ids.push(site.id);
+      ranges.set(site.id, sourceRanges(match.node, ...(handler && handlerChanged ? [handler.node] : [])));
       if (usedThroughThis(match)) {indirect = true;}
       if (handler && handlerChanged) {
         handlers.push({ id: site.id, name: frameworkMapLabel(handler.name), file, line: handler.line });
@@ -304,7 +312,7 @@ function compareFile(change: SourceChange, graphNodes: ReadonlyMap<string, MapNo
   if (ambiguous) {warn("ambiguous-node");}
   if (unmapped) {warn("unmapped-source");}
   if (indirect) {warn("used-through-this");}
-  return { ids, warnings, handlers };
+  return { ids, warnings, handlers, ranges };
 }
 
 export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, changes: readonly SourceChange[]) {
@@ -313,6 +321,7 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
   const changedFiles = new Set<string>();
   const unresolvedFiles = new Set<string>();
   const handlers: ChangedHandler[] = [];
+  const ranges = new Map<string, SourceRange[]>();
   for (const change of changes) {
     const { file, before, after, unread } = change;
     if (before === after && !unread) {continue;}
@@ -328,7 +337,10 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
     }
     const cases = /\.feature$/i.test(file) ? [...graphNodes.values()].filter((node) => node.file === file && isScenario(node)) : [];
     if (cases.length) {
-      for (const { id } of cases) {ids.add(id);}
+      for (const { id } of cases) {
+        ids.add(id);
+        ranges.set(id, [{ start: 1, end: Infinity }]);
+      }
       continue;
     }
     if (unread || !isSourceFile(file)) {
@@ -338,6 +350,7 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
     try {
       const compared = compareFile(change, graphNodes);
       for (const id of compared.ids) {ids.add(id);}
+      for (const [id, range] of compared.ranges) {ranges.set(id, range);}
       warn(...compared.warnings);
       for (const handler of compared.handlers) {handlers.push(handler);}
     } catch {
@@ -359,7 +372,7 @@ export function inspectSourceChanges(graphNodes: ReadonlyMap<string, MapNode>, c
       ids: [...ids].sort(), warnings: warnings.map(({ message }) => message), unresolvedChangedFiles: unresolvedFiles.size,
       ...(handlers.length ? { handlers } : {}),
     },
-    warningEvidence: { emitted: warnings, changedFiles },
+    warningEvidence: { emitted: warnings, changedFiles }, ranges,
   };
 }
 

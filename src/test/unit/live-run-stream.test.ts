@@ -242,7 +242,7 @@ describe("LiveRunStream", () => {
     watch();
     stream!.finish();
     expect(malformed).toHaveLength(4);
-    expect(ended.map(item => item.result.status)).toEqual(["failed", "skipped"]);
+    expect(ended.map(item => item.result.status)).toEqual(["skipped", "skipped"]);
     expect(ended[0]!.result.outcome).toBe("interrupted");
   });
 

@@ -1,6 +1,8 @@
 import type { ScenarioResult } from "../utils/playwright-json-parser";
 import type { DetailBudget } from "./execution-limits";
 import type { RunOutputResult } from "./test-executor";
+import type { RuntimeObservationCapture } from "./runtime-observation-capture";
+import type { SuiteBenchmarkTrial } from "./suite-benchmark-trial";
 
 /** Observed execution stages; counts describe logical scenarios, never attempts. */
 export type RunProgress =
@@ -32,15 +34,22 @@ export function reportRunProgress(observer: RunProgressObserver | undefined, pro
 export interface RunProgressObserver {
   /** The dispatching run's own live-detail budget, so N invocations cannot retain N times the cap. */
   readonly detailBudget?: DetailBudget | undefined;
+  readonly runtimeObservations?: RuntimeObservationCapture;
+  readonly suiteBenchmark?: SuiteBenchmarkTrial;
+  /** Recheck a bound selection after pre-run commands have finished and just before runner launch. */
+  requireCurrentCheckout?(filePaths?: readonly string[]): Promise<void>;
+  /** The gateway publishes badge updates only after it verifies the selected source. */
+  deferBadgeIngest?(publish: () => void): void;
   onProgress?(progress: RunProgress): void;
   onBegin?(total: number): void;
-  onTestEnd?(result: ScenarioResult, completed: number, total: number): void;
+  onTestEnd?(result: ScenarioResult, completed: number, total: number, provisional?: true): void;
   onOutput?(stream: "stdout" | "stderr", text: string): void;
 }
 
 /** One open UI run that consumes live events and reconciles the completed report. */
 export interface RunProgressSession {
   readonly progress: RunProgressObserver;
+  readonly signal?: AbortSignal;
   complete(result: RunOutputResult): void;
   end(): void;
 }
@@ -63,10 +72,10 @@ export function combineRunProgressObservers(
         try {observer.onBegin?.(total);} catch { /* one UI consumer cannot block another */ }
       }
     },
-    onTestEnd: (result, completed, total) => {
+    onTestEnd: (...args) => {
       for (const observer of active) {
         try {
-          observer.onTestEnd?.(result, completed, total);
+          observer.onTestEnd?.(...args);
         } catch { /* one UI consumer cannot block another */ }
       }
     },

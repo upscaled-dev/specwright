@@ -204,7 +204,7 @@ it("shares retry interpretation while keeping import and live-report display dis
     ["Recovered failure", "passed", undefined, true],
     ["Expected failure", "passed", undefined, true],
     ["Expected timeout", "passed", "timed-out", true],
-    ["Interrupted", "failed", "interrupted", undefined],
+    ["Interrupted", "skipped", "interrupted", undefined],
     ["Pending", "skipped", undefined, undefined],
   ]);
   expect(parseImportedPlaywrightReport(raw).results.map(({ name, status }) => [name, status])).toEqual([

@@ -20,6 +20,11 @@ export interface LiveTestScenario {
 }
 
 type ScenarioSource = LiveTestScenario["source"];
+type ProgressStatus = ScenarioStatus | "interrupted";
+
+function progressStatus(result: ScenarioResult): ProgressStatus {
+  return result.outcome === "interrupted" ? "interrupted" : result.status;
+}
 
 export interface LiveTestRunProgressOptions {
   readonly run: vscode.TestRun;
@@ -76,6 +81,7 @@ export class LiveTestRunProgress {
   private readonly fallbackItem: TrackedItem | undefined;
   private readonly statusByItem = new Map<vscode.TestItem, ScenarioStatus>();
   private readonly resultByItem = new Map<vscode.TestItem, ScenarioResult>();
+  private readonly provisionalProgress = new Map<vscode.TestItem, { status: ProgressStatus; attempts: number }>();
   private readonly publishedByItem = new Map<vscode.TestItem, ScenarioStatus>();
   private readonly startedItems = new Set<vscode.TestItem>();
   private readonly pendingCarriageReturn = { stdout: false, stderr: false };
@@ -124,22 +130,33 @@ export class LiveTestRunProgress {
     }
   }
 
-  /** Apply one completed scenario. Returns true when at least one TestItem changed state. */
-  public apply(result: ScenarioResult, completed?: number, total?: number): boolean {
+  /** Append the case's progress and apply its verdict once confirmed. */
+  public apply(result: ScenarioResult, completed?: number, total?: number, provisional?: true): boolean {
     const key = this.sources.location(result.featurePath, result.lineNumber, result.scenarioName);
     const identity = scenarioTitleKey(result.scenarioName, result.outlineName);
     const matched = key && this.sources.matches(key, identity) ? this.bySource.get(key) : undefined;
     const fallback = this.fallbackItem;
     const targets = matched ?? (fallback && !fallback.source && scenarioTitleKey(fallback.name, fallback.outlineName) === identity
       ? [fallback] : []);
+    const label = progressStatus(result);
     let changed = false;
 
     for (const tracked of targets) {
+      const logged = this.provisionalProgress.get(tracked.item);
+      if (provisional) {
+        const progress = { status: label, attempts: result.attempts ?? 1 };
+        if (logged?.status !== progress.status || logged.attempts !== progress.attempts) {
+          this.appendProgress(tracked, progress.status, completed ?? this.completed, total ?? this.total);
+          this.provisionalProgress.set(tracked.item, progress);
+        }
+        continue;
+      }
+      this.provisionalProgress.delete(tracked.item);
       const previous = this.statusByItem.get(tracked.item);
       const previousResult = this.resultByItem.get(tracked.item);
-      if (previous === result.status && !hasChangedFailure(result, previousResult)) {
-        if (completed !== undefined && total !== undefined) {
-          this.appendProgress(tracked, previous, completed, total);
+      if (previous === result.status && previousResult?.outcome === result.outcome && !hasChangedFailure(result, previousResult)) {
+        if (logged?.status !== label && completed !== undefined && total !== undefined) {
+          this.appendProgress(tracked, label, completed, total);
         }
         continue;
       }
@@ -151,7 +168,9 @@ export class LiveTestRunProgress {
         this.publishedByItem.set(tracked.item, result.status);
         this.onStatus?.(tracked.item, result.status);
       }
-      this.appendProgress(tracked, result.status, completed ?? this.completed, total ?? this.total);
+      if (logged?.status !== label) {
+        this.appendProgress(tracked, label, completed ?? this.completed, total ?? this.total);
+      }
       changed = true;
     }
 
@@ -159,7 +178,8 @@ export class LiveTestRunProgress {
   }
 
   /** Settle the selected roots when their run is cancelled without touching filtered siblings. */
-  public cancel(): void {
+  public cancel(details: readonly ScenarioResult[] = []): void {
+    for (const detail of details) {this.apply(detail);}
     this.publishPendingFailures();
     for (const tracked of this.items) {
       if (!this.statusByItem.has(tracked.item)) {
@@ -279,7 +299,7 @@ export class LiveTestRunProgress {
 
   private appendProgress(
     tracked: TrackedItem,
-    status: ScenarioStatus,
+    status: ProgressStatus,
     completed: number,
     total: number
   ): void {
@@ -333,7 +353,6 @@ function hasChangedFailure(
   if (current.status !== "failed" || !previous) {return false;}
   return current.errorMessage?.trim() !== previous.errorMessage?.trim() ||
     current.errorStack?.trim() !== previous.errorStack?.trim() ||
-    current.outcome !== previous.outcome ||
     current.durationMs !== previous.durationMs ||
     current.attempts !== previous.attempts;
 }
@@ -347,18 +366,22 @@ export function beginExternalTestRun(options: ExternalTestRunOptions): RunProgre
   const fallbackTarget = onlyRoot?.children.size === 0 ? onlyRoot : undefined;
   const live = options.createProgress(run, roots, fallbackTarget);
   live.start();
+  const cancellation = new AbortController();
+  const stop = run.token.onCancellationRequested(() => cancellation.abort());
+  if (run.token.isCancellationRequested) {cancellation.abort();}
   let ended = false;
   const close = (): void => {
     if (ended) {return;}
     ended = true;
-    run.end();
+    try {stop.dispose();} finally {run.end();}
   };
 
   return {
+    signal: cancellation.signal,
     progress: {
       onProgress: (progress) => live.reportProgress(progress),
-      onTestEnd: (result, completed, total) => {
-        live.apply(result, completed, total);
+      onTestEnd: (result, completed, total, provisional) => {
+        live.apply(result, completed, total, provisional);
       },
       onOutput: (stream, output) => live.appendOutput(stream, output),
     },
@@ -373,7 +396,7 @@ export function beginExternalTestRun(options: ExternalTestRunOptions): RunProgre
             error: SELECTED_SOURCE_CHANGED_MESSAGE,
             infrastructureFailure: SELECTED_SOURCE_CHANGED_MESSAGE,
           }, live, roots);
-        } else if (result.error === "Cancelled") {live.cancel();}
+        } else if (result.error === "Cancelled") {live.cancel(result.scenarioDetails);}
         else {options.applyFinal(run, result, live, roots);}
       } finally {
         close();

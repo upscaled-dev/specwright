@@ -524,7 +524,7 @@ describe("BreakpointMirror", () => {
       stop.mockRestore();
     });
 
-    it("manual parent disconnect releases without calling stopDebugging", () => {
+    it("requests a child stop once after a manual parent disconnect and waits for its termination", async () => {
       debugApi.breakpoints.push(featureBreakpoint(9));
       const mirror = makeMirror();
       const id = mirror.mirrorBreakpoints(FEATURE, SPEC);
@@ -532,13 +532,35 @@ describe("BreakpointMirror", () => {
 
       debugApi.__fireStart(root);
       debugApi.__fireStart(child);
+      const completed = mirror.waitForRelease(id);
       debugApi.__fireTerminate(root);
-      expect(mirroredLines()).toEqual([]);
-      expect(debugApi.__stopDebuggingCalls).toEqual([]);
+      const forced = mirror.forceStop(id);
+      await Promise.resolve();
+      expect(mirroredLines()).toEqual([11]);
+      expect(debugApi.__stopDebuggingCalls).toEqual([child]);
 
-      // The child terminates afterwards; the mirror is already gone, so nothing fires again.
       debugApi.__fireTerminate(child);
-      expect(debugApi.__stopDebuggingCalls).toEqual([]);
+      await expect(completed).resolves.toEqual({ confirmed: true });
+      await expect(forced).resolves.toEqual({ confirmed: true });
+      expect(mirroredLines()).toEqual([]);
+      expect(debugApi.__stopDebuggingCalls).toEqual([child]);
+    });
+
+    it("reports an unconfirmed manual parent disconnect when its child stop never completes", async () => {
+      vi.useFakeTimers();
+      try {
+        const mirror = makeMirror();
+        const id = mirror.mirrorBreakpoints(FEATURE, SPEC);
+        const { root, child } = makeSessions(id);
+        debugApi.__fireStart(root);
+        debugApi.__fireStart(child);
+        const completed = mirror.waitForRelease(id);
+        debugApi.__fireTerminate(root);
+        await vi.advanceTimersByTimeAsync(DEBUG_STOP_TIMEOUT_MS);
+        await expect(completed).resolves.toMatchObject({ confirmed: false, failure: expect.stringContaining("not confirmed within") });
+        expect(debugApi.__stopDebuggingCalls).toEqual([child]);
+        mirror.dispose();
+      } finally {vi.useRealTimers();}
     });
 
     it("keeps the first root when a later child copies the mirror key", async () => {
@@ -685,6 +707,7 @@ describe("BreakpointMirror", () => {
     debugApi.__fireStart(root);
     const completed = mirror.waitForRelease(id);
     debugApi.__fireTerminate(root);
+    debugApi.__fireTerminate(child);
     await expect(completed).resolves.toEqual({ confirmed: true });
     mirror.dispose();
   });
@@ -699,6 +722,7 @@ describe("BreakpointMirror", () => {
     const completed = mirror.waitForRelease(id);
     debugApi.__fireTerminate(child);
     debugApi.__fireTerminate(child);
+    await Promise.resolve();
     expect(debugApi.__stopDebuggingCalls).toEqual([root]);
     debugApi.__fireTerminate(root);
     await expect(completed).resolves.toEqual({ confirmed: true });

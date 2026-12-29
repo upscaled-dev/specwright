@@ -12,6 +12,7 @@ import {
 import { BatchSelection, PreflightDecision, RunArtifact, RunArtifactResult } from "../../traceability/contracts";
 import { ScenarioResult } from "../../utils/playwright-json-parser";
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
+import { displayImpactRows, retainImpactAnalysis, type ImpactRunReview } from "../../impact-analysis/run-review";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { storyCatalog } from "../../stories/story-catalog";
 import { canonicalizeXrayKey, JIRA_KEY_SHAPE } from "../../xray/xray-adapter";
@@ -225,6 +226,74 @@ describe("ArtifactBuilder", () => {
 });
 
 describe("RunArtifactStore", () => {
+  const paymentCase = { filePath: "/ws/a.feature", line: 8, name: "Check <card>", kind: "outline" as const, outlineName: "Check <card>" };
+  const impactSource = { repositoryId: "a".repeat(64), revision: "b".repeat(40), graphFingerprint: "c".repeat(64) };
+  const paymentBinding = { repositoryId: impactSource.repositoryId, revision: impactSource.revision, sourceState: "committed" as const };
+
+  function approvedPayment(reason = "Mapped to SHOP-142 AC-1"): ImpactRunReview {
+    return { root: "/ws", branch: "payments", source: impactSource, revision: { base: "d".repeat(40), head: impactSource.revision },
+      selection: { mode: "criterion", target: "@AC_SHOP-142_1" }, rows: [{ file: "a.feature", line: 8, label: "Check Visa", reason }] };
+  }
+
+  function sealPayment(store: RunArtifactStore, approval: ImpactRunReview,
+    observations: readonly { name: string; status: "passed" | "failed" }[] = [{ name: "Check Visa", status: "passed" }]) {
+    const handle = store.beginBatch({ kind: "scenario", scenario: paymentCase });
+    store.contributeShard(handle, shard({ invocation: paymentCase, details: observations.map(({ name, status }) => scenario({
+      scenarioName: name, status, lineNumber: 8, outlineName: paymentCase.outlineName,
+    })) }));
+    return store.sealBatch(handle, "complete", () => ({ sourceBinding: paymentBinding, sourceVersion: "committed-feature-version" }), false, approval);
+  }
+
+  it.each([false, true])("uses the worst retained iteration at one approved row with reversed report order %s", reverse => {
+    const state = fakeMemento();
+    const store = new RunArtifactStore(state, logger);
+    const approval = approvedPayment();
+    const direct = { ...approval.rows[0]!, kind: "direct" as const };
+    const analysis = retainImpactAnalysis(approval, [direct], []);
+    expect(analysis).toBeDefined();
+    const observations = [{ name: "Visa in project A", status: "failed" }, { name: "Visa in project B", status: "passed" }] as const;
+    const sealed = sealPayment(store, { ...approval, analysis: analysis! }, reverse ? [...observations].reverse() : observations);
+    const restored = new RunArtifactStore(state, logger).list().find(run => run.id === sealed?.id)!;
+    expect(restored.results[0]?.outcome).toBe("failed");
+    expect(restored.results[0]?.iterations).toHaveLength(2);
+    expect(restored.results[0]?.iterations?.every(row => row.sourceLine === 8)).toBe(true);
+    expect(displayImpactRows(restored, restored.impact!)).toMatchObject([{ line: 8, selected: true, outcome: "failed" }]);
+  });
+
+  it("retains the approved artifact and honest omissions within the budget reserved for opaque history", () => {
+    const key = "specwright.runArtifacts";
+    const future = { version: 2, id: "future-version", record: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace - 130_000) };
+    const state = fakeMemento({ [key]: [future, artifact({ id: "before-future" })] });
+    const store = new RunArtifactStore(state, logger);
+    const approval = approvedPayment();
+    const candidates = Array.from({ length: 999 }, (_, index) => ({ file: "a.feature", line: index + 9,
+      label: `Candidate ${index}`, reason: "Change path " + "x".repeat(160), kind: "inferred" as const }));
+    const analysis = retainImpactAnalysis(approval, [{ ...approval.rows[0]!, kind: "direct" }, ...candidates], ["Unmapped payment source"]);
+    expect(Buffer.byteLength(JSON.stringify(analysis))).toBeGreaterThan(130_000);
+    const sealed = sealPayment(store, { ...approval, analysis: analysis! });
+    expect(sealed?.impact?.analysis).toMatchObject({ approvedKinds: ["direct"], rows: [], unresolved: [], omittedRows: 999, omittedWarnings: 1 });
+    const persisted = state.get<unknown[]>(key)!;
+    expect(persisted.map(run => (run as { id: string }).id)).toEqual([sealed?.id, future.id, "before-future"]);
+    expect(persisted[1]).toEqual(future);
+    expect(Buffer.byteLength(JSON.stringify(persisted))).toBeLessThanOrEqual(EXECUTION_LIMITS.artifactBytesPerWorkspace);
+    const restored = new RunArtifactStore(state, logger).list().find(run => run.id === sealed?.id)!;
+    expect(restored.impact).toEqual(sealed?.impact);
+    expect(restored.impact?.rows).toEqual(approval.rows);
+    expect(displayImpactRows(restored, restored.impact!)).toMatchObject([{ label: "Check Visa", kind: "direct", selected: true, outcome: "passed" }]);
+  });
+
+  it("keeps the primary run when even its approval exceeds the remaining history budget", () => {
+    const key = "specwright.runArtifacts";
+    const future = { version: 2, id: "future-version", record: "x".repeat(EXECUTION_LIMITS.artifactBytesPerWorkspace - 3000) };
+    const state = fakeMemento({ [key]: [future] });
+    const store = new RunArtifactStore(state, logger);
+    const sealed = sealPayment(store, approvedPayment("x".repeat(4096)));
+    expect(sealed?.impact).toBeUndefined();
+    expect(sealed?.results[0]?.iterations?.[0]).toMatchObject({ name: "Check Visa", sourceLine: 8, outcome: "passed" });
+    expect(state.get<unknown[]>(key)?.[1]).toEqual(future);
+    expect(new RunArtifactStore(state, logger).latest()?.id).toBe(sealed?.id);
+  });
+
   it("keeps artifacts newest first", () => {
     const store = new RunArtifactStore(fakeMemento(), logger);
     store.append(artifact({ id: "a" }));

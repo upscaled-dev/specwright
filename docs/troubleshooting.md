@@ -213,46 +213,58 @@ hook leaves running when the hook exits.
 ## Test execution remains blocked after stopping a run
 
 Specwright keeps an `execution-admission` directory in its extension
-`globalStorage` so a Playwright process that is still running after a stop is
-not forgotten across a VS Code restart. An unreadable or corrupt record, an
+`globalStorage` so an unconfirmed stop blocks new runs in every VS Code window
+and across a VS Code restart. An unreadable or corrupt record, an
 interrupted temporary write, or too many or oversized records blocks a run
 without assigning a test outcome.
 
-For an installed `playwright test` command launched through a package runner,
-Stop first asks the Playwright CLI to interrupt its run and finish worker,
-fixture, and browser cleanup. Specwright waits up to five seconds for an
+When you stop an installed `playwright test` command launched through a
+package runner, Specwright records the process tree before asking the
+Playwright CLI to interrupt its run and finish worker, fixture, and browser
+cleanup. Specwright waits up to five seconds for an
 acknowledged stop and a complete CLI close. If that request is unsupported,
 the control channel fails, or cleanup does not finish in time, cancellation
 uses the process-tree cleanup below. Pre-run hooks, bddgen, and other commands
 use process-tree cleanup directly. Failed Windows cleanup includes the
 bounded PowerShell or `taskkill` error text and exit code in the output.
 
-Stopping a run releases it once Specwright confirms that the process tree is
-gone. If cancellation cannot establish any surviving processes, the run ends
-as an ordinary cancellation and the Specwright output channel logs a warning
-with the reason, such as a Windows process inventory that timed out, a
-PowerShell error with its exit code, output that could not be read, or a debug
-session that never reported its end. If Playwright or browser processes are
-still running after that warning, end them in Task Manager or your system's
-process monitor before the next run.
+Stopping a run releases it once Specwright confirms teardown. When the stop
+cannot be confirmed, the run output and the next run request give the reason,
+such as a Windows inventory timeout, a PowerShell failure, or a debug session
+that never reported its end.
 
-Once Specwright confirms that a process survived cleanup, it blocks the next run. On
-Windows the block lists each leftover process with the instant it started and
-re-checks the live process table on every attempt. On macOS and Linux it
-re-checks the process group. End those processes and run again: the block
-clears on its own once they are gone, and no restart is needed. If the process
-table cannot be read during that re-check, confirmed survivor records stay
-blocked and the exact reason is logged. Every known survivor is recorded,
-including trees requiring more than one bounded admission record.
+Use **Stop** in Testing to cancel a debug run. Stopping from the JavaScript
+debugger toolbar before Playwright writes its report can leave an incomplete
+run in Test Results.
+
+On Windows, Specwright re-checks tracked process identities against the live
+process table. On macOS and Linux, it checks both the command's original
+process group and descendants in separate groups. A process that detached
+and was reparented before the stop snapshot may no longer be linked to the
+command. A detached group can still have running workers after its
+leader exits. A separate process started by the same user during Stop can
+look like one of those workers. Specwright leaves it alone and blocks the
+next run when it cannot establish ownership. The next run clears a block
+once Specwright confirms the recorded Windows identities or POSIX process
+group have exited. If the process table
+cannot be read during that re-check, the block stays in place and Specwright
+logs the reason. Large Windows trees can require more than one bounded admission record.
 Those records form one group and stay together until every member is gone.
 An interrupted write or removal that leaves an incomplete group requires the
 admission storage repair below, rather than silently admitting a new run.
 
+When Specwright cannot confirm a detached descendant has exited or lacks
+identities that it can re-check, restart the computer and try again. A
+verified new boot clears the block. If Specwright could not
+record or verify the boot ID, use the storage recovery steps below after
+restarting the computer.
+
 Process groups and Windows processes without a creation time are scoped to
 the current boot so a reused PID after a restart cannot match an old record.
-If the boot cannot be identified, those weak identities remain blocked only
-in the current extension host. Legacy records that name no checkable process
-or lack a boot scope for a weak identity are discarded with a warning.
+If the boot cannot be identified, Specwright records a block that requires
+storage recovery after restarting the computer. Legacy records that name no
+checkable process or lack a boot scope for a weak identity are discarded with
+a warning.
 
 Windows inventory uses the built-in `powershell.exe` with explicit UTC creation
 timestamps, so Windows PowerShell's DateTime JSON shape does not determine
@@ -260,16 +272,17 @@ whether a process can be identified. Each inventory query is limited to five
 seconds, and each `taskkill` attempt to ten seconds.
 Before each `taskkill`, the live root must match its captured PID and creation
 time. When that identity cannot be verified, Specwright stops the root through
-its owned process handle and warns that descendant cleanup could not be
-confirmed. If the root has exited but a recorded child remains, the child
+its owned process handle and blocks new runs because descendant cleanup could
+not be confirmed. If the root has exited but a recorded child remains, the child
 continues to block execution; a reused root PID is never killed.
 
-If the message identifies admission storage, use **Developer: Open User Data
-Folder** and note the location of
-`User/globalStorage/upscaled-dev.specwright/execution-admission`. Close every
-VS Code window, move that `execution-admission` directory to a backup
-location, then reopen VS Code and retry. Keeping the backup makes the repair
-reversible and preserves the records for diagnosis.
+For storage recovery, use **Developer: Open User Data Folder** and locate
+`User/globalStorage/upscaled-dev.specwright`. Close every VS Code window,
+move the following directories to a backup location, then reopen VS Code and
+retry. Keep the backups for diagnosis.
+
+- `execution-admission`
+- `execution/legacy-direct/legacy-v1/execution-admission`
 
 ## A defect is missing or a Jira action is pending
 

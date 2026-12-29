@@ -11,7 +11,7 @@ import {
 import {
   BACKGROUND_KEYWORD, EXAMPLES_KEYWORDS, FEATURE_KEYWORD, RULE_KEYWORD, SCENARIO_KEYWORDS, STEP_KEYWORDS,
 } from "./gherkin-keywords";
-import { collectTagNames, tagTokens } from "./tag-regex";
+import { collectTagNames, tagLineContent, tagTokens } from "./tag-regex";
 import { hasOutlinePlaceholder, substituteOutlineValues } from "./outline-values";
 import { parseRow, unescapeTableCell } from "./table-cells";
 import { isOutlineExampleRow } from "./scenario-display";
@@ -20,6 +20,7 @@ export { isOutlineExampleRow, scenarioDisplayName } from "./scenario-display";
 
 interface FeatureParseOptions {
   readonly deferExampleSubstitution?: true;
+  readonly captureExampleValues?: true;
   readonly captureStepLocations?: true;
   readonly playwrightBddTags?: true;
   readonly expansionBudget?: { remaining: number };
@@ -58,10 +59,10 @@ export class FeatureParser {
    * @param filePath - Path to the feature file
    * @returns Parsed feature data
    */
-  public parseFeatureFile(filePath: string): ParsedFeature | null {
+  public parseFeatureFile(filePath: string, options?: FeatureParseOptions): ParsedFeature | null {
     try {
       const content = fs.readFileSync(filePath, "utf-8");
-      return this.parseFeatureContent(content);
+      return this.parseFeatureContent(content, options);
     } catch (error) {
       this.logger.error("Error parsing feature file:", { error });
       return null;
@@ -175,6 +176,7 @@ export class FeatureParser {
     const scenarioOutlines: OutlineCollect[] = [];
 
     let pendingTags: string[] = [];
+    let pendingRawTags: string[] = [];
     let featureTags: string[] = [];
     let ruleTags: string[] = [];
     let currentScenario: ScenarioDraft | null = null;
@@ -207,6 +209,7 @@ export class FeatureParser {
     const consumeTags = (): string[] => {
       const t = pendingTags;
       pendingTags = [];
+      pendingRawTags = [];
       return t;
     };
 
@@ -226,6 +229,8 @@ export class FeatureParser {
       }
 
       if (trimmed.startsWith("@")) {
+        const content = tagLineContent(trimmed);
+        pendingRawTags.push(...content.split(/\s+/).filter((token) => token.startsWith("@")));
         for (const m of tagTokens(trimmed, options?.playwrightBddTags)) {
           pendingTags.push(m[0]);
         }
@@ -258,7 +263,7 @@ export class FeatureParser {
           ruleBackgroundSteps = [];
           ruleBackgroundLines.length = 0;
         }
-        pendingTags = []; // Background can't be tagged
+        consumeTags(); // Background can't be tagged
         continue;
       }
 
@@ -273,8 +278,9 @@ export class FeatureParser {
           this.logger.warn(`Empty ${isOutline ? "scenario outline" : "scenario"} name at line ${lineNumber}`);
         }
 
-        const scenarioTags = consumeTags();
-        chargeExpansion(name.length, 16 + featureTags.length + ruleTags.length + scenarioTags.length
+        const scenarioTags = pendingRawTags;
+        const tags = consumeTags();
+        chargeExpansion(name.length, 16 + featureTags.length + ruleTags.length + tags.length + scenarioTags.length
           + (featureBackgroundSteps.length + ruleBackgroundSteps.length) * (captureStepLocations ? 2 : 1));
         const scenario: ScenarioDraft = {
           name: name || (isOutline ? "Unnamed Scenario Outline" : "Unnamed Scenario"),
@@ -286,7 +292,7 @@ export class FeatureParser {
           // Captured here because the raw lines are only in hand at parse time, and this text (not a
           // reconstruction from `steps`) is what the drift badge and the push both compare.
           gherkin: scenarioGherkinSlice(lines, lineNumber),
-          tags: [...featureTags, ...ruleTags, ...scenarioTags],
+          tags: [...featureTags, ...ruleTags, ...tags],
           ...(scenarioTags.length ? { scenarioTags } : {}),
           filePath: "",
           featureLineNumber,
@@ -459,7 +465,7 @@ export class FeatureParser {
             featureLineNumber,
             examplesBlockLineNumber: block.blockLineNumber,
           };
-          if (options?.deferExampleSubstitution || captureStepLocations) {
+          if (options?.deferExampleSubstitution || options?.captureExampleValues || captureStepLocations) {
             exampleScenario.exampleValues = { headers: block.headers, values: row };
           }
           if (!options?.deferExampleSubstitution && titleHasPlaceholders) {

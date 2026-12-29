@@ -8,7 +8,7 @@ const utf8 = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
 const unreadable = () =>
   new Error("Cannot read local Git objects. Check Git support, commit availability, UTF-8 and size limits.");
 
-// Only the CLI opts in to reading local objects. Never use paths, filters or checkout files to read blobs.
+// The CLI uses synchronous local object reads. Neither reader uses paths or filters to read blobs.
 export function gitChanges(base: string, head: string, cutoff?: number): SourceChange[] {
   if (!isFullCommitId(base) || !isFullCommitId(head)) {throw new Error("Use two full commit IDs.");}
   const deadline = Date.now() + 15_000;
@@ -25,10 +25,6 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
     } catch (error) {
       return { failed: true, output: (error as { stdout?: Buffer | null }).stdout ?? Buffer.alloc(0) };
     }
-  }
-  function decode(bytes: Buffer) {
-    try {return utf8.decode(bytes);}
-    catch {throw unreadable();}
   }
   function git(...args: string[]) {
     const { failed, output } = run(args, maxSourceBytes);
@@ -49,12 +45,40 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
       if (timestamp > cutoff / 1000) {throw new Error("Git commits must be recorded by the replay cutoff.");}
     }
   }
-  const fields = git("diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
-    "--ignore-submodules=none", "-r", "-z", "--raw", "--no-abbrev", base, head, "--").split("\0");
+  const entries = diffEntries(git(...diffArguments(base, head)));
+  const input = blobInput(entries);
+  const batch = input && run(["cat-file", "--batch"], blobBuffer, input);
+  const changes = sourceChanges(entries, batch ? batch.output : Buffer.alloc(0));
+  if (batch && batch.failed) {throw unreadable();}
+  return changes;
+}
+
+export async function readGitChanges(
+  git: (args: readonly string[], maxBytes?: number, input?: string) => Promise<Buffer>, base: string, head: string,
+): Promise<SourceChange[]> {
+  const entries = diffEntries(decode(await git(diffArguments(base, head), maxSourceBytes)));
+  const input = blobInput(entries);
+  const blobs = input ? await git(["cat-file", "--batch"], blobBuffer, input) : Buffer.alloc(0);
+  return sourceChanges(entries, blobs);
+}
+
+function decode(bytes: Buffer): string {
+  try {return utf8.decode(bytes);}
+  catch {throw unreadable();}
+}
+
+function diffArguments(base: string, head: string) {
+  return ["diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=none", "-r", "-z", "--raw", "--no-abbrev", base, head, "--"];
+}
+
+const absent = (id: string) => /^0+$/.test(id);
+
+function diffEntries(output: string) {
+  const fields = output.split("\0");
   if (fields.pop() !== "" || fields.length % 2 || fields.length > 2 * maxFiles) {
     throw new Error("Invalid or oversized Git diff. Compare at most 50 files.");
   }
-  const absent = (id: string) => /^0+$/.test(id);
   const entries: { file: string; from: string; to: string; unread: SourceChange | undefined }[] = [];
   for (let i = 0; i < fields.length; i += 2) {
     const [, fromMode, toMode, from, to] = /^:(100644|100755|120000|160000|000000) (100644|100755|120000|160000|000000) ([a-f0-9]+) ([a-f0-9]+) [AMDT]$/
@@ -70,14 +94,22 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
     }
     entries.push({ file, from, to, unread });
   }
+  return entries;
+}
+
+function blobInput(entries: ReturnType<typeof diffEntries>) {
   const ids = entries.flatMap(({ from, to, unread }) => (unread ? [] : [from, to])).filter((id) => !absent(id));
-  // Room for the last blob that can still pass and every header. A longer batch stops early, past the first oversized blob.
-  const batch = ids.length ? run(["cat-file", "--batch"], maxTotalBytes + 2 * maxSourceBytes, `${ids.join("\n")}\n`) : undefined;
+  return ids.length ? `${ids.join("\n")}\n` : "";
+}
+
+// Room for the last blob that can still pass and every header.
+const blobBuffer = maxTotalBytes + 2 * maxSourceBytes;
+
+function sourceChanges(entries: ReturnType<typeof diffEntries>, output: Buffer): SourceChange[] {
   let offset = 0;
   let remaining = maxTotalBytes;
   function source(id: string) {
     if (absent(id)) {return null;}
-    const output = batch?.output ?? Buffer.alloc(0);
     const start = output.indexOf("\n", offset) + 1;
     const [name, type, length] = output.toString("latin1", offset, start).trimEnd().split(" ");
     const end = start + Number(length);
@@ -89,8 +121,5 @@ export function gitChanges(base: string, head: string, cutoff?: number): SourceC
     if (remaining < 0 || text.includes("\0")) {throw new Error("Git diff contains binary or oversized source.");}
     return text;
   }
-  const changes: SourceChange[] = entries.map(({ file, from, to, unread }) =>
-    unread ?? { file, before: source(from), after: source(to) });
-  if (batch?.failed) {throw unreadable();}
-  return changes;
+  return entries.map(({ file, from, to, unread }) => unread ?? { file, before: source(from), after: source(to) });
 }

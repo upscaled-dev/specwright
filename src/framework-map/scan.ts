@@ -33,12 +33,15 @@ async function missingSource(root: string, file: string): Promise<boolean> {
   }
 }
 
-export async function scanFramework(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser, signal: AbortSignal) {
+export async function scanFramework(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser, signal: AbortSignal,
+  options: { includeScenarios?: boolean; captureUnavailable?: boolean } = {}) {
   signal.throwIfAborted();
   const root = folder.uri.fsPath;
   const excluded = excludedDirFragments(folder.uri);
   const settings = vscode.workspace.getConfiguration("playwrightBddRunner", folder.uri);
   const sources = new Map<string, { ref: DefectFile; text: string }>();
+  const unavailable = new Set<string>();
+  const unavailableSource = (file: string) => {if (options.captureUnavailable) {unavailable.add(file);}};
   let bytes = 0;
   const read = async (file: string, required = false): Promise<string | null | undefined> => {
     signal.throwIfAborted();
@@ -50,17 +53,19 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
     if (owner?.uri.fsPath !== root) {return null;}
     const ref = await captureDefectFile(absolute, root);
     if (!ref) {
+      unavailableSource(file);
       const missing = await missingSource(root, absolute);
       signal.throwIfAborted();
       return missing ? undefined : null;
     }
     if (sources.size >= maxFiles || bytes + ref.size > maxTotalBytes || ref.size > maxFileBytes) {
       if (required) {throw new Error("Framework Map exceeds the source file or size limit.");}
+      unavailableSource(file);
       return null;
     }
     const data = await readDefectFile(ref, maxFileBytes, signal).catch(() => undefined);
     signal.throwIfAborted();
-    if (!data) {return null;}
+    if (!data) {unavailableSource(file); return null;}
     bytes += ref.size;
     const text = data.toString("utf8");
     sources.set(file, { ref, text });
@@ -133,7 +138,7 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
     const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords, hooks }, signal);
     await code.addCalls(graph);
     signal.throwIfAborted();
-    return { root, graph, sources, json: serializeGraph(graph) };
+    return { root, graph, sources, unavailable, ...(options.includeScenarios && { scenarios }), json: serializeGraph(graph) };
   } finally {
     signal.removeEventListener("abort", abort);
     cancellation.dispose();

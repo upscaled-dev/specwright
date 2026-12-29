@@ -55,7 +55,8 @@ import {
   canReuseGeneratedSpecs,
   type GenerationReuseAttempt,
 } from "./generated-spec-reuse";
-import { selectedBatchCommandTooLarge } from "./selected-test-batch";
+import { selectedBatchCommandTooLarge, selectedPlaywrightCommand } from "./selected-test-batch";
+import { SELECTED_CHECKOUT_CHANGED_MESSAGE } from "./execution-sources";
 
 type FinalReportEvidence = PlaywrightReportEvidence & { readonly reportReadFailure?: true };
 
@@ -69,6 +70,7 @@ export type RunOutputResult = TestRunResult & {
   scenarioDetails?: ScenarioResult[];
   /** Present when the process did not produce a complete report, even if earlier cases landed. */
   infrastructureFailure?: string;
+  sourceInvalidated?: true;
   /** True when process chunks were already written to a live consumer. */
   outputStreamed?: boolean;
   /** A recorded process outlived termination. Set only together with terminationLease. */
@@ -117,7 +119,7 @@ export const SELECTED_SOURCE_CHANGED_MESSAGE =
   "The selected source changed after discovery. Refresh Testing and run the current item again.";
 
 export function selectedSourceChangedFailure(value: string | undefined): boolean {
-  return value === SELECTED_SOURCE_CHANGED_MESSAGE;
+  return value === SELECTED_SOURCE_CHANGED_MESSAGE || value === SELECTED_CHECKOUT_CHANGED_MESSAGE;
 }
 
 export function sourceSnapshotsCurrent(snapshots: TestExecutionOptions["sourceSnapshots"]): boolean {
@@ -349,7 +351,7 @@ export class TestExecutor {
       throw new Error(missingGeneratedSpecsFailure(options.filePath, "launched"));
     }
 
-    await this.debugSession.launch(options, workingDir, specPaths, () => {
+    return this.debugSession.launch(options, workingDir, specPaths, () => {
       // Resolve the precise spec target from the freshly generated spec (bddgen just ran), so a
       // single Scenario Outline row debugs exactly one test instead of grepping its title. The
       // same exact-target contract as a run: a plain scenario whose line cannot be recovered
@@ -377,9 +379,12 @@ export class TestExecutor {
       const folder =
         this.workspace.workspaceFolders?.find((f) => isSameOrInsideDir(workingDir, f.uri.fsPath)) ??
         this.workspace.workspaceFolders?.[0];
-      return { playwrightCommand, folder };
+      return {
+        playwrightCommand,
+        folder,
+        verifySnapshot: () => requireSourceSnapshots(options.sourceSnapshots),
+      };
     });
-    return undefined;
   }
 
   public async runScenarioWithOutput(
@@ -699,7 +704,7 @@ export class TestExecutor {
   public canBatchSelectedTests(): boolean {
     return this.config.batchSelectedTests &&
       this.config.bddgenCommand.trim() === "npx bddgen" &&
-      this.config.playwrightCommand.trim() === "npx playwright test" &&
+      selectedPlaywrightCommand(this.config.playwrightCommand) !== undefined &&
       this.config.preRunCommand.trim() === "" &&
       this.config.tags.trim() === "" &&
       !this.config.dryRun;
@@ -715,6 +720,12 @@ export class TestExecutor {
     allowSelectedBatchSplit = true
   ): Promise<ScenarioPlaywrightAttempt> {
     const { playwrightCommand: command, reportCommand } = this.commandBuilder().buildScenarioCommandParts(options);
+    const verifySource = async (): Promise<void> => {
+      if (progress?.requireCurrentCheckout) {
+        await progress.requireCurrentCheckout(options.sourceTargets?.map(({ filePath }) => filePath) ?? [options.filePath]);
+      }
+      requireSourceSnapshots(options.sourceSnapshots);
+    };
 
     if (options.sourceTargets !== undefined && selectedBatchCommandTooLarge(reportCommand)) {
       const result = infrastructureResult(
@@ -728,7 +739,7 @@ export class TestExecutor {
         result: allowSelectedBatchSplit ? { ...result, selectedBatchTooLarge: true } : result,
       };
     }
-    try {requireSourceSnapshots(options.sourceSnapshots);}
+    try {await verifySource();}
     catch (error) {
       return {
         result: infrastructureResult(start, errMsg(error)),
@@ -780,7 +791,7 @@ export class TestExecutor {
             workingDir,
             start,
             command,
-            undefined, live, signal
+            undefined, live, signal, { progress, verifySource }
           ),
           command,
           exitCode: result.returnCode,
@@ -883,13 +894,15 @@ export class TestExecutor {
         return infrastructureResult(start, termination.failure, "", false, true, termination);
       }
       if (options.signal?.aborted) {
-        return this.cancelledDebugResult(start, workingDir);
+        return this.cancelledDebugResult(start, workingDir, [], options.progress);
       }
       const reportEvidence = await this.readScenarioReport(report.jsonPath, "", options.signal);
       const details = reportEvidence.details;
       if (options.signal?.aborted) {
-        return this.cancelledDebugResult(start, workingDir, details);
+        return this.cancelledDebugResult(start, workingDir, details, options.progress);
       }
+      if (options.progress?.requireCurrentCheckout) {await options.progress.requireCurrentCheckout([options.filePath]);}
+      requireSourceSnapshots(options.sourceSnapshots);
       const infrastructureFailure = reportEvidence.complete
         ? details.length === 0
           ? "The debug session completed without a readable JSON report"
@@ -897,21 +910,20 @@ export class TestExecutor {
         : reportEvidence.failureKind === "unreadable"
           ? "The debug session completed without a readable JSON report"
           : reportEvidence.failure;
-      const anyFailed = details.some((detail) => detail.status === "failed");
-      this.context?.runResultStore?.ingest(
-        this.playwrightJsonParser.toStatusMap(details, workingDir, "identity")
-      );
+      const anyUnsuccessful = details.some((detail) => detail.status === "failed" || detail.outcome === "interrupted");
+      const success = infrastructureFailure === undefined && !anyUnsuccessful;
+      this.ingestResultBadges(details, workingDir, options.progress);
       await this.contributeArtifactShard(
         options.artifactBatch,
         workingDir,
         "playwright debug run",
-        infrastructureFailure === undefined && !anyFailed,
-        infrastructureFailure !== undefined || anyFailed ? 1 : 0,
+        success,
+        success ? 0 : 1,
         details,
         artifactTarget
       );
       return {
-        success: infrastructureFailure === undefined && !anyFailed,
+        success,
         output: "",
         ...(infrastructureFailure ? {
           error: infrastructureFailure,
@@ -923,7 +935,7 @@ export class TestExecutor {
       };
     } catch (error) {
       if (options.signal?.aborted) {
-        return this.cancelledDebugResult(start, workingDir);
+        return this.cancelledDebugResult(start, workingDir, [], options.progress);
       }
       await this.contributeArtifactShard(
         options.artifactBatch,
@@ -945,13 +957,10 @@ export class TestExecutor {
   private cancelledDebugResult(
     start: number,
     workingDir: string,
-    details: ScenarioResult[] = []
+    details: ScenarioResult[],
+    progress?: RunProgressObserver
   ): RunOutputResult {
-    if (details.length > 0) {
-      this.context?.runResultStore?.ingest(
-        this.playwrightJsonParser.toStatusMap(details, workingDir, "identity")
-      );
-    }
+    this.ingestResultBadges(details, workingDir, progress);
     return this.cancelledResult(start, workingDir, details);
   }
 
@@ -1071,7 +1080,8 @@ export class TestExecutor {
   ): Promise<RunOutputResult> {
     this.generatedSpecReuse.clear();
     const start = Date.now();
-    const workingDir = this.getWorkingDirectory(forFile);
+    progress?.suiteBenchmark?.begin();
+    const workingDir = progress?.suiteBenchmark ? canonicalCwd(progress.suiteBenchmark.root) : this.getWorkingDirectory(forFile);
 
 
     const preRunFailure = await this.runPreRunHook(workingDir, signal, progress);
@@ -1159,6 +1169,7 @@ export class TestExecutor {
       const playwright = "scopedPlaywright" in commands ? await commands.scopedPlaywright(workingDir) : commands;
       command = playwright.playwrightCommand;
       reportCommand = playwright.reportCommand;
+      if (progress?.suiteBenchmark) {await progress.requireCurrentCheckout?.();}
       if ("scopedPlaywright" in commands && selectedBatchCommandTooLarge(reportCommand)) {
         throw new Error("The scoped Playwright command exceeds the safe argument limit. Select a smaller scope.");
       }
@@ -1192,13 +1203,17 @@ export class TestExecutor {
           return cancelled;
         }
         this.publishBddgenDiagnostics(result, workingDir);
+        const verifySource = progress?.requireCurrentCheckout?.bind(progress);
         return this.buildOutputResult(
           result,
           reportPath,
           workingDir,
           start,
           command,
-          artifactBatch, live, signal
+          artifactBatch, live, signal, {
+            progress,
+            ...(verifySource ? { verifySource } : {}),
+          }
         );
       },
       failed
@@ -1397,27 +1412,41 @@ export class TestExecutor {
     artifactBatch: number | undefined,
     live: LiveRunHandle | undefined,
     signal: AbortSignal | undefined,
-    artifactTarget?: ArtifactCaptureTarget | readonly ArtifactCaptureTarget[]
+    capture: { progress?: RunProgressObserver | undefined; verifySource?: () => Promise<void> }
   ): Promise<RunOutputResult> {
-    const report = await this.readRunReport(reportPath, result, signal);
+    const suite = capture.progress?.suiteBenchmark;
+    const report = await this.readRunReport(reportPath, result, signal, live?.runtimePath !== undefined, suite !== undefined);
+    if (!signal?.aborted && capture.verifySource) {
+      try {await capture.verifySource();}
+      catch (error) {
+        const failure = infrastructureResult(start, errMsg(error), result.output, result.outputStreamed,
+          result.terminationLease !== undefined || result.terminationFailure !== undefined, result.terminationLease);
+        await this.contributeArtifactShard(artifactBatch, workingDir, command, false, result.returnCode, [],
+          undefined, result.terminationLease);
+        return failure;
+      }
+    }
+    if (!signal?.aborted && !result.terminationLease && !result.terminationFailure) {
+      capture.progress?.runtimeObservations?.collect(live?.runtimePath, report);
+      suite?.record(report);
+    }
     const scenarioDetails = live?.recoverResults(report.details) ?? report.details;
-    const hasAssertionFailure = scenarioDetails.some((detail) =>
-      (detail.outcome ?? detail.status) !== "passed" && detail.status !== "skipped"
-    );
+    const hasAssertionFailure = scenarioDetails.some((detail) => detail.status === "failed");
+    const interrupted = scenarioDetails.some(({ outcome }) => outcome === "interrupted");
     const infrastructureFailure = result.terminationFailure ?? (!report.complete
       ? report.reportReadFailure
         ? report.failure
         : report.failureKind === "unreadable" && result.error.trim() !== ""
         ? result.error
         : report.failure
-      : !result.success && !hasAssertionFailure
+      : !result.success && !hasAssertionFailure && !interrupted
         ? result.error || "The Playwright process failed after producing no assertion failure."
         : undefined);
-    const success = result.success && infrastructureFailure === undefined;
+    const success = result.success && infrastructureFailure === undefined && !interrupted;
     const scenarioResults = this.playwrightJsonParser.toStatusMap(scenarioDetails, workingDir);
     // Feed the badge store before the ephemeral report is gone: this is the extension-launched run
     // that leaves nothing on disk for the traceability panel to scan (§3.5).
-    this.context?.runResultStore?.ingest(this.playwrightJsonParser.toStatusMap(scenarioDetails, workingDir, "identity"));
+    this.ingestResultBadges(scenarioDetails, workingDir, capture.progress);
     // Same seam feeds the richer artifact store. The shard carries already-parsed details before
     // the enclosing temporary-report lifetime ends.
     await this.contributeArtifactShard(
@@ -1427,7 +1456,7 @@ export class TestExecutor {
       success,
       result.returnCode,
       scenarioDetails,
-      artifactTarget,
+      undefined,
       result.terminationLease
     );
     return {
@@ -1445,13 +1474,13 @@ export class TestExecutor {
   }
 
   private async readRunReport(
-    reportPath: string, result: CommandResult, signal?: AbortSignal
+    reportPath: string, result: CommandResult, signal?: AbortSignal, runtime = false, suite = false
   ): Promise<FinalReportEvidence> {
     const lease = result.terminationLease;
-    if (!lease) {return this.readScenarioReport(reportPath, result.output, signal);}
+    if (!lease) {return this.readScenarioReport(reportPath, result.output, signal, runtime, suite);}
 
     // An open or read can remain pending after abort. Let the caller retain the live rows and the
-    // already proven survivor while the report reader finishes closing its own file handle.
+    // termination diagnostic while the report reader finishes closing its own file handle.
     const shutdown = this.shutdown.signal;
     const cancellation = signal ? AbortSignal.any([signal, shutdown]) : shutdown;
     const fallback: FinalReportEvidence = { details: [], complete: false, failure: lease.failure, failureKind: "unreadable" };
@@ -1466,6 +1495,14 @@ export class TestExecutor {
     }
   }
 
+  private ingestResultBadges(details: ScenarioResult[], workingDir: string, progress?: RunProgressObserver): void {
+    const store = this.context?.runResultStore;
+    if (!store || !details.length) {return;}
+    const statuses = this.playwrightJsonParser.toStatusMap(details, workingDir, "identity");
+    if (progress?.deferBadgeIngest) {progress.deferBadgeIngest(() => store.ingest(statuses));}
+    else {store.ingest(statuses);}
+  }
+
   /**
    * Resolve parsed scenario results from the run: prefer the JSON report file (written via
    * PLAYWRIGHT_JSON_OUTPUT_NAME), falling back to parsing stdout. With useConfigReporters the
@@ -1476,7 +1513,9 @@ export class TestExecutor {
   private async readScenarioReport(
     reportPath: string,
     output: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    runtime = false,
+    suite = false
   ): Promise<FinalReportEvidence> {
     let hasReport = false;
     try {
@@ -1485,9 +1524,9 @@ export class TestExecutor {
     } catch { /* no report file; fall back to legacy JSON stdout */ }
     let report: FinalReportEvidence;
     try {
-      report = hasReport
-        ? await this.playwrightJsonParser.inspectFromFileAsync(reportPath, signal)
-        : this.playwrightJsonParser.inspect(output);
+      report = hasReport || suite
+        ? await this.playwrightJsonParser.inspectFromFileAsync(reportPath, signal, runtime, suite)
+        : this.playwrightJsonParser.inspect(output, runtime, suite);
     } catch (error) {
       if (signal?.aborted) {throw error;}
       report = {

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open **Automation > Impact Analysis** in the Specwright sidebar to review a committed Git change, a local pull request or a Jira criterion. Follow the evidence to the exact test and implementation lines, then run only the examples you select. Impact Analysis is experimental. Keep your full regression suite enabled.
+- Turn on **Collect runtime observations** to see which steps and assertions Playwright reached on each attempt, including retries. Reopen saved runs from Story Explorer or Impact Analysis.
+- Choose **Benchmark full suite** to compare recommendations with actual failures and measure the cost of collecting observations. The benchmark runs the suite twice.
+- Use **Team knowledge** to review glossary suggestions and business rules. Approved versions live in `.specwright` for Git review. Drafts stay private. Import shared observations to compare runs and inspect conflicting records.
+- Choose **Explore tests** on an approved rule to search linked examples, keep selections across pages and save a filtered map for offline review.
+
+### Fixed
+
+- Recheck the selected examples and source revision before running. If the checkout changes, Specwright asks you to review it again.
+- Keep Playwright retry results tied to the right Examples row. If Specwright cannot confirm that a stopped run has ended, it explains why another run is blocked.
+
 ## [0.13.0] - 2026-12-29
 
 ### Added

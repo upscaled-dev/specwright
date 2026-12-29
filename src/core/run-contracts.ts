@@ -1,9 +1,11 @@
 import type { RunProgress } from "./run-progress";
 import type { SourceSnapshot } from "../types";
+import { snapshotSourceEvidence, type ExecutionSourceEvidence } from "./execution-source";
 
 export type ExecutionEngine = "legacy-direct" | "core-client";
+export const LEGACY_SCHEMA_PROFILE = "legacy-v1";
 
-export interface ExecutionCaseRef {
+export interface ExecutionCaseRef extends ExecutionSourceEvidence {
   readonly filePath: string;
   readonly line: number;
   readonly name: string;
@@ -20,6 +22,7 @@ export interface ExecutionIdentity {
 }
 
 export interface ExecutionDiagnostic {
+  readonly filePath?: string | undefined;
   readonly code: string;
   readonly severity: "info" | "warning" | "error";
   readonly message: string;
@@ -31,7 +34,7 @@ export interface ExecutionDiscovery {
   readonly diagnostics: readonly ExecutionDiagnostic[];
 }
 
-export interface ExecutionDefinition {
+export interface ExecutionDefinition extends ExecutionSourceEvidence {
   readonly id: string;
   readonly name: string;
   readonly source: { readonly path: string; readonly line: number };
@@ -40,7 +43,6 @@ export interface ExecutionDefinition {
     readonly source?: { readonly path: string; readonly line: number } | undefined;
   }[];
   readonly tags: readonly string[];
-  readonly sourceVersion?: string | undefined;
   readonly parameterized?: {
     readonly groupName: string;
     readonly groupLine: number;
@@ -92,7 +94,7 @@ export interface RunIntent {
 }
 
 function snapshotCaseRef(ref: ExecutionCaseRef): ExecutionCaseRef {
-  return Object.freeze({ ...ref });
+  return snapshotSourceEvidence(ref);
 }
 
 function snapshotTarget(target: RunTarget): RunTarget {
@@ -125,11 +127,11 @@ export function snapshotRunIntent(intent: RunIntent): RunIntent {
     ...(intent.maxWorkers !== undefined ? { maxWorkers: intent.maxWorkers } : {}),
     ...(intent.batchSelectedTests ? { batchSelectedTests: true } : {}),
     ...(intent.sourceSnapshots ? { sourceSnapshots: Object.freeze(intent.sourceSnapshots.map((snapshot) =>
-      Object.freeze({ ...snapshot }))) } : {}),
+      snapshotSourceEvidence(snapshot))) } : {}),
   });
 }
 
-export interface ExecutionCaseResult {
+export interface ExecutionCaseResult extends ExecutionSourceEvidence {
   readonly scenario: ExecutionCaseRef;
   readonly outcome: ExecutionOutcome;
   readonly durationMs: number;
@@ -156,6 +158,7 @@ export interface RunCompletion {
   readonly durationMs: number;
   readonly artifactId?: string | undefined;
   readonly failure?: string | undefined;
+  readonly sourceInvalidated?: true | undefined;
 }
 
 export type ExecutionEvent =
@@ -168,6 +171,7 @@ export type ExecutionEvent =
       readonly result: ExecutionCaseResult;
       readonly completed: number;
       readonly total: number;
+      readonly provisional?: true | undefined;
     }
   | { readonly kind: "output"; readonly stream: "stdout" | "stderr"; readonly text: string }
   | { readonly kind: "finished"; readonly completion: RunCompletion };

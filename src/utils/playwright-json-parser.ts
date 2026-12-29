@@ -1,10 +1,14 @@
 import * as fs from "fs";
 import * as path from "path";
+import { createHash } from "node:crypto";
 import { Logger } from "./logger";
-import { normalizePathKey } from "./path-keys";
+import { duplicateTitleAdvice } from "../core/generated-test-titles";
+import { normalizePathKey, samePath } from "./path-keys";
 import { bddOutlineName, parseBddSourceData, type BddSourceData } from "../parsers/bdd-file-data-parser";
 import { STEP_KEYWORDS } from "../parsers/gherkin-keywords";
 import { resolveTestStatus, scenarioTitleKey } from "../core/test-result-status";
+import { runtimeAttemptLimit, runtimeProjectLimit, validRuntimeStatus, validRuntimeText } from "../core/runtime-report-protocol";
+import type { ExecutionSourceEvidence } from "../core/execution-source";
 import {
   collectPlaywrightAttachmentPaths,
   isPlaywrightReportLimitError,
@@ -15,13 +19,12 @@ import {
 export { normalizePathKey } from "./path-keys";
 
 /**
- * Status as exposed to consumers. Playwright also reports `timedOut` and `interrupted`,
- * which we collapse into `failed`. `flaky` is collapsed into `passed`.
+ * Status as exposed to consumers. Unexpected timeouts are failed, interruptions are skipped,
+ * and flaky results are passed.
  */
 export type ScenarioStatus = "passed" | "failed" | "skipped";
 
-// Finer-grained than {@link ScenarioStatus} (which collapses timed-out/interrupted into failed):
-// the run-artifact store keeps these distinct. Structurally identical to `RunArtifactOutcome`.
+// The run-artifact store keeps timed-out and interrupted outcomes distinct.
 export type ScenarioOutcome = ScenarioStatus | "timed-out" | "interrupted";
 
 const ANSI_PATTERN = new RegExp("\\u001b\\[[0-9;]*m", "g");
@@ -66,7 +69,7 @@ const STATUS_SEVERITY: Record<ScenarioStatus, number> = {
   failed: 2,
 };
 
-export interface ScenarioResult {
+export interface ScenarioResult extends ExecutionSourceEvidence {
   /** Absolute path to the .feature file when resolvable from annotations; otherwise the generated spec path. */
   featurePath: string;
   /** Line number in the .feature file when known. */
@@ -112,6 +115,8 @@ interface ScenarioReportContext {
   readonly attemptsStarted: number;
   readonly hasResults: boolean;
   readonly durationWithRetriesMs: number | undefined;
+  readonly runtimeAttempts?: readonly Pick<RawResult, "retry" | "status" | "startTime" | "workerIndex">[];
+  readonly suiteComplete?: boolean;
 }
 
 const reportContexts = new WeakMap<ScenarioResult, ScenarioReportContext>();
@@ -137,7 +142,10 @@ export interface StepResult {
 }
 
 interface RawPlaywrightReport {
-  config?: { rootDir?: string; configFile?: string; projects?: RawProject[] };
+  config?: {
+    rootDir?: string; configFile?: string; projects?: RawProject[]; workers?: number; metadata?: { actualWorkers?: number };
+    shard?: { current: number; total: number } | null; grepInvert?: unknown;
+  };
   suites?: RawSuite[];
   errors?: RawError[];
 }
@@ -152,6 +160,12 @@ export interface PlaywrightReportEvidence {
   readonly complete: boolean;
   readonly failure?: string | undefined;
   readonly failureKind?: "unreadable" | "global-error" | undefined;
+  readonly suite?: {
+    readonly configuration: string;
+    readonly configFile: string;
+    readonly workers: number;
+    readonly projects: readonly { readonly id: string; readonly repeatEach: number }[];
+  };
 }
 
 /** Where the generated specs live (`config.rootDir`) and the project root (`configFile` dir). */
@@ -160,10 +174,13 @@ interface ReportContext {
   rootDir?: string | undefined;
   baseDir?: string | undefined;
   environments: ReadonlyMap<string, string>;
+  runtime: boolean;
+  suite: boolean;
 }
 
 interface RawProject {
   id?: string;
+  repeatEach?: number;
   metadata?: { environment?: unknown };
 }
 
@@ -190,7 +207,10 @@ interface RawStep {
 }
 
 interface RawResult {
-  status?: string;
+  status?: string | undefined;
+  retry?: number | undefined;
+  startTime?: string | undefined;
+  workerIndex?: number | undefined;
   duration?: number;
   error?: { message?: string; stack?: string };
   steps?: RawStep[];
@@ -265,7 +285,7 @@ export class PlaywrightJsonParser {
     return this.inspect(jsonText).details;
   }
 
-  public inspect(jsonText: string): PlaywrightReportEvidence {
+  public inspect(jsonText: string, runtime = false, suite = false): PlaywrightReportEvidence {
     this.specDataCache.clear();
 
     let raw: RawPlaywrightReport;
@@ -282,10 +302,10 @@ export class PlaywrightJsonParser {
       };
     }
 
-    return this.evidence(raw);
+    return this.evidence(raw, runtime, suite);
   }
 
-  private parseReport(raw: RawPlaywrightReport): ScenarioResult[] {
+  private parseReport(raw: RawPlaywrightReport, runtime: boolean, suite: boolean): ScenarioResult[] {
     const environments = new Map<string, string>();
     for (const project of Array.isArray(raw.config?.projects) ? raw.config.projects : []) {
       const value = project?.metadata?.environment;
@@ -298,6 +318,8 @@ export class PlaywrightJsonParser {
       rootDir: raw.config?.rootDir,
       baseDir: raw.config?.configFile ? path.dirname(raw.config.configFile) : raw.config?.rootDir,
       environments,
+      runtime,
+      suite,
     };
 
     const results: ScenarioResult[] = [];
@@ -326,12 +348,14 @@ export class PlaywrightJsonParser {
 
   public async inspectFromFileAsync(
     jsonPath: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    runtime = false,
+    suite = false
   ): Promise<PlaywrightReportEvidence> {
     try {
       const raw = await readPlaywrightReport(jsonPath, signal) as RawPlaywrightReport;
       this.specDataCache.clear();
-      return this.evidence(raw);
+      return this.evidence(raw, runtime, suite);
     } catch (err) {
       if (isPlaywrightReportLimitError(err) || signal?.aborted) {throw err;}
       this.logger.warn(`Could not read Playwright JSON report at ${jsonPath}`, {
@@ -346,16 +370,36 @@ export class PlaywrightJsonParser {
     }
   }
 
-  private evidence(raw: RawPlaywrightReport): PlaywrightReportEvidence {
-    const details = this.parseReport(raw);
+  private evidence(raw: RawPlaywrightReport, runtime: boolean, suite: boolean): PlaywrightReportEvidence {
+    const details = this.parseReport(raw, runtime, suite);
     const errors = (raw.errors ?? [])
       .map((error) => {
         const message = error.message?.trim();
         return message === undefined || message === "" ? error.stack?.trim() : message;
       })
       .filter((message): message is string => Boolean(message));
+    if (errors.some(message => /^(?:Error: )?duplicate test title /i.test(message))) {
+      errors.push(`${duplicateTitleAdvice}.`);
+    }
+    const configFile = raw.config?.configFile;
+    const workers = raw.config?.metadata?.actualWorkers ?? raw.config?.workers;
+    const projects = suite && Array.isArray(raw.config?.projects)
+      ? raw.config.projects.flatMap(project => {
+        const { repeatEach = 1 } = project ?? {};
+        return validRuntimeText(project?.id, runtimeProjectLimit) && Number.isSafeInteger(repeatEach) && repeatEach > 0
+          ? [{ id: project.id, repeatEach }] : [];
+      })
+      : [];
+    const shard = raw.config?.shard;
+    const proof = suite && typeof configFile === "string" && path.isAbsolute(configFile) &&
+      workers !== undefined && Number.isSafeInteger(workers) && workers > 0 && projects.length > 0 &&
+      projects.length === raw.config?.projects?.length && new Set(projects.map(({ id }) => id)).size === projects.length &&
+      (shard === undefined || shard === null || (shard.current === 1 && shard.total === 1)) &&
+      (raw.config?.grepInvert === undefined || raw.config.grepInvert === null)
+      ? { configuration: createHash("sha256").update(JSON.stringify(raw.config)).digest("hex"), configFile, workers, projects }
+      : undefined;
     return errors.length === 0
-      ? { details, complete: true }
+      ? { details, complete: true, ...(proof && { suite: proof }) }
       : {
           details,
           complete: false,
@@ -432,7 +476,7 @@ export class PlaywrightJsonParser {
 
     for (const test of spec.tests ?? []) {
       const result = this.buildResult(spec, test, scenarioName, source?.featurePath, lineNumber, outlineName);
-      const environment = test.projectId ? ctx.environments.get(test.projectId) : undefined;
+      const environment = test.projectId === undefined ? undefined : ctx.environments.get(test.projectId);
       if (environment) {result.environment = environment;}
       const attempts = test.results ?? [];
       const started = attempts.filter(({ status }) => status !== "skipped");
@@ -445,6 +489,11 @@ export class PlaywrightJsonParser {
         hasResults: attempts.length > 0,
         durationWithRetriesMs: started.length && started.every(({ duration }) => typeof duration === "number" && duration >= 0)
           ? started.reduce((sum, { duration }) => sum + (duration ?? 0), 0) : undefined,
+        ...(ctx.runtime && { runtimeAttempts: attempts.slice(0, runtimeAttemptLimit).map(({ retry, status, startTime, workerIndex }) =>
+          ({ retry, status, startTime, workerIndex })) }),
+        ...(ctx.suite && { suiteComplete: !!source && lineNumber !== undefined && result.lineNumber === lineNumber &&
+          samePath(result.featurePath, source.featurePath) && validRuntimeStatus(test.expectedStatus) && attempts.length > 0 &&
+          attempts.every(({ retry, status }, index) => retry === index && validRuntimeStatus(status)) }),
       });
       acc.push(result);
     }
@@ -555,13 +604,13 @@ export class PlaywrightJsonParser {
       return "No scenarios were executed.";
     }
 
-    const counts: Record<ScenarioStatus, number> = { passed: 0, failed: 0, skipped: 0 };
+    const counts = { passed: 0, failed: 0, skipped: 0, interrupted: 0 };
     let totalMs = 0;
     const lines: string[] = [];
     const showProjects = new Set(results.map((result) => result.projectName).filter(Boolean)).size > 1;
 
     for (const r of results) {
-      counts[r.status] += 1;
+      counts[r.outcome === "interrupted" ? "interrupted" : r.status] += 1;
       if (typeof r.durationMs === "number") {totalMs += r.durationMs;}
       lines.push(...this.formatScenario(r, workspaceRoot, showProjects));
     }
@@ -570,6 +619,7 @@ export class PlaywrightJsonParser {
       `${counts.passed} passed`,
       ...(counts.failed > 0 ? [`${counts.failed} failed`] : []),
       ...(counts.skipped > 0 ? [`${counts.skipped} skipped`] : []),
+      ...(counts.interrupted > 0 ? [`${counts.interrupted} interrupted`] : []),
     ].join(", ");
     const total = formatDuration(totalDurationMs ?? totalMs);
     const scenarioWord = results.length === 1 ? "scenario" : "scenarios";
@@ -599,7 +649,8 @@ export class PlaywrightJsonParser {
         ? "Passed after retries"
         : `Passed on attempt ${r.attempts}`
       : "";
-    const annotation = retry ? `  ${paint(retry, ANSI.green)}` : "";
+    const annotation = r.outcome === "interrupted" ? `  ${paint("Interrupted", ANSI.dim)}`
+      : retry ? `  ${paint(retry, ANSI.green)}` : "";
     const out = [`${STATUS_ICON[r.status]} ${paint(heading + project, ANSI.bold)}${this.dimDuration(r.durationMs)}${annotation}`];
 
     for (const step of r.steps ?? []) {

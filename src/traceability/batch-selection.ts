@@ -103,6 +103,10 @@ export function artifactCaptureTarget(
   if (rows.some((row) => row.lineNumber === scenario.line)) {
     return { scenario, resultLines: [scenario.line] };
   }
+  if (scenario.line === 0 && new Set(rows.filter(({ outlineName }) => outlineName === scenario.name)
+    .map(({ outlineLineNumber }) => outlineLineNumber)).size > 1) {
+    throw new Error(`More than one outline is named "${scenario.name}". Run from its declaration or choose an Examples row.`);
+  }
   const file = normalizePath(scenario.filePath);
   const splitBlocks = separatelyOwnedBlockLines(mapped, new Set([file])).get(file);
   const ownedByOutline = (row: OutlineExampleRow): boolean => (

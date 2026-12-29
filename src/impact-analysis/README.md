@@ -12,6 +12,74 @@ Check individual scenarios or Examples rows. You can filter by name or file and 
 
 At confirmation, **Compare suggestions** previews the [experimental MMR order](#compare-suggestion-order-with-mmr) without changing your selection. Choose **Run** to send the confirmed rows to the Testing view's Run profile. If a selected row no longer matches the saved feature and current test tree, Specwright stops the whole selection. Save the file, refresh Testing and review the matches again.
 
+## Review a committed change in VS Code
+
+Open the local Git repository root as a trusted workspace folder using its canonical path. Check out the commit you want to review. Select **Specwright BDD → Automation → Impact Analysis**, choose the workspace folder if prompted, and choose a **Review source**.
+
+- **Jira criterion** uses a committed local story mapping. Enter a criterion tag such as `@AC_SHOP-142_1`. The mapped scenario or Examples row must also have its story tag, such as `@REQ_SHOP-142` with the default prefix. Specwright uses the same local tag matching as Story Explorer. Add **Requirement wording for suggestions** to include optional wording candidates alongside committed evidence.
+- **Checked-out branch** takes the short name of the local branch that is currently checked out.
+- **Local pull request** takes a pull request number. The matching ref, such as `refs/pull/17/head`, must already exist locally and point to the checked-out commit.
+
+Enter a local baseline in **Baseline commit, branch or tag** and select **Review change**. Use a full ref such as `refs/heads/main` when a short name matches more than one ref. Use the same baseline for all three entry points to compare the same pair of commits. Specwright uses local Git objects and shows the full **Base commit** and **Head commit** above the results. The Jira criterion route uses the repository's tags without contacting Jira.
+
+Use **Open test** to open the scenario or exact Examples row. **Open changed source** opens a changed line inside the matched source on the recorded path. Changes to `.feature` files are reported at file level, so they have no changed-line link. For changes with no matching line in the checked-out source, the result shows the path and reports that the line is unavailable. Check the rows you want and choose **Review selection**, then confirm **Run**.
+
+Open **Saved impact runs** and choose the retained run to see its state, checkout branch or detached HEAD, full commits, repository and graph proof, and exact test source lines and reasons. From **Specwright BDD → Workspace → Story Explorer**, open a story and choose **Saved impact runs**. The list shows retained runs for that story and any criterion selected in Story Explorer.
+
+The live review and saved analysis group direct criterion links, inferred change paths, optional wording candidates and unresolved changes. A directly linked test stays in the direct group when it also has a change path. Only the direct links establish criterion mappings. The saved run marks each retained test as selected or unselected and reports its verified result from that run. **No result** means the run has no verified result for the row. In Story Explorer, a mapping gap means the criterion has no explicitly linked test.
+
+The verified artifact retains each approved row once. The analysis can include up to 1,000 tests in total and 100 unresolved warnings within its 1 MiB impact data limit. The workspace run history can omit optional evidence to retain the run and its approvals. The saved view reports omitted evidence when available and shows the approved rows on earlier runs. These details stay available after reopening the workspace while the run is retained.
+
+The reviewed graph must match the checked-out commit. Save and commit staged or working tree changes to the graph's source files before reviewing. Restore tracked feature and code files that are missing from the checkout. If the checkout, refs, graph or source files change before opening evidence or running selected tests, review the change again. **Requirement wording** remains available in **Review source** for reviews using the saved workspace files.
+
+### Collect runtime observations
+
+After **Review change**, check the exact tests you want to run. Turn on **Collect runtime observations**, enter an **Environment label** such as `local checkout`, then choose **Review selection** and confirm **Run**. Collection is off by default and the option resets when you review the selection.
+
+Open **Saved impact runs**, choose the run and scroll to **Runtime observations**. The section lists each recorded project, example and retry attempt. If two projects share a name, their Playwright project IDs distinguish them. **Reached step locations** shows the source lines reported by Playwright for `test.step` and BDD steps. For BDD steps it shows the corresponding Gherkin line. **Assertion evidence** shows the committed call sites and reported outcomes for Playwright `expect` assertions. The run label describes the conditions you chose for the run. When a project declares an environment in Playwright metadata, its attempts show that environment.
+
+An observed line belongs to a verified source file from the committed review. The collector stores locations and outcomes alongside the existing report. It omits step titles, assertion arguments, error text and test output from these observations. Unobserved paths and locations outside the reviewed sources are unknown. Observations do not measure code coverage.
+
+The collector retains up to 128 attempts, 64 locations per attempt and 128 KiB of runtime data per run. Partial reports and limits can leave locations or attempts unknown. When the workspace history reaches its storage budget, runtime observations can be omitted while keeping the original run and approved rows.
+
+### Benchmark the full suite
+
+In a committed Impact Analysis review, enter a **Benchmark environment label** and choose **Benchmark full suite**. The confirmation shows the reviewed commit and the two full-suite runs. The first runs without observations. The second uses the same Playwright worker pool and collects runtime observations. Cancel at confirmation to leave Testing idle. Use **Review selection** to run individual checked tests.
+
+The benchmark freezes every mapped row and up to ten additional wording suggestions before running the suite. It shows unexpected terminal failures in the untraced run and identifies which fell outside the shortlist. A ranked case below the cutoff is a suggested ranking miss. A case in the graph without a known impact link is a suggested missing map connection. Other failures stay unknown. Use the review control beside a miss to record your own classification, including **Missing coverage** when you have verified a missing regression check. These review choices live in the current panel.
+
+To compare ranking with historical evidence, enter a workspace-relative path to a complete version 1 defect export such as `.specwright/defects.json`. The benchmark displays the export's site, project and suite. Confirmed defects with unique exact case and example matches can promote tests into the ten suggestion slots. The panel shows the additions, removals and measured ranking time. Missing history or no confirmed matches leaves the history measurement unavailable.
+
+The panel shows elapsed milliseconds for both suite trials and their difference, including BDD generation and report collection. This is an observed difference for the pair. If outcomes differ between trials, the panel lists those cases. The benchmark requires the standard unfiltered Playwright and bddgen commands, one committed Playwright configuration at the checkout root and complete, equivalent reports. A canceled or incomplete run, a test that did not execute, a changed checkout or configuration, and a traced run with no verified observations leave comparison unavailable.
+
+### Review team knowledge
+
+In Impact Analysis, open **Team knowledge** and enter the project and domain, for example `SHOP` and `payments`. Enable **Use approved knowledge in this review** when searching requirement wording or reviewing a criterion for that project. This also collects wording uses in the open panel for later review. **Load approved knowledge** shows the scope's current glossary, business rules and versions.
+
+Enter a **Term** and **Alternative**, such as `refund` and `void`, and choose **Review proposal**. Supporting and conflicting examples show their sources. The review can use scoped wording from the panel, named examples from saved criterion reruns, and confirmed defects from an explicitly entered workspace-relative version 1 JSON export. Add a private reviewer correction to record a distinction the examples miss. Choose **Equivalent**, **Related** or **Distinct** and confirm **Approve knowledge** after reviewing the examples. Only approved equivalence expands searches for that scope. Relationships within the glossary must agree across linked terms.
+
+To approve a business rule, enter a short **Capability**, an exact **Criterion** such as `@AC_SHOP-142_1`, and the **Rule wording**. Choose **Review business rule** and confirm **Approve knowledge**. Review the new scoped JSON version in Git, for example `.specwright/impact-knowledge.SHOP.payments.v1.json`. The version contains approved glossary and rule data. Wording observations, defect evidence, rerun details and reviewer corrections stay in the panel or their original sources.
+
+Choose **Rollback to version** or **Restore empty knowledge**, review the entries that would be removed and confirm **Rollback knowledge**. The restored glossary and rules become a new version. Existing versions stay available for Git review. If the shared files change during review, load the scope again before approving. After an approval or rollback, rerun any Impact Analysis review that used the previous version.
+
+Impact Analysis loads the latest 64 consecutive versions in each scope and allows rollback to those earlier versions or the empty baseline. Keep newer versions consecutive when archiving older files. A version is limited to 128 KiB, and the shared directory scan stops at 4,096 entries. Review and archive older files in Git if the directory reaches that limit.
+
+### Exchange runtime observations
+
+Open **Saved impact runs** and choose a run with captured observations from a named branch. Enter an **Observation origin**, such as `melbourne`, and a new workspace-relative JSON file path. Choose **Export runtime observations**. The version 1 export records the origin, branch, full commit, graph, exact example, project, environment, invocation, repetition and attempt. It includes the observed relative source locations and assertion outcomes. It excludes workspace paths, step titles, assertion arguments and test output. Project names and other free-text observation labels must be free of path separators. The destination filesystem must support hard links for exclusive publishing. An existing destination file stays intact.
+
+To review a received export, place the JSON file inside the workspace. Open **Runtime observation history**, enter the relative path and choose **Import observations**. The workspace keeps up to 16 immutable imports in private storage. Each file is limited to 160 KiB. Duplicate copies count once, including copies with reordered JSON fields. Contradictory versions of the same observation are quarantined together. The history shows each accepted observation and each conflicting variant with its origin, branch and revision. A different branch or revision has its own history. Imported observations remain unverified and separate from locally captured runs.
+
+### Explore and export a capability
+
+Open **Team knowledge**, choose a project and domain, and load its approved knowledge. Search the rules by capability, story or criterion and choose **Explore tests** on an approved rule. The review pins the capability, story, exact criterion, approved rule and checked-out commit. It uses the same committed criterion review and exact Testing route. Filter the cases, flip between pages and check individual examples before choosing **Review selection**. Your checked examples remain selected across pages and filters.
+
+Use **Inspect path** on an example to see its known steps, definitions and implementations. Select a `file:line` button to check and open that exact source location. The path identifies missing or ambiguous step definitions and unresolved calls. Runtime evidence comes from saved local runs at the same checkout, branch, commit and graph for that exact example. The inspector separates reached step locations from assertion outcomes by attempt. Enter a UTC date range to restrict recorded runs. Dates include the whole selected day. An unobserved path stays unknown.
+
+Choose **Preview offline map** to inspect the scope, text filter, dates, counts and completeness. The export contains all matching examples across pages and marks the checked ones. It also contains their bounded graph and runtime evidence. Enter a new workspace-relative JSON path and choose **Save offline map**. The names `graph.json` and `capabilities.json` and the approved knowledge versions in `.specwright` are reserved for workspace records. The version 1 export uses relative source paths and masks recognized credentials, absolute paths, query values and quoted step values. Arbitrary labels can still contain sensitive text. Check the file before sharing it. Limits or unresolved relationships appear in the preview or snapshot. The file is limited to 4 MiB.
+
+Choose **Open offline map**, enter the workspace-relative JSON path and choose **Open read-only**. Its scope, filters, checkmarks, graph and attempt evidence are read-only. You can filter and inspect the saved examples. Return to an approved live rule to open source or run tests. If live source, approved knowledge, selection, dates or matching evidence changes after preview, preview the current state before exporting.
+
 ## Replay the example
 
 From the repository root with the project dependencies installed, run the following commands.

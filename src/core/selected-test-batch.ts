@@ -1,6 +1,26 @@
 import { scenarioTitleKey } from "./test-result-status";
 import { normalizePath, type ScenarioRef } from "../traceability/scenario-ref";
 import type { ScenarioResult } from "../utils/playwright-json-parser";
+import { tokenizeExecutableCommand } from "../utils/shell";
+
+/** The default command may carry one literal project name alongside the selected spec lines. */
+export function selectedPlaywrightCommand(command: string): string | undefined {
+  const base = "npx playwright test";
+  const trimmed = command.trim();
+  if (trimmed === base) {return base;}
+  if (!trimmed.startsWith(`${base} `)) {return undefined;}
+  try {
+    const [option, value, ...rest] = tokenizeExecutableCommand(trimmed.slice(base.length)).map(({ value }) => value);
+    if (rest.length > 0) {return undefined;}
+    const project = option === "--project" ? value
+      : value === undefined && option?.startsWith("--project=") ? option.slice("--project=".length) : undefined;
+    if (project !== undefined && /^[a-z\d_][a-z\d_.-]*$/i.test(project)) {
+      // The equals form keeps the positional spec filters out of Playwright's variadic option.
+      return `${base} --project=${project}`;
+    }
+  } catch { /* an unparseable command is ineligible for batching */ }
+  return undefined;
+}
 
 export interface SelectedSourceTarget {
   readonly filePath: string;

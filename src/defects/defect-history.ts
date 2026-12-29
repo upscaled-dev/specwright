@@ -323,19 +323,20 @@ export class DefectHistory {
     }
   }
 
-  public async seal(handle: number, artifact: RunArtifact): Promise<void> {
+  public async seal(handle: number, artifact: RunArtifact, discardResults?: true): Promise<void> {
     const capture = this.capture;
     if (handle !== capture?.handle) {return;}
     this.capture = undefined;
     capture.sourceScan?.abort();
     const cancelled = artifact.state === "cancelled";
-    const failures = cancelled ? [] : capture.failures;
-    const status = cancelled ? "cancelled" : failures.length || capture.omitted ? "failed"
-      : artifact.state === "partial" || capture.unfinished ? "partial" : "passed";
+    const failures = cancelled || discardResults ? [] : capture.failures;
+    const omitted = cancelled || discardResults ? 0 : capture.omitted;
+    const status = cancelled ? "cancelled" : failures.length || omitted ? "failed"
+      : artifact.state === "partial" || (!discardResults && capture.unfinished) ? "partial" : "passed";
     await this.update((history) => {
       const run = {
-        id: artifact.id, name: runCaptureTitle(artifact).slice(0, 255), createdAt: artifact.createdAt, count: capture.count,
-        omitted: cancelled ? 0 : capture.omitted, failures, pinned: false, status,
+        id: artifact.id, name: runCaptureTitle(artifact).slice(0, 255), createdAt: artifact.createdAt,
+        count: discardResults ? 0 : capture.count, omitted, failures, pinned: false, status,
       } satisfies DefectRun;
       try {
         const { runs, removedDraft } = retain([run, ...history.runs], new Set([run.id, ...this.draftRunIds]), history.unreadable);

@@ -190,6 +190,62 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     );
   }
 
+  it("keeps valid rows visible and clears the skipped-file warning after repair", async () => {
+    const file = path.join(path.dirname(fixture.featurePath), "broken.feature");
+    fs.writeFileSync(file, "Scenario: No feature heading");
+    const collections = vi.spyOn(vscode.languages, "createDiagnosticCollection");
+    const notify = vi.spyOn(vscode.window, "showWarningMessage");
+    const { provider, discoveryManager, controller } = buildProvider(vi.fn());
+    discoveryManager.discoverTestFiles.mockResolvedValue([fixture.featurePath, file]);
+    try {
+      await provider.discoverTests();
+      expect(controller.find(`${fixture.featurePath}:4`)).toBeTruthy();
+      expect(await provider.overviewSnapshot()).toMatchObject({
+        features: 1, warning: expect.stringContaining("broken.feature"),
+      });
+      const problems = collections.mock.results[collections.mock.calls.findIndex(([name]) => name === "specwright-discovery")]?.value;
+      expect(problems.get(vscode.Uri.file(file))).toMatchObject([{ code: "execution.discovery.unreadable-source" }]);
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining("incomplete"));
+      await provider.discoverTests();
+      expect(notify).toHaveBeenCalledTimes(1);
+
+      fs.writeFileSync(file, "Feature: Repaired\nScenario: Valid\n  Given a payment");
+      await vscode.__fireFileWatcher("change", vscode.Uri.file(file));
+      expect(controller.find(`${file}:2`)).toBeTruthy();
+      expect(await provider.overviewSnapshot()).not.toHaveProperty("warning");
+      expect(problems.get(vscode.Uri.file(file))).toBeUndefined();
+
+      fs.writeFileSync(file, "Scenario: Broken again");
+      await vscode.__fireFileWatcher("change", vscode.Uri.file(file));
+      expect((await provider.overviewSnapshot("presentation")).warning).toContain("broken.feature");
+      expect(controller.find(`${file}:2`)).toBeTruthy();
+      expect(notify).toHaveBeenCalledTimes(2);
+    } finally {
+      collections.mockRestore();
+      notify.mockRestore();
+      provider.dispose();
+    }
+  });
+
+  it("retains both problems when two local feature reads fail together", async () => {
+    const second = path.join(path.dirname(fixture.featurePath), "second.feature");
+    fs.writeFileSync(second, "Feature: Second\nScenario: Valid\n  Given a payment");
+    const { provider, discoveryManager } = buildProvider(vi.fn());
+    discoveryManager.discoverTestFiles.mockResolvedValue([fixture.featurePath, second]);
+    const read = vi.spyOn(vscode.workspace.fs, "readFile");
+    try {
+      await provider.discoverTests();
+      read.mockRejectedValueOnce(new Error("read failed")).mockRejectedValueOnce(new Error("read failed"));
+      await Promise.all([fixture.featurePath, second].map(file => vscode.__fireFileWatcher("change", vscode.Uri.file(file))));
+      expect((await provider.overviewSnapshot("presentation")).warning).toContain("(+1 more)");
+      await provider.discoverTests();
+      expect((await provider.overviewSnapshot("presentation")).warning).toBeUndefined();
+    } finally {
+      read.mockRestore();
+      provider.dispose();
+    }
+  });
+
   it("does not admit a watcher-only partial tree before the first canonical run discovery", async () => {
     const shell: ShellRunner = async () => ({ success: true, output: "", error: "", returnCode: 0 });
     const { controller, discoveryManager } = buildProvider(shell);
@@ -400,6 +456,27 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       expect(controller.find(createdPath)).toBeTruthy();
       expect(controller.find(`${createdPath}:3`)).toBeTruthy();
       expect(discoveryManager.discoverTestFiles).not.toHaveBeenCalled();
+    });
+
+    it("rescans stable case owners when a tagged file is created or deleted", async () => {
+      const { provider, discoveryManager } = buildProvider(shell);
+      const source = "Feature: Case\n@SW_CASE_checkout\nScenario: Pay\n Given a payment";
+      fs.writeFileSync(fixture.featurePath, source);
+      await provider.discoverTests();
+      const first = `${fixture.featurePath}:3`;
+      expect(provider.testIdToScenarioMap.get(first)?.caseIdentity).toEqual({ id: "checkout" });
+
+      const duplicate = path.join(fixture.root, "features", "duplicate.feature");
+      fs.writeFileSync(duplicate, source);
+      discoveryManager.discoverTestFiles.mockResolvedValue([fixture.featurePath, duplicate]);
+      await vscode.__fireFileWatcher("create", vscode.Uri.file(duplicate));
+      expect(provider.testIdToScenarioMap.get(first)).not.toHaveProperty("caseIdentity");
+      expect(provider.testIdToScenarioMap.get(`${duplicate}:3`)).not.toHaveProperty("caseIdentity");
+
+      fs.unlinkSync(duplicate);
+      discoveryManager.discoverTestFiles.mockResolvedValue([fixture.featurePath]);
+      await vscode.__fireFileWatcher("delete", vscode.Uri.file(duplicate));
+      expect(provider.testIdToScenarioMap.get(first)?.caseIdentity).toEqual({ id: "checkout" });
     });
 
     it("commits concurrent exact updates for distinct files", async () => {

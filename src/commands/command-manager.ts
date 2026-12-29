@@ -25,6 +25,7 @@ import { ExecutionAdmissionBlockedError } from "../core/execution-admission";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
 import { OnboardingCommands, type ProjectCapabilitySource } from "./onboarding-commands";
 import { ImpactReviewPanel, type ImpactReviewProvider } from "./impact-review";
+import type { ImpactStoryScope } from "../impact-analysis/run-review";
 
 type CommandTestProvider = Pick<
   PlaywrightBddTestProvider,
@@ -322,6 +323,10 @@ export class CommandManager {
 
   private showErrorMessage(message: string): void {
     vscode.window.showErrorMessage(message);
+  }
+
+  public openSavedImpact(story: ImpactStoryScope): void {
+    this.impactReview.open(this.extensionUri, this.dependencies.testProvider, this.dependencies.testController, story);
   }
 
   public dispose(): void {

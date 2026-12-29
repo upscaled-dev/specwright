@@ -151,6 +151,8 @@ async function checkedDirectory(root: string, create: boolean): Promise<string |
   return `${stat.dev}/${stat.ino}`;
 }
 
+export { checkedDirectory as checkedSpecwrightDirectory };
+
 /** The message is complete enough to show as is. */
 export class GraphLockError extends Error {}
 

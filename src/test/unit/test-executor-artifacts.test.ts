@@ -215,6 +215,17 @@ describe("TestExecutor run events", () => {
     expect(result.success).toBe(false);
   });
 
+  it("explains how to repair a duplicate title reported by Playwright on a suite run", async () => {
+    const message = 'Error: duplicate test title "Pay online", first declared in payments.spec.js:9';
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "" }), async () => ({
+      success: false, output: JSON.stringify({ errors: [{ message }], suites: [] }), error: "", returnCode: 1,
+    }));
+    const result = await executor.runSuiteWithOutput();
+    expect(result.infrastructureFailure).toContain(message);
+    expect(result.infrastructureFailure).toContain("<sw_example_id>");
+    expect(result.success).toBe(false);
+  });
+
   it("keeps a complete assertion-failure report out of the infrastructure channel", async () => {
     const report = JSON.stringify({
       suites: [{

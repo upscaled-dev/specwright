@@ -4,6 +4,7 @@ import * as vscode from "vscode";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import type { DefectRun } from "../../defects/defect-history";
+import { retainImpactAnalysis, type ImpactRunReview, type ImpactStoryScope } from "../../impact-analysis/run-review";
 import { storyCatalog } from "../../stories/story-catalog";
 import { StoryPanel } from "../../stories/story-panel";
 import { StoryBrowser } from "../../stories/story-browser";
@@ -86,6 +87,7 @@ afterEach(() => {
 async function open(options: {
   xray?: boolean; site?: string; error?: boolean; additionalFeatures?: string[]; file?: string; content?: string;
   runStore?: RunArtifactStore; sparseProvider?: boolean;
+  openSavedImpact?: (scope: ImpactStoryScope) => void;
 } = {}) {
   const content = options.content ?? feature;
   const file = options.file ?? writeTempFeature(content);
@@ -148,6 +150,7 @@ async function open(options: {
     },
     defects: { onDidChangeRunEvidence: change.event, list: () => defects },
     credentials: { getJiraCredentials, onDidChange: reset.event },
+    openSavedImpact: options.openSavedImpact,
   } as unknown as ConstructorParameters<typeof StoryPanel>[0]);
   await panel.open("stories");
   const host = windowStub.__webviewPanels.at(-1)!;
@@ -163,7 +166,7 @@ async function open(options: {
     if (data.view !== "detail") {throw new Error("Expected a story");}
     return data;
   };
-  return { defects, refreshExternalRunSource, send, story, view, detail, change, reset, discovery, host, metadata, items, file, panel, shared,
+  return { defects, overviewSnapshot, refreshExternalRunSource, send, story, view, detail, change, reset, discovery, host, metadata, items, file, panel, shared,
     getSnapshot, getMetadata, getJiraCredentials, state, version, runHandler, cases, versions, testIdToScenarioMap, sourceVersionFor };
 }
 
@@ -241,6 +244,46 @@ async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
 }
 
 describe("Story Explorer", () => {
+  it("opens saved impact runs from the matching story and prevents unrelated story access", async () => {
+    const file = writeTempFeature(feature);
+    const root = path.dirname(file);
+    directories.push(root);
+    const sourceBinding = { repositoryId: "a".repeat(64), revision: "b".repeat(40), sourceState: "committed" as const };
+    const scenario: ScenarioRef = { filePath: file, line: 7, name: "Authorize <method>", kind: "outline", outlineName: "Authorize <method>" };
+    const state = memento();
+    const row = { file: path.basename(file), line: 7, label: "Authorize Visa", reason: "Mapped to SHOP-142 AC-CARD" };
+    const approval: ImpactRunReview = { root, branch: "payments", selection: { mode: "criterion", target: "@AC_SHOP-142_CARD" },
+      revision: { base: "c".repeat(40), head: sourceBinding.revision }, source: { repositoryId: sourceBinding.repositoryId,
+        revision: sourceBinding.revision, graphFingerprint: "d".repeat(64) }, rows: [row] };
+    const analysis = retainImpactAnalysis(approval, [{ ...row, kind: "direct" }], []);
+    expect(analysis).toBeDefined();
+    await state.update("specwright.runArtifacts", [{ id: "approved-visa", createdAt: 123, state: "complete", preflight: [], shards: [],
+      selection: { kind: "scenario", scenario }, results: [{ scenario, outcome: "failed", attempts: 1, flaky: false, durationMs: 1,
+        evidenceRefs: [], sourceBinding, iterations: [{ name: "Authorize Visa", sourceLine: 7, outcome: "failed", attempts: 1,
+          durationMs: 1, sourceBinding }] }], impact: { ...approval, analysis } }]);
+    const workspaceFolders = vscode.workspace.workspaceFolders;
+    Object.assign(vscode.workspace, { workspaceFolders: [{ name: "Payments", index: 0, uri: vscode.Uri.file(root) }] });
+    try {
+      const openSavedImpact = vi.fn();
+      const h = await open({ file, runStore: new RunArtifactStore(state, Logger.create()), openSavedImpact });
+      const client = await mountStoryPanel(h);
+      try {
+        await client.ready();
+        await client.click('[aria-label="Open story SHOP-142"]');
+        await client.select("#criterion", "AC-CARD");
+        expect(client.find("#saved-impact").hidden).toBe(false);
+        await client.click("#saved-impact");
+        expect(openSavedImpact).toHaveBeenCalledExactlyOnceWith({ key: "SHOP-142", criterion: "AC-CARD" });
+        await client.click("#back");
+        await client.click('[aria-label="Open story SHOP-143"]');
+        expect(client.find("#saved-impact").hidden).toBe(true);
+        await h.send({ type: "savedImpact" });
+        expect(openSavedImpact).toHaveBeenCalledOnce();
+        expect(h.getJiraCredentials).not.toHaveBeenCalled();
+      } finally {client.close();}
+    } finally {Object.assign(vscode.workspace, { workspaceFolders });}
+  });
+
   it("keeps loaded criteria and approvals after a failed Jira reload, then expires only the changed requirement", async () => {
     const h = await open();
     const details = (requirement: string) => Response.json({ id: "100", key: "SHOP-142", fields: {
@@ -1502,6 +1545,19 @@ ${cases}
       expect(h.detail().rows).toHaveLength(2);
     }
   );
+
+  it("keeps discovery warnings visible while browsing stories until discovery recovers", async () => {
+    const h = await open({});
+    const warning = "Test discovery is incomplete. Could not parse broken.feature.";
+    h.overviewSnapshot.mockResolvedValueOnce({ warning });
+    await h.send({ type: "refresh" });
+    expect(h.view().notice).toContain(warning);
+    await h.story();
+    expect(h.detail().rows).toHaveLength(2);
+    expect(h.detail().notice).toContain(warning);
+    await h.send({ type: "refresh" });
+    expect(h.view().notice).not.toContain(warning);
+  });
 
   it("recovers discovery, suppresses a different tenant's mappings and gates the board", async () => {
     const h = await open({ xray: true, error: true, site: "other.atlassian.net" });

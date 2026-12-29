@@ -6,6 +6,8 @@ Specwright discovers `.feature` files and presents their scenarios in VS Code's 
 
 Your workspace needs a working [`playwright-bdd`](https://vitalets.github.io/playwright-bdd/) and Playwright configuration. Specwright generates specs before Playwright unless an eligible exact run reuses verified output, or your Playwright configuration already performs generation.
 
+If Specwright skips a feature, open **Problems** to find the file. Other readable features stay available. While you edit a feature, Testing may keep its last readable rows. Save the corrected file and refresh Testing to clear the warning. Until then, treat counts in Workspace Overview and mappings in Story Explorer as incomplete.
+
 If the Testing view is empty, start with [Troubleshooting: features do not appear in Testing](troubleshooting.md#features-do-not-appear-in-testing).
 
 ## Choose where to run from
@@ -28,7 +30,7 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 2. Expand a feature until you reach the scope you want to run.
 3. Select the **Run** icon, or use the action in the feature editor.
 
-Specwright prepares current specs, starts Playwright, and maps each scenario result to the item you selected as soon as it finishes. An unchanged exact scenario or Examples-row run may reuse verified default `npx bddgen` output, while still running Playwright and checking the exact generated target. Hooks, tags, debug, broad scopes, custom generation, uncertainty, and changed inputs regenerate. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
+Specwright prepares the specs, starts Playwright and streams each attempt to Test Results. For a selection tied to a source version, Specwright checks the source again before confirming the verdict. An unchanged exact scenario or Examples-row run may reuse verified default `npx bddgen` output, while still running Playwright and checking the exact generated target. Hooks, tags, debug, broad scopes, custom generation, uncertainty, and changed inputs regenerate. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
 
 Save the feature before running or debugging a scenario from CodeLens or the editor context menu. After changing the feature, use the current CodeLens over the scenario or Examples row you want to run.
 
@@ -36,7 +38,13 @@ If you see **A test run is already in progress**, Specwright is preparing or run
 
 An exact **Run** from Testing or a saved CodeLens selection is tied to the feature text that created it. If that source changes before Playwright starts, refresh Testing or the editor and run the current item again. If you edit the feature during execution, Specwright discards stale results. A cancelled run stays cancelled.
 
+When Specwright can read the local Git checkout, it records the checkout ID and commit with the selected feature. It marks untracked files and files whose bytes differ from the commit as local. If the checkout changes before or during a bound run, refresh Testing and run the selection again. You can still run features outside Git.
+
+To identify a test across edits, give the scenario or outline a unique tag such as `@SW_CASE_checkout`. For an outline, give each row a distinct `sw_example_id` value, such as `visa` or `amex`. Use lowercase letters, digits and internal hyphens, up to 32 characters. Specwright leaves out ambiguous IDs. Run targets still use the feature path and source line.
+
 Finishing the steps does not finish the run: After hooks, browser context and video cleanup, and worker shutdown may remain. The live count can also reach its total before configured retries finish. **Finishing run** follows an observed runner completion boundary; reaching the total does not trigger it. The Testing run closes only after Playwright exits and the final JSON report is reconciled. Select the status bar item to open the Specwright output channel.
+
+Use **Stop** in Testing to cancel a run. Testing keeps completed verdicts and marks interrupted or unstarted tests as skipped. Test Results output identifies interrupted tests, and the saved run records the interruption. A test that already failed or reached its configured timeout keeps its failure result.
 
 ![Run a scenario directly from its editor action](../images/running_scenario_side.gif)
 
@@ -46,7 +54,7 @@ Each Examples row is a first-class item in the Testing view and receives its own
 
 When an outline title contains Examples placeholders, its row and the Run or Debug scenario picker show the resolved title. For example, `Scenario Outline: Add (<left>/<right>) widgets` gives `Add (2/2) widgets`. The outline group keeps the template title.
 
-Include enough placeholders in an outline title to make each generated title unique within that outline. Playwright rejects duplicate test titles even when you run one row.
+Playwright requires unique titles within the same suite, even when you select one row. If two rows both produce `Pay by card`, use a title such as `Pay by <method> with <sw_example_id>` and regenerate the specs. For standard generated specs, Specwright can point to both conflicting feature lines before Playwright starts. Separate rules can reuse the same row label.
 
 Choose **Run Example** or **Debug Example** above that row to target it. Code generation still runs when the project requires it, but Specwright targets the matching row and reports the outcome there.
 
@@ -64,7 +72,7 @@ Choose **Run All Tests in Parallel** from the Testing view or the Command Palett
 
 The worker count controls concurrency that Playwright permits across files and projects. A feature normally generates one spec file, so hundreds of scenarios in that one feature do not become parallel solely because Specwright passes `--workers`. Use Playwright's `fullyParallel` configuration when you deliberately want tests within one generated file to run in parallel.
 
-When you select individual scenarios or Examples rows in the Testing view, **Run** and **Run in Parallel** combine adjacent compatible selections into one `bddgen` pass when generation is needed, then one Playwright invocation. The exact generated spec lines still constrain that invocation, so similarly named scenarios and unselected siblings do not run. Debug, broad selections, tags, Specwright's `preRunCommand`, and custom or delegated commands continue to run separately. Playwright hooks and fixtures keep their usual per-process lifetime. Set `playwrightBddRunner.batchSelectedTests` to `false` when your suite relies on one process lifecycle per selected test.
+When you select individual scenarios or Examples rows in the Testing view, **Run** and **Run in Parallel** combine adjacent compatible selections into one `bddgen` pass when generation is needed, then one Playwright invocation. The exact generated spec lines still constrain that invocation, so similarly named scenarios and unselected siblings do not run. The default `npx playwright test` command also supports batching with one literal project selector such as `--project=shop` or `--project shop`. Debug, broad selections, tags, Specwright's `preRunCommand`, and other custom or delegated commands continue to run separately. Playwright hooks and fixtures keep their usual per-process lifetime. Set `playwrightBddRunner.batchSelectedTests` to `false` when your suite relies on one process lifecycle per selected test.
 
 ### Run a pre-flight command
 

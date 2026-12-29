@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { AdmissionRecord, AdmissionStore } from "./execution-admission";
 import type { ExecutionIdentity } from "./run-contracts";
+import { errorMessage } from "../utils/text";
 
 const SEGMENT = /^[a-z0-9][a-z0-9.-]*$/;
 const PREFIX = "specwright.execution";
@@ -106,8 +107,12 @@ export class CompatibleAdmissionStore implements AdmissionStore {
   }
 
   public async write(record: Parameters<AdmissionStore["write"]>[0]): Promise<void> {
-    await this.legacy.write(record);
-    await this.primary.write(record);
+    const stores = [["legacy", this.legacy], ["namespaced", this.primary]] as const;
+    const failures = (await Promise.all(stores.map(async ([name, store]) => {
+      try {await store.write(record); return [];}
+      catch (error) {return [`${name} admission storage: ${errorMessage(error)}`];}
+    }))).flat();
+    if (failures.length > 0) {throw new Error(failures.join(". "));}
   }
 
   public async remove(id: string): Promise<void> {

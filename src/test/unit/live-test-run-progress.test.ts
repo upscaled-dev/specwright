@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as vscode from "vscode";
 import { beginExternalTestRun, LiveTestRunProgress } from "../../test-providers/live-test-run-progress";
+import { combineRunProgressObservers } from "../../core/run-progress";
 import type { ScenarioResult, ScenarioStatus } from "../../utils/playwright-json-parser";
 import { FakeTestController, FakeTestItem } from "./helpers/fake-test-controller";
 
@@ -552,6 +553,28 @@ describe("editor-triggered Test Results run", () => {
       expect.any(LiveTestRunProgress),
       [outline]
     );
+  });
+
+  it("prints provisional retry outcomes once before applying the confirmed verdict", () => {
+    const controller = new FakeTestController();
+    controller.items.add(item("scenario", "First scenario", "/repo/features/sample.feature", 4));
+    const session = runFor(controller, 4);
+    const progress = combineRunProgressObservers(session.progress, { onTestEnd: vi.fn() });
+    const run = controller.runs[0]!;
+    const failed = result({ status: "failed" });
+    const passed = result({ attempts: 2 });
+
+    progress?.onTestEnd?.(failed, 1, 3, true);
+    progress?.onTestEnd?.(failed, 2, 3, true);
+    progress?.onTestEnd?.(passed, 2, 3, true);
+    expect(run.outcome.passed).toEqual([]);
+    expect(run.outcome.failed).toEqual([]);
+    progress?.onTestEnd?.(passed, 3, 3);
+    session.complete({ success: true, output: "", duration: 1 });
+
+    expect(run.outcome.passed).toEqual(["scenario"]);
+    expect(run.outcome.failed).toEqual([]);
+    expect(run.outcome.output).toEqual(["[1 / 3] First scenario: failed\r\n", "[2 / 3] First scenario: passed\r\n"]);
   });
 
   it("preserves a completed scenario and skips only unfinished siblings when the file run is cancelled", () => {

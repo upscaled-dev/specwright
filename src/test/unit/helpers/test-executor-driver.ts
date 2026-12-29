@@ -20,6 +20,7 @@ export interface ExecutorDeps {
   bddgenDiagnostics?: BddgenDiagnosticsProvider;
   mirror?: BreakpointMirror;
   playwrightJsonParser?: PlaywrightJsonParser;
+  runResultStore?: PlaywrightBddExtensionContext["runResultStore"];
 }
 
 export function makeConfig(
@@ -93,6 +94,7 @@ export function makeExecutor(
     workspaceTrust: new WorkspaceTrust(() => true),
     traceabilityAdapter: {} as PlaywrightBddExtensionContext["traceabilityAdapter"],
     ...(deps.bddgenDiagnostics ? { bddgenDiagnostics: deps.bddgenDiagnostics } : {}),
+    ...(deps.runResultStore ? { runResultStore: deps.runResultStore } : {}),
   };
   executor.setContext(context);
   const debugFixture = executor as unknown as {

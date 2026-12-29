@@ -9,7 +9,11 @@ import { TestExecutor, RunOutputResult, ShellRunner } from "../../core/test-exec
 import { WINDOWS_TERMINATION_WORST_CASE_MS } from "../../core/bounded-command-runner";
 import { Logger } from "../../utils/logger";
 import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
-import { BreakpointMirror } from "../../core/breakpoint-mirror";
+import { BreakpointMirror, DEBUG_STOP_TIMEOUT_MS } from "../../core/breakpoint-mirror";
+import { ExecutionAdmission, FileAdmissionStore } from "../../core/execution-admission";
+import { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
+import { WorkspaceTrust } from "../../core/workspace-trust";
+import { FeatureParser } from "../../parsers/feature-parser";
 
 
 interface FakeTerminal {
@@ -891,15 +895,135 @@ describe("TestExecutor debugScenarioWithOutput cancellation", () => {
     });
   }
 
-  it("releases admission with a warning when natural debug teardown rejects", async () => {
-    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+  it("returns an admission block when natural debug teardown rejects", async () => {
     const result = await naturalStopResult(() => Promise.reject(new Error("debug host busy")));
 
-    expect(result.success).toBe(false);
-    expect(result).not.toHaveProperty("admissionUnsafe");
-    expect(result).not.toHaveProperty("terminationLease");
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/debug host busy.*Test execution was not blocked/s));
-    warn.mockRestore();
+    expect(result).toMatchObject({
+      success: false,
+      admissionUnsafe: true,
+      infrastructureFailure: "Debug-session termination failed: debug host busy",
+      terminationLease: { kind: "unconfirmed-stop", failure: "Debug-session termination failed: debug host busy" },
+    });
+  });
+
+  it("stops a pending launch and keeps admission blocked when only its root ends", async () => {
+    vi.useFakeTimers();
+    let rootStarted!: () => void;
+    let rootStopped!: () => void;
+    let launchResolved!: (started: boolean) => void;
+    const started = new Promise<void>((resolve) => {rootStarted = resolve;});
+    const stopped = new Promise<void>((resolve) => {rootStopped = resolve;});
+    const launch = new Promise<boolean>((resolve) => {launchResolved = resolve;});
+    let root: { id: string; configuration: Record<string, unknown> };
+    let child: { id: string; configuration: Record<string, unknown>; parentSession: typeof root };
+    const debug = makeFakeDebug(undefined, () => {
+      root = { id: "root", configuration: debug.startCalls[0]!.config };
+      child = { id: "child", configuration: {}, parentSession: root };
+      debug.fireStart(root);
+      debug.fireStart(child);
+      rootStarted();
+      return launch;
+    }, async () => {
+      debug.fireTerminate(root);
+      rootStopped();
+    });
+    const source = new AbortController();
+    const mirror = BreakpointMirror.create(debug.debug, () => undefined);
+    const { executor } = makeExecutor(makeConfig({ workingDirectory: "/abs" }), okShell, { debug: debug.debug, mirror });
+    try {
+      const running = executor.debugScenarioWithOutput({ filePath: "/abs/features/a.feature", outlineName: "A", signal: source.signal });
+      const settled = vi.fn();
+      running.then(settled);
+      await started;
+      source.abort();
+      await stopped;
+      expect(debug.stopCalls).toEqual([root!, child!]);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(DEBUG_STOP_TIMEOUT_MS);
+      await expect(running).resolves.toMatchObject({
+        success: false, admissionUnsafe: true,
+        terminationLease: { kind: "unconfirmed-stop", failure: expect.stringContaining("termination was not confirmed") },
+      });
+    } finally {
+      launchResolved(true);
+      if (child!) {debug.fireTerminate(child);}
+      await executor.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports unconfirmed teardown when a launch rejects after its root starts", async () => {
+    const debug = makeFakeDebug(undefined, async () => {
+      debug.fireStart({ id: "root", configuration: debug.startCalls[0]!.config });
+      throw new Error("launch failed after attachment");
+    }, () => Promise.reject(new Error("stop refused")));
+    const mirror = BreakpointMirror.create(debug.debug, () => undefined);
+    const { executor } = makeExecutor(makeConfig({ workingDirectory: "/abs" }), okShell, { debug: debug.debug, mirror });
+    try {
+      await expect(executor.debugScenarioWithOutput({ filePath: "/abs/features/a.feature", outlineName: "A" }))
+        .resolves.toMatchObject({ terminationLease: { kind: "unconfirmed-stop", failure: expect.stringContaining("stop refused") } });
+      expect(debug.stopCalls).toHaveLength(1);
+    } finally {await executor.dispose();}
+  });
+
+  it("stops a root that attaches after its pending launch was cancelled", async () => {
+    let launchCalled!: () => void;
+    let launchResolved!: (started: boolean) => void;
+    const called = new Promise<void>((resolve) => {launchCalled = resolve;});
+    const launch = new Promise<boolean>((resolve) => {launchResolved = resolve;});
+    const debug = makeFakeDebug(undefined, () => {
+      launchCalled();
+      return launch;
+    });
+    const source = new AbortController();
+    const mirror = BreakpointMirror.create(debug.debug, () => undefined);
+    const { executor } = makeExecutor(makeConfig({ workingDirectory: "/abs" }), okShell, { debug: debug.debug, mirror });
+    try {
+      const running = executor.debugScenarioWithOutput({ filePath: "/abs/features/a.feature", outlineName: "A", signal: source.signal });
+      await called;
+      source.abort();
+      await expect(running).resolves.toMatchObject({ terminationLease: { kind: "unconfirmed-stop" } });
+      const root = { id: "late-root", configuration: debug.startCalls[0]!.config };
+      debug.fireStart(root);
+      await Promise.resolve();
+      expect(debug.stopCalls).toEqual([root]);
+    } finally {
+      launchResolved(true);
+      await executor.dispose();
+    }
+  });
+
+  it("persists an active debug teardown failure during shutdown for another host", async () => {
+    const directory = fs.mkdtempSync(nodePath.join(os.tmpdir(), "debug-admission-"));
+    const bootId = () => undefined;
+    const admission = new ExecutionAdmission(new FileAdmissionStore(directory), { bootId });
+    let rootStarted!: () => void;
+    const started = new Promise<void>((resolve) => {rootStarted = resolve;});
+    const fakeDebug = makeFakeDebug(undefined, async () => {
+      fakeDebug.fireStart({ id: "root", configuration: fakeDebug.startCalls[0]!.config });
+      rootStarted();
+      return true;
+    }, () => Promise.reject(new Error("debug host busy during shutdown")));
+    const mirror = BreakpointMirror.create(fakeDebug.debug, () => undefined);
+    const { executor } = makeExecutor(makeConfig({ workingDirectory: "/abs" }), okShell, { debug: fakeDebug.debug, mirror });
+    const gateway = new LegacyDirectExecutionGateway(executor, FeatureParser.create(Logger.create()),
+      new WorkspaceTrust(() => true), admission);
+    try {
+      const running = gateway.execute({ mode: "debug", targets: [{ kind: "path", path: "/abs/features/a.feature" }] });
+      const failed = expect(running).rejects.toMatchObject({
+        completion: { state: "partial", failure: "Debug-session termination failed: debug host busy during shutdown" },
+      });
+      await started;
+      await Promise.all([gateway.dispose(), executor.dispose(), failed]);
+
+      const nextHost = new ExecutionAdmission(new FileAdmissionStore(directory), { bootId });
+      await expect(nextHost.ensureAvailable()).rejects.toMatchObject({
+        lease: { kind: "unconfirmed-stop" },
+        message: expect.stringContaining("debug host busy during shutdown"),
+        recovery: expect.stringContaining("move the execution-admission directory"),
+      });
+      expect(await new FileAdmissionStore(directory).readAll()).toHaveLength(1);
+    } finally {fs.rmSync(directory, { recursive: true, force: true });}
   });
 
   it("preserves an unsafe bddgen termination and explains it to a Debug command user", async () => {
@@ -966,8 +1090,7 @@ describe("TestExecutor debugScenarioWithOutput cancellation", () => {
     expect(shown).toHaveBeenCalledWith(expect.stringContaining(failure));
   });
 
-  it("releases debug admission with a warning when no tracked root can be stopped", async () => {
-    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+  it("returns an admission block when the debug watchdog has no tracked root to stop", async () => {
     const fakeDebug: FakeDebug = makeFakeDebug(undefined, async () => {
       const config = fakeDebug.startCalls.at(-1)!.config;
       const reportPath = (config["env"] as Record<string, string>)["PLAYWRIGHT_JSON_OUTPUT_NAME"]!;
@@ -988,15 +1111,14 @@ describe("TestExecutor debugScenarioWithOutput cancellation", () => {
       outlineName: "A",
     });
 
-    expect(result.success).toBe(false);
-    expect(result).not.toHaveProperty("admissionUnsafe");
-    expect(result).not.toHaveProperty("terminationLease");
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("no tracked root session"));
-    warn.mockRestore();
+    expect(result).toMatchObject({
+      success: false,
+      admissionUnsafe: true,
+      terminationLease: { kind: "unconfirmed-stop", failure: expect.stringContaining("no tracked root session") },
+    });
   });
 
   it("stops report polling after an aborted debug run has no tracked root", async () => {
-    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
     const controller = new AbortController();
     const fakeDebug = makeFakeDebug(undefined, async () => {
       controller.abort();
@@ -1020,14 +1142,13 @@ describe("TestExecutor debugScenarioWithOutput cancellation", () => {
     const callsAtReturn = access.mock.calls.length;
     await new Promise((resolve) => setTimeout(resolve, 30));
 
-    expect(result).toMatchObject({ success: false, error: "Cancelled" });
-    expect(result).not.toHaveProperty("terminationLease");
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("no tracked root session"));
-    expect(callsAtReturn).toBeGreaterThan(0);
+    expect(result).toMatchObject({
+      success: false, error: expect.stringContaining("no tracked root session"),
+      terminationLease: { kind: "unconfirmed-stop" },
+    });
     expect(access).toHaveBeenCalledTimes(callsAtReturn);
     expect(fakeDebug.stopCalls).toEqual([]);
     access.mockRestore();
-    warn.mockRestore();
   });
 
   it("keeps parsed debug results when cancellation lands before result assembly", async () => {

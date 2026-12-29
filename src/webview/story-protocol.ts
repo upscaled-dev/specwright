@@ -100,7 +100,7 @@ export type StoryView = Page & (
   | { view: "stories"; stories: StorySummary[] }
   | { view: "coverage"; criteria: StoryCriterion[] }
   | { view: "detail"; origin: "stories" | "coverage"; story: StorySummary; criteria: StoryCriterion[]; criterion: string; rows: StoryRow[];
-      selected: number; jira: boolean; jiraNotice: string; reviewRevision?: number; review?: StoryCriterionReview }
+      selected: number; jira: boolean; jiraNotice: string; savedImpact?: true; reviewRevision?: number; review?: StoryCriterionReview }
 );
 
 export type StoryLinkAction =
@@ -113,7 +113,7 @@ export type StoryLinkAction =
 
 export type StoryAction =
   | StoryLinkAction
-  | { type: "ready" | "refresh" | "stories" | "coverage" | "back" | "run" | "clear" | "jira" | "xray" | "linkStory" | "linkCriterion" }
+  | { type: "ready" | "refresh" | "stories" | "coverage" | "back" | "run" | "clear" | "jira" | "xray" | "linkStory" | "linkCriterion" | "savedImpact" }
   | { type: "search"; query: string }
   | { type: "page"; page: number }
   | { type: "story"; key: string; criterion: string }
@@ -131,7 +131,7 @@ export function isStoryAction(value: unknown, revision: number): value is StoryA
   const text = (key: string): boolean => boundedText(value[key], STORY_TEXT_LIMIT);
   switch (value["type"]) {
     case "refresh": case "stories": case "coverage": case "back": case "run":
-    case "clear": case "jira": case "xray": case "linkStory": case "linkCriterion": return shape();
+    case "clear": case "jira": case "xray": case "linkStory": case "linkCriterion": case "savedImpact": return shape();
     case "linkCancel": case "linkLoad": return shape();
     case "reviewCancel": return shape();
     case "reviewOpen": case "reviewSave":

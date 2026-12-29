@@ -297,9 +297,108 @@ describe("runBoundedCommand", () => {
     expect(result).toMatchObject({ error: "Cancelled", returnCode: 130, output: "ready stopped" });
   }, 20_000);
 
+  it.runIf(process.platform === "linux" || process.platform === "darwin")("stops a descendant in a detached process group before reporting cancellation", async () => {
+    const controller = new AbortController();
+    let detachedPid = 0;
+    const result = await runBoundedCommand({
+      command: nodeCommand(
+        "const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], " +
+        "{ detached: true, stdio: 'ignore' }); helper.unref(); console.log(helper.pid); setTimeout(() => {}, 6000);"
+      ),
+      workingDir: process.cwd(),
+      logger,
+      signal: controller.signal,
+      onOutput: (_stream, text) => {
+        detachedPid = Number(text.trim());
+        controller.abort();
+      },
+    });
+
+    expect(detachedPid).toBeGreaterThan(0);
+    expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
+    const procStat = process.platform === "linux" && fs.existsSync(`/proc/${detachedPid}/stat`)
+      ? fs.readFileSync(`/proc/${detachedPid}/stat`, "utf8") : "";
+    const running = procStat ? procStat[procStat.lastIndexOf(")") + 2] !== "Z" : stillRunning(detachedPid);
+    expect(running).toBe(false);
+  }, 20_000);
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin")("blocks cancellation when TERM cleanup leaves a new unverified orphan", async () => {
+    const controller = new AbortController();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "late-detached-"));
+    const marker = path.join(directory, "helper.pid");
+    try {
+      const result = await runBoundedCommand({
+        command: nodeCommand([
+          "process.once('SIGTERM', () => {",
+          "  const helper = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'],",
+          "    { detached: true, stdio: 'ignore' });",
+          `  require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(helper.pid));`,
+          "  helper.unref(); process.exit(0);",
+          "}); setTimeout(() => {}, 6000); console.log('ready');",
+        ].join("\n")),
+        workingDir: process.cwd(),
+        logger,
+        signal: controller.signal,
+        onOutput: () => controller.abort(),
+      });
+
+      const helper = Number(fs.readFileSync(marker, "utf8"));
+      expect(stillRunning(helper)).toBe(true);
+      expect(result).toMatchObject({ returnCode: 1, terminationLease: { kind: "unconfirmed-stop" } });
+      expect(result.terminationFailure).toContain("its ownership could not be verified");
+      expect(result.terminationFailure).not.toContain(String(helper));
+    } finally {fs.rmSync(directory, { recursive: true, force: true });}
+  }, 20_000);
+
+  it.runIf(process.platform === "linux" || process.platform === "darwin").each(["during Stop", "before Stop"] as const)(
+    "blocks cancellation when an orphan outlives a detached group leader started %s", async (started) => {
+    const controller = new AbortController();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "late-detached-worker-"));
+    const marker = path.join(directory, "worker.json");
+    const launchWorker = [
+      "const worker = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'ignore' });",
+      `require('node:fs').writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ worker: worker.pid, leader: process.pid }));`,
+      "worker.unref(); process.exit(0);",
+    ].join("\n");
+    const launchBeforeStop = started === "before Stop";
+    const launcher = launchBeforeStop
+      ? `process.once('SIGTERM', () => { ${launchWorker} }); setTimeout(() => {}, 6000); console.log('ready');`
+      : launchWorker;
+    const spawnLauncher = `const launcher = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(launcher)}],
+      { detached: true, stdio: ['ignore', 'pipe', 'ignore'] }); launcher.once('exit', () => process.exit(0));`;
+    try {
+      const result = await runBoundedCommand({
+        command: nodeCommand(launchBeforeStop ? [
+          spawnLauncher,
+          "process.once('SIGTERM', () => launcher.kill('SIGTERM'));",
+          "launcher.stdout.once('data', () => console.log('ready'));",
+        ].join("\n") : `process.once('SIGTERM', () => { ${spawnLauncher} }); setTimeout(() => {}, 6000); console.log('ready');`),
+        workingDir: process.cwd(),
+        logger,
+        signal: controller.signal,
+        onOutput: () => controller.abort(),
+      });
+
+      const { worker, leader } = JSON.parse(fs.readFileSync(marker, "utf8")) as { worker: number; leader: number };
+      expect(stillRunning(leader)).toBe(false);
+      expect(stillRunning(worker)).toBe(true);
+      expect(result).toMatchObject({ returnCode: 1, terminationLease: { kind: "unconfirmed-stop" } });
+      expect(result.terminationFailure).toContain("its ownership could not be verified");
+      expect(result.terminationFailure).not.toContain(String(worker));
+    } finally {fs.rmSync(directory, { recursive: true, force: true });}
+  }, 20_000);
+
   it.skipIf(process.platform === "win32")("releases a Stop whose child exits while the event loop is stalled past the grace", async () => {
     const controller = new AbortController();
-    const kill = vi.spyOn(process, "kill");
+    const nativeKill = process.kill;
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      const sent = nativeKill(pid, signal);
+      if (signal === "SIGTERM") {
+        // Delaying this thread after SIGTERM keeps Node from reaping the child during the grace.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TERMINATION_GRACE_MS + 200);
+      }
+      return sent;
+    });
     try {
       const result = await runBoundedCommand({
         command: nodeCommand(`setTimeout(()=>{},${FLOOD_LIFETIME_MS});process.stdout.write('ready');`),
@@ -309,8 +408,6 @@ describe("runBoundedCommand", () => {
         onOutput: () => {
           if (controller.signal.aborted) {return;}
           controller.abort();
-          // SIGTERM is already sent. Blocking this thread keeps Node from reaping the exited child.
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, TERMINATION_GRACE_MS + 200);
         },
       });
 

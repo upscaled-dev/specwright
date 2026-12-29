@@ -15,6 +15,7 @@ import { ExtensionConfig } from "../../core/extension-config";
 import type { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
 import * as cliCancellation from "../../core/playwright-cli-cancellation";
 import * as boot from "../../core/system-boot-id";
+import * as posixTree from "../../core/posix-process-tree";
 import { LIVE_REPORT_FILE_ENV } from "../../core/live-reporter-protocol";
 import { DefectHistory } from "../../defects/defect-history";
 import * as defectEvidence from "../../defects/defect-evidence";
@@ -546,6 +547,9 @@ describe("deactivate", () => {
       }).catch((error: unknown) => error);
       const pid = await Promise.race([ready, run.then(() => 0)]);
       expect(pid).toBeGreaterThan(0);
+      vi.spyOn(posixTree, "readPosixProcesses").mockResolvedValue([{
+        pid, parentPid: process.pid, groupId: pid, creationDate: 1, running: true,
+      }]);
 
       const signalProcess = process.kill.bind(process);
       const signals: Array<string | number> = [];
@@ -673,6 +677,9 @@ describe("deactivate", () => {
       })]);
 
       const pid = Number(fs.readFileSync(pidPath, "utf8"));
+      vi.spyOn(posixTree, "readPosixProcesses").mockResolvedValue([{
+        pid, parentPid: process.pid, groupId: pid, creationDate: 1, running: true,
+      }]);
       const signalProcess = process.kill.bind(process);
       let groupProbed!: () => void;
       const probed = new Promise<void>((resolve) => {groupProbed = resolve;});

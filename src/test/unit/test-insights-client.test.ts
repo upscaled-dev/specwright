@@ -423,6 +423,45 @@ it("isolates observers and preserves retained, incomplete, cancelled and unrelat
   }
 });
 
+it("discards invalidated capture results while retaining the original timing and source scan", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-invalidated-capture-"));
+  const startedAt = Date.parse("2026-12-23T10:00:00Z");
+  let clock = startedAt;
+  let tick = 100;
+  const history = new TestInsightsHistory(directory, () => 0, vi.fn(), () => clock);
+  const cases = vi.fn((_signal: AbortSignal) => Promise.resolve(undefined));
+  const defects = new DefectHistory(state(), FeatureParser.create(), undefined, { suite: () => "checkout", cases });
+  const capture = observeRunCaptures(logger, {
+    defects,
+    insights: captureTestInsights(history, () => "Development", () => clock, () => tick),
+  });
+  const store = new RunArtifactStore(state(), logger, capture);
+  try {
+    const handle = store.beginBatch({ kind: "suite" });
+    await store.contributeShard(handle, {
+      workingDir: directory, workspaceRoot: directory, command: "playwright test", success: false, exitCode: 1,
+      details: [{ featurePath: path.join(directory, "checkout.feature"), lineNumber: 3,
+        scenarioName: "Checkout", status: "failed", errorMessage: "Old checkout failure" }],
+    });
+    clock += 2500;
+    tick += 2500;
+    const artifact = store.sealBatch(handle, "partial", undefined, true);
+    expect(artifact).toMatchObject({ state: "partial", results: [] });
+    const today = utcDay(clock);
+    expect(await history.report({ from: today, through: today })).toMatchObject([
+      { id: artifact?.id, startedAt, elapsedMs: 2500, state: "missing", count: 0, results: [] },
+    ]);
+    await defects.ready();
+    expect(defects.list()).toMatchObject([{ id: artifact?.id, status: "partial", count: 0, omitted: 0, failures: [] }]);
+    expect(cases).toHaveBeenCalledTimes(1);
+    expect(cases.mock.calls[0]?.[0].aborted).toBe(true);
+  } finally {
+    defects.dispose();
+    await history.dispose();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 it("keeps invalid dates, empty history and oversized ranges safe in exported HTML", async () => {
   const period = { from: "2026-12-20", through: "2026-12-23" };
   const bundle = await browserClientCode("test-insights");

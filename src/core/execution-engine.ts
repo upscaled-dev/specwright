@@ -1,4 +1,5 @@
 import {
+  LEGACY_SCHEMA_PROFILE,
   snapshotRunIntent,
   type ExecutionDiagnostic,
   type ExecutionDiscovery,
@@ -26,7 +27,7 @@ interface ActiveExecution {
   settle(): void;
 }
 
-export const LEGACY_SCHEMA_PROFILE = "legacy-v1";
+export { LEGACY_SCHEMA_PROFILE } from "./run-contracts";
 export const CORE_SCHEMA_PROFILE = "client-v1";
 
 export type ExecutionSelectionSource = () => ExecutionEngine | undefined;

@@ -353,6 +353,20 @@ describe("CommandBuilder", () => {
     expect(cmd).not.toContain("--grep");
   });
 
+  it("keeps positional filters out of Playwright's variadic project option", () => {
+    const builder = CommandBuilder.create(makeConfig({ playwrightCommand: "npx playwright test --project retail" }) as never, loggerStub());
+    const target = "basket.spec.js:42";
+    const options = { filePath: "features/basket.feature", specLineTargets: [target] };
+    for (const { playwrightCommand } of [
+      builder.buildScenarioCommandParts(options),
+      builder.buildDebugCommandParts(options),
+      builder.buildPathFilterPlaywrightCommands(target, []),
+    ]) {
+      expect(parseExecutableCommand(playwrightCommand).args.slice(0, 5))
+        .toEqual(["--no-install", "playwright", "test", "--project=retail", target]);
+    }
+  });
+
   it("keeps a path filter and tag expression in the same generated run", () => {
     const builder = CommandBuilder.create(makeConfig() as never, loggerStub());
     const tags = "@smoke and not @wip";

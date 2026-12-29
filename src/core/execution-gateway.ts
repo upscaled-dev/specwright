@@ -7,9 +7,11 @@ import {
   MAX_PARALLEL_PROCESSES_MIN,
 } from "./extension-config";
 import {
+  LEGACY_SCHEMA_PROFILE,
   snapshotRunIntent,
   type ExecutionCaseResult,
   type ExecutionDiagnostic,
+  type ExecutionDefinition,
   type ExecutionDiscovery,
   type ExecutionEvent,
   type ExecutionIdentity,
@@ -21,7 +23,9 @@ import {
   type RunTarget,
 } from "./run-contracts";
 import type { RunProgressObserver } from "./run-progress";
-import { requireSourceSnapshots, type RunOutputResult, type TestExecutor } from "./test-executor";
+import type { RuntimeObservationCapture } from "./runtime-observation-capture";
+import type { SuiteBenchmarkTrial } from "./suite-benchmark-trial";
+import { requireSourceSnapshots, selectedSourceChangedFailure, type RunOutputResult, type TestExecutor } from "./test-executor";
 import { isOutlineExampleRow, type FeatureParser } from "../parsers/feature-parser";
 import { artifactCaptureTarget } from "../traceability/batch-selection";
 import type { ArtifactCaptureTarget } from "../traceability/run-artifact-store";
@@ -34,6 +38,7 @@ import { BoundedCommandOutput } from "./bounded-command-runner";
 import { ExecutionAdmission } from "./execution-admission";
 import type { WorkspaceTrust } from "./workspace-trust";
 import type { LegacyDiscoveryPort } from "./legacy-discovery";
+import { bindRunIntent, discoverySources, RunSourceEvidence, runSourceSnapshots, SELECTED_CHECKOUT_CHANGED_MESSAGE } from "./execution-sources";
 import {
   exceedsSelectedBatchSourceLimit,
   groupSelectedSources,
@@ -46,6 +51,10 @@ type EventListener = (event: ExecutionEvent) => void;
 interface ExecuteOptions {
   readonly signal?: AbortSignal | undefined;
   readonly onEvent?: EventListener | undefined;
+  readonly verifyCheckout?: (signal: AbortSignal) => Promise<void>;
+  readonly verifyResults?: (results: readonly ExecutionCaseResult[]) => void;
+  readonly runtimeObservations?: RuntimeObservationCapture;
+  readonly suiteBenchmark?: SuiteBenchmarkTrial;
 }
 
 interface SelectedScenarioTarget {
@@ -144,8 +153,8 @@ function resultSignature(result: ExecutionCaseResult): string {
 const OUTCOME_SEVERITY: Record<ExecutionCaseResult["outcome"], number> = {
   passed: 0,
   skipped: 1,
-  "timed-out": 2,
-  interrupted: 3,
+  interrupted: 2,
+  "timed-out": 3,
   failed: 4,
 };
 
@@ -312,7 +321,7 @@ function tally(results: readonly ExecutionCaseResult[]): { passed: number; faile
   let failed = 0;
   for (const { outcome } of results) {
     if (outcome === "passed") {passed += 1;}
-    else if (outcome !== "skipped") {failed += 1;}
+    else if (outcome === "failed" || outcome === "timed-out") {failed += 1;}
   }
   return { passed, failed };
 }
@@ -351,6 +360,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
   private readonly listeners = new Set<EventListener>();
   private operationAbort: AbortController | undefined;
   private operationDone: Promise<void> | undefined;
+  private discoveredSources: ReadonlyMap<string, ExecutionDefinition> = new Map();
+  private discoveryGeneration = 0;
 
   constructor(
     private readonly executor: TestExecutor,
@@ -359,7 +370,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     private readonly admission: ExecutionAdmission = new ExecutionAdmission(),
     private readonly identity: ExecutionIdentity = Object.freeze({
       engine: "legacy-direct",
-      schemaProfile: "legacy-v1",
+      schemaProfile: LEGACY_SCHEMA_PROFILE,
     }),
     private readonly discovery?: LegacyDiscoveryPort
   ) {}
@@ -381,8 +392,15 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
   }
 
   public discover(options?: { readonly refresh?: boolean | undefined }): Promise<ExecutionDiscovery> {
-    if (!this.discovery) {throw new Error("Legacy execution discovery is not configured.");}
-    return this.discovery.discover(options);
+    const discovery = this.discovery;
+    if (!discovery) {throw new Error("Legacy execution discovery is not configured.");}
+    const generation = ++this.discoveryGeneration;
+    return this.workspaceTrust.run(async (signal) => {
+      const result = await discovery.discover(options, signal);
+      signal.throwIfAborted();
+      if (generation === this.discoveryGeneration) {this.discoveredSources = discoverySources(result.cases);}
+      return result;
+    });
   }
 
   public prepare(intent: RunIntent): Promise<PreparedExecution> {
@@ -390,7 +408,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     return Promise.resolve(Object.freeze({
       operationId: randomUUID(),
       identity: this.identity,
-      intent: snapshotRunIntent(intent),
+      intent: snapshotRunIntent(bindRunIntent(intent, this.discoveredSources)),
     }));
   }
 
@@ -473,10 +491,22 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     const start = Date.now();
     const detailBudget = new DetailBudget();
     const runResults = new RunResultAccumulator(detailBudget);
+    const sources = new RunSourceEvidence(intent, this.discoveredSources);
+    const sourceSnapshots = runSourceSnapshots(intent);
+    const verifyCheckout = options.verifyCheckout;
+    const guardedSelection = !!sourceSnapshots?.length || sources.hasBoundSelection() || verifyCheckout !== undefined;
+    const deferredBadges: Array<() => void> = [];
+    const provisionalCases = new Set<string>();
+    const withSource = (result: ExecutionCaseResult): ExecutionCaseResult => {
+      if (options.signal?.aborted) {return result;}
+      const evidence = sources.at(result.scenario, this.discoveredSources);
+      return evidence ? Object.freeze({ ...result, ...evidence }) : result;
+    };
     const liveSignatures = new Map<string, string>();
     const signal = options.signal;
     let finished = false;
     let failure: string | undefined;
+    let sourceInvalidated = false;
     let state: RunArtifactState = "complete";
     const emit = (event: ExecutionEvent): void => {
       if (finished && event.kind !== "finished") {return;}
@@ -494,8 +524,35 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       emit({ kind: "output", stream, text });
     });
     const emitOutput = outputCapture.onOutput;
+    const emitObservedCase = (aggregate: ExecutionCaseResult, completed: number, total: number): void => {
+      const result = guardedSelection ? aggregate : withSource(aggregate);
+      const provisional = guardedSelection || result.caseIdentity !== undefined || result.sourceBinding !== undefined;
+      if (provisional) {provisionalCases.add(resultKey(aggregate));}
+      emit({ kind: "case-finished", result: provisional ? aggregate : result, completed, total,
+        ...(provisional ? { provisional: true } : {}),
+      });
+    };
+    const verifySelection = async (signal: AbortSignal): Promise<void> => {
+      try {await verifyCheckout?.(signal);}
+      catch {
+        signal.throwIfAborted();
+        throw new Error(SELECTED_CHECKOUT_CHANGED_MESSAGE);
+      }
+      signal.throwIfAborted();
+    };
     const progress: RunProgressObserver = {
       detailBudget,
+      ...(options.runtimeObservations && { runtimeObservations: options.runtimeObservations }),
+      ...(options.suiteBenchmark && { suiteBenchmark: options.suiteBenchmark }),
+      ...(signal && (sources.hasBoundSelection() || verifyCheckout) ? {
+        requireCurrentCheckout: async (files?: readonly string[]) => {
+          if (sources.hasBoundSelection()) {await sources.check(signal, files);}
+          if (verifyCheckout) {await verifySelection(signal);}
+        },
+      } : {}),
+      ...(guardedSelection ? {
+        deferBadgeIngest: (publish: () => void) => {deferredBadges.push(publish);},
+      } : {}),
       onProgress: (progress) => emit({ kind: "progress", progress }),
       onBegin: (total) => emit({ kind: "begin", total }),
       // An abort stops the process and the remaining targets, never the bookkeeping: a case that
@@ -505,7 +562,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         const aggregate = runResults.update(detail);
         const key = mappedLiveGroup(aggregate.scenario) ?? resultKey(aggregate);
         liveSignatures.set(key, resultSignature(aggregate));
-        emit({ kind: "case-finished", result: aggregate, completed, total });
+        emitObservedCase(aggregate, completed, total);
       },
       onOutput: emitOutput,
     };
@@ -515,19 +572,16 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         if (output.error && output.error !== "Cancelled") {emitOutput("stderr", output.error);}
       }
       const finalDetails = output.scenarioDetails ?? [];
-      for (const aggregate of runResults.finalize(finalDetails)) {
+      const sourceFailure = selectedSourceChangedFailure(output.infrastructureFailure) ? output.infrastructureFailure : undefined;
+      sourceInvalidated ||= sourceFailure !== undefined;
+      for (const aggregate of runResults.finalize(sourceFailure ? [] : finalDetails)) {
         const key = mappedLiveGroup(aggregate.scenario) ?? resultKey(aggregate);
         if (liveSignatures.get(key) !== resultSignature(aggregate)) {
           liveSignatures.set(key, resultSignature(aggregate));
-          emit({
-            kind: "case-finished",
-            result: aggregate,
-            completed: runResults.scenarioCount,
-            total: runResults.scenarioCount,
-          });
+          emitObservedCase(aggregate, runResults.scenarioCount, runResults.scenarioCount);
         }
       }
-      // Only a proven survivor blocks; the producer logged why anything less was released.
+      // A teardown that could not be confirmed must be recorded before releasing the run slot.
       if (output.terminationLease !== undefined) {
         const unsafeFailure = output.infrastructureFailure
           ?? "The previous process tree could not be confirmed stopped.";
@@ -544,10 +598,16 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
         state = "cancelled";
         return false;
       }
-      if (output.infrastructureFailure || (!output.success && finalDetails.length === 0)) {
+      if (sourceFailure) {
+        failure = sourceFailure;
+        state = "partial";
+        return false;
+      }
+      const interrupted = finalDetails.some(({ outcome }) => outcome === "interrupted");
+      if (output.infrastructureFailure || interrupted || (!output.success && finalDetails.length === 0)) {
         failure = output.infrastructureFailure
-          ?? output.error
-          ?? "The test process failed without a complete report.";
+          ?? (interrupted ? "Playwright interrupted one or more tests."
+            : output.error ?? "The test process failed without a complete report.");
         state = "partial";
         return false;
       }
@@ -557,7 +617,8 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
     emit({ kind: "started", targetCount: intent.targets.length });
     emit({ kind: "progress", progress: { phase: "preparing" } });
     try {
-      requireSourceSnapshots(intent.sourceSnapshots);
+      requireSourceSnapshots(sourceSnapshots);
+      if (signal && sources.hasBindings()) {await sources.verifySelection(intent, signal);}
       const scenarioScopes = artifactOwnership ?? intent.targets.flatMap((target): readonly ScenarioRef[] => {
         if (target.kind === "scenario") {return [target.scenario];}
         if (target.kind === "scenarios") {return target.scenarios;}
@@ -587,7 +648,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
             artifactBatch,
             progressForChild(progress, index + selected.length === intent.targets.length),
             consumeOutput,
-            intent.sourceSnapshots
+            sourceSnapshots
           );
           index += selected.length - 1;
           if (!shouldContinue || state !== "complete") {break;}
@@ -601,11 +662,12 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
           progressForChild(progress, index === intent.targets.length - 1),
           scenarioScopes,
           consumeOutput,
-          intent.sourceSnapshots
+          sourceSnapshots
         );
         if (state !== "complete") {break;}
       }
     } catch (error) {
+      sourceInvalidated ||= selectedSourceChangedFailure(errorMessage(error));
       if (signal?.aborted) {
         state = "cancelled";
       } else {
@@ -625,7 +687,41 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       }
     }
     if (signal?.aborted && !this.admission.blocked) {state = "cancelled";}
-    const results = runResults.results();
+    const reported = runResults.results();
+    let checkoutVerified = !verifyCheckout || reported.length === 0;
+    try {
+      if (signal && !signal.aborted && !sourceInvalidated && reported.length) {
+        if (sources.hasBindings()) {await sources.verifyResults(signal, reported.map(({ scenario }) => scenario.filePath));}
+        if (verifyCheckout) {
+          await verifySelection(signal);
+          checkoutVerified = true;
+        }
+      }
+      requireSourceSnapshots(sourceSnapshots);
+    } catch (error) {
+      sourceInvalidated ||= selectedSourceChangedFailure(errorMessage(error));
+      state = signal?.aborted ? "cancelled" : "partial";
+      if (!signal?.aborted) {failure ??= errorMessage(error);}
+    }
+    sourceInvalidated ||= !checkoutVerified;
+    let results = sourceInvalidated ? [] : reported.filter(({ scenario }) => sources.isCurrent(scenario.filePath)).map(withSource);
+    if (!signal?.aborted && results.length && options.verifyResults) {
+      try {options.verifyResults(results);}
+      catch (error) {
+        sourceInvalidated = true;
+        state = "partial";
+        failure ??= errorMessage(error);
+        results = [];
+      }
+    }
+    if (!sourceInvalidated && !signal?.aborted) {
+      for (const publish of deferredBadges) {publish();}
+      for (const result of results) {
+        if (provisionalCases.has(resultKey(result)) || result.caseIdentity || result.sourceBinding) {
+          emit({ kind: "case-finished", result, completed: results.length, total: results.length });
+        }
+      }
+    }
     const counts = tally(results);
     const completion: RunCompletion = Object.freeze({
       identity: this.identity,
@@ -635,6 +731,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       ...counts,
       durationMs: Math.max(1, Date.now() - start),
       ...(failure ? { failure } : {}),
+      ...(sourceInvalidated ? { sourceInvalidated: true } : {}),
     });
     // What was discarded is part of the transcript, so it rides the same stream every other line
     // does. A consumer that streamed the run learns of the loss without re-reading the completion,
@@ -905,6 +1002,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       }
       return this.runSelectedScenarioBatch(right, signal, artifactBatch, progress, consume, sourceSnapshots);
     }
+    if (selectedSourceChangedFailure(output.infrastructureFailure)) {return consume(output);}
     const reported = reportedScenarios(output.scenarioDetails ?? []);
     const missing = selected.filter(({ scenario }) => !reported(scenario));
     return consume(missing.length === 0 ? output : {

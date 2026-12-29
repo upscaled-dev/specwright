@@ -43,7 +43,8 @@ describe("command runner cooperative fallback", () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readFileSync).mockReturnValue('node "%~dp0\\..\\playwright\\cli.js"');
     vi.mocked(readProcessIdentity).mockResolvedValue({ pid: 4242, creationDate: 1_000 });
-    vi.mocked(readProcessTable).mockResolvedValueOnce([{ pid: 4242, parentPid: 1, creationDate: 1_000 }]);
+    const alive = [{ pid: 4242, parentPid: 1, creationDate: 1_000 }];
+    vi.mocked(readProcessTable).mockResolvedValueOnce(alive).mockResolvedValueOnce(alive);
     if (diagnostic !== "") {vi.mocked(readProcessTable).mockRejectedValue(new Error("inventory unavailable"));}
     else {vi.mocked(readProcessTable).mockResolvedValue([{ pid: 900, parentPid: 1, creationDate: 1 }]);}
     const cli = new FakeChild();
@@ -59,6 +60,7 @@ describe("command runner cooperative fallback", () => {
       logger, signal: controller.signal });
     void pending.then(() => {settled = true;});
     controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
     expect(cli.send).toHaveBeenCalledWith(PLAYWRIGHT_STOP_REQUEST, expect.any(Function));
     if (accepted) {cli.emit("message", PLAYWRIGHT_STOP_ACCEPTED);}
     await vi.advanceTimersByTimeAsync(PLAYWRIGHT_STOP_GRACE_MS - 1);
@@ -82,5 +84,27 @@ describe("command runner cooperative fallback", () => {
       expect(messages.join("\n")).not.toContain("x".repeat(201));
     }
     logger.dispose();
+  });
+
+  it("stops the owned handle when IPC fails and Windows cannot verify a numeric tree kill", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    vi.mocked(readFileSync).mockReturnValue('node "%~dp0\\..\\playwright\\cli.js"');
+    vi.mocked(readProcessIdentity).mockResolvedValue({ pid: 4242, creationDate: 1_000 });
+    const members = [{ pid: 4242, parentPid: 1, creationDate: 1_000 }, { pid: 4343, parentPid: 4242, creationDate: undefined }];
+    vi.mocked(readProcessTable).mockResolvedValueOnce(members).mockRejectedValue(new Error("inventory unavailable"));
+    const cli = new FakeChild();
+    cli.send.mockImplementation((_message, callback) => callback(Object.assign(new Error("IPC closed"), { code: "EPIPE" })));
+    vi.mocked(spawn).mockReturnValue(cli as never);
+    const controller = new AbortController();
+    const logger = Logger.create();
+    const pending = runBoundedCommand({ command: "npx playwright test", workingDir: process.cwd(), logger, signal: controller.signal });
+    controller.abort();
+    try {
+      await expect(pending).resolves.toMatchObject({ terminationLease: {
+        kind: "windows-tree", survivors: [{ pid: 4242, creationDate: 1_000 }, { pid: 4343 }],
+      } });
+      expect(cli.kill).toHaveBeenCalledWith("SIGKILL");
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally {logger.dispose();}
   });
 });

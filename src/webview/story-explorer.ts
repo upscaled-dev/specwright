@@ -267,6 +267,8 @@ function render(view: StoryView): void {
   button("xray").hidden = !view.xray;
   button("jira").hidden = !(detail && view.jira);
   button("jira").disabled = view.busy;
+  button("saved-impact").hidden = !(detail && view.savedImpact);
+  button("saved-impact").disabled = view.busy;
   for (const id of ["linkStory", "linkCriterion"]) {
     button(id).hidden = !detail;
     button(id).disabled = view.busy;
@@ -338,6 +340,7 @@ for (const type of ["refresh", "stories", "coverage", "back", "clear", "run", "j
   button(type).addEventListener("click", () => post({ type }));
 }
 query.addEventListener("input", () => post({ type: "search", query: query.value }));
+button("saved-impact").addEventListener("click", () => post({ type: "savedImpact" }));
 criterion.addEventListener("change", () => post({ type: "filter", criterion: criterion.value }));
 button("previous").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page - 1 });}});
 button("next").addEventListener("click", () => {if (current) {post({ type: "page", page: current.page + 1 });}});

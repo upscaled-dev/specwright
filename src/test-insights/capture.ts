@@ -109,21 +109,22 @@ class TestInsightsCapture implements RunCaptureObserver {
     return Promise.resolve();
   }
 
-  public seal(handle: number, artifact: RunArtifact): Promise<void> {
+  public seal(handle: number, artifact: RunArtifact, discardResults?: true): Promise<void> {
     const open = this.open;
     if (open?.handle !== handle) {return Promise.resolve();}
     this.open = undefined;
     const elapsedMs = Math.max(0, Math.round(this.monotonicNow() - open.monotonicStart));
-    if (open.overflow) {
+    if (open.overflow && !discardResults) {
       return this.history.noteCaptureFailure("Test Insights could not save this run because it exceeds the capture limit.");
     }
     const duplicates = new Set<string>();
     const seen = new Set<string>();
-    for (const row of open.rows) {
+    const rows = discardResults ? [] : open.rows;
+    for (const row of rows) {
       if (seen.has(row.id)) {duplicates.add(row.id);}
       seen.add(row.id);
     }
-    const results = open.rows.map((row, index) => (duplicates.has(row.id) || row.project === "Multiple projects"
+    const results = rows.map((row, index) => (duplicates.has(row.id) || row.project === "Multiple projects"
       ? { ...row, id: caseKey([artifact.id, index]) } : row));
     const state = artifact.state === "cancelled" ? "cancelled" : !results.length ? "missing"
       : open.incomplete || artifact.state === "partial" ? "partial" : "complete";

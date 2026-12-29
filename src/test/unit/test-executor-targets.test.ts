@@ -397,7 +397,11 @@ const bddFileData = [ // bdd-data-start
     expect(calls.at(-1)).toContain(":11");
   });
 
-  it("runs selected feature rows in one exact command and reuses their verified generation together", async () => {
+  it.each([
+    { command: "npx playwright test", args: [], generationCount: 1 },
+    { command: "npx playwright test --project=shop", args: ["--project=shop"], generationCount: 2 },
+    { command: "npx playwright test --project shop", args: ["--project=shop"], generationCount: 2 },
+  ])("runs selected feature rows in one exact command with $command", async ({ command, args, generationCount }) => {
     write("playwright.config.ts", "export default {};");
     const first = write("features/a.feature", "Feature: A");
     const second = write("features/b.feature", "Feature: B");
@@ -414,7 +418,7 @@ const bddFileData = [ // bdd-data-start
       calls.push(command);
       return { success: true, output: "{}", error: "", returnCode: 0 };
     };
-    const { executor } = makeExecutor(makeConfig(), shell, { workspace: makeWorkspace() });
+    const { executor } = makeExecutor(makeConfig({ playwrightCommand: command }), shell, { workspace: makeWorkspace() });
     const target = {
       filePath: first,
       sourceTargets: [
@@ -423,14 +427,29 @@ const bddFileData = [ // bdd-data-start
       ],
     };
 
+    expect(executor.canBatchSelectedTests()).toBe(true);
     await executor.runScenarioWithOutput(target);
     await executor.runScenarioWithOutput(target);
 
-    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(1);
-    expect(calls).toHaveLength(3);
+    expect(calls.filter((command) => command === "npx bddgen")).toHaveLength(generationCount);
+    expect(calls.filter((command) => command.includes("playwright test"))).toHaveLength(2);
+    const parsed = parseExecutableCommand(calls[1]!);
+    expect(parsed.args.filter((arg) => arg.startsWith("--project"))).toEqual(args);
+    expect(parsed.args).not.toContain("shop");
     expect(calls[1]).toContain(":7");
     expect(calls[1]).toContain(":11");
     expect(calls[1]).not.toContain("--grep");
+  });
+
+  it.each([
+    "pnpm exec playwright test --project=shop", "npx playwright test --project=*", "npx playwright test --project=",
+    "npx playwright test --project --other", "npx playwright test --project=shop --project=admin",
+    "npx playwright test --project shop admin", "npx playwright test --project=shop --grep=checkout",
+    "npx playwright test --project=shop && echo done", 'npx playwright test --project="shop',
+  ])("does not batch the configured command %j", (playwrightCommand) => {
+    const shell: ShellRunner = async () => {throw new Error("Eligibility must not start Playwright");};
+    const { executor } = makeExecutor(makeConfig({ playwrightCommand }), shell, { workspace: makeWorkspace() });
+    expect(executor.canBatchSelectedTests()).toBe(false);
   });
 
   it("batches only the default no-hook command shape and refuses an irreducibly oversized exact command", async () => {
@@ -921,6 +940,34 @@ const bddFileData = [ // bdd-data-start
       expect(candidates.filter((candidate) => filter.test(candidate))).toEqual([candidates[index]]);
     }
     expect(args).not.toContain("--grep");
+  });
+
+  it("rejects a duplicate generated title before launching Playwright and names both source rows", async () => {
+    const feature = write("features/a.feature", "Feature: Checkout");
+    write(".features-gen/features/a.feature.spec.js", [
+      "// Generated from: features/a.feature",
+      "test.describe('Checkout', () => {",
+      "  test.describe('Pay <method>', () => {",
+      "    test('Pay online', async () => {});",
+      "    test('Pay online', async () => {});",
+      "  });",
+      "});",
+      "const bddFileData = [ // bdd-data-start",
+      '  {"pwTestLine":4,"pickleLine":8,"steps":[]},',
+      '  {"pwTestLine":5,"pickleLine":9,"steps":[]},',
+      "]; // bdd-data-end",
+    ].join("\n"));
+    const calls: string[] = [];
+    const { executor } = makeExecutor(makeConfig(), async (command) => {
+      calls.push(command);
+      return { success: true, output: "{}", error: "", returnCode: 0 };
+    }, { workspace: makeWorkspace() });
+    const result = await executor.runScenarioWithOutput({
+      filePath: feature, outlineName: "Pay <method>", sourceLineTargets: [9],
+    });
+    expect(result.infrastructureFailure).toContain("lines 8 and 9");
+    expect(result.infrastructureFailure).toContain("unique");
+    expect(calls).toEqual(["npx bddgen"]);
   });
 
   it("does not launch Playwright when a selected outline row lacks a generated mapping", async () => {

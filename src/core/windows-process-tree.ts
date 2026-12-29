@@ -177,7 +177,8 @@ function byPid(snapshot: readonly ProcessEntry[]): Map<number, ProcessEntry> {
  */
 export function treeMembers(
   snapshot: readonly ProcessEntry[],
-  roots: readonly ProcessMember[]
+  roots: readonly ProcessMember[],
+  followsMissingParent?: (parent: ProcessMember, child: ProcessEntry) => boolean
 ): readonly ProcessMember[] {
   const rows = byPid(snapshot);
   const children = new Map<number, ProcessEntry[]>();
@@ -192,12 +193,12 @@ export function treeMembers(
   // The walk visits the members it appends, which is the breadth-first descent through the tree.
   for (const parent of members) {
     const row = rows.get(parent.pid);
-    if (row === undefined || !isMember(row, parent)) {continue;}
+    if (row === undefined ? followsMissingParent === undefined : !isMember(row, parent)) {continue;}
     for (const child of children.get(parent.pid) ?? []) {
       const startedBefore = child.creationDate !== undefined &&
         parent.creationDate !== undefined &&
         child.creationDate < parent.creationDate;
-      if (seen.has(child.pid) || startedBefore) {continue;}
+      if (seen.has(child.pid) || startedBefore || (row === undefined && !followsMissingParent?.(parent, child))) {continue;}
       seen.add(child.pid);
       members.push({ pid: child.pid, creationDate: child.creationDate });
     }

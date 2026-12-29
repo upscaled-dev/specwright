@@ -510,15 +510,17 @@ describe("ExecutionAdmission", () => {
     expect(store.records).toHaveLength(0);
   });
 
-  it("keeps a whole mixed-identity cohort local when its boot cannot be identified", async () => {
+  it("records one block for a mixed-identity cohort when its boot cannot be identified", async () => {
     const store = new MemoryStore();
     const survivors: ProcessMember[] = Array.from({ length: 200 }, (_, index) => ({ pid: 5_000 + index, creationDate: 2_000 }));
     survivors.push({ pid: 5_200 });
+    const processTable = vi.fn(() => Promise.resolve(otherProcesses));
     const admission = new ExecutionAdmission(store, { bootId: () => undefined,
-      processTable: () => Promise.resolve([{ pid: 5_200, parentPid: 1, creationDate: 3_000 }]) });
+      processTable });
     await admission.block(identifiedLease(survivors));
-    expect(store.records).toHaveLength(0);
-    await expect(admission.ensureAvailable()).rejects.toBeInstanceOf(ExecutionAdmissionBlockedError);
+    expect([...store.records.values()]).toEqual([{ kind: "unconfirmed-stop", failure: "termination unconfirmed" }]);
+    await expect(admission.ensureAvailable()).rejects.toMatchObject({ lease: { kind: "unconfirmed-stop" } });
+    expect(processTable).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -593,20 +595,48 @@ describe("ExecutionAdmission", () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("cannot be scoped safely"));
   });
 
-  it("keeps an unknown-boot weak blocker locally without persisting an unscoped identity", async () => {
-    const store = new MemoryStore();
-    const logger = quietLogger();
-    const admission = new ExecutionAdmission(store, {
-      bootId: () => undefined, processGroupExists: () => true, logger,
-    });
-    await admission.block({ kind: "posix-group", pgid: 77, failure: "known group" });
-    expect(store.records).toHaveLength(0);
-    await expect(admission.ensureAvailable()).rejects.toBeInstanceOf(ExecutionAdmissionBlockedError);
-    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("this host only"));
-  });
 });
 
 describe("FileAdmissionStore", () => {
+  const debugLease = { kind: "unconfirmed-stop", failure: "Debug-session termination could not be confirmed." } as const;
+  it.each([
+    ["debug stop on a verified boot", debugLease, BOOT_A],
+    ["debug stop on an unknown boot", debugLease, undefined],
+    ["POSIX group on an unknown boot", groupLease, undefined],
+    ["Windows PID without a creation time on an unknown boot", identifiedLease([{ pid: ROOT.pid }]), undefined],
+  ] as const)("shares the block across hosts after a %s", async (_case, lease, writtenBoot) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "admission-unconfirmed-"));
+    const processGroupExists = vi.fn(() => false);
+    const processTable = vi.fn(() => Promise.resolve(otherProcesses));
+    const store = new FileAdmissionStore(directory);
+    const host = (boot: string | undefined) => new ExecutionAdmission(new FileAdmissionStore(directory), {
+      bootId: () => boot, processGroupExists, processTable,
+    });
+    try {
+      const waiting = host(writtenBoot);
+      await waiting.ensureAvailable();
+      const { failure } = lease;
+      await host(writtenBoot).block(lease);
+      const [record] = await store.readAll();
+      expect(record?.value).toEqual({ kind: "unconfirmed-stop", failure, ...(writtenBoot ? { bootId: writtenBoot } : {}) });
+      await expect(waiting.ensureAvailable()).rejects.toMatchObject({
+        name: "ExecutionAdmissionBlockedError",
+        message: expect.stringContaining(failure),
+        recovery: expect.stringMatching(/Restart the computer.*move the execution-admission directory/),
+      });
+      await expect(host(undefined).ensureAvailable()).rejects.toBeInstanceOf(ExecutionAdmissionBlockedError);
+      const restarted = host(BOOT_B);
+      if (writtenBoot === undefined) {
+        await expect(restarted.ensureAvailable()).rejects.toBeInstanceOf(ExecutionAdmissionBlockedError);
+        await store.remove(record!.id);
+      }
+      await expect(restarted.ensureAvailable()).resolves.toBeUndefined();
+      expect(await store.readAll()).toEqual([]);
+      expect(processGroupExists).not.toHaveBeenCalled();
+      expect(processTable).not.toHaveBeenCalled();
+    } finally {fs.rmSync(directory, { recursive: true, force: true });}
+  });
+
   it("atomically retains concurrent leases and removes only the requested record", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "admission-store-"));
     const store = new FileAdmissionStore(directory);

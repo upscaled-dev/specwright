@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import {
@@ -22,8 +25,13 @@ import {
 } from "../../core/execution-admission";
 import { Logger } from "../../utils/logger";
 import { shellQuote } from "../../utils/shell";
+import { readPosixProcesses } from "../../core/posix-process-tree";
+import * as cooperativeStop from "../../core/playwright-cli-cancellation";
 
 vi.mock("node:child_process", () => ({ spawn: vi.fn(), execFile: vi.fn() }));
+vi.mock("../../core/posix-process-tree", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../core/posix-process-tree")>(), readPosixProcesses: vi.fn(),
+}));
 // The transports are stubbed; the survivor resolver they feed stays real.
 vi.mock("../../core/windows-process-tree", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../core/windows-process-tree")>(),
@@ -79,6 +87,9 @@ describe("runBoundedCommand cancellation", () => {
     groupAlive = true;
     vi.mocked(readProcessIdentity).mockResolvedValue(undefined);
     vi.mocked(readProcessTable).mockRejectedValue(new Error(TABLE_TIMEOUT));
+    vi.mocked(readPosixProcesses).mockResolvedValue([{
+      ...ROOT, parentPid: process.pid, groupId: ROOT.pid, running: true,
+    }]);
     vi.spyOn(logger, "warn").mockImplementation(() => {});
     vi.spyOn(logger, "error").mockImplementation(() => {});
     vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
@@ -100,17 +111,20 @@ describe("runBoundedCommand cancellation", () => {
     return vi.mocked(logger.warn).mock.calls.map(([message]) => message).join("\n");
   }
 
-  /** Proof or release: the run ends as a plain cancellation and one warning carries the reason. */
-  async function expectReleased(result: Promise<BoundedCommandResult>, reason: string): Promise<void> {
-    const cancelled = await result;
-    expect(cancelled).toMatchObject({ error: "Cancelled", returnCode: 130 });
-    expect(cancelled).not.toHaveProperty("terminationFailure");
-    expect(cancelled).not.toHaveProperty("terminationLease");
-    const released = vi.mocked(logger.warn).mock.calls
-      .filter(([message]) => message.includes("Cancellation was released"));
-    expect(released).toHaveLength(1);
-    expect(released[0]?.[0]).toContain(reason);
-    expect(released[0]?.[0]).toContain("end them in Task Manager");
+  async function expectBlocked(
+    result: Promise<BoundedCommandResult>,
+    reason: string,
+    kind: "unconfirmed-stop" | "windows-tree"
+  ): Promise<void> {
+    const stopped = await result;
+    expect(stopped).toMatchObject({
+      success: false,
+      returnCode: 1,
+      terminationFailure: expect.stringContaining(reason),
+      terminationLease: { kind, failure: stopped.terminationFailure },
+    });
+    expect(stopped.error).toBe(stopped.terminationFailure);
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(stopped.terminationFailure, expect.any(Object));
   }
 
   function signals(): unknown[][] {
@@ -132,7 +146,7 @@ describe("runBoundedCommand cancellation", () => {
     return killer;
   }
 
-  function cancelledRun(options: { killer?: FakeChild; taskkillExit?: number } = {}) {
+  function cancelledRun(options: { killer?: FakeChild; taskkillExit?: number; workingDir?: string; command?: string } = {}) {
     const child = new FakeChild();
     const killers: FakeChild[] = [];
     vi.mocked(spawn).mockImplementation((command) => {
@@ -146,8 +160,8 @@ describe("runBoundedCommand cancellation", () => {
     const controller = new AbortController();
     let settled = false;
     const result = runBoundedCommand({
-      command: shellQuote(process.execPath),
-      workingDir: "/ws",
+      command: options.command ?? shellQuote(process.execPath),
+      workingDir: options.workingDir ?? "/ws",
       logger,
       signal: controller.signal,
     });
@@ -172,6 +186,7 @@ describe("runBoundedCommand cancellation", () => {
       return true;
     });
     const run = cancelledRun();
+    await vi.advanceTimersByTimeAsync(0);
     groupAlive = false;
     await settleTermination();
     await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
@@ -183,6 +198,28 @@ describe("runBoundedCommand cancellation", () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     groupAlive = false;
     const run = cancelledRun();
+    await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
+    expect(signals()).toEqual([]);
+  });
+
+  it("blocks when the POSIX inventory cannot confirm ownership and only uses the owned handle", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.mocked(readPosixProcesses).mockRejectedValue(new Error("process inventory unavailable"));
+    const run = cancelledRun();
+    await expectBlocked(run.result, "process inventory unavailable", "unconfirmed-stop");
+    expect(run.child.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(signals()).toEqual([]);
+  });
+
+  it("never signals a reused POSIX pid from an earlier detached member", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const ownRoot = { ...ROOT, parentPid: process.pid, groupId: ROOT.pid, running: true };
+    const detached = { pid: 4343, parentPid: ROOT.pid, groupId: 4343, creationDate: 2_000, running: true };
+    vi.mocked(readPosixProcesses).mockResolvedValueOnce([ownRoot, detached]).mockResolvedValue([
+      { ...detached, parentPid: 1, creationDate: 3_000 },
+    ]);
+    const run = cancelledRun();
+    groupAlive = false;
     await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
     expect(signals()).toEqual([]);
   });
@@ -250,7 +287,7 @@ describe("runBoundedCommand cancellation", () => {
     const run = cancelledRun();
     vi.mocked(spawn).mockImplementation(() => {throw new Error("taskkill unavailable");});
     await settleTermination();
-    await expectReleased(run.result, "Process-tree termination failed to start: taskkill unavailable.");
+    await expectBlocked(run.result, "Process-tree termination failed to start: taskkill unavailable.", "windows-tree");
   });
 
   it("keeps a taskkill error authoritative when a later close also fires", async () => {
@@ -264,7 +301,7 @@ describe("runBoundedCommand cancellation", () => {
     killer.emit("error", new Error("permission denied"));
     killer.emit("close", 0);
     await settleTermination();
-    await expectReleased(run.result, "Process-tree termination failed: permission denied. access denied");
+    await expectBlocked(run.result, "Process-tree termination failed: permission denied. access denied", "windows-tree");
   });
 
   it("reports a signal-terminated taskkill without inventing an exit code", async () => {
@@ -276,7 +313,7 @@ describe("runBoundedCommand cancellation", () => {
     await awaitKiller(run);
     killer.emit("close", null);
     await settleTermination();
-    await expectReleased(run.result, "taskkill exit code unknown");
+    await expectBlocked(run.result, "taskkill exit code unknown", "windows-tree");
   });
 
   it("starts no further inventory when a delayed identity and taskkill consume the confirmation budget", async () => {
@@ -286,9 +323,8 @@ describe("runBoundedCommand cancellation", () => {
     }));
     vi.mocked(readProcessTable).mockResolvedValue(RUNNING_TREE);
     const run = cancelledRun();
-    const released = expectReleased(run.result, "confirmation window elapsed");
     await vi.advanceTimersByTimeAsync(WINDOWS_TERMINATION_WORST_CASE_MS);
-    await released;
+    await expectBlocked(run.result, "confirmation window elapsed", "windows-tree");
     expect(run.killers).toHaveLength(1);
     expect(readProcessTable).toHaveBeenCalledOnce();
   });
@@ -304,7 +340,6 @@ describe("runBoundedCommand cancellation", () => {
     await settleTermination(2);
     await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
     expect(run.killers).toHaveLength(boundary === "retry inventory" ? 1 : 2);
-    expect(warnings()).not.toContain("released without that proof");
   });
 
   it.runIf(process.platform !== "win32")(
@@ -332,6 +367,7 @@ describe("runBoundedCommand cancellation", () => {
     async () => {
       const run = cancelledRun();
 
+      await vi.advanceTimersByTimeAsync(0);
       groupAlive = false;
       await vi.advanceTimersByTimeAsync(TERMINATION_GRACE_MS + 1);
 
@@ -390,6 +426,39 @@ describe("runBoundedCommand cancellation", () => {
     await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
   });
 
+  it.each(["gone", "child remains", "unreadable", "root remains"] as const)(
+    "verifies the Windows inventory after the cooperative CLI close when %s", async (after) => {
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+      vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
+      const rows = vi.mocked(readProcessTable).mockResolvedValueOnce(RUNNING_TREE);
+      const unrelated = [{ pid: ROOT.pid, parentPid: 99, creationDate: 9_000 }];
+      if (after === "unreadable") {rows.mockRejectedValueOnce(new Error(TABLE_TIMEOUT));}
+      else if (after === "child remains") {rows.mockResolvedValueOnce([...unrelated, RUNNING_TREE[1]!]);}
+      else if (after === "root remains") {rows.mockResolvedValueOnce(RUNNING_TREE).mockResolvedValueOnce(unrelated);}
+      else {rows.mockResolvedValueOnce(unrelated);}
+
+      vi.spyOn(cooperativeStop, "playwrightCliInvocation").mockReturnValue({ executable: "node", args: [] });
+      const stop = vi.spyOn(cooperativeStop, "stopPlaywrightCli").mockResolvedValue(true);
+      const workingDir = fs.mkdtempSync(path.join(os.tmpdir(), "cooperative-stop-"));
+      try {
+        const modules = path.join(workingDir, "node_modules");
+        fs.mkdirSync(path.join(modules, ".bin"), { recursive: true });
+        fs.writeFileSync(path.join(modules, "playwright.js"), "");
+        fs.writeFileSync(path.join(modules, ".bin", "playwright.cmd"), '"%~dp0\\..\\playwright.js" %*\r\n');
+        const run = cancelledRun({ command: "npx playwright test", workingDir, taskkillExit: 0 });
+        if (after === "root remains") {await settleTermination();}
+        if (after === "gone" || after === "root remains") {
+          await expect(run.result).resolves.toMatchObject({ error: "Cancelled" });
+        } else {
+          await expectBlocked(run.result, after === "unreadable" ? TABLE_TIMEOUT : "left 1 process running: 4343", "windows-tree");
+        }
+        expect(rows.mock.invocationCallOrder[0]!).toBeLessThan(stop.mock.invocationCallOrder[0]!);
+        expect(rows.mock.invocationCallOrder[1]!).toBeGreaterThan(stop.mock.invocationCallOrder[0]!);
+        expect(run.killers).toHaveLength(after === "root remains" ? 1 : 0);
+      } finally {fs.rmSync(workingDir, { recursive: true, force: true });}
+    }
+  );
+
   it.each([
     ["nonzero", (killer: FakeChild) => killer.emit("close", 5), "exit code 5"],
     ["error", (killer: FakeChild) => killer.emit("error", new Error("spawn EPERM")), "spawn EPERM"],
@@ -404,22 +473,22 @@ describe("runBoundedCommand cancellation", () => {
 
     fail(killer);
     await settleTermination();
-    await expectReleased(run.result, TABLE_TIMEOUT);
-    expect(warnings()).toContain(message);
+    await expectBlocked(run.result, TABLE_TIMEOUT, "windows-tree");
+    expect((await run.result).terminationFailure).toContain(message);
     expect(readProcessTable).toHaveBeenCalledTimes(2);
   });
 
-  it("names why the spawn-time identity could not be captured in the one release warning", async () => {
+  it("keeps a block with the reason the spawn-time identity could not be captured", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockRejectedValue(new Error("PowerShell exited with code 1: Access denied"));
 
     const run = cancelledRun({ taskkillExit: 0 });
 
-    await expectReleased(
+    await expectBlocked(
       run.result,
-      "the process identity is unknown (PowerShell exited with code 1: Access denied)"
+      "the process identity is unknown (PowerShell exited with code 1: Access denied)",
+      "unconfirmed-stop"
     );
-    expect(logger.warn).toHaveBeenCalledOnce();
     expect(run.child.kill).toHaveBeenCalledWith("SIGKILL");
     expect(run.killers).toHaveLength(0);
   });
@@ -433,7 +502,7 @@ describe("runBoundedCommand cancellation", () => {
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
     vi.mocked(readProcessTable).mockResolvedValue(rows);
     const run = cancelledRun();
-    await expectReleased(run.result, "no longer has its captured identity");
+    await expectBlocked(run.result, "no longer has its captured identity", "unconfirmed-stop");
     expect(run.killers).toHaveLength(0);
     expect(run.child.kill).toHaveBeenCalledWith("SIGKILL");
   });
@@ -494,6 +563,39 @@ describe("runBoundedCommand cancellation", () => {
         { pid: 4444, creationDate: 3_000 }] },
     });
     expect(run.killers).toHaveLength(2);
+  });
+
+  it("rewalks the final Windows probe from a vanished pinned parent without blaming a later PID reuse", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
+    vi.mocked(readProcessTable).mockResolvedValueOnce(RUNNING_TREE).mockResolvedValueOnce(RUNNING_TREE)
+      .mockResolvedValueOnce(RUNNING_TREE)
+      .mockResolvedValue([
+        { pid: 4444, parentPid: 4343, creationDate: 3_000 },
+        { pid: 4445, parentPid: 4343, creationDate: Date.now() + 100_000 },
+      ]);
+    const run = cancelledRun({ taskkillExit: 0 });
+    await settleTermination(2);
+    await expect(run.result).resolves.toMatchObject({
+      terminationLease: { survivors: [{ pid: 4444, creationDate: 3_000 }] },
+    });
+  });
+
+  it.each([false, true])("handles a late child when the missing root PID is reused: %s", async (reused) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
+    const lateChild = { pid: 4422, parentPid: ROOT.pid, creationDate: Date.now() + 1 };
+    vi.mocked(readProcessTable).mockResolvedValueOnce([RUNNING_TREE[0]!]).mockResolvedValue([
+      lateChild, ...(reused ? [{ pid: ROOT.pid, parentPid: 1, creationDate: Date.now() + 1 }] : []),
+    ]);
+    const run = cancelledRun({ taskkillExit: 0 });
+    await settleTermination();
+    if (reused) {await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });}
+    else {
+      await expectBlocked(run.result, "its ownership could not be verified", "unconfirmed-stop");
+      expect((await run.result).terminationFailure).not.toContain(String(lateChild.pid));
+    }
+    expect(run.killers).toHaveLength(1);
   });
 
   it("retains descendants enrolled by the first confirmation when the fresh retry probe fails", async () => {
@@ -604,40 +706,72 @@ describe("runBoundedCommand cancellation", () => {
     expect(survivors[0]).toEqual(ROOT);
   });
 
-  it("releases with the reader's reason when the table fails before the kill", async () => {
+  it("blocks with the reader's reason when the table fails before the kill", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
 
     const run = cancelledRun({ taskkillExit: 0 });
 
-    await expectReleased(run.result, `the Windows process table could not be read (${TABLE_TIMEOUT})`);
+    await expectBlocked(run.result, `the Windows process table could not be read (${TABLE_TIMEOUT})`, "unconfirmed-stop");
     expect(run.killers).toHaveLength(0);
     expect(run.child.kill).toHaveBeenCalledWith("SIGKILL");
   });
 
-  it("releases the enumerated members when the confirming table cannot be read", async () => {
+  it("rechecks the enumerated members when the first confirming table cannot be read", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
     vi.mocked(readProcessTable).mockResolvedValueOnce(RUNNING_TREE)
       .mockRejectedValue(new Error("PowerShell exited with code 1: Access denied"));
 
     const run = cancelledRun({ taskkillExit: 0 });
-    const released = expectReleased(run.result, "could not be read (PowerShell exited with code 1: Access denied)");
     await settleTermination();
-    await released;
+    await expectBlocked(run.result, "could not be read (PowerShell exited with code 1: Access denied)", "windows-tree");
+    const result = await run.result;
+    expect(result.terminationFailure).toContain("2 recorded processes remain unproven: 4242, 4343");
+    expect(result.terminationFailure).not.toContain("left 2 processes running");
+    expect(run.killers).toHaveLength(1);
 
-    expect(warnings()).toContain("2 recorded processes remain unproven: 4242, 4343");
+    const store = new JsonStore();
+    const host = () => new ExecutionAdmission(store, { bootId: () => undefined });
+    await host().block(result.terminationLease!);
+    vi.mocked(readProcessTable).mockResolvedValue(RUNNING_TREE);
+    const reopened = host();
+    await expect(reopened.ensureAvailable()).rejects.toMatchObject({
+      recovery: expect.stringContaining("End the leftover processes in Task Manager"),
+    });
+    vi.mocked(readProcessTable).mockResolvedValue([{ pid: ROOT.pid, parentPid: 1, creationDate: 9_000 }]);
+    await expect(reopened.ensureAvailable()).resolves.toBeUndefined();
     expect(run.killers).toHaveLength(1);
   });
 
-  it("releases on any bookkeeping failure with the thrown reason", async () => {
+  it("blocks when the first confirming table fails and a member lacks a stable identity", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
+    vi.mocked(readProcessTable).mockResolvedValueOnce([
+      RUNNING_TREE[0]!, { pid: 4343, parentPid: ROOT.pid, creationDate: undefined },
+    ]).mockRejectedValue(new Error(TABLE_TIMEOUT));
+    const run = cancelledRun({ taskkillExit: 0 });
+
+    await settleTermination();
+    await expectBlocked(run.result, TABLE_TIMEOUT, "windows-tree");
+    expect(run.killers).toHaveLength(1);
+    const store = new JsonStore();
+    const host = () => new ExecutionAdmission(store, { bootId: () => undefined });
+    await host().block((await run.result).terminationLease!);
+    await expect(host().ensureAvailable()).rejects.toMatchObject({
+      lease: { kind: "unconfirmed-stop" },
+      recovery: expect.stringContaining("Restart the computer"),
+    });
+  });
+
+  it("blocks on any bookkeeping failure with the thrown reason", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
     vi.mocked(readProcessTable).mockResolvedValue(null as never);
 
     const run = cancelledRun({ taskkillExit: 0 });
 
-    await expectReleased(run.result, "Process termination could not be confirmed:");
+    await expectBlocked(run.result, "Process termination could not be confirmed:", "unconfirmed-stop");
   });
 
   it("treats an empty process-table answer as a failed probe", async () => {
@@ -652,10 +786,10 @@ describe("runBoundedCommand cancellation", () => {
 
     const run = cancelledRun({ taskkillExit: 0 });
 
-    await expectReleased(run.result, "could not be read (PowerShell returned no process rows)");
+    await expectBlocked(run.result, "could not be read (PowerShell returned no process rows)", "unconfirmed-stop");
   });
 
-  it("releases with the deadline text when the confirmation window elapses", async () => {
+  it("blocks with the deadline text when the confirmation window elapses", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     vi.mocked(readProcessIdentity).mockResolvedValue(ROOT);
     vi.mocked(readProcessTable)
@@ -663,9 +797,8 @@ describe("runBoundedCommand cancellation", () => {
       .mockReturnValue(new Promise(() => { /* the probe never answers */ }));
 
     const run = cancelledRun({ taskkillExit: 0 });
-    const released = expectReleased(run.result, "confirmation window elapsed");
     await vi.advanceTimersByTimeAsync(WINDOWS_TERMINATION_BUDGET_MS + 1);
-    await released;
+    await expectBlocked(run.result, "confirmation window elapsed", "windows-tree");
   });
 
   it.each([
@@ -684,9 +817,8 @@ describe("runBoundedCommand cancellation", () => {
     vi.mocked(readProcessIdentity).mockImplementation(identity);
 
     const run = cancelledRun({ taskkillExit: 5 });
-    const released = expectReleased(run.result, `the process identity is unknown (${reason})`);
     await vi.advanceTimersByTimeAsync(WINDOWS_TERMINATION_BUDGET_MS + 1);
-    await released;
+    await expectBlocked(run.result, `the process identity is unknown (${reason})`, "unconfirmed-stop");
 
     expect(run.killers).toHaveLength(0);
     expect(run.child.kill).toHaveBeenCalledWith("SIGKILL");
@@ -701,11 +833,9 @@ describe("runBoundedCommand cancellation", () => {
 
     const run = cancelledRun();
     // The table answers "unreadable" with time to spare; the kill that follows runs past the window.
-    const released = expectReleased(run.result, "process table could not be read");
     await vi.advanceTimersByTimeAsync(WINDOWS_TERMINATION_WORST_CASE_MS);
-    await released;
-
-    expect(warnings()).not.toContain("confirmation window elapsed");
+    await expectBlocked(run.result, "process table could not be read", "unconfirmed-stop");
+    expect((await run.result).terminationFailure).not.toContain("confirmation window elapsed");
   });
 
   it("hands admission a lease that clears once the identities are gone", async () => {

@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { serializeGraph } from "../framework-map/storage";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
+import { isFullCommitId } from "../utils/git-revision";
+
+export { isFullCommitId } from "../utils/git-revision";
 
 export interface ImpactSource {
   repositoryId: string;
@@ -11,10 +14,6 @@ export interface ImpactSource {
 
 export type ImpactGraph = MapGraph | { graph: MapGraph; source: ImpactSource };
 export type ImpactRevision = { base: string; head: string };
-
-export function isFullCommitId(value: unknown): value is string {
-  return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
-}
 
 function validRepositoryId(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(value);

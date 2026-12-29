@@ -57,7 +57,8 @@ export async function runCapturedWithProgress(
         };
         const progress = combineRunProgressObservers(session?.progress, notificationProgress)
           ?? notificationProgress;
-        return execute(signal, progress);
+        const cancellation = session?.signal ? AbortSignal.any([signal, session.signal]) : signal;
+        return execute(cancellation, progress);
       },
       { window, logger }
     );

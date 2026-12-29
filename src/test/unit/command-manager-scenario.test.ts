@@ -974,6 +974,23 @@ describe("CommandManager run command admission", () => {
     expect(execute).toHaveBeenCalledOnce();
   });
 
+  it("explains the skipped source instead of claiming no files were found", async () => {
+    const execute = vi.fn();
+    const gateway = testGateway(execute);
+    gateway.discover = vi.fn().mockResolvedValue({
+      cases: [],
+      diagnostics: [
+        { severity: "info", message: "Reading features" },
+        { severity: "warning", message: "Could not parse payments.feature." },
+      ],
+    });
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const handlers = captureHandlers(makeContext({ executionGateway: gateway }));
+    await handlers.get("playwrightBddRunner.runAllTestsParallel")!();
+    expect(warning).toHaveBeenCalledExactlyOnceWith("Test discovery is incomplete. Could not parse payments.feature.");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("runs the discovered suite with the configured worker count", async () => {
     const execute = vi.fn().mockResolvedValue(completed);
     const gateway = testGateway(execute);

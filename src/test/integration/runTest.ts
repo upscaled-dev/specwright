@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { pathToFileURL } from "node:url";
 import { downloadAndUnzipVSCode, runTests } from "@vscode/test-electron";
+import { runImpactCheckout } from "./impact-checkout";
 import { resolveVSCodeExecutablePath, resolveVSCodeVersion } from "./vscode-executable-path";
 
 async function availablePort(): Promise<number> {
@@ -46,8 +47,15 @@ async function main(): Promise<void> {
     ? await availablePort()
     : undefined;
 
+  const selected = process.env["SPECWRIGHT_INTEGRATION_TEST"];
+  const executable = resolveVSCodeExecutablePath(downloadedExecutablePath);
+  if (selected === "impact-change.js" && !inspectionPort) {throw new Error("Impact acceptance requires SPECWRIGHT_PROGRESS_UI=1.");}
+  if (inspectionPort && (!selected || selected === "**/*.test.js" || selected === "impact-change.js")) {
+    await runImpactCheckout(executable, extensionDevelopmentPath, inspectionPort);
+    if (selected === "impact-change.js") {return;}
+  }
   await runTests({
-    vscodeExecutablePath: resolveVSCodeExecutablePath(downloadedExecutablePath),
+    vscodeExecutablePath: executable,
     extensionDevelopmentPath,
     extensionTestsPath,
     ...(inspectionPort === undefined ? {} : {

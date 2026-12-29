@@ -39,6 +39,7 @@ export class TestRunProjection {
   ): void {
     let anyFailed = false;
     let anyPassed = false;
+    let anyInterrupted = false;
     const skippedLeaves: vscode.TestItem[] = [];
 
     const walk = (item: vscode.TestItem): void => {
@@ -48,7 +49,10 @@ export class TestRunProjection {
         this.applyLeafVerdict(item, run, status, { detail: evidence?.detail, live });
         if (status === "failed") {anyFailed = true;}
         else if (status === "passed") {anyPassed = true;}
-        else {skippedLeaves.push(item);}
+        else {
+          anyInterrupted ||= evidence?.detail?.outcome === "interrupted";
+          skippedLeaves.push(item);
+        }
         return;
       }
       run.started(item);
@@ -61,7 +65,7 @@ export class TestRunProjection {
     if (anyFailed) {
       run.failed(parent, new vscode.TestMessage("One or more scenarios failed"));
       this.testStatusCache.set(parent.id, "failed");
-    } else if (anyPassed) {
+    } else if (anyPassed && !anyInterrupted) {
       run.passed(parent);
       this.testStatusCache.set(parent.id, "passed");
     } else if (this.failedWithoutEvidence(result, singleTarget)) {
@@ -121,7 +125,7 @@ export class TestRunProjection {
   private applyMappedStatus(
     item: vscode.TestItem,
     context: MappedStatusContext
-  ): ScenarioStatus | undefined {
+  ): ScenarioStatus | "interrupted" | undefined {
     const { run, result, filePath, live } = context;
     if (item.children.size === 0) {
       if (item.uri?.fsPath !== filePath) {return undefined;}
@@ -131,35 +135,37 @@ export class TestRunProjection {
         this.applyLeafVerdict(item, run, status, { detail: evidence?.detail, live });
         if (status === "skipped") {context.skippedLeaves.push(item);}
       }
-      return status;
+      return evidence?.detail?.outcome === "interrupted" ? "interrupted" : status;
     }
 
     let anyFailed = false;
     let anyPassed = false;
     let anySkipped = false;
+    let anyInterrupted = false;
     item.children.forEach((child) => {
       const childStatus = this.applyMappedStatus(child, context);
       if (childStatus === "failed") {anyFailed = true;}
       else if (childStatus === "passed") {anyPassed = true;}
       else if (childStatus === "skipped") {anySkipped = true;}
+      else if (childStatus === "interrupted") {anyInterrupted = true;}
     });
 
     // Only roll up parents that belong to this feature file (the feature node, outline nodes).
     // Group/tag nodes (no uri) may span files, so leave their aggregate to a full Explorer run.
-    if (item.uri?.fsPath !== filePath || !(anyFailed || anyPassed || anySkipped)) {return undefined;}
+    if (item.uri?.fsPath !== filePath || !(anyFailed || anyPassed || anySkipped || anyInterrupted)) {return undefined;}
     if (anyFailed) {
       run.failed(item, new vscode.TestMessage("One or more scenarios failed"));
       this.testStatusCache.set(item.id, "failed");
       return "failed";
     }
-    if (anyPassed) {
+    if (anyPassed && !anyInterrupted) {
       run.passed(item);
       this.testStatusCache.set(item.id, "passed");
       return "passed";
     }
     run.skipped(item);
     this.testStatusCache.delete(item.id);
-    return "skipped";
+    return anyInterrupted ? "interrupted" : "skipped";
   }
 
   /** Blanket pass/fail for the targeted item when no per-scenario results could be parsed. */

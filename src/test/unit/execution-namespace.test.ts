@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AdmissionRecord, AdmissionStore } from "../../core/execution-admission";
+import { ExecutionAdmission, type AdmissionRecord, type AdmissionStore } from "../../core/execution-admission";
 import {
   executionStateKey,
   executionStorageRoot,
@@ -130,14 +130,18 @@ describe("execution namespaces", () => {
     expect(old.records.has("new-lease")).toBe(false);
   });
 
-  it("fails closed when either compatibility store cannot persist", async () => {
+  it("keeps the next host blocked when either compatibility store cannot persist", async () => {
     const primary = new MemoryAdmission();
     const old = new MemoryAdmission();
     old.write = vi.fn(() => Promise.reject(new Error("legacy unavailable")));
     const store = new CompatibleAdmissionStore(primary, old);
 
-    await expect(store.write({ id: "lease", value: {} })).rejects.toThrow("legacy unavailable");
-    expect(primary.records.has("lease")).toBe(false);
+    const bootId = () => undefined;
+    const lease = { kind: "unconfirmed-stop", failure: "Debug stop could not be confirmed" } as const;
+    await expect(new ExecutionAdmission(store, { bootId }).block(lease)).rejects.toThrow("legacy unavailable");
+    expect(primary.records.size).toBe(1);
+    await expect(new ExecutionAdmission(new CompatibleAdmissionStore(primary, old), { bootId }).ensureAvailable())
+      .rejects.toMatchObject({ lease });
 
     const availableOld = new MemoryAdmission();
     const unavailablePrimary = new MemoryAdmission();
@@ -148,5 +152,8 @@ describe("execution namespaces", () => {
       .rejects.toThrow("namespaced unavailable");
     expect(availableOld.records.has("visible-to-old")).toBe(true);
     await expect(rollbackSafe.readAll()).resolves.toEqual([{ id: "visible-to-old", value: {} }]);
+
+    const noneAvailable = new CompatibleAdmissionStore(unavailablePrimary, old);
+    await expect(noneAvailable.write({ id: "lost", value: lease })).rejects.toThrow(/legacy unavailable.*namespaced unavailable/);
   });
 });

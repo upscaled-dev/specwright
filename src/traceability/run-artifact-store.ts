@@ -10,7 +10,11 @@ import {
 import { readFileVersion } from "./file-version";
 import { Logger } from "../utils/logger";
 import { EXECUTION_LIMITS } from "../core/execution-limits";
-import { refIdentity, scenarioRefFromResult, type ScenarioRef } from "./scenario-ref";
+import { impactArtifactVersions, impactReviewForArtifact } from "../impact-analysis/run-review";
+import type { RuntimeObservations } from "../webview/impact-protocol";
+import { TEST_OUTCOME_SEVERITY, worstTestOutcome } from "../core/test-result-status";
+import { sameCheckout, sourceLocation, validSourceEvidence, type ExecutionSourceEvidence } from "../core/execution-source";
+import { refIdentity, reportIdentity, scenarioRefFromResult, type ScenarioRef } from "./scenario-ref";
 import { isPossibleStoredRecord, openStoredHistory, storedRunIdentity } from "./stored-history";
 import {
   BatchSelection,
@@ -35,6 +39,7 @@ export type ArtifactKeyResolver = (
 // Produces a resolver frozen over the snapshot as it stands NOW. `beginBatch` calls this once, so a
 // sync landing mid-batch cannot split an artifact's test keys across shards.
 export type ArtifactKeyResolverFactory = () => ArtifactKeyResolver;
+type ArtifactSourceResolver = (report: ScenarioRef) => ExecutionSourceEvidence | undefined;
 
 // The mapped unit that owns one traceability-command invocation. Outline-shaped runs can execute
 // more rows than that unit owns, so `resultLines` narrows only the artifact capture, not the run UI.
@@ -90,7 +95,7 @@ export interface ShardCapture {
 export interface RunCaptureObserver {
   begin(handle: number): void;
   addShard(handle: number, capture: ShardCapture): Promise<void>;
-  seal(handle: number, artifact: RunArtifact): Promise<void>;
+  seal(handle: number, artifact: RunArtifact, discardResults?: true): Promise<void>;
 }
 
 export function observeRunCaptures(logger: Logger, observers: Readonly<Record<string, RunCaptureObserver>>): RunCaptureObserver {
@@ -110,7 +115,7 @@ export function observeRunCaptures(logger: Logger, observers: Readonly<Record<st
   return {
     begin: (handle) => {each("begin", (observer) => observer.begin(handle));},
     addShard: (handle, capture) => notifyAsync("record", (observer) => observer.addShard(handle, capture)),
-    seal: (handle, artifact) => notifyAsync("seal", (observer) => observer.seal(handle, artifact)),
+    seal: (...args) => notifyAsync("seal", (observer) => observer.seal(...args)),
   };
 }
 
@@ -130,20 +135,8 @@ export function runCaptureTitle(artifact: RunArtifact): string {
   }
 }
 
-const OUTCOME_SEVERITY: Record<RunArtifactOutcome, number> = {
-  passed: 0,
-  skipped: 1,
-  "timed-out": 2,
-  interrupted: 3,
-  failed: 4,
-};
-
 function detailOutcome(detail: ScenarioResult): RunArtifactOutcome {
   return detail.outcome ?? detail.status;
-}
-
-function worst(a: RunArtifactOutcome, b: RunArtifactOutcome): RunArtifactOutcome {
-  return OUTCOME_SEVERITY[b] > OUTCOME_SEVERITY[a] ? b : a;
 }
 
 // Playwright writes absolute evidence paths; the contract is workspace-relative, forward-slashed
@@ -187,7 +180,7 @@ type OutcomeSummary = {
 };
 
 function addOutcome(summary: OutcomeSummary, detail: ScenarioResult): void {
-  const outcome = worst(summary.outcome, detailOutcome(detail));
+  const outcome = worstTestOutcome(summary.outcome, detailOutcome(detail));
   if (outcome === detailOutcome(detail) && detail.steps?.length) {
     summary.steps = detail.steps.map(({ status, durationMs }) => ({ status, durationMs }));
   } else if (outcome !== summary.outcome) {
@@ -205,7 +198,9 @@ interface ResultGroup extends OutcomeSummary {
   readonly versions: Map<string, string>;
   readonly sourceVersion: string | undefined;
   readonly root: string | undefined;
-  readonly iterations: Map<number | string, OutcomeSummary & { name: string; refs: Set<string> }> | undefined;
+  readonly report: ScenarioRef;
+  multipleSources: boolean;
+  readonly iterations: Map<string, OutcomeSummary & { report: ScenarioRef; refs: Set<string> }> | undefined;
   flaky: boolean;
 }
 
@@ -238,11 +233,14 @@ class ArtifactResults {
           evidence: new Set(),
           versions: new Map(),
           root: workspaceRoot,
+          report,
+          multipleSources: false,
           sourceVersion: versions?.get(normalizePathKey(scenario.filePath)),
           iterations: scenario.kind === "scenario" ? undefined : new Map(),
         };
         this.groups.set(id, group);
       }
+      group.multipleSources ||= reportIdentity(group.report) !== reportIdentity(report);
       addOutcome(group, detail);
       group.flaky ||= detail.flaky ?? false;
       const refs: string[] = [];
@@ -257,10 +255,10 @@ class ArtifactResults {
 
       if (group.iterations !== undefined) {
         // Source lines distinguish rows even when a substituted outline title is identical.
-        const row = report.line > 0 ? report.line : report.name;
+        const row = report.line > 0 ? reportIdentity(report) : report.name;
         let iteration = group.iterations.get(row);
         if (iteration === undefined) {
-          iteration = { name: report.name, refs: new Set(), outcome: "passed", durationMs: 0, attempts: 1 };
+          iteration = { report, refs: new Set(), outcome: "passed", durationMs: 0, attempts: 1 };
           group.iterations.set(row, iteration);
         }
         addOutcome(iteration, detail);
@@ -269,17 +267,33 @@ class ArtifactResults {
     }
   }
 
-  public build(): RunArtifactResult[] {
+  public build(sourceFor?: ArtifactSourceResolver): RunArtifactResult[] {
     return [...this.groups.values()].map((group) => {
-      const iterations: RunArtifactIteration[] | undefined = group.iterations && [...group.iterations].map(([line, { refs, ...row }]) => ({
+      const iterations: RunArtifactIteration[] | undefined = group.iterations && [...group.iterations.values()].map(({ report, refs, ...row }) => ({
         ...row,
-        ...(typeof line === "number" ? { sourceLine: line } : {}),
+        ...sourceFor?.(report),
+        name: report.name,
+        ...(report.line > 0 ? { sourceLine: report.line } : {}),
         ...(refs.size ? { evidenceRefs: [...refs] } : {}),
       }));
+      const { filePath, line, name, kind, outlineName, examplesBlockName } = group.scenario;
+      const scenario = {
+        filePath, line, name, kind,
+        ...(outlineName !== undefined ? { outlineName } : {}),
+        ...(examplesBlockName !== undefined ? { examplesBlockName } : {}),
+      };
+      const exact = !group.multipleSources && line > 0 &&
+        sourceLocation(filePath, line) === sourceLocation(group.report.filePath, group.report.line);
+      const first = iterations?.[0];
+      const binding = first?.sourceBinding;
+      const sharedBinding = binding && iterations?.every((row) => row.sourceBinding &&
+        row.sourceVersion === first?.sourceVersion && row.sourceBinding.sourceState === binding.sourceState && sameCheckout(row.sourceBinding, binding))
+        ? { sourceBinding: binding } : undefined;
       return {
-        scenario: group.scenario,
+        scenario,
         ...(group.steps && !iterations ? { steps: group.steps } : {}),
         ...(group.sourceVersion ? { sourceVersion: group.sourceVersion } : {}),
+        ...(exact ? sourceFor?.(group.report) : sharedBinding),
         ...(group.evidence.size && group.root ? { evidenceRoot: group.root } : {}),
         ...(group.versions.size ? { evidenceVersions: Object.fromEntries(group.versions) } : {}),
         ...(group.testKey !== undefined ? { testKey: group.testKey } : {}),
@@ -337,14 +351,14 @@ export class ArtifactBuilder {
     }
   }
 
-  public seal(requestedState: RunArtifactState): RunArtifact {
+  public seal(requestedState: RunArtifactState, sourceFor?: ArtifactSourceResolver, discardResults = false): RunArtifact {
     let state: RunArtifactState = requestedState;
     if (requestedState === "complete" && this.invocationFailed) {state = "partial";}
     return {
       id: randomUUID(),
       startedAt: this.startedAt,
       createdAt: Date.now(),
-      results: this.results.build(),
+      results: discardResults ? [] : this.results.build(sourceFor),
       shards: this.shards,
       selection: this.selection,
       preflight: [...this.decisions],
@@ -397,7 +411,7 @@ function validSelection(value: unknown): boolean {
 
 function validOutcome(value: Record<string, unknown>): boolean {
   const steps = value["steps"];
-  return typeof value["outcome"] === "string" && Object.hasOwn(OUTCOME_SEVERITY, value["outcome"]) &&
+  return typeof value["outcome"] === "string" && Object.hasOwn(TEST_OUTCOME_SEVERITY, value["outcome"]) &&
     Number.isFinite(value["durationMs"]) && Number.isSafeInteger(value["attempts"]) &&
     (steps === undefined || (Array.isArray(steps) && steps.every((step: unknown) => record(step) &&
       (step["status"] === "passed" || step["status"] === "failed") &&
@@ -409,11 +423,11 @@ function validResult(value: unknown): boolean {
   const versions = value["evidenceVersions"];
   const rows = value["iterations"];
   return optionalText(value["testKey"]) && typeof value["flaky"] === "boolean" && strings(value["evidenceRefs"]) &&
-    optionalText(value["sourceVersion"]) && optionalText(value["evidenceRoot"]) &&
+    validSourceEvidence(value) && optionalText(value["evidenceRoot"]) &&
     (versions === undefined || (record(versions) && strings(Object.values(versions)))) &&
     (rows === undefined || (Array.isArray(rows) && rows.every((row: unknown) => record(row) &&
       (row["sourceLine"] === undefined || (Number.isSafeInteger(row["sourceLine"]) && Number(row["sourceLine"]) > 0)) &&
-      typeof row["name"] === "string" && validOutcome(row) && (row["evidenceRefs"] === undefined || strings(row["evidenceRefs"])))));
+      typeof row["name"] === "string" && validOutcome(row) && validSourceEvidence(row) && (row["evidenceRefs"] === undefined || strings(row["evidenceRefs"])))));
 }
 
 function validCoverage(value: unknown): boolean {
@@ -449,8 +463,11 @@ function deepFreeze<T>(value: T): T {
 }
 
 function hydrateArtifact(value: RunArtifact): RunArtifact {
+  const { impact: stored, ...artifact } = value;
+  const impact = impactReviewForArtifact(artifact, stored);
   return {
-    ...value,
+    ...artifact,
+    ...(impact ? { impact } : {}),
     // Old runs retain their status and key for append. They cannot certify today's Gherkin or files.
     results: value.results.map((result) => (result.sourceVersion ? result : {
       ...result, sourceVersion: "unverified",
@@ -565,13 +582,19 @@ export class RunArtifactStore implements RunArtifactStoreContract {
     });
   }
 
-  public sealBatch(handle: number, state: RunArtifactState): RunArtifact | undefined {
+  public sealBatch(handle: number, state: RunArtifactState, sourceFor?: ArtifactSourceResolver, discardResults = false,
+    impact?: RunArtifact["impact"], runtime?: RuntimeObservations): RunArtifact | undefined {
     const builder = this.openBuilder;
     if (handle !== this.openHandle || builder === undefined) {return undefined;}
     this.openBuilder = undefined;
     this.openHandle = undefined;
-    const sealed = builder.seal(state);
-    this.captureObserver?.seal(handle, sealed).catch(() => {
+    const base = builder.seal(state, sourceFor, discardResults);
+    const review = impactReviewForArtifact(base, impact, runtime);
+    const sealed = review ? { ...base, impact: review } : base;
+    const capture = discardResults
+      ? this.captureObserver?.seal(handle, sealed, true)
+      : this.captureObserver?.seal(handle, sealed);
+    capture?.catch(() => {
       this.logger.warn("Could not seal run details.");
     });
     this.append(sealed);
@@ -579,31 +602,35 @@ export class RunArtifactStore implements RunArtifactStoreContract {
   }
 
   public append(artifact: RunArtifact): void {
-    const bytes = serializedBytes(this.history.serialize(artifact));
-    if (bytes + this.preservedBytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {
-      this.logger.warn("Run artifact exceeds the workspace storage budget and was not retained", {
-        artifactId: artifact.id,
-        maxBytes: EXECUTION_LIMITS.artifactBytesPerWorkspace,
-      });
-      const after = this.latest()?.id;
-      this.gapAfter = after ?? null;
-      let retainedGap = after;
-      if (this.history.unfamiliar.length > 0) {
-        const records = this.history.merge(this.artifacts);
-        const unfamiliarAnchor = records.find((raw) => {
-          const id = persistedArtifactId(raw);
-          return id !== undefined && !this.artifacts.some(artifact => storedRunIdentity(artifact.id) === storedRunIdentity(id));
-        });
-        this.opaqueGapAfter = persistedArtifactId(unfamiliarAnchor);
-        retainedGap = persistedArtifactId(records.find(raw => persistedArtifactId(raw) !== undefined));
+    for (const retained of impactArtifactVersions(artifact)) {
+      const bytes = serializedBytes(this.history.serialize(retained));
+      if (bytes + this.preservedBytes > EXECUTION_LIMITS.artifactBytesPerWorkspace) {continue;}
+      if (artifact.impact && !retained.impact) {
+        this.logger.warn("Run was retained without its impact approval because of the workspace storage budget", { artifactId: artifact.id });
       }
-      if (retainedGap !== undefined) {this.saveGap(retainedGap);}
-      this.changeEmitter.fire();
+      this.artifacts.unshift(deepFreeze(structuredClone(retained)));
+      this.prune(bytes);
+      this.persist();
       return;
     }
-    this.artifacts.unshift(deepFreeze(structuredClone(artifact)));
-    this.prune(bytes);
-    this.persist();
+    this.logger.warn("Run artifact exceeds the workspace storage budget and was not retained", {
+      artifactId: artifact.id,
+      maxBytes: EXECUTION_LIMITS.artifactBytesPerWorkspace,
+    });
+    const after = this.latest()?.id;
+    this.gapAfter = after ?? null;
+    let retainedGap = after;
+    if (this.history.unfamiliar.length > 0) {
+      const records = this.history.merge(this.artifacts);
+      const unfamiliarAnchor = records.find((raw) => {
+        const id = persistedArtifactId(raw);
+        return id !== undefined && !this.artifacts.some(artifact => storedRunIdentity(artifact.id) === storedRunIdentity(id));
+      });
+      this.opaqueGapAfter = persistedArtifactId(unfamiliarAnchor);
+      retainedGap = persistedArtifactId(records.find(raw => persistedArtifactId(raw) !== undefined));
+    }
+    if (retainedGap !== undefined) {this.saveGap(retainedGap);}
+    this.changeEmitter.fire();
   }
 
   public latest(): RunArtifact | undefined {

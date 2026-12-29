@@ -4,6 +4,7 @@ import { visitDiscoveredLeaves } from "../test-providers/discovered-leaves";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import type { PlaywrightBddExtensionContext } from "../types";
 import type { DefectHistory } from "../defects/defect-history";
+import { matchesImpactStory, type ImpactStoryScope } from "../impact-analysis/run-review";
 import type { PrivilegedOperation } from "../core/workspace-trust";
 import type { XrayCredentialStore } from "../xray/xray-credential-store";
 import { jiraConnectionSite, onDidSaveJiraConnection } from "../defects/jira-connection-setup";
@@ -37,6 +38,7 @@ interface Dependencies {
   traceability: TraceabilitySubsystem;
   defects: DefectHistory;
   credentials: XrayCredentialStore;
+  openSavedImpact?: (scope: ImpactStoryScope) => void;
 }
 
 function discoveredTargets({ provider, controller }: Dependencies): StoryTarget[] {
@@ -70,6 +72,7 @@ export class StoryPanel implements vscode.Disposable {
   private form: StoryLink | undefined;
   private saving = false;
   private notice = "";
+  private discoveryWarning = "";
 
   constructor(private readonly deps: Dependencies) {}
 
@@ -161,9 +164,10 @@ export class StoryPanel implements vscode.Disposable {
     this.notice = "Reading local mappings…";
     this.render();
     try {
-      await this.deps.provider.overviewSnapshot(source);
+      const discovery = await this.deps.provider.overviewSnapshot(source);
       if (panel !== this.panel) {return;}
       this.targets = discoveredTargets(this.deps);
+      this.discoveryWarning = discovery?.warning ?? "";
       this.notice = "";
     } catch {
       if (panel !== this.panel) {return;}
@@ -220,12 +224,23 @@ export class StoryPanel implements vscode.Disposable {
     const busy = this.loading || this.running || this.saving || !!this.request;
     const gapNotice = this.catalog.evidenceGap ? "Evidence from a recent run is unavailable. Rerun tests with no result to verify coverage." : "";
     const view = this.browser.render(this.catalog.stories, {
-      notice: [this.notice, jiraStatus, gapNotice].filter(Boolean).join(" "),
+      notice: [this.discoveryWarning, this.notice, jiraStatus, gapNotice].filter(Boolean).join(" "),
       jira, jiraNotice, staleStories: [...this.staleJira.keys()], busy, xray: this.deps.traceability.traceabilityPanelActive,
     }, this.form?.render(this.catalog, this.jira, jira, this.saving, formKey ? this.staleJira.get(formKey) : undefined), this.review);
     if (view.view !== "detail" || !view.review) {this.closeReview();}
     this.panel.title = view.view === "coverage" ? "Coverage" : "Story Explorer";
-    Promise.resolve(this.panel.webview.postMessage(view)).catch(() => undefined);
+    const visible = view.view === "detail" && this.savedImpactScope() ? { ...view, savedImpact: true } : view;
+    Promise.resolve(this.panel.webview.postMessage(visible)).catch(() => undefined);
+  }
+
+  private savedImpactScope(): ImpactStoryScope | undefined {
+    const view = this.browser.view;
+    const { shared, openSavedImpact } = this.deps;
+    if (!openSavedImpact || !shared.workspaceTrust.available || view?.view !== "detail" || view.busy) {return undefined;}
+    const scope = { key: view.story.key, ...(view.criterion && { criterion: view.criterion }) };
+    const roots = vscode.workspace.workspaceFolders?.filter(({ uri }) => uri.scheme === "file").map(({ uri }) => uri.fsPath) ?? [];
+    if (shared.runArtifactStore?.list().some(({ impact }) => impact && matchesImpactStory(impact, scope, roots))) {return scope;}
+    return undefined;
   }
 
   private async receive(action: unknown): Promise<void> {
@@ -248,6 +263,11 @@ export class StoryPanel implements vscode.Disposable {
     if (this.loading) {return;}
     switch (action.type) {
       case "refresh": await this.load("ensure"); return;
+      case "savedImpact": {
+        const scope = this.savedImpactScope();
+        if (scope) {this.deps.openSavedImpact?.(scope);}
+        return;
+      }
       case "xray":
         if (this.deps.traceability.traceabilityPanelActive) {
           await vscode.commands.executeCommand("playwrightBddRunner.traceability.openBoard");

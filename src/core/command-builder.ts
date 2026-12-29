@@ -5,6 +5,7 @@ import { resolveWorkerCount } from "../commands/prompt-worker-count";
 import { quoteExecutableArgument } from "../utils/shell";
 import { escapeRegex } from "../utils/text";
 import { Logger } from "../utils/logger";
+import { selectedPlaywrightCommand } from "./selected-test-batch";
 
 // Callers sometimes pass "" for an unknown scenario/outline name; treating it as a real name
 // would emit --grep "" and run the entire suite.
@@ -102,7 +103,7 @@ export class CommandBuilder {
    * run in one pass and a same-titled scenario in another feature cannot join them.
    */
   public buildPathFilterPlaywrightCommands(pathFilter: string, titles: readonly string[]): PlaywrightCommands {
-    const playwrightParts: string[] = [this.config.playwrightCommand, this.quote(pathFilter)];
+    const playwrightParts = [this.filteredPlaywrightCommand(), this.quote(pathFilter)];
     if (titles.length > 0) {
       playwrightParts.push(
         "--grep",
@@ -132,7 +133,7 @@ export class CommandBuilder {
   ): { bddgenCommand: string | undefined; playwrightCommand: string } {
     const bddgenCommand = this.buildBddgen(options.tags);
 
-    const playwrightParts: string[] = [this.config.playwrightCommand];
+    const playwrightParts = [this.filteredPlaywrightCommand()];
     const lineTargets = nonEmptyValues(options.specLineTargets);
     if (lineTargets.length > 0) {
       // Preferred: target the exact generated test by `<spec>:<pwTestLine>`. This is the only way
@@ -169,13 +170,13 @@ export class CommandBuilder {
    * Build the Playwright test command for a single scenario.
    */
   private buildPlaywright(options: TestExecutionOptions): PlaywrightCommands {
-    const parts: string[] = [this.config.playwrightCommand];
+    const parts = [this.filteredPlaywrightCommand()];
+    const lineTargets = nonEmptyValues(options.specLineTargets);
 
     // Grep by the scenario name, or, when targeting a whole Scenario Outline (the Test Explorer
     // outline node passes only `outlineName`), by the outline name, which matches every expanded
     // example row. Without this, an outline run with no scenarioName produced no `--grep` and ran
     // the entire suite.
-    const lineTargets = nonEmptyValues(options.specLineTargets);
     if (lineTargets.length > 0) {
       // Precise `<spec>:<pwTestLine>` targets replace name grep when line maps are available.
       parts.push(...lineTargets.map((target) => this.quote(target)));
@@ -192,6 +193,11 @@ export class CommandBuilder {
       reporter: options.reporter,
       dryRun: options.dryRun,
     });
+  }
+
+  private filteredPlaywrightCommand(): string {
+    const configured = this.config.playwrightCommand;
+    return selectedPlaywrightCommand(configured) ?? configured;
   }
 
   // An empty bddgenCommand is the user's statement that generation is delegated to their Playwright

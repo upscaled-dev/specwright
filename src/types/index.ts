@@ -7,6 +7,7 @@ import { TestOrganizationManager } from "../core/test-organization";
 import { FeatureParser } from "../parsers/feature-parser";
 import { PlaywrightJsonParser } from "../utils/playwright-json-parser";
 import type { RunProgressObserver } from "../core/run-progress";
+import type { ExecutionSourceBinding, ExecutionSourceEvidence } from "../core/execution-source";
 
 /**
  * Represents a parsed feature file with its scenarios
@@ -18,7 +19,7 @@ export interface ParsedFeature {
   featureLineNumber?: number;
 }
 
-interface ScenarioBase {
+interface ScenarioBase extends ExecutionSourceEvidence {
   name: string;
   line: number;
   range: vscode.Range;
@@ -87,6 +88,7 @@ export interface TestRunResult {
 export interface SourceSnapshot {
   readonly filePath: string;
   readonly version: string;
+  readonly sourceBinding?: ExecutionSourceBinding | undefined;
 }
 
 /**
@@ -207,4 +209,5 @@ export interface PlaywrightBddExtensionContext {
   // The richer sibling fed at the same capture seams: a Test Explorer batch opens a builder, each
   // executor invocation contributes a shard, and the batch seals one immutable, publishable artifact.
   runArtifactStore?: import("../ui/execution-artifacts").ExecutionArtifactCatalog | undefined;
+  observationImports?: import("../impact-analysis/observation-import-store").ObservationImportStore | undefined;
 }

@@ -79,18 +79,26 @@ describe("palette target resolver", () => {
     await expect(resolvePaletteScenario(context)).rejects.toThrow("Unable to parse feature file: /ws/a.feature");
   });
 
-  // An outline header carries no line: the declaration line has no generated spec line, so the runner
-  // greps the outline title and runs every row.
-  it("returns a line-less outline target for its header and body", async () => {
+  it("returns the outline declaration for its header and body", async () => {
     activeFeature(outline, 2);
     await expect(resolvePaletteScenario(makeContext())).resolves.toEqual({
-      filePath: "/ws/a.feature", scenarioName: "Divide", outlineName: "Divide",
+      filePath: "/ws/a.feature", lineNumber: 3, scenarioName: "Divide", outlineName: "Divide",
     });
 
     activeFeature(outline, 3);
     await expect(resolvePaletteScenario(makeContext())).resolves.toEqual({
-      filePath: "/ws/a.feature", scenarioName: "Divide", outlineName: "Divide",
+      filePath: "/ws/a.feature", lineNumber: 3, scenarioName: "Divide", outlineName: "Divide",
     });
+  });
+
+  it("returns the second declaration for an outline title repeated under another rule", async () => {
+    activeFeature([
+      "Feature: Palette", "  Rule: First", "    Scenario Outline: Choose <kind>", "      Given <kind>",
+      "      Examples:", "        | kind |", "        | visa |", "  Rule: Second", "    Scenario Outline: Choose <kind>",
+      "      Given <kind>", "      Examples:", "        | kind |", "        | cash |",
+    ].join("\n"), 8);
+
+    await expect(resolvePaletteScenario(makeContext())).resolves.toMatchObject({ lineNumber: 9, outlineName: "Choose <kind>" });
   });
 
   it("returns the exact populated Examples row", async () => {
@@ -105,7 +113,7 @@ describe("palette target resolver", () => {
     activeFeature(["Feature: Palette", "Scenario Outline: Empty", "  Given <n>"].join("\n"), 1);
 
     await expect(resolvePaletteScenario(makeContext())).resolves.toEqual({
-      filePath: "/ws/a.feature", scenarioName: "Empty", outlineName: "Empty",
+      filePath: "/ws/a.feature", lineNumber: 2, scenarioName: "Empty", outlineName: "Empty",
     });
   });
 
@@ -292,6 +300,24 @@ describe("palette target resolver", () => {
       await expect(promptPaletteTags()).resolves.toBeUndefined();
     } finally {
       fs.rmSync(path.dirname(filePath), { recursive: true, force: true });
+    }
+  });
+
+  it("offers valid features while naming skipped files in a partial discovery", async () => {
+    const file = writeTempFeature("Feature: Palette\nScenario: picked\n  Given a step\n");
+    const context = makeContext({
+      discoveryManager: { discoverTestFiles: vi.fn().mockResolvedValue([file, "/ws/missing.feature", "/ws/other.feature"]) } as never,
+    });
+    const warn = vi.spyOn(vscode.window, "showWarningMessage");
+    const picker = vi.spyOn(vscode.window, "showQuickPick").mockImplementation(items =>
+      Promise.resolve((items as Array<unknown>)[0] as never)
+    );
+    try {
+      await expect(resolvePaletteFeature(context)).resolves.toBe(file);
+      expect(picker.mock.calls[0]?.[0]).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("/ws/missing.feature. (+1 more)"));
+    } finally {
+      fs.rmSync(path.dirname(file), { recursive: true, force: true });
     }
   });
 

@@ -1,13 +1,14 @@
 import type { Scenario } from "../types";
 import { normalizePathKey } from "../utils/path-keys";
 import type { ScenarioResult } from "../utils/playwright-json-parser";
+import type { ExecutionSourceEvidence } from "../core/execution-source";
 
 export { normalizePathKey as normalizePath } from "../utils/path-keys";
 
 // A location-and-identity handle for a scenario/outline, independent of any remote metadata. Kept in
 // its own vscode-free module so the preflight classifier and scope resolution stay pure; importing
 // them must never transitively load the `vscode` runtime (the model does, for its tree/event plumbing).
-export interface ScenarioRef {
+export interface ScenarioRef extends ExecutionSourceEvidence {
   filePath: string;
   line: number;
   name: string;

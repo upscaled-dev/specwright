@@ -4,12 +4,14 @@ import { LIVE_REPORT_FILE_ENV, liveScenarioGroup } from "./live-reporter-protoco
 import { LiveRunStream } from "./live-run-stream";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { DetailBudget } from "./execution-limits";
+import { RUNTIME_REPORT_ENV } from "./runtime-report-protocol";
 import { reportIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
 import { scenarioReportContext, type ScenarioResult } from "../utils/playwright-json-parser";
 
 export interface LiveRunHandle {
   readonly stream: LiveRunStream;
   readonly env: NodeJS.ProcessEnv;
+  readonly runtimePath: string | undefined;
   recoverResults(finalResults: readonly ScenarioResult[]): ScenarioResult[];
 }
 
@@ -51,6 +53,7 @@ function groupKey(result: ScenarioResult, generatedFile: string, generatedLine: 
 export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandle | undefined {
   try {
     fs.writeFileSync(options.liveReportPath, "", "utf8");
+    const runtimePath = options.progress.runtimeObservations?.accepting ? `${options.liveReportPath}.runtime` : undefined;
     let completed = 0;
     let total = 0;
     let retrying = 0;
@@ -104,6 +107,7 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
     });
     return {
       stream,
+      runtimePath,
       recoverResults: (finalResults) => {
         // The final report now owns these executions. Refund each live copy exactly once. A report
         // that lacks the live copy's project has not replaced it.
@@ -138,6 +142,7 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
       },
       env: {
         [LIVE_REPORT_FILE_ENV]: options.liveReportPath,
+        [RUNTIME_REPORT_ENV]: runtimePath ?? "",
         PW_TEST_REPORTER: options.reporterPath,
       },
     };

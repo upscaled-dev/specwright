@@ -252,9 +252,11 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     try {
       await vscode.__fireFileWatcher("change", uri);
       expect(controller.find(fixture.featurePath)).toBe(previous);
+      expect((await provider.overviewSnapshot("presentation")).warning).toContain("changed while discovery read it");
     } finally {read.mockRestore();}
     await vscode.__fireFileWatcher("change", uri);
     expect(controller.find(`${fixture.featurePath}:2`)?.label).toBe("Current selection");
+    expect((await provider.overviewSnapshot("presentation")).warning).toBeUndefined();
   });
 
   it("updates a watched feature from a scenario to grouped outline examples", async () => {
@@ -340,13 +342,15 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     const update = vi.fn();
     provider.onDidChangeDiscovery(update);
     await provider.addFeatureFileToTestController(uri);
-    expect(update).not.toHaveBeenCalled();
-    await expect(provider.overviewSnapshot("presentation")).resolves.toEqual({ features: 0, scenarios: 0, examples: 0 });
+    expect(update).toHaveBeenCalledOnce();
+    await expect(provider.overviewSnapshot("presentation")).resolves.toEqual({
+      features: 0, scenarios: 0, examples: 0, warning: expect.stringContaining(fixture.featurePath),
+    });
     expect(controller.find(fixture.featurePath)).toBeUndefined();
 
     fs.writeFileSync(fixture.featurePath, "Feature: Checkout\n\nScenario: Pay\n  Given a basket\n");
     await provider.addFeatureFileToTestController(uri);
-    expect(update).toHaveBeenCalledOnce();
+    expect(update).toHaveBeenCalledTimes(2);
     await expect(provider.overviewSnapshot("presentation")).resolves.toEqual({ features: 1, scenarios: 1, examples: 0 });
     expect(controller.find(fixture.featurePath)?.label).toBe("Checkout");
     expect(controller.find(`${fixture.featurePath}:3`)?.label).toBe("Pay");
@@ -1417,9 +1421,9 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(run.outcome.ended).toBe(true);
   });
 
-  it("releases a debug cancellation that cannot confirm session termination", async () => {
+  it("blocks a later debug request when cancellation cannot confirm session termination", async () => {
     // No terminate event is ever fired, so cancellation cannot claim the debug process stopped.
-    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const showError = vi.spyOn(vscode.window, "showErrorMessage");
     const shell: ShellRunner = async () => ({ success: true, output: "", error: "", returnCode: 0 });
     const { provider, controller, artifactStore } = buildProvider(shell);
     await provider.discoverTests();
@@ -1443,24 +1447,17 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
 
     const run = controller.runs.at(-1)!;
     expect(run.outcome.ended).toBe(true);
-    expect(run.outcome.failed).toEqual([]);
+    expect(run.outcome.output.join("")).toContain("Debug-session termination was not confirmed");
     // The second item never launches a session of its own.
     expect(vscode.debug.__startDebuggingCalls).toHaveLength(1);
     expect(vscode.debug.__stopDebuggingCalls).toEqual([root]);
-    expect(artifactStore.latest()?.state).toBe("cancelled");
+    expect(artifactStore.latest()).toMatchObject({ state: "partial", results: [] });
     expect(fs.existsSync(path.dirname(reportPath))).toBe(false);
-    expect(warn).toHaveBeenCalledWith(expect.stringMatching(
-      /termination was not confirmed.*Test execution was not blocked/s
-    ));
-
-    const next = new vscode.CancellationTokenSource();
-    const admitted = Promise.resolve(debugProfile.runHandler(new vscode.TestRunRequest([first]), next.token));
-    await vi.waitFor(() => {
-      expect(vscode.debug.__startDebuggingCalls).toHaveLength(2);
-    });
-    next.cancel();
-    await admitted;
-    warn.mockRestore();
+    await debugProfile.runHandler(new vscode.TestRunRequest([first]), new vscode.CancellationTokenSource().token);
+    expect(vscode.debug.__startDebuggingCalls).toHaveLength(1);
+    expect(controller.runs).toHaveLength(1);
+    expect(showError).toHaveBeenCalledWith(expect.stringMatching(/execution remains blocked.*Restart the computer/is));
+    showError.mockRestore();
   });
 
   it("fails the feature parent when the run failed with no per-scenario results and no \"no tests found\"", async () => {

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { discoveryWarning } from "../ui/discovery-warnings";
 import type { RunIntent } from "../core/run-contracts";
 import type { RunProgressSession } from "../core/run-progress";
 import type { RunOutputResult } from "../core/test-executor";
@@ -166,8 +167,10 @@ export class RunCommands {
   public readonly runAllTestsParallel = this.singleRun(async () => {
     this.context.logger.info("Running all playwright-bdd tests in parallel");
     const discovery = await this.context.executionGateway.discover();
+    const warning = discoveryWarning(discovery.diagnostics);
+    if (warning) {vscode.window.showWarningMessage(warning);}
     if (discovery.cases.length === 0) {
-      vscode.window.showWarningMessage("No feature files found to run");
+      if (!warning) {vscode.window.showWarningMessage("No feature files found to run");}
       return;
     }
     await this.runSuite("All tests in parallel", resolveWorkerCount(this.context.config, this.context.logger));

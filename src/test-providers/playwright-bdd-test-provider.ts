@@ -37,6 +37,7 @@ import {
 import {
   requireExecutionAvailable,
   type ExecutionDefinition,
+  type ExecutionDiagnostic,
   type RunIntent,
 } from "../core/run-contracts";
 import {
@@ -46,8 +47,12 @@ import {
 import { TestRunProjection } from "./test-run-projection";
 import { runGatewayTestRequest } from "./gateway-test-run";
 import { isUnderExcludedDir, workspaceExcludeFragments } from "../utils/discovery-excludes";
+import { changedSource, unreadableSource } from "../core/legacy-discovery";
+import { DiscoveryWarnings } from "../ui/discovery-warnings";
 import { TestDiscoveryLifecycle } from "./test-discovery-lifecycle";
 import { sourceFileVersion } from "../traceability/file-version";
+import { CASE_TAG } from "../defects/execution-case";
+import { readExecutionGit } from "../core/execution-git";
 
 /**
  * Pull bddgen's "Missing step definitions" block (count + suggested snippets) out of captured
@@ -92,7 +97,7 @@ interface FeaturePresentation {
   readonly filePath: string;
   readonly item: vscode.TestItem;
   readonly scenarios: ReadonlyMap<string, Scenario>;
-  readonly sourceVersion: string;
+  readonly source: SourceSnapshot;
 }
 
 // The palette prefixes commands with the "Specwright" category, so tips must name that form.
@@ -121,13 +126,15 @@ export class PlaywrightBddTestProvider {
     (item, result, filePath) => this.evidenceForItem(item, result, filePath),
     (run, items) => this.appendSkipReasons(run, items)
   );
+  private readonly discoveryWarnings = new DiscoveryWarnings();
   private overviewCounts: ReturnType<typeof countScenarios> | undefined;
   private readonly discoveryChanged = new vscode.EventEmitter<void>();
   public readonly onDidChangeDiscovery = this.discoveryChanged.event;
   private readonly scenarioByTestId = new Map<string, Scenario>();
   private evidenceByRun?: WeakMap<RunOutputResult, ReturnType<typeof indexScenarioEvidence>>;
-  private readonly itemSourceVersions = new WeakMap<vscode.TestItem, string>();
-  private readonly discoveredSourceVersions = new Map<string, string>();
+  private readonly itemSources = new WeakMap<vscode.TestItem, SourceSnapshot>();
+  private readonly discoveredSources = new Map<string, SourceSnapshot>();
+  private readonly stableCaseFiles = new Set<string>();
   /** Feature file path → its `Feature:` title, used to grep runs precisely in any org strategy. */
   private readonly runProfiles: vscode.TestRunProfile[] = [];
   private fileWatcher: vscode.FileSystemWatcher | undefined;
@@ -250,23 +257,23 @@ export class PlaywrightBddTestProvider {
   }
 
   /** Patch the feature-file presentation only when no grouped project state is involved. */
-  private onFeatureFileTouched(generation: number, uri: vscode.Uri): Promise<void> {
+  private async onFeatureFileTouched(generation: number, uri: vscode.Uri): Promise<void> {
     if (generation !== this.watcherGeneration) {return Promise.resolve();}
     this.dropCachedStatusesFor(uri.fsPath);
     if (!this.canUpdateFeaturePresentationLocally(uri)) {
       return this.discoveryLifecycle.invalidate().then(() => undefined);
     }
-    return this.discoveryLifecycle.runExact(
+    let retry = false;
+    await this.discoveryLifecycle.runExact(
       normalizePathKey(uri.fsPath),
       () => this.supportsLocalFeaturePresentation(uri),
       () => this.prepareFeaturePresentation(uri),
       (presentation) => {
-        if (!presentation) {return;}
-        this.removeFeatureFileFromTestController(uri.fsPath);
-        this.installFeaturePresentation(presentation);
-        this.presentationChanged();
+        if (presentation === "canonical") {retry = true; return;}
+        this.applyFeaturePresentation(uri, presentation);
       }
     );
+    if (retry) {await this.discoveryLifecycle.invalidate();}
   }
 
   private onFeatureFileRemoved(generation: number, uri: vscode.Uri): Promise<void> {
@@ -292,7 +299,8 @@ export class PlaywrightBddTestProvider {
    * authority for cross-file and future Core discovery state.
    */
   private canUpdateFeaturePresentationLocally(uri: vscode.Uri): boolean {
-    return this.discoveryLifecycle.hasCanonicalPresentation && this.supportsLocalFeaturePresentation(uri);
+    return !this.discoveryWarnings.message && !this.stableCaseFiles.has(uri.fsPath)
+      && this.discoveryLifecycle.hasCanonicalPresentation && this.supportsLocalFeaturePresentation(uri);
   }
 
   private supportsLocalFeaturePresentation(uri: vscode.Uri): boolean {
@@ -329,7 +337,8 @@ export class PlaywrightBddTestProvider {
     const failed = source === "ensure" ? !await this.ensureDiscovered() : this.discoveryLifecycle.discoveryFailed;
     if (failed) {throw new Error("Local discovery is unavailable.");}
     this.overviewCounts ??= countScenarios(this.scenarioByTestId.values());
-    return this.overviewCounts;
+    const warning = this.discoveryWarnings.message;
+    return { ...this.overviewCounts, ...(warning ? { warning } : {}) };
   }
 
   private presentationChanged(): void {
@@ -359,10 +368,16 @@ export class PlaywrightBddTestProvider {
         this.testController.items.replace([]);
         this.discoveredTests.clear();
         this.scenarioByTestId.clear();
-        this.discoveredSourceVersions.clear();
+        this.discoveredSources.clear();
+        this.stableCaseFiles.clear();
         for (const definition of definitions) {
+          const filePath = definition.source.path;
+          if (definition.tags.some((tag) => tag.startsWith(CASE_TAG))) {this.stableCaseFiles.add(filePath);}
           if (definition.sourceVersion !== undefined) {
-            this.discoveredSourceVersions.set(definition.source.path, definition.sourceVersion);
+            this.discoveredSources.set(filePath, Object.freeze({
+              filePath, version: definition.sourceVersion,
+              ...(definition.sourceBinding ? { sourceBinding: definition.sourceBinding } : {}),
+            }));
           }
         }
         if (!organized) {
@@ -370,6 +385,7 @@ export class PlaywrightBddTestProvider {
         } else {
           this.buildGroupItems(organized);
         }
+        this.discoveryWarnings.update(discovery.diagnostics);
         this.restoreCachedStatuses();
         this.presentationChanged();
       });
@@ -436,6 +452,9 @@ export class PlaywrightBddTestProvider {
       tags: [...definition.tags],
       filePath: definition.source.path,
       featureLineNumber: definition.suites[0]?.source?.line,
+      ...(definition.caseIdentity ? { caseIdentity: definition.caseIdentity } : {}),
+      ...(definition.sourceVersion ? { sourceVersion: definition.sourceVersion } : {}),
+      ...(definition.sourceBinding ? { sourceBinding: definition.sourceBinding } : {}),
       ...(definition.suites[1] ? { ruleName: definition.suites[1].name } : {}),
     };
     const parameterized = definition.parameterized;
@@ -487,27 +506,42 @@ export class PlaywrightBddTestProvider {
 
   public async addFeatureFileToTestController(file: vscode.Uri): Promise<void> {
     const presentation = await this.prepareFeaturePresentation(file);
-    if (presentation) {
-      this.installFeaturePresentation(presentation);
-      this.presentationChanged();
+    if (presentation === "canonical") {
+      await this.discoverTests();
+    } else {
+      this.applyFeaturePresentation(file, presentation);
     }
   }
 
-  private async prepareFeaturePresentation(file: vscode.Uri): Promise<FeaturePresentation | undefined> {
+  private applyFeaturePresentation(file: vscode.Uri, result: FeaturePresentation | ExecutionDiagnostic): void {
+    this.discoveryWarnings.updateFile(file.fsPath, "code" in result ? result : undefined);
+    if ("item" in result) {
+      this.removeFeatureFileFromTestController(file.fsPath);
+      this.installFeaturePresentation(result);
+    }
+    this.presentationChanged();
+  }
+
+  private async prepareFeaturePresentation(file: vscode.Uri): Promise<FeaturePresentation | "canonical" | ExecutionDiagnostic> {
     try {
       if (!file?.fsPath) {throw new Error("Invalid file URI provided");}
       const before = this.readSourceVersion(file.fsPath);
       const content = await vscode.workspace.fs.readFile(file);
+      const text = new TextDecoder().decode(content);
+      // Stable IDs can conflict with owners in other files. Canonical discovery resolves them together.
+      if (text.includes(CASE_TAG)) {return "canonical";}
+      const bindings = this.context.workspaceTrust.available
+        ? (await this.context.workspaceTrust.run((signal) => readExecutionGit([file.fsPath], signal, "binding"))).bindings
+        : undefined;
       const after = this.readSourceVersion(file.fsPath);
       if (before === undefined || before !== after) {
         this.context.logger.warn(`Feature changed while discovery read it: ${file.fsPath}`);
-        return;
+        return changedSource(file.fsPath);
       }
-      const text = new TextDecoder().decode(content);
       const parsed = this.context.featureParser.parseFeatureContent(text);
       if (!parsed) {
         this.context.logger.warn(`Unparsable feature file: ${file.fsPath}`);
-        return;
+        return unreadableSource(file.fsPath);
       }
 
       for (const scenario of parsed.scenarios) {
@@ -542,14 +576,16 @@ export class PlaywrightBddTestProvider {
         }
       }
 
-      this.bindSourceVersion(featureItem, after);
-      return { filePath: file.fsPath, item: featureItem, scenarios: scenariosByTestId, sourceVersion: after };
+      const sourceBinding = bindings?.get(file.fsPath);
+      const source = Object.freeze({ filePath: file.fsPath, version: after, ...(sourceBinding ? { sourceBinding } : {}) });
+      this.bindSource(featureItem, source);
+      return { filePath: file.fsPath, item: featureItem, scenarios: scenariosByTestId, source };
     } catch (error) {
       this.context.logger.error(
         `Failed to add feature file to test controller: ${errMsg(error)}`,
         { filePath: file.fsPath }
       );
-      return undefined;
+      return unreadableSource(file.fsPath);
     }
   }
 
@@ -559,7 +595,7 @@ export class PlaywrightBddTestProvider {
     for (const [testId, scenario] of presentation.scenarios) {
       this.scenarioByTestId.set(testId, scenario);
     }
-    this.discoveredSourceVersions.set(presentation.filePath, presentation.sourceVersion);
+    this.discoveredSources.set(presentation.filePath, presentation.source);
   }
 
   private createOutlineTestItem(
@@ -610,13 +646,13 @@ export class PlaywrightBddTestProvider {
   }
 
   private bindKnownSourceVersion(item: vscode.TestItem, filePath: string): void {
-    const version = this.discoveredSourceVersions.get(filePath);
-    if (version !== undefined) {this.bindSourceVersion(item, version);}
+    const source = this.discoveredSources.get(filePath);
+    if (source !== undefined) {this.bindSource(item, source);}
   }
 
-  private bindSourceVersion(item: vscode.TestItem, version: string): void {
-    this.itemSourceVersions.set(item, version);
-    item.children.forEach((child) => this.bindSourceVersion(child, version));
+  private bindSource(item: vscode.TestItem, source: SourceSnapshot): void {
+    this.itemSources.set(item, source);
+    item.children.forEach((child) => this.bindSource(child, source));
   }
 
   // Group ids come prefixed from the organization strategies (`tag:` / `group:`), which is what
@@ -695,10 +731,7 @@ export class PlaywrightBddTestProvider {
         roots,
         mode,
         scenarioFor: (id) => this.scenarioByTestId.get(id),
-        sourceSnapshotFor: (item) => {
-          const version = this.sourceVersionFor(item);
-          return version === undefined || !item.uri ? undefined : { filePath: item.uri.fsPath, version };
-        },
+        sourceSnapshotFor: (item) => this.itemSources.get(item),
         isFeatureFile: (id) => this.isFeatureFileTest(id),
         ...(maxWorkers !== undefined ? { maxWorkers } : {}),
       });
@@ -766,7 +799,7 @@ export class PlaywrightBddTestProvider {
       onStatus: (item, status) => {
         if (status === "passed" || status === "failed") {
           this.testStatusCache.set(item.id, status);
-        }
+        } else {this.testStatusCache.delete(item.id);}
       },
     });
   }
@@ -893,7 +926,8 @@ export class PlaywrightBddTestProvider {
     live?: LiveTestRunProgress
   ): void {
     if (this.sourceChangedDuringRun(result)) {
-      this.markChangedItems(parent, run, result.error);
+      if (result.sourceInvalidated) {this.markSourceChanged(parent, run, result.error);}
+      else {this.markChangedItems(parent, run, result.error);}
       return;
     }
     this.runProjection.applyResultsToChildren(parent, run, result, singleTarget, fallbackFeaturePath, live);
@@ -908,14 +942,15 @@ export class PlaywrightBddTestProvider {
     live?: LiveTestRunProgress
   ): void {
     if (this.sourceChangedDuringRun(result)) {
-      this.markChangedItems(item, run, result.error);
+      if (result.sourceInvalidated) {this.markSourceChanged(item, run, result.error);}
+      else {this.markChangedItems(item, run, result.error);}
       return;
     }
     this.runProjection.applyStatusToItem(item, run, result, singleTarget, featurePath, live);
   }
 
   private sourceChangedDuringRun(result: RunOutputResult): boolean {
-    return selectedSourceChangedFailure(result.error);
+    return result.sourceInvalidated === true || selectedSourceChangedFailure(result.error);
   }
 
   /** A streamed pass belongs to the old source when the final snapshot check rejects it. */
@@ -929,7 +964,7 @@ export class PlaywrightBddTestProvider {
   }
 
   private markChangedItems(item: vscode.TestItem, run: vscode.TestRun, message: string | undefined): void {
-    const version = this.itemSourceVersions.get(item);
+    const version = this.sourceVersionFor(item);
     if (version !== undefined && item.uri && this.readSourceVersion(item.uri.fsPath) !== version) {
       this.markSourceChanged(item, run, message);
       return;
@@ -1024,7 +1059,7 @@ export class PlaywrightBddTestProvider {
   /** Bring a saved CodeLens source into the Testing tree before its external run starts. */
   public async refreshExternalRunSource(filePath: string): Promise<void> {
     const uri = vscode.Uri.file(filePath);
-    if (this.discoveredSourceVersions.get(filePath) === this.readSourceVersion(filePath)) {return;}
+    if (this.discoveredSources.get(filePath)?.version === this.readSourceVersion(filePath)) {return;}
     if (this.canUpdateFeaturePresentationLocally(uri)) {
       await this.onFeatureFileTouched(this.watcherGeneration, uri);
     } else if (this.discoveryLifecycle.hasCanonicalPresentation) {
@@ -1122,12 +1157,16 @@ export class PlaywrightBddTestProvider {
     return this.discoveredTests;
   }
 
+  public getRootTestItem(id: string): vscode.TestItem | undefined {
+    return this.testController.items.get(id);
+  }
+
   public get testIdToScenarioMap(): ReadonlyMap<string, Scenario> {
     return this.scenarioByTestId;
   }
 
   public sourceVersionFor(item: vscode.TestItem): string | undefined {
-    return this.itemSourceVersions.get(item);
+    return this.itemSources.get(item)?.version;
   }
 
   public get registeredRunProfiles(): readonly vscode.TestRunProfile[] {
@@ -1200,6 +1239,7 @@ export class PlaywrightBddTestProvider {
 
   public dispose(): void {
     try {
+      this.discoveryWarnings.dispose();
       this.discoveryChanged.dispose();
       this.discoveryLifecycle.dispose();
       this.watcherGeneration += 1;

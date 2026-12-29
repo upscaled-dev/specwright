@@ -397,8 +397,9 @@ describe("runGatewayTestRequest", () => {
     const message = String(error.mock.calls[0]?.[0]);
     expect(message).toContain("close every VS Code window");
     expect(message).toContain(
-      "move the execution-admission directory out of this extension's globalStorage directory"
+      "move the execution-admission directory and its copy under"
     );
+    expect(message).toContain("legacy-v1");
     expect(message).not.toMatch(/restart/i);
   });
 

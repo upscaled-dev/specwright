@@ -118,6 +118,18 @@ describe("parseBddSourceData", () => {
     expect(parseBddSourceData(spec, "/work")?.featurePath)
       .toBe(path.resolve("/work/features/account settings.feature"));
   });
+
+  it("requires the generated test to own a step, with shared Background steps available to both owners", () => {
+    const spec = `// Generated from: background.feature\n${backgroundSpecText}`;
+    const enabled = parseBddSourceData(spec, "/work", true);
+    expect(enabled?.gherkinStepLine(11, 7)).toBe(5);
+    expect(enabled?.gherkinStepLine(19, 7)).toBe(5);
+    expect(enabled?.gherkinStepLine(11, 12)).toBe(9);
+    expect(enabled?.gherkinStepLine(19, 20)).toBe(14);
+    expect(enabled?.gherkinStepLine(11, 20)).toBeUndefined();
+    expect(enabled?.gherkinStepLine(19, 12)).toBeUndefined();
+    expect(parseBddSourceData(spec, "/work")?.gherkinStepLine(11, 7)).toBeUndefined();
+  });
 });
 
 describe("resolveGeneratedSpecPaths", () => {
