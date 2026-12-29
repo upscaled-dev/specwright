@@ -647,6 +647,12 @@
         "icon": "$(type-hierarchy)"
       },
       {
+        "command": "playwrightBddRunner.reviewImpact",
+        "title": "Review Impact (Experimental)",
+        "category": "Specwright",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "playwrightBddRunner.openWorkspaceOverview",
         "title": "Open Workspace Overview",
         "category": "Specwright",

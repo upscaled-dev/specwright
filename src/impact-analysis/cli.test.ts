@@ -514,6 +514,11 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     expect(result.results.map((row: { scenario: { title: string } }) => row.scenario.title))
       .toEqual(["Order with Visa", "Order with Amex"]);
     expect(report.stdout).not.toContain("/old");
+    const compared = run("--git", base, head, "--compare-suggestions");
+    expect(compared).toMatchObject({ status: 0, stderr: "" });
+    expect(JSON.parse(compared.stdout)).toEqual({
+      ...result, suggestionComparison: { status: "available", lambda: 0.75, limit: 10, total: 0, omitted: 0, baseline: [], mmr: [] },
+    });
     const withImport = commit(`import './context';\n${after}`);
     const review = run("--git", base, withImport, "--review-imports");
     expect(review).toMatchObject({ status: 0, stderr: "" });
@@ -1060,7 +1065,73 @@ it("groups two checkout examples on adjacent pages without changing their source
   }
 });
 
-it("accepts wording grouping and import review only on the normal impact report", () => {
+it("compares optional suggestions across pages of a populated impact report", async () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-suggestions-"));
+  try {
+    const cli = buildCli(cwd);
+    const map = path.join(cwd, "bound.json");
+    const input = path.join(cwd, "request.json");
+    const feature = "refunds.feature";
+    const titles = [
+      "Refund card payment today", "Refund bank transfer today",
+      "Refund card payment today", "Refund card payment today",
+      "Refund bank transfer today", "Refund cash withdrawal today",
+    ];
+    const script = "When('I refund the order', () => {});\nWhen('I refund the changed order', () => {});";
+    const featureText = ["Feature: Refunds", ...titles.flatMap((title, i) => [
+      `Scenario: ${title}`, i === 0 ? "  When I refund the changed order" : "  When I refund the order",
+    ])].join("\n");
+    writeFileSync(path.join(cwd, feature), featureText);
+    writeFileSync(path.join(cwd, "steps.ts"), script);
+    const { scenarios } = FeatureParser.create().parseFeatureContent(featureText, { captureStepLocations: true })!;
+    const inspector = frameworkSourceInspector(async (file) => file === "steps.ts" ? script : undefined);
+    const definitions = await inspector.registrations("steps.ts", extractStepDefsFromSource(script));
+    const graph = buildFrameworkGraph(cwd,
+      scenarios.map((scenario) => ({ ...scenario, filePath: path.join(cwd, feature) })),
+      definitions.map((definition) => ({ ...definition, filePath: path.join(cwd, "steps.ts") })));
+    const bound = bindImpactGraph(graph, "refunds", "a".repeat(40));
+    writeFileSync(map, JSON.stringify(bound));
+    const id = (line: number) => `scenario:${feature}:${line}`;
+    const run = (...flags: string[]) => spawnSync(process.execPath, [cli, map, input, ...flags], { cwd, encoding: "utf8", timeout: 10000 });
+    const expected = {
+      status: "available", lambda: 0.75, limit: 10, total: 3, omitted: 0, baseline: [id(6), id(8), id(10)],
+      mmr: [
+        { id: id(6), baselineRank: 1, relevance: 1, maxSimilarity: 0 },
+        { id: id(10), baselineRank: 3, relevance: 1, maxSimilarity: 0 },
+        { id: id(8), baselineRank: 2, relevance: 1, maxSimilarity: 1 },
+      ],
+    };
+    for (const page of [1, 2, 3, 4, 5]) {
+      writeFileSync(input, JSON.stringify({
+        source: bound.source,
+        changedNodeIds: ["definition:steps.ts:2"],
+        requirements: [{ id: "AC1", text: "refund", linked: [id(4)] }],
+        constraints: { none: ["cash withdrawal"] },
+        page, pageSize: 1,
+      }));
+      const baseline = run();
+      const compared = run("--compare-suggestions");
+      expect(baseline).toMatchObject({ status: 0, stderr: "" });
+      expect(compared).toMatchObject({ status: 0, stderr: "" });
+      const primary = JSON.parse(baseline.stdout);
+      expect(primary).toMatchObject({
+        total: 5, mapped: 2, boolean: { status: "available", excluded: 1 }, pages: 5, page,
+        results: [{ scenario: { id: id(page * 2), file: feature, line: page * 2, title: titles[page - 1] }, mapped: page <= 2 }],
+      });
+      if (page === 1) {
+        expect(primary.results[0].changePath).toMatchObject([
+          { file: feature, line: 2 }, { file: feature, line: 3 }, { file: "steps.ts", line: 2 },
+        ]);
+      }
+      if (page === 2) {expect(primary.results[0].linked).toEqual(["AC1"]);}
+      expect(JSON.parse(compared.stdout)).toEqual({ ...primary, suggestionComparison: expected });
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("accepts optional modes only on the normal impact report", () => {
   for (const args of [
     ["--replay", "--group-wording"], ["--group-wording", "--replay", "labels.json"],
     ["--pilot", "form.json", "--group-wording"], ["--pilot", "--group-wording"],
@@ -1076,6 +1147,15 @@ it("accepts wording grouping and import review only on the normal impact report"
     ["--group-wording", "--review-imports"], ["--review-imports", "--review-imports"],
   ]) {
     expect(() => runImpact(["graph.json", "request.json", ...args])).toThrow(/Usage:.*--review-imports/);
+  }
+  for (const args of [
+    ["--compare-suggestions", "--replay"], ["--replay", "--compare-suggestions"],
+    ["--pilot", "form.json", "--compare-suggestions"], ["--benchmark", "labels.json", "--compare-suggestions"],
+    ["--as-of", "2026-12-01T12:00:00.000Z", "--compare-suggestions"],
+    ["--compare-suggestions", "--group-wording"], ["--review-imports", "--compare-suggestions"],
+    ["--compare-suggestions", "--compare-suggestions"],
+  ]) {
+    expect(() => runImpact(["graph.json", "request.json", ...args])).toThrow(/Usage:.*--compare-suggestions/);
   }
 });
 
@@ -1100,7 +1180,7 @@ it("keeps the primary page when common shingles exhaust the wording comparison b
   }
 }, 20000);
 
-it("uses the report size limit without discarding primary rows for either optional review", () => {
+it("uses the report size limit without discarding primary rows for optional modes", () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-wording-size-"));
   try {
     const cli = buildCli(cwd);
@@ -1144,11 +1224,22 @@ it("uses the report size limit without discarding primary rows for either option
     expect(JSON.parse(fallback.stdout)).toEqual({
       ...JSON.parse(runImpact([map, input])), wordingGroups: { status: "unavailable" }, warnings: [warning],
     });
+    const comparisonWarning = "Suggestion comparison exceeds the report size limit.";
+    const comparison = run("--compare-suggestions");
+    expect(comparison).toMatchObject({ status: 0, stderr: "" });
+    expect(Buffer.byteLength(comparison.stdout)).toBeLessThanOrEqual(maxGraphBytes);
+    expect(JSON.parse(comparison.stdout)).toEqual({
+      ...JSON.parse(runImpact([map, input])), suggestionComparison: { status: "unavailable", reason: "size" },
+      warnings: [comparisonWarning],
+    });
 
     populate(padding);
     const full = run();
     expect(full).toMatchObject({ status: 0, stderr: `${warning}\n` });
     expect(full.stdout).toBe(runImpact([map, input]));
+    expect(run("--compare-suggestions")).toMatchObject({
+      status: 0, stderr: `${comparisonWarning}\n`, stdout: full.stdout,
+    });
 
     const file = `${"x".repeat(100)}/`.repeat(20) + "context.ts";
     const text = "import './context';";

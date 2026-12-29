@@ -8,6 +8,19 @@ type Leader = { rank: number; size: number; shingles: Set<string> };
 type Match = { leader: Leader; similarity: number };
 type Candidate = { node: { title: string } };
 
+export function adjacentShingles(terms: readonly string[]): Set<string> {
+  const shingles = new Set<string>();
+  for (let i = 1; i < terms.length; i++) {shingles.add(JSON.stringify([terms[i - 1], terms[i]]));}
+  return shingles;
+}
+
+export function shingleOverlap(left: ReadonlySet<string>, right: ReadonlySet<string>) {
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  let shared = 0;
+  for (const shingle of smaller) {if (larger.has(shingle)) {shared++;}}
+  return { shared, union: left.size + right.size - shared };
+}
+
 export function groupByWording(candidates: readonly Candidate[]) {
   let remaining = textIndexLimits.work;
   try {
@@ -43,9 +56,8 @@ function collectMatches(candidates: readonly Candidate[], spend: (amount: number
     if (!match) {
       retainedTerms += terms.length;
       if (retainedTerms > textIndexLimits.tokens) {throw budgetExceeded;}
-      const shingles = new Set<string>();
       spend(terms.length);
-      for (let i = 1; i < terms.length; i++) {shingles.add(JSON.stringify([terms[i - 1], terms[i]]));}
+      const shingles = adjacentShingles(terms);
 
       // A 3/4 match shares at least 3/7 of the two set sizes combined.
       let smallestPossibleLeader = Math.ceil(3 * shingles.size / 4);
@@ -72,11 +84,9 @@ function collectMatches(candidates: readonly Candidate[], spend: (amount: number
           if (4 * smaller < 3 * larger) {continue;}
 
           spend(shingles.size);
-          let intersection = 0;
-          for (const shingle of shingles) {if (leader.shingles.has(shingle)) {intersection++;}}
-          const union = shingles.size + leader.shingles.size - intersection;
+          const { shared, union } = shingleOverlap(shingles, leader.shingles);
           comparisons++;
-          if (4 * intersection >= 3 * union) {match = { leader, similarity: intersection / union };}
+          if (4 * shared >= 3 * union) {match = { leader, similarity: shared / union };}
         }
       }
 

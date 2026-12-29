@@ -499,6 +499,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
 
     commandManager = CommandManager.create(sharedContext, {
       testProvider,
+      testController,
       usageIndexHost: providerRegistry,
       credentialStore,
       xrayProbe: probe,

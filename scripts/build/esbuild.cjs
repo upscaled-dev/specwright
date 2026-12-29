@@ -64,6 +64,7 @@ async function main() {
       "defects": "src/webview/defects.ts",
       "test-insights": "src/webview/test-insights.ts",
       "framework-map": "src/webview/framework-map.ts",
+      "impact-review": "src/webview/impact-review.ts",
       "project-search": "src/webview/project-search.ts",
       "story-explorer": "src/webview/story-explorer.ts",
     },

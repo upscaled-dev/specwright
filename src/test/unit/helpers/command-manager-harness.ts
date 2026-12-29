@@ -103,6 +103,10 @@ export function fakeTestProvider(overrides: Partial<TestProvider>): TestProvider
     beginExternalRun: () => ({ progress: {}, complete: () => {}, end: () => {} }),
     refreshExternalRunSource: () => Promise.resolve(),
     applyExternalRunResult: () => {},
+    overviewSnapshot: () => Promise.resolve({ features: 0, scenarios: 0, examples: 0 }),
+    registeredRunProfiles: [],
+    sourceVersionFor: () => undefined,
+    testIdToScenarioMap: new Map(),
     ...overrides,
   };
 }

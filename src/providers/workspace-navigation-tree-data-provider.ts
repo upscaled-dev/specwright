@@ -26,6 +26,7 @@ const DESTINATIONS = {
   ],
   automation: [
     { label: "Framework Map", command: "playwrightBddRunner.openFrameworkMap", icon: "type-hierarchy" },
+    { label: "Impact Analysis", command: "playwrightBddRunner.reviewImpact", icon: "pulse" },
     { label: "Test Explorer", command: "playwrightBddRunner.openTesting", icon: "beaker" },
   ],
   quality: [

@@ -354,6 +354,7 @@ describe("command contributions ↔ handler registrations parity", () => {
       "playwrightBddRunner.showDefects",
       "playwrightBddRunner.openWorkspaceOverview",
       "playwrightBddRunner.openFrameworkMap",
+      "playwrightBddRunner.reviewImpact",
       "playwrightBddRunner.openJiraProjectSearch",
       "playwrightBddRunner.openStoryExplorer",
       "playwrightBddRunner.openCoverage",

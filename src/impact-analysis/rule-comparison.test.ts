@@ -46,6 +46,92 @@ it("uses exact signed cents and detects equivalent intervals without inventing a
   expect(compareRules(above, prefix + "greater than usd +05000.00.").changes).toEqual([]);
 });
 
+it("normalizes reordered bounds on the same scoped guard and keeps the original spans", () => {
+  const before = "If the payout amount is at least USD 10 and less than USD 20, the bank must review payouts in Europe.";
+  const after = "The bank shall review payouts in Europe if the payout amount < usd +20.00 and ≥ usd 10.0.";
+  const report = compareRules(before, after);
+  expect(report).toMatchObject({ changes: [], questions: [], evidence: { overlap: "overlapping" } });
+  expect(report.spans.before.boundary?.text).toBe("at least USD 10 and less than USD 20");
+  expect(report.spans.after.boundary?.text).toBe("< usd +20.00 and ≥ usd 10.0");
+  for (const side of ["before", "after"] as const) {
+    for (const fragment of Object.values(report.spans[side])) {
+      expect(fragment?.text).toBe(report[side].slice(fragment?.start, fragment?.end));
+    }
+  }
+  for (const changed of [after.replace("if", "when"), after.replace("payout amount", "amount"), after.replace("Europe", "Canada")]) {
+    expect(compareRules(before, changed)).toMatchObject({ questions: [{ kind: "scope" }], evidence: { overlap: "unknown" } });
+  }
+});
+
+it("finds one gained cent for a range revision beyond safe integer precision", () => {
+  const before = "The bank must review payouts above USD -0.01 and below USD 9,007,199,254,740,993.78.";
+  const after = before.replace("below", "at most");
+  expect(compareRules(before, after).evidence).toEqual({ overlap: "overlapping",
+    boundary: { value: "9007199254740993.78", unit: "USD", beforeApplies: false, afterApplies: true },
+  });
+});
+
+it("agrees with a single equality when a signed range contains exactly one cent", () => {
+  const before = "When payout amount > GBP -0.02 and <= GBP -0.01, the bank must review payouts.";
+  const after = "The bank must review payouts when payout amount = GBP -0.01.";
+  const report = compareRules(before, after);
+  expect(report.questions).toEqual([]);
+  expect(report.evidence).toEqual({ overlap: "overlapping" });
+  const contrary = after.replace("must", "should not");
+  expect(compareRules(before, contrary)).toMatchObject({ evidence: { overlap: "unknown" }, questions: [
+    { kind: "ambiguity", prompt: expect.stringContaining("such as GBP -0.01") },
+  ] });
+});
+
+it.each([
+  ["at least USD 10 and below EUR 20", "units"],
+  ["at least 10 and below USD 20", "units"],
+  ["at least USD 10 and below 20", "units"],
+  ["at least $10 and below $20", "units"],
+  ["at least JPY 10 and below JPY 20", "units"],
+  ["at least USD 10 and below USD 20.001", "units"],
+  ["above USD 10 and below USD 10.01", "unsupported"],
+  ["below USD 9 and at least USD 10", "unsupported"],
+  ["above USD 10 and at least USD 20", "unsupported"],
+  ["equal to USD 10 and below USD 20", "unsupported"],
+  ["at least USD 10 or below USD 20", "unsupported"],
+  ["at least USD 10 and below USD 20 and at most USD 30", "unsupported"],
+  ["at least USD 10 and below USD", "unsupported"],
+  ["at least USD 10 and< USD 20", "unsupported"],
+  ["if the payout amount >= USD 10 and below USD 20", "unsupported"],
+  ["if the payout amount is >= USD 10 and the price < USD 20", "unsupported"],
+  ["at least USD 10 and below USD 20 unless exempt", "exceptions"],
+] as const)("withholds evidence for the range %s", (range, kind) => {
+  const before = "The bank must review payouts at least USD 10 and below USD 20.";
+  const result = compareRules(before, `The bank must not review payouts ${range}.`);
+  expect(result.evidence).toEqual({ overlap: "unknown" });
+  expect(result.questions).toContainEqual(expect.objectContaining({ kind }));
+});
+
+it("keeps mixed units associated with their bounds while asking for a common currency", () => {
+  const before = "The bank must review payouts above USD 10 and below EUR 20.";
+  const after = "The bank must review payouts below USD 20 and above EUR 10.";
+  const report = compareRules(before, after);
+  expect(report).toMatchObject({ evidence: { overlap: "unknown" }, changes: [{ field: "unit" }], questions: [{ kind: "units",
+    before: { text: "above USD 10 and below EUR 20" }, after: { text: "below USD 20 and above EUR 10" },
+  }] });
+  expect(compareRules(before, before.replace("10", "11")).changes.map(({ field }) => field)).toEqual(["boundary"]);
+});
+
+it("quotes the whole affected range when either amount is imprecise", () => {
+  const beforeBounds = "below USD 20.001 and at least USD 10";
+  const afterBounds = "below USD 20 and at least USD 10.001";
+  const prefix = "The bank must review payouts ";
+  const report = compareRules(`${prefix}${beforeBounds}.`, `${prefix}${afterBounds}.`);
+  expect(report.evidence).toEqual({ overlap: "unknown" });
+  expect(report.changes.map(({ field }) => field)).toEqual(["boundary"]);
+  const citation = (text: string) => ({ start: prefix.length, end: prefix.length + text.length, text });
+  expect(report.questions).toMatchObject([{ kind: "units", before: citation(beforeBounds), after: citation(afterBounds) }]);
+  expect(compareRules(atLeast, report.before).questions).toMatchObject([
+    { kind: "units", before: { text: "USD" }, after: citation(beforeBounds) },
+  ]);
+});
+
 it("cites both mandatory passages and a cent where their incompatible obligations overlap", () => {
   const before = "When payout amount > USD 5,000, the bank shall review payouts.";
   const after = "The bank must not review payouts when payout amount >= USD 5,000.";
@@ -454,7 +540,7 @@ it("bounds passage input and handles long whitespace without relying on a risky 
   expect(compareRules(`The bank${spaces}reviews payouts.`, atLeast).evidence.overlap).toBe("unknown");
 });
 
-it("does a fixed number of linear scans however long the passage is", () => {
+it.each(["above USD 50", "at least USD 10 and below USD 20"])("does a fixed number of linear scans with %s", bounds => {
   const scans = (length: number) => {
     const calls: { source: string; characters: number }[] = [];
     const exec = RegExp.prototype.exec;
@@ -462,7 +548,7 @@ it("does a fixed number of linear scans however long the passage is", () => {
       calls.push({ source: this.source, characters: text.length });
       return exec.call(this, text);
     });
-    try {compareRules(`The bank must review ${"a".repeat(length)} above USD 50.`, above);} finally {spy.mockRestore();}
+    try {compareRules(`The bank must review ${"a".repeat(length)} ${bounds}.`, above);} finally {spy.mockRestore();}
     return calls;
   };
   const short = scans(1_000);

@@ -8,6 +8,7 @@ import { impactRequest, requirementSides, type ImpactRequest } from "./input";
 import { phraseIndex } from "./phrases";
 import { impactGraph, rankOrder, rankWindow, sourceOrder } from "./rank";
 import { checkImpactSource, resolveImpactGraph, type ImpactGraph, type ImpactRevision, type ImpactSource } from "./snapshot";
+import { compareSuggestions, suggestionComparisonWarnings, unavailableSuggestions } from "./suggestion-comparison";
 import { credentialWarning, termSearch } from "./terms";
 import { groupByWording, wordingBudgetWarning } from "./wording-groups";
 
@@ -186,17 +187,23 @@ function rankIndexed(
   return {
     graph, source, candidates, positions, criteria, changed, handlers: diff.handlers, warnings, unresolved,
     unresolvedCalls: callGaps?.counts, page, pageSize, comparison,
+    compareSuggestions: () => (boolean?.status === "unavailable" || (requirements.length && !search)
+      ? unavailableSuggestions("retrieval") : compareSuggestions(candidates.filter(({ mapped }) => !mapped))),
     boolean, constraintEvidence: filter?.explain,
     sourceWarnings: diff.warnings, warningEvidence, unresolvedChangedFiles: diff.unresolvedChangedFiles,
   };
 }
 
-export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, groupWording = false) {
+export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, mode: boolean | "compare-suggestions" = false) {
   const {
     source, candidates, criteria, changed, handlers, warnings, unresolved, unresolvedCalls, page, pageSize, boolean, constraintEvidence,
+    compareSuggestions,
   } = rankImpact(graph, request, revision);
+  const groupWording = mode === true;
   const wording = groupWording ? groupByWording(candidates) : undefined;
   if (groupWording && !wording) {warnings.push(wordingBudgetWarning);}
+  const suggestionComparison = mode === "compare-suggestions" ? compareSuggestions() : undefined;
+  if (suggestionComparison?.status === "unavailable") {warnings.push(suggestionComparisonWarnings[suggestionComparison.reason]);}
   const start = (page - 1) * pageSize;
   const results = candidates.slice(start, start + pageSize).map(({ node, linked, path, score, mapped }, index) => {
     const wordingGroup = wording?.at(start + index);
@@ -230,6 +237,7 @@ export function analyzeImpact(graph: ImpactGraph, request: ImpactRequest, revisi
     requirements,
     ...(boolean && { boolean }),
     ...(groupWording && { wordingGroups: wording?.summary ?? { status: "unavailable" as const } }),
+    ...(suggestionComparison && { suggestionComparison }),
     total: candidates.length, mapped: candidates.filter((candidate) => candidate.mapped).length,
     page, pageSize, pages: Math.ceil(candidates.length / pageSize), results,
   };

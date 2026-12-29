@@ -76,7 +76,7 @@ describe("Specwright native navigation views", () => {
 
   it.each([
     ["workspace", ["Overview", "Story Explorer", "Coverage"], ["playwrightBddRunner.openWorkspaceOverview", "playwrightBddRunner.openStoryExplorer", "playwrightBddRunner.openCoverage"], ["home", "book", "checklist"]],
-    ["automation", ["Framework Map", "Test Explorer"], ["playwrightBddRunner.openFrameworkMap", "playwrightBddRunner.openTesting"], ["type-hierarchy", "beaker"]],
+    ["automation", ["Framework Map", "Impact Analysis", "Test Explorer"], ["playwrightBddRunner.openFrameworkMap", "playwrightBddRunner.reviewImpact", "playwrightBddRunner.openTesting"], ["type-hierarchy", "pulse", "beaker"]],
     ["quality", ["Test Insights", "Defects"], ["playwrightBddRunner.openTestInsights", "playwrightBddRunner.showDefects"], ["graph", "bug"]],
     ["settings", ["Specwright Settings", "Connections"], ["workbench.action.openSettings", "playwrightBddRunner.openConnections"], ["settings-gear", "plug"]],
   ] as const)("routes the %s panel through single-click themed rows", (panel, labels, commands, icons) => {

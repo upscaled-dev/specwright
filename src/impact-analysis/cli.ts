@@ -14,6 +14,7 @@ import { analyzeImpact, bindImpactGraph, reviewCallers, reviewExampleMoves, type
 import { reviewImports } from "./import-review";
 import { impactRequest, maxObservationBytes, requirementSides, type ImpactRequest } from "./input";
 import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayCutoff, replayImpact } from "./replay";
+import { suggestionComparisonWarnings, unavailableSuggestions } from "./suggestion-comparison";
 import { credentialWarning } from "./terms";
 import { wordingBudgetWarning } from "./wording-groups";
 
@@ -149,6 +150,29 @@ function importReviewJson(report: ReturnType<typeof analyzeImpact>, importReview
   return compactReportWithWarning(report, warning);
 }
 
+function suggestionComparisonJson(
+  report: ReturnType<typeof analyzeImpact>, comparison: NonNullable<ReturnType<typeof analyzeImpact>["suggestionComparison"]>,
+) {
+  const formatted = tryGraphJson(report);
+  if (formatted !== undefined) {return formatted;}
+  const reason = comparison.status === "unavailable" ? comparison.reason : "size";
+  const warning = suggestionComparisonWarnings[reason];
+  const baseline = {
+    ...report,
+    warnings: report.warnings.filter((message) => message !== warning),
+  };
+  delete baseline.suggestionComparison;
+  const primary = impactJson(baseline);
+  const compact = tryGraphJson(report, 0);
+  if (compact !== undefined) {return compact;}
+  const fallback = tryGraphJson({
+    ...baseline, suggestionComparison: unavailableSuggestions(reason), warnings: [...baseline.warnings, warning],
+  }, 0);
+  if (fallback !== undefined) {return fallback;}
+  process.stderr.write(`${warning}\n`);
+  return primary;
+}
+
 export function run(args: string[]) {
   const [map, input, ...options] = args;
   if (map === "--bind-graph") {
@@ -224,14 +248,13 @@ export function run(args: string[]) {
   const dated = options[0] === "--as-of";
   const [, asOf] = dated ? options.splice(0, 2) : [];
   const [flag, labels, observations] = options;
-  const groupWording = options.includes("--group-wording");
-  const imports = options.includes("--review-imports");
-  const validMode = groupWording || imports ? !dated && (flag === "--group-wording" || flag === "--review-imports") && options.length === 1
+  const ordinaryModes = new Set(["--group-wording", "--review-imports", "--compare-suggestions"]);
+  const validMode = options.some((option) => ordinaryModes.has(option)) ? !dated && options.length === 1
     : !options.length || ((flag === "--replay" || flag === "--pilot") && options.length <= 2 && labels !== "")
     || (flag === "--benchmark" && labels && options.length <= 3 && observations !== "");
   if (!map || !input || (git && (!base || !head)) || (dated && (!asOf || !flag)) || !validMode) {
     throw new Error("Usage: node impact.cjs graph.json request.json [--git BASE_COMMIT HEAD_COMMIT]"
-      + " [--review-imports | --group-wording | [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]]");
+      + " [--review-imports | --group-wording | --compare-suggestions | [--as-of YYYY-MM-DDTHH:mm:ss.sssZ] [--replay [labels.json] | --benchmark labels.json [observations.json] | --pilot [form.json]]]");
   }
   const graph = readJson(map, maxGraphBytes) as ImpactGraph;
   const request = readJson(input, 8 * 1024 * 1024);
@@ -257,8 +280,9 @@ export function run(args: string[]) {
       ? replayImpact(graph, request, review, revision)
       : datedReplayImpact(graph, request, asOf, review, revision), request);
   }
-  const report = analyzeImpact(graph, request, revision, groupWording);
-  return imports ? importReviewJson(report, reviewImports(impactRequest(request).changes)) : impactJson(report);
+  const report = analyzeImpact(graph, request, revision, flag === "--compare-suggestions" ? "compare-suggestions" : flag === "--group-wording");
+  if (flag === "--review-imports") {return importReviewJson(report, reviewImports(impactRequest(request).changes));}
+  return report.suggestionComparison ? suggestionComparisonJson(report, report.suggestionComparison) : impactJson(report);
 }
 
 if (typeof require !== "undefined" && require.main === module) {

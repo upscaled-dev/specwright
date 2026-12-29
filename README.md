@@ -55,6 +55,14 @@ Open **Workspace > Story Explorer**, find a story by key and choose **Link to st
 
 With Jira Cloud connected, load criteria from the story or its subtasks. Start each text criterion with a stable ID such as `AC1:` or `AC-APPROVE:`. You can put a Given/When/Then block on the following lines. With Xray Cloud, the Coverage Board opens the same form and reuses current coverage links. See [Story Explorer and Coverage](docs/features.md#story-explorer-and-coverage).
 
+### Impact analysis (experimental)
+
+Open **Specwright BDD → Automation → Impact Analysis** in a trusted local workspace. Choose a folder if prompted, enter the requirement wording and select **Find tests**. Check the reason and source line for each suggested scenario or Examples row.
+
+Check the tests you want, select **Review selection**, then confirm with **Run**. **Compare suggestions** previews an alternative order without changing your selection.
+
+Suggestions can miss affected tests or include unrelated ones. Keep your full regression suite enabled.
+
 ### Connect scenarios to Xray Cloud
 
 **Experimental.** The Traceability panel maps tagged scenarios to Xray Cloud tests, shows coverage in VS Code, and supports local-run publishing workflows. It can be evaluated with an existing Jira/Xray project, including a trial tenant when the account has the required permissions. No standalone sample project is required.

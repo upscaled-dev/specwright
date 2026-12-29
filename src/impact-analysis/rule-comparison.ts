@@ -18,6 +18,7 @@ type Operator = typeof operatorNames[keyof typeof operatorNames];
 type Interval = { lower?: bigint; upper?: bigint };
 type Condition = { mode: string; subject: string; value: string };
 type Threshold = { operator: Operator; unit: string; amount: bigint | undefined; span: Span; unitSpan: Span | undefined };
+type Constraint = { first: Threshold; second?: Threshold; span: Span };
 type Question = {
   kind: "ambiguity" | "exceptions" | "scope" | "units" | "unsupported";
   prompt: string;
@@ -28,7 +29,7 @@ type Question = {
 type Unread = { slot?: "actor" | "obligation" | "action" | "scope" | "condition" | "second rule"; span?: Span | undefined };
 type Parsed = {
   parts: Partial<Record<Field, Part>>;
-  threshold?: Threshold;
+  constraint?: Constraint;
   reference?: Span;
   vague: Span | undefined;
   unread: Unread | undefined;
@@ -161,6 +162,21 @@ function locateThreshold(source: string, input: Span) {
   return { prefix: span(source, input.start, input.start + match.index), threshold };
 }
 
+function locateConstraint(source: string, input: Span): { prefix: Span; constraint: Constraint } | undefined {
+  const last = locateThreshold(source, input);
+  if (!last) {return undefined;}
+  const join = /(?<=\s)and$/i.exec(last.prefix.text);
+  const first = join && last.prefix.end < last.threshold.span.start
+    ? locateThreshold(source, span(source, last.prefix.start, last.prefix.start + join.index)) : undefined;
+  if (!first) {return { prefix: last.prefix, constraint: { first: last.threshold, span: last.threshold.span } };}
+  const reversed = first.threshold.operator.startsWith("<") && last.threshold.operator.startsWith(">");
+  const [head, tail] = reversed ? [last.threshold, first.threshold] : [first.threshold, last.threshold];
+  return {
+    prefix: first.prefix,
+    constraint: { first: head, second: tail, span: span(source, first.threshold.span.start, input.end) },
+  };
+}
+
 function splitScope(source: string, input: Span) {
   const match = new RegExp(`(?<=\\s)${scopeWords}(?=\\s)`, "i").exec(input.text);
   if (!match || !frame.scope.test(normalize(input.text.slice(match.index)))) {return { body: input };}
@@ -212,17 +228,23 @@ function parse(source: string): Parsed {
   const trailing = splitScope(source, body);
   const explicitGuard = qualified?.guard;
   const mode = qualified?.mode ?? "implicit";
-  const numeric = locateThreshold(source, explicitGuard ?? trailing.body);
+  const numeric = locateConstraint(source, explicitGuard ?? trailing.body);
   const action = explicitGuard ? trailing : splitScope(source, numeric?.prefix ?? trailing.body);
   const order = sequence(action.body);
   add("action", action.body, order?.actions ?? normalize(action.body.text));
   const scope = trailing.scope ?? action.scope;
   add("scope", scope);
   if (order) {add("order", action.body, order.order);}
-  const threshold = numeric?.threshold;
-  if (threshold) {
-    add("boundary", threshold.span, `${threshold.operator} ${threshold.amount?.toString() ?? threshold.span.text}`);
-    add("unit", threshold.unitSpan, threshold.unit);
+  const constraint = numeric?.constraint;
+  if (constraint) {
+    const { first, second, span: boundary } = constraint;
+    const key = ({ operator, amount, span: bound }: Threshold) => `${operator} ${amount?.toString() ?? bound.text}`;
+    add("boundary", boundary, second ? `${key(first)} and ${key(second)}` : key(first));
+    if (second && first.unit !== second.unit) {
+      add("unit", boundary, `${first.unit} and ${second.unit}`);
+    } else {
+      add("unit", first.unitSpan, first.unit);
+    }
   }
 
   const clearAction = frame.action.test(normalize(action.body.text));
@@ -230,7 +252,9 @@ function parse(source: string): Parsed {
   if (numeric && explicitGuard) {
     const prefix = normalize(numeric.prefix.text);
     const subject = prefix.replace(/ is$/, "");
-    const hasPredicate = subject !== prefix || /^[><=≥≤]/.test(numeric.threshold.span.text);
+    const { first, second } = numeric.constraint;
+    const symbolic = ({ span }: Threshold) => /^[><=≥≤]/.test(span.text);
+    const hasPredicate = subject !== prefix || (symbolic(first) && (!second || symbolic(second)));
     if (hasPredicate && frame.subject.test(subject)) {condition = { mode, subject, value: "amount" };}
   } else if (numeric && clearAction) {
     condition = { mode, subject: normalize(action.body.text), value: "amount" };
@@ -238,7 +262,7 @@ function parse(source: string): Parsed {
     const [subject = "", value = "", ...rest] = normalize(explicitGuard.text).split(" is ");
     if (!rest.length && frame.subject.test(subject) && frame.state.test(value)) {condition = { mode, subject, value };}
   }
-  const conditionSpan = qualified?.condition ?? numeric?.threshold.span;
+  const conditionSpan = qualified?.condition ?? constraint?.span;
   if (conditionSpan) {add("condition", conditionSpan, condition ? JSON.stringify(condition) : normalize(conditionSpan.text));}
 
   const reference = [actor, action.body, scope, explicitGuard].find(fragment => fragment && unresolvedReference.test(fragment.text));
@@ -261,7 +285,7 @@ function parse(source: string): Parsed {
   // An unknown word before the second rule is named itself, and so is an unclear "may not". Any other part may have run into that rule.
   const own = unread?.slot === "obligation" ? unread.span : unread?.span && unknownIn(source, unread.span);
   if (second && !(own && own.start < second.start)) {unread = { slot: "second rule", span: second };}
-  return { parts, vague, unread, ...(reference && { reference }), ...(threshold && { threshold }) };
+  return { parts, vague, unread, ...(reference && { reference }), ...(constraint && { constraint }) };
 }
 
 function limit(operator: Operator, amount: bigint): Interval {
@@ -272,6 +296,28 @@ function limit(operator: Operator, amount: bigint): Interval {
     case "<=": return { upper: amount };
     case "=": return { lower: amount, upper: amount };
   }
+}
+
+function resolveAmount({ first, second }: Constraint) {
+  const { unit, amount } = first;
+  if (!units.has(unit) || amount === undefined) {return undefined;}
+  const head = limit(first.operator, amount);
+  if (!second) {return { unit, interval: head, amounts: [amount] };}
+  if (second.unit !== unit || second.amount === undefined) {return undefined;}
+
+  const tail = limit(second.operator, second.amount);
+  const { lower } = head;
+  const { upper } = tail;
+  const interval = first.operator !== "=" && second.operator !== "="
+    && lower !== undefined && upper !== undefined && lower <= upper ? { lower, upper } : undefined;
+  return { unit, interval, amounts: [amount, second.amount] };
+}
+
+function unitQuestionSpan({ parts, constraint }: Parsed) {
+  if (constraint?.second && (constraint.first.amount === undefined || constraint.second.amount === undefined)) {
+    return constraint.span;
+  }
+  return parts.unit?.span ?? constraint?.span;
 }
 
 function contains({ lower, upper }: Interval, value: bigint) {
@@ -346,15 +392,18 @@ export function compareRules(before: string, after: string, { scopeUncertain = f
       spanFor(a, "scope") ?? spanFor(a, "condition") ?? span(before),
       spanFor(b, "scope") ?? spanFor(b, "condition") ?? span(after));
   }
-  const x = a.threshold;
-  const y = b.threshold;
-  const left = x?.amount;
-  const right = y?.amount;
-  const comparableUnits = x?.unit && x.unit === y?.unit && units.has(x.unit)
-    && left !== undefined && right !== undefined;
+  const x = a.constraint;
+  const y = b.constraint;
+  const left = x && resolveAmount(x);
+  const right = y && resolveAmount(y);
+  const comparableUnits = left && left.unit === right?.unit;
   if ((x || y) && !comparableUnits) {
     ask("units", "What common currency and amount precision should apply to these boundaries?",
-      spanFor(a, "unit") ?? x?.span, spanFor(b, "unit") ?? y?.span);
+      unitQuestionSpan(a), unitQuestionSpan(b));
+  }
+  if ((left && !left.interval) || (right && !right.interval)) {
+    ask("unsupported", "Can each range be written with one lower and one upper comparison that share at least one cent?",
+      left && !left.interval ? x?.span : undefined, right && !right.interval ? y?.span : undefined);
   }
 
   let overlap: "overlapping" | "disjoint" | "unknown" = "unknown";
@@ -364,15 +413,17 @@ export function compareRules(before: string, after: string, { scopeUncertain = f
     && !spanFor(a, "order") && !spanFor(b, "order");
   let witness: Value | undefined;
   if (supported && !x && !y) {overlap = "overlapping";}
-  if (supported && comparableUnits) {
-    const first = limit(x.operator, left);
-    const second = limit(y.operator, right);
-    const common = [left, right, first.lower, first.upper, second.lower, second.upper]
+  if (supported && comparableUnits && left.interval && right.interval) {
+    const first = left.interval;
+    const second = right.interval;
+    const amounts = [...left.amounts, ...right.amounts];
+    const common = [...amounts, first.lower, first.upper, second.lower, second.upper]
       .find(value => value !== undefined && contains(first, value) && contains(second, value));
     overlap = common === undefined ? "disjoint" : "overlapping";
-    witness = common === undefined ? undefined : render(common, x.unit);
+    witness = common === undefined ? undefined : render(common, left.unit);
     if (same("obligation") && same("polarity")) {
-      boundaries = changedBoundaries(first, second, [left, right, left - 1n, left + 1n, right - 1n, right + 1n], x.unit);
+      const neighbors = amounts.flatMap(amount => [amount - 1n, amount + 1n]);
+      boundaries = changedBoundaries(first, second, [...amounts, ...neighbors], left.unit);
     }
   }
   if (overlap === "overlapping" && !same("polarity")) {

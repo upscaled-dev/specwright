@@ -1,6 +1,9 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { expect, it } from "vitest";
 import { run } from "./cli";
+import concurrent from "./example/conflict.json";
 import initial from "./example/project.json";
 import changed from "./example/project-after.json";
 import { checkProjectRules, compareProjectRules } from "./project-comparison";
@@ -24,6 +27,95 @@ it("compares the original payout passages and identifies the exact cent whose ap
     expect(description.slice(wordingStart, criterion.end)).toBe(wording);
     const { start, end, text } = report.comparison.spans[side].boundary;
     expect(description.slice(wordingStart + start, wordingStart + end)).toBe(text);
+  }
+});
+
+it("checks two payout ranges from a project export and cites the sole conflicting cent", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "impact-rule-range-"));
+  try {
+    const writeProject = (file: string, description: string, capturedAt = concurrent.capturedAt) => {
+      const input = path.join(dir, file);
+      const summary = "Payouts are within the scope of this policy.";
+      writeFileSync(input, JSON.stringify({ ...concurrent, capturedAt, issues: [{ ...concurrent.issues[0]!, summary, description }] }));
+      return input;
+    };
+    const beforeBounds = "at least USD 10 and below USD 20";
+    const afterBounds = "at least USD 19.99 and at most USD 30";
+    const before = `The bank must review payouts ${beforeBounds}.`;
+    const after = `The bank must not review payouts ${afterBounds}.`;
+    const description = `Payout policy\n\nAC1- ${before}\nAC2- ${after}`;
+    const check = (description: string) => JSON.parse(run([
+      "--check", writeProject("check.json", description), "SHOP-142", "AC1", "AC2",
+    ]));
+    const report = check(description);
+    expect(report).toMatchObject({
+      status: "compared", mode: "same-snapshot", before: { criterion: { id: "AC-1" }, wording: before },
+      after: { criterion: { id: "AC-2" }, wording: after }, comparison: { questions: [] },
+    });
+    expect(report.comparison.evidence).toEqual({
+      overlap: "overlapping", conflict: {
+        before: { start: 0, end: before.length, text: before }, after: { start: 0, end: after.length, text: after },
+        witness: { value: "19.99", unit: "USD" },
+      },
+    });
+    for (const [side, bounds] of [["before", beforeBounds], ["after", afterBounds]] as const) {
+      const { criterion, wordingStart, wording } = report[side];
+      expect(description.slice(criterion.start, criterion.end)).toBe(criterion.text);
+      expect(description.slice(wordingStart, criterion.end)).toBe(wording);
+      const { start, end, text } = report.comparison.spans[side].boundary;
+      expect(text).toBe(bounds);
+      expect(description.slice(wordingStart + start, wordingStart + end)).toBe(bounds);
+    }
+    expect(check(description.replace(afterBounds, ">= USD 20")).comparison.evidence).toEqual({ overlap: "disjoint" });
+
+    const revisedBounds = "above USD 10 and at most USD 20";
+    const revised = JSON.parse(run([
+      "--compare", writeProject("before.json", `AC1- ${before}`),
+      writeProject("after.json", `AC1- ${before.replace(beforeBounds, revisedBounds)}`, "2026-12-03T12:00:00.000Z"),
+      "SHOP-142", "AC1",
+    ]));
+    expect(revised).toMatchObject({ status: "compared", mode: "revisions", comparison: {
+      changes: [{ field: "boundary", before: { text: beforeBounds }, after: { text: revisedBounds } }], questions: [],
+    } });
+    expect(revised.comparison.evidence).toEqual({ overlap: "overlapping", boundaries: [
+      { value: "10.00", unit: "USD", beforeApplies: true, afterApplies: false },
+      { value: "20.00", unit: "USD", beforeApplies: false, afterApplies: true },
+    ] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  "All USD payouts are out of scope.", "USD payouts are outside the scope of this policy.",
+  "USD payouts are outside of the scope of this policy.",
+  "USD payouts are out\t of  scope.", "USD payouts are out-of-scope.",
+])("withholds range evidence in both project modes when the context says %s", exclusion => {
+  const required = "The bank must review payouts at least USD 10 and below USD 20.";
+  const contrary = "The bank must not review payouts at least USD 19.99 and at most USD 30.";
+  const revised = "The bank must review payouts above USD 10 and at most USD 20.";
+  for (const [summary, preamble, companion] of [
+    [exclusion, "", ""], ["Review a payout", exclusion, ""], ["Review a payout", "", `AC3- ${exclusion}`],
+  ]) {
+    const snapshot = (criteria: string, capturedAt = concurrent.capturedAt) => readProject({
+      ...concurrent, capturedAt, issues: [{ ...concurrent.issues[0]!, summary,
+        description: [preamble, criteria, companion].filter(Boolean).join("\n"),
+      }],
+    });
+    const checked = checkProjectRules(snapshot(`AC1- ${required}\nAC2- ${contrary}`), "SHOP-142", "AC1", "AC2");
+    const compared = compareProjectRules(snapshot(`AC1- ${required}`),
+      snapshot(`AC1- ${revised}`, "2026-12-03T12:00:00.000Z"), "SHOP-142", "AC1");
+    for (const [report, mode] of [[checked, "same-snapshot"], [compared, "revisions"]] as const) {
+      expect(report).toMatchObject({
+        status: "confirmation-required", mode, question: expect.stringContaining("surrounding restriction"),
+        before: { qualification: expect.stringContaining(exclusion) }, after: { qualification: expect.stringContaining(exclusion) },
+      });
+      expect(report).toHaveProperty("comparison.evidence", { overlap: "unknown" });
+    }
+    expect(checked).toMatchObject({ comparison: { changes: [{ field: "polarity" }, { field: "boundary" }] } });
+    expect(compared).toMatchObject({ comparison: { changes: [{ field: "boundary",
+      before: { text: "at least USD 10 and below USD 20" }, after: { text: "above USD 10 and at most USD 20" },
+    }] } });
   }
 });
 
@@ -94,9 +186,11 @@ it("withholds a conflict for an exemption and reads quoted exemption words as te
   const restricted = check("This policy exempts refunds.");
   expect(restricted.status).toBe("confirmation-required");
   expect(restricted).toHaveProperty("comparison.evidence", { overlap: "unknown" });
-  expect(check('The phrase "exempts refunds" appears in the glossary.')).toMatchObject({
-    status: "compared", comparison: { evidence: { conflict: { witness: { unit: "USD", value: "100.01" } } } },
-  });
+  for (const phrase of ['"exempts refunds"', '"out of scope"', "'outside the scope'", "“out-of-scope”", "‘out of scope’"]) {
+    expect(check(`The phrase ${phrase} appears in the glossary.`)).toMatchObject({
+      status: "compared", comparison: { evidence: { conflict: { witness: { unit: "USD", value: "100.01" } } } },
+    });
+  }
 });
 
 it.each([

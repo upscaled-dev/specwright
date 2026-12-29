@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import type { PlaywrightBddTestProvider } from "../test-providers/playwright-bdd-test-provider";
+import { visitDiscoveredLeaves } from "../test-providers/discovered-leaves";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import type { PlaywrightBddExtensionContext } from "../types";
 import type { DefectHistory } from "../defects/defect-history";
@@ -41,15 +42,12 @@ interface Dependencies {
 function discoveredTargets({ provider, controller }: Dependencies): StoryTarget[] {
   const targets: StoryTarget[] = [];
   const seen = new Set<string>();
-  const visit = (item: vscode.TestItem): void => {
-    if (item.children.size) {item.children.forEach(visit); return;}
-    const scenario = provider.testIdToScenarioMap.get(item.id);
-    if (!scenario || !item.uri || seen.has(item.id)) {return;}
+  visitDiscoveredLeaves(controller.items, provider.testIdToScenarioMap, (item, scenario) => {
+    if (!item.uri || seen.has(item.id)) {return;}
     seen.add(item.id);
     targets.push({ scenario, item, version: provider.sourceVersionFor(item),
       source: `${vscode.workspace.asRelativePath(item.uri)}:${scenario.lineNumber}` });
-  };
-  controller.items.forEach(visit);
+  });
   return targets;
 }
 

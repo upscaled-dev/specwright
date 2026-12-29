@@ -1,6 +1,16 @@
 # Offline impact analysis
 
+**Impact analysis is experimental.** Review the evidence for each suggestion. A test missing from the report can still be affected, so keep the full regression suite enabled.
+
 Use this standalone TypeScript library or local command to review regression candidates. See the [source comparison rules](changes.md). The CLI does not run tests or contact Jira, a model or a hosted search service.
+
+## Review requirement wording in VS Code
+
+Open **Specwright BDD → Automation → Impact Analysis** in a trusted local Playwright BDD workspace. If you have multiple folders, choose one. Enter the requirement wording and select **Find tests**. Specwright scans the saved workspace files and uses the same [ranking engine](index.ts) as the CLI. Each suggestion shows the matching wording and source location. These matches do not establish coverage.
+
+Check individual scenarios or Examples rows. You can filter by name or file and change pages without losing your selection. Changing the folder or requirement clears the previous results. Choose **Review selection** to check the list before running.
+
+At confirmation, **Compare suggestions** previews the [experimental MMR order](#compare-suggestion-order-with-mmr) without changing your selection. Choose **Run** to send the confirmed rows to the Testing view's Run profile. If a selected row no longer matches the saved feature and current test tree, Specwright stops the whole selection. Save the file, refresh Testing and review the matches again.
 
 ## Replay the example
 
@@ -102,6 +112,36 @@ Similarity divides the number of shared adjacent token pairs by the number of di
 
 The flag works with `--git BASE_COMMIT HEAD_COMMIT` when placed after the revisions. Replay, pilot and benchmark commands do not accept it. Grouping has a budget of 20 million work units and retains up to 500,000 tokens across distinct normalized titles. If grouping would exceed either limit or make the report exceed 16 MiB, the CLI keeps the primary report and warns that wording groups are unavailable. When the primary report fills the JSON budget, the warning goes to stderr.
 
+## Compare suggestion order with MMR
+
+Add `--compare-suggestions` to a normal impact report to try Maximal Marginal Relevance (MMR) on its additional text suggestions. This example gives the Visa and Amex cases identical wording in a temporary copy of the [checkout map](example/graph.json).
+
+```sh
+example_dir=$(mktemp -d)
+node - "$example_dir" <<'JS'
+const { writeFileSync } = require("node:fs");
+const dir = process.argv[2];
+const graph = require("./src/impact-analysis/example/graph.json");
+for (const node of graph.nodes) {
+  if (node.type === "Example") node.title = "Identify refund on card today";
+  if (node.type === "Scenario") node.title = "Identify transfer to bank today";
+}
+writeFileSync(dir + "/graph.json", JSON.stringify(graph));
+writeFileSync(dir + "/request.json", JSON.stringify({
+  requirements: [{ id: "AC1", text: "identify" }], pageSize: 1,
+}));
+JS
+node out/impact.cjs "$example_dir/graph.json" "$example_dir/request.json" --compare-suggestions
+```
+
+Page 1 still shows the Visa case at `checkout.feature:7`. In `suggestionComparison`, the baseline IDs end in `:7`, `:8`, and `:9` in that order. The trial picks `:7`, then the distinct title at `:9`, then the duplicate at `:8`. The duplicate shows `baselineRank: 2` and `maxSimilarity: 1`.
+
+Both lists draw from all optional candidates after Boolean filters and before paging. Explicit links and mapped callers are excluded from both lists. The `limit` is 10 per list. `total` counts eligible candidates and `omitted` counts those beyond the cutoff in each list. Equal trial scores follow baseline order, including at the cutoff. For these bounded scores, differences up to four times JavaScript's `Number.EPSILON` count as rounding. The original report keeps its own scores, evidence, order and pages.
+
+Each trial pick reports its ID, 1-based baseline rank, relevance divided by the highest eligible fused score, and the largest similarity to any previously picked title. The first pick has zero prior similarity. The trial maximizes `0.75 × relevance − 0.25 × maxSimilarity`. Similarity is Jaccard overlap on distinct adjacent phrase-token pairs. A single-token title matches only the same normalized single token. This measures wording overlap in the exported title. Check source and evidence to determine what each case covers.
+
+Use the flag after `--git BASE_COMMIT HEAD_COMMIT` when supplying revisions. Use one optional report mode per command. Library callers can pass `"compare-suggestions"` as the fourth argument to `analyzeImpact` or call `rankImpact(...).compareSuggestions()`. The trial uses up to 500,000 title tokens and 20 million work units. If retrieval is unavailable, any eligible title has unusable wording, or a limit is reached, the report gives `suggestionComparison.status: "unavailable"` and a warning. Empty titles, titles with no letters or numbers, overlong tokens and labels marked as redacted or truncated make the trial unavailable. If the 16 MiB JSON limit leaves no room for the status and warning, the CLI writes the warning to stderr.
+
 ## Search an offline Jira project
 
 Build the CLI as above. Use a project file that you are authorized to read. The following commands retrieve a specific rule and then search for wording.
@@ -151,15 +191,17 @@ The [comparison](rule-comparison.ts) reads one sentence shape with a small vocab
 - The scope, when present, is a known region or customer group, such as “in Europe” or “for new customers”.
 - The condition, when present, is an amount after the action, an amount in a guard such as “if the amount is above GBP 19”, or a state such as “if the account is open”. A guard needs “is” before a verbal comparison. Symbols such as `>` can stand alone.
 
+An amount may have one lower and one upper comparison joined by “and”, in either order. Write “review payouts at least USD 10 and below USD 20” or use a guard such as “if the payout amount is at least USD 10 and below USD 20”. Give the same currency with each amount. A guard may omit “is” when both comparisons use symbols, such as “if the payout amount >= USD 10 and < USD 20”. Empty ranges, mixed or missing currencies, and other compound conditions require review.
+
 There is no setting for new words. To add one, edit its constant near the top of [rule-comparison.ts](rule-comparison.ts) and rebuild the command. The constants are `actors`, `itemVerbs`, `item`, `measure`, `states`, `regions` and `customerKinds`. The comments beside them say which words must stay out.
 
 The verb decides what an amount means. In “review payouts above USD 5,000”, the amount selects the payouts to review. In “block deposits at least USD 100”, it could be how much to hold. Verbs such as approve, authorize, block, escalate, keep, refund and verify can set the amount, so they produce a question, even when the amount is in a guard. So do extra descriptions (“new payouts”, “manually review”), quantities (“certain payouts”), degrees (“slightly above”), passive rules (“payouts must be reviewed”) and actors without “the”.
 
 Amounts are exact to the cent in USD, EUR, GBP, CAD and AUD. Two steps such as “verify identity before release funds” are compared for order only. Separate questions flag vague timing such as “respond quickly”, unresolved references and exemptions. A changed scope or uncertain identity needs confirmation. Review the original passages before deciding which tests to change.
 
-A change in one direction returns a single `evidence.boundary`. Switching from “above GBP 19” to “below GBP 19” returns two examples in `evidence.boundaries`, one for each direction.
+A change in one direction returns a single `evidence.boundary`. Switching from “above GBP 19” to “below GBP 19” returns two examples in `evidence.boundaries`, one for each direction. In the USD 10 to USD 20 range above, changing “at least” to “above” and “below” to “at most” removes USD 10.00 and adds USD 20.00. The reported boundary spans quote both comparisons.
 
-When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If the summary, context or another criterion might limit the rule, `confirmation-required` includes the local changes with unknown overlap. An incomplete description prompts you to check the criteria in Jira. In both cases, questions can flag differences in wording and leave applicability open. An uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
+When the tool cannot interpret a changed passage, it shows the original wording on both sides and asks a question. If the summary, context or another criterion might limit the rule, `confirmation-required` includes the local changes with unknown overlap. For example, surrounding wording that puts payouts “out of scope” requires confirmation. An incomplete description prompts you to check the criteria in Jira. In both cases, questions can flag differences in wording and leave applicability open. An uncertain identity or a stale revision needs confirmation before comparison. Review passages longer than 8,192 characters in the original issue.
 
 ## Review defect history
 

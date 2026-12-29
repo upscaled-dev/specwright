@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Added
+
+- Open **Automation > Impact Analysis** in the Specwright sidebar to find tests from requirement wording. Review the reasons and source lines, check individual scenarios or Examples rows, then run the selection in Playwright BDD. **Compare suggestions** previews a different ranking without changing your choices. Impact analysis is experimental. Keep your full regression suite enabled.
+- Use **Workspace > Story Explorer** and **Coverage** to follow a Jira story and its acceptance criteria to runnable examples. Review the evidence again when a criterion changes.
+- Open **Automation > Framework Map** to follow a scenario through step definitions and shared code, or find other tests that use a method.
+- Use **Settings > Connections** to manage Jira and Xray accounts. The workspace overview brings test discovery, recent results and failures together.
+- Compare lower and upper amount limits in offline requirement reviews, including cases where the two ranges cannot both be satisfied.
+
 ### Changed
 
 - Stop retrying a sign-in or read when Xray or Jira asks for a pause of more than one minute. The request fails at once and the error says how long to wait.

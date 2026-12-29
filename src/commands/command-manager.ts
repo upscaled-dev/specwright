@@ -24,6 +24,7 @@ import { RunCommands } from "./run-commands";
 import { ExecutionAdmissionBlockedError } from "../core/execution-admission";
 import { explainWorkspaceTrust } from "../ui/workspace-trust";
 import { OnboardingCommands, type ProjectCapabilitySource } from "./onboarding-commands";
+import { ImpactReviewPanel, type ImpactReviewProvider } from "./impact-review";
 
 type CommandTestProvider = Pick<
   PlaywrightBddTestProvider,
@@ -34,7 +35,7 @@ type CommandTestProvider = Pick<
   | "beginExternalRun"
   | "refreshExternalRunSource"
   | "applyExternalRunResult"
->;
+> & ImpactReviewProvider;
 
 interface UsageIndexHost extends ProjectCapabilitySource {
   getUsageIndex(): StepUsageIndex;
@@ -42,6 +43,7 @@ interface UsageIndexHost extends ProjectCapabilitySource {
 
 interface CommandManagerDependencies {
   readonly testProvider: CommandTestProvider | undefined;
+  readonly testController?: Pick<vscode.TestController, "items">;
   readonly usageIndexHost: UsageIndexHost | undefined;
   readonly credentialStore: XrayCredentialStore | undefined;
   readonly xrayProbe: XrayProbe | undefined;
@@ -70,6 +72,7 @@ const TRACEABILITY_VIEW_ID = "playwrightBddRunner.traceability";
 
 export const PRIVILEGED_COMMANDS: ReadonlySet<string> = new Set([
   "playwrightBddRunner.diagnoseWorkspace",
+  "playwrightBddRunner.reviewImpact",
   "playwrightBddRunner.runScenario",
   "playwrightBddRunner.runFeatureFile",
   "playwrightBddRunner.runAllTests",
@@ -117,6 +120,7 @@ export class CommandManager {
   private readonly traceabilityCommands: TraceabilityCommands;
   private readonly runCommands: RunCommands;
   private readonly onboardingCommands: OnboardingCommands;
+  private readonly impactReview: ImpactReviewPanel;
   private diagnosticsCommands: DiagnosticsCommands | undefined;
 
   public static create(
@@ -134,6 +138,7 @@ export class CommandManager {
     this.attachmentSpoolRoot = context.attachmentSpoolRoot;
     this.extensionUri = context.extensionUri;
     this.runCommands = new RunCommands(context, () => this.dependencies.testProvider);
+    this.impactReview = new ImpactReviewPanel(context);
     this.onboardingCommands = new OnboardingCommands(
       context.executionGateway,
       () => this.dependencies.usageIndexHost
@@ -175,6 +180,7 @@ export class CommandManager {
         { command: "playwrightBddRunner.openStoryExplorer", title: "Open Story Explorer", category: CATEGORY, handler: () => this.context.stories?.open("stories") },
         { command: "playwrightBddRunner.openCoverage", title: "Open Coverage", category: CATEGORY, handler: () => this.context.stories?.open("coverage") },
         { command: "playwrightBddRunner.openFrameworkMap", title: "Open Framework Map", category: CATEGORY, handler: () => this.context.frameworkMap?.open() },
+        { command: "playwrightBddRunner.reviewImpact", title: "Review Impact (Experimental)", category: CATEGORY, handler: () => this.impactReview.open(this.extensionUri, this.dependencies.testProvider, this.dependencies.testController) },
         { command: "playwrightBddRunner.openWorkspaceOverview", title: "Open Workspace Overview", category: CATEGORY, handler: () => this.context.overview?.open() },
         { command: "playwrightBddRunner.openConnections", title: "Open Connections", category: CATEGORY, handler: () => this.context.connections?.open() },
         { command: "playwrightBddRunner.openTestInsights", title: "Open Test Insights", category: CATEGORY, handler: () => this.context.testInsights?.open() },
@@ -319,6 +325,7 @@ export class CommandManager {
   }
 
   public dispose(): void {
+    this.impactReview.dispose();
     for (const { disposable } of this.commands.values()) {
       try { disposable.dispose(); } catch { /* ignore */ }
     }
