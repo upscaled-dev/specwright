@@ -827,7 +827,7 @@ test("release orchestration keeps artifact gates mandatory and ordered", () => {
 });
 
 test("release gates preserve concurrent edits and commits and tag only the tested commit", async (t) => {
-  const script = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8");
+  const script = readFileSync(resolve(REPO_ROOT, "scripts", "release.mjs"), "utf8").replaceAll("\r\n", "\n");
   const npmVersionCommand = /^▸ \$ npm version --no-git-tag-version /mu;
   // npm version rewrites a whole JSON file, so a release must not depend on how the file was formatted.
   const reformatted = {
