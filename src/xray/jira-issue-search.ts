@@ -45,7 +45,6 @@ export interface JiraIssueSearchDeps extends JiraConnection {
 
 interface IssuePage {
   issues: JiraIssue[];
-  isLast: boolean;
   incomplete: boolean;
   nextPageToken: string | undefined;
 }
@@ -63,11 +62,13 @@ function parsePage(body: unknown): IssuePage {
       issues.push({ key, summary: summary ?? key });
     }
   }
+  const token = readString(record.nextPageToken);
+  const nextPageToken = record.isLast === true || !token?.trim() ? undefined : token;
   return {
     issues,
-    incomplete: !Array.isArray(record.issues) || issues.length !== record.issues.length,
-    isLast: record.isLast === true,
-    nextPageToken: readString(record.nextPageToken),
+    incomplete: !Array.isArray(record.issues) || issues.length !== record.issues.length ||
+      (record.isLast === false && nextPageToken === undefined),
+    nextPageToken,
   };
 }
 
@@ -114,10 +115,10 @@ class JiraIssueSearch {
       }
       truncated ||= page.incomplete;
       if (issues.length >= MAX_ISSUES) {
-        truncated ||= !page.isLast && page.nextPageToken !== undefined;
+        truncated ||= page.nextPageToken !== undefined;
         return undefined;
       }
-      return page.isLast ? undefined : page.nextPageToken;
+      return page.nextPageToken;
     });
     return { issues, truncated: truncated || paging === "page-limit" };
   }

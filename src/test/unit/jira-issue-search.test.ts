@@ -80,6 +80,36 @@ describe("searchJiraIssues", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["missing", undefined], ["empty", ""], ["blank", " \t "],
+  ] as const)("keeps issues and truncates on %s continuation tokens, including at the cap", async (_label, nextPageToken) => {
+    for (const count of [1, 200]) {
+      const issues = Array.from({ length: count }, (_, index) => ({ key: `QA-${index + 1}`, summary: `Run ${index + 1}` }));
+      const pageCount = Math.ceil(count / 50);
+      const bodies = Array.from({ length: pageCount }, (_, index) => page(
+        issues.slice(index * 50, (index + 1) * 50),
+        { isLast: false, nextPageToken: index + 1 < pageCount ? `next-${index}` : nextPageToken },
+      ));
+      const fetchImpl = vi.fn(async () => response(200, bodies.shift()));
+      expect(await run(fetchImpl, capturingLogger().logger)).toEqual({ issues, truncated: true });
+      expect(fetchImpl).toHaveBeenCalledTimes(pageCount);
+    }
+  });
+
+  it("accepts a missing isLast while following any supplied continuation", async () => {
+    const bodies = [
+      page([{ key: "QA-1", summary: "First" }], { isLast: undefined, nextPageToken: "next" }),
+      page([{ key: "QA-2", summary: "Second" }], { isLast: undefined }),
+    ];
+    const fetchImpl = vi.fn(async () => response(200, bodies.shift()));
+    const result = await run(fetchImpl, capturingLogger().logger);
+    expect(result).toEqual({
+      issues: [{ key: "QA-1", summary: "First" }, { key: "QA-2", summary: "Second" }],
+      truncated: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["before request", "during request"])("preserves cancellation %s without retrying", async (stage) => {
     const controller = new AbortController();
     const reason = new Error("picker closed");

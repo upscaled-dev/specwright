@@ -297,7 +297,7 @@ describe("tag-edit", () => {
     const relocated = vi.fn();
 
     await expect(applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace(), relocated)).resolves.toBe("removed");
-    expect(relocated).toHaveBeenCalledExactlyOnceWith(scenarioAt(3));
+    expect(relocated).toHaveBeenCalledExactlyOnceWith({ ref: scenarioAt(3), lines: UNTAGGED.split("\n") });
     expect(doc.getText()).toBe(UNTAGGED);
   });
 
@@ -358,7 +358,7 @@ describe("tag-edit", () => {
   ] as const)("finds its own edit after saving %s (%s)", async (_change, action, source, saved) => {
     const { result, relocated, movedTo } = await writeThenSave(action, source, saved);
     expect(result).toBe(action === "unlink" ? "removed" : "inserted");
-    if (action === "unlink") {expect(relocated).toHaveBeenCalledExactlyOnceWith(movedTo);}
+    if (action === "unlink") {expect(relocated).toHaveBeenCalledExactlyOnceWith({ ref: movedTo, lines: saved.split("\n") });}
   });
 
   it("finds a moved Examples block among its unnamed siblings", async () => {
@@ -373,7 +373,7 @@ describe("tag-edit", () => {
     const relocated = vi.fn();
     const ref: ScenarioRef = { ...scenarioAt(8), kind: "examplesBlock", outlineName: "A" };
     await expect(applyTagRemove(ref, "5", GRAMMAR, trustedWorkspace(), relocated)).resolves.toBe("removed");
-    expect(relocated).toHaveBeenCalledExactlyOnceWith({ ...ref, line: 10 });
+    expect(relocated).toHaveBeenCalledExactlyOnceWith({ ref: { ...ref, line: 10 }, lines: doc.getText().split("\n") });
   });
 
   it.each([
@@ -404,13 +404,17 @@ describe("tag-edit", () => {
     ["put a removed test tag back", "override", "Feature: F\n@TC-7 @TC-8\nScenario: A\n  Given x\n", "Feature: F\n@TC-5 @TC-8\nScenario: A\n  Given x\n", nowTagged("5, 8")],
     ["added another test tag", "unlink", "Feature: F\n@TC-5\nScenario: A\n  Given x\n", "Feature: F\n@TC-8\nScenario: A\n  Given x\n", nowLinked("8")],
     ["put the old tag back", "unlink", "Feature: F\n@TC-5\nScenario: A\n  Given x\n", "Feature: F\n\n@TC-5\nScenario: A\n  Given x\n", STILL_LINKED],
+    ["put a removed copy back", "unlink", "Feature: F\n@TC-5 @TC-5\nScenario: A\n  Given x\n", "Feature: F\n\n@TC-5 @TC-5\nScenario: A\n  Given x\n", STILL_LINKED],
     ["put the old tag back under a Feature with the same test", "unlink", "@TC-5\nFeature: F\n@TC-5\nScenario: A\n  Given x\n", "@TC-5\nFeature: F\n\n@TC-5\nScenario: A\n  Given x\n", STILL_LINKED],
+    ["spread a Rule's key to the Feature", "unlink",
+      "Feature: F\n  @TC-5\n  Rule: Cards\n    @TC-5 @TC-5\n    Scenario: A\n  Given x\n",
+      "@TC-5\nFeature: F\n  @TC-5\n  Rule: Cards\n    @TC-5\n    Scenario: A\n  Given x\n", STILL_LINKED],
     ["put the old tag on the Feature", "unlink", "Feature: F\n@TC-5\nScenario: A\n  Given x\n", "@TC-5\nFeature: F\nScenario: A\n  Given x\n", STILL_LINKED],
     ["put the old tag on the Rule", "unlink", "Feature: F\nRule: R\n@TC-5\nScenario: A\n  Given x\n", "Feature: F\n@TC-5\nRule: R\nScenario: A\n  Given x\n", STILL_LINKED],
   ] as const)("says which test tags the scenario has after saving %s (%s)", async (_change, action, source, saved, reason) => {
     const { result, relocated, onRefused, movedTo } = await writeThenSave(action, source, saved);
     expect(result).toBe("rejected");
-    expect(relocated.mock.calls).toEqual(action === "unlink" ? [[movedTo]] : []);
+    expect(relocated.mock.calls).toEqual(action === "unlink" ? [[{ ref: movedTo, lines: saved.split("\n") }]] : []);
     expect(onRefused).toHaveBeenCalledExactlyOnceWith(reason, true);
   });
 
@@ -469,7 +473,7 @@ describe("tag-edit", () => {
     });
     const moved = vi.fn();
     await applyTagRemove(scenarioAt(4), "9", GRAMMAR, trustedWorkspace(), moved).catch(() => undefined);
-    expect(moved.mock.calls).toEqual(lines.map((line) => [line === undefined ? undefined : scenarioAt(line)]));
+    expect(moved.mock.calls).toEqual(lines.map((line) => [line === undefined ? undefined : { ref: scenarioAt(line), lines: doc.getText().split("\n") }]));
   });
 
   it("does not claim the edit is in the file when someone types before it settles", async () => {

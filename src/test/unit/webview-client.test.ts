@@ -637,7 +637,7 @@ Scenario: Shared by every project
       linkedTests: [], orphanSuggestions: [], localCandidates: linkScenarioPicks(remote), syncedKeys: new Set(remote.tests.keys()),
       remoteSearch: { search, mergeKeys: () => Promise.resolve() },
       linkExisting: () => Promise.resolve(), createNew: () => Promise.resolve(), openLinked: () => undefined,
-      unlink: () => Promise.resolve(), logSearchError: () => undefined, logUnlinkError: () => undefined,
+      unlink: () => Promise.resolve(false), logSearchError: () => undefined, logUnlinkError: () => undefined,
     });
     const { dom, pumpHost } = await connectBrowserClient(panel);
     try {
@@ -697,7 +697,7 @@ Scenario: Shared by every project
       linkExisting,
       createNew: () => Promise.resolve(),
       openLinked: () => undefined,
-      unlink: () => Promise.resolve(),
+      unlink: () => Promise.resolve(false),
       logSearchError: () => undefined,
       logUnlinkError: () => undefined,
     });

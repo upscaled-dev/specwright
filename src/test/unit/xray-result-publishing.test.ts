@@ -1134,6 +1134,8 @@ describe("createXrayResultPublishing: searchTargets", () => {
 describe("createXrayResultPublishing: searchTargets over the live Jira search", () => {
   it.each([
     { label: "refuses an unreadable answer", body: {}, outcome: "Jira returned no readable issues. Search again, or type the key directly." },
+    { label: "refuses an empty non-final page without a continuation", body: { issues: [], isLast: false },
+      outcome: "Jira returned no readable issues. Search again, or type the key directly." },
     { label: "keeps a genuine empty answer", body: { issues: [], isLast: true }, outcome: [] },
     { label: "keeps the readable part of a partial answer", body: { issues: [null, { key: "XNP-1", fields: { summary: "Nightly" } }], isLast: true },
       outcome: [{ id: "XNP-1", label: "XNP-1 · Nightly", ref: { key: "XNP-1" } }] },

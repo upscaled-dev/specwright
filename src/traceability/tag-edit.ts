@@ -4,7 +4,7 @@ import { docStringMask, opensScenario, scenarioGherkinSlice, stripCr } from "../
 import { collectTagNames } from "../parsers/tag-regex";
 import { KeyGrammar } from "./contracts";
 import {
-  appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, ownTags, ownTestKeys, testKeys, type LinkEdit,
+  addedInheritedTestKeys, appendTags, computeLinkEdit, computeUnlinkEdit, inheritedTestRefusal, ownTags, ownTestKeys, testKeys, type LinkEdit,
 } from "./link-scenario";
 import type { ScenarioRef } from "./scenario-ref";
 import type { WorkspaceTrust } from "../core/workspace-trust";
@@ -110,8 +110,8 @@ interface TagWriteOptions {
   readonly ownsConnection?: () => boolean;
   // Hears why the scenario was turned down, or, with `applied`, how a save changed the file after our edit.
   readonly onRefused?: (reason: string, applied?: boolean) => void;
-  // Hears where the scenario stands once our edit reached the file, kept or refused; undefined when it cannot be found.
-  readonly onMoved?: ((ref: ScenarioRef | undefined) => void) | undefined;
+  // Hears where the scenario stands and what text was observed once our edit reached the file.
+  readonly onMoved?: ((target: { ref: ScenarioRef; lines: readonly string[] } | undefined) => void) | undefined;
 }
 
 interface PreparedTagEdit {
@@ -163,10 +163,10 @@ async function writeTagEdit<Written extends string>(
   let applied = false;
   // The text our edit left, once nothing else is known to have changed it.
   let left: string | undefined;
-  const lineNow = (): number | undefined => {
+  const lineNow = (text: string): number | undefined => {
     if (left === undefined || doc.isClosed) {return undefined;}
     return doc.version === version + 1 ? change.next.line
-      : lineAfterSave(declarations(left, change.next), declarations(doc.getText(), change.next), change.next.line);
+      : lineAfterSave(declarations(left, change.next), declarations(text, change.next), change.next.line);
   };
   try {
     applied = await vscode.workspace.applyEdit(change.edit);
@@ -184,8 +184,9 @@ async function writeTagEdit<Written extends string>(
     if (!(await doc.save()) || doc.isClosed || (ownsConnection && !ownsConnection())) {return "rejected";}
     if (doc.version === version + 1) {return written;}
     // Save participants can rewrite the text. Find the scenario again and check its tags there.
-    const line = doc.isDirty ? undefined : lineNow();
-    const reason = line === undefined ? CHANGED_DURING_EDIT : change.lost(left.split("\n"), doc.getText().split("\n"), line);
+    const saved = doc.getText();
+    const line = doc.isDirty ? undefined : lineNow(saved);
+    const reason = line === undefined ? CHANGED_DURING_EDIT : change.lost(left.split("\n"), saved.split("\n"), line);
     if (reason === undefined) {return written;}
     onRefused?.(reason, true);
     return "rejected";
@@ -197,8 +198,9 @@ async function writeTagEdit<Written extends string>(
       await restoreOwnTagEdit(doc, version, change.restore, workspaceTrust);
     }
     if (applied && onMoved) {
-      const line = lineNow();
-      onMoved(line === undefined ? undefined : { ...change.next, line });
+      const saved = doc.getText();
+      const line = lineNow(saved);
+      onMoved(line === undefined ? undefined : { ref: { ...change.next, line }, lines: saved.split("\n") });
     }
   }
 }
@@ -324,10 +326,13 @@ export function applyTagRemove(
         const before = testKeys(left, next.line, grammar);
         const after = testKeys(saved, line, grammar);
         const unlinked = grammar.canonicalizeKey(key);
-        // A Feature or Rule that carried the key all along does not undo the unlink.
-        return computeUnlinkEdit(saved, line, key, grammar).kind !== "unchanged" || (after.has(unlinked) && !before.has(unlinked))
+        const copies = (lines: readonly string[], at: number): number =>
+          ownTestKeys(lines, at, grammar).filter((own) => own === unlinked).length;
+        const addedInherited = addedInheritedTestKeys({ lines: left, line: next.line }, { lines: saved, line }, grammar);
+        // Saving can move remaining copies. An enclosing declaration that already carried the key can keep it.
+        return copies(saved, line) > copies(left, next.line) || (after.has(unlinked) && !before.has(unlinked)) || addedInherited.has(unlinked)
           ? `the scenario still has a test tag for ${key} after the file was saved. Check the tags above the scenario, its Feature and its Rule.`
-          : addedKeyRefusal(before, after);
+          : addedKeyRefusal(before, after) ?? addedKeyRefusal(new Set(), addedInherited);
       },
     };
   }, workspaceTrust, { ...options, onMoved });

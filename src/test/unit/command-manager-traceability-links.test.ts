@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { AstBuilder, GherkinClassicTokenMatcher, Parser } from "@cucumber/gherkin";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -2115,16 +2116,22 @@ describe("traceability tag edits from a parsed feature", () => {
   afterEach(() => { win.__resetWebviewPanels(); vi.restoreAllMocks(); });
 
   // Parses the source the way the workspace does, then edits it through the board or the picker.
-  async function parsedHarness(source: string, remoteSearch?: TraceabilityAdapter["remoteSearch"]) {
+  async function parsedHarness(
+    source: string,
+    remoteSearch?: TraceabilityAdapter["remoteSearch"],
+    { filePath, keyGrammar, catalogue = [{ key: "5", summary: "Five" }, { key: "7", summary: "Seven" }, { key: "9", summary: "Nine" }] }:
+      { filePath?: string; keyGrammar?: TraceabilityAdapter["keyGrammar"]; catalogue?: Array<{ key: string; summary: string }> } = {},
+  ) {
     const base = new InMemoryTraceabilityAdapter();
-    base.seedCatalogue([{ key: "5", summary: "Five" }, { key: "7", summary: "Seven" }, { key: "9", summary: "Nine" }], []);
-    await base.metadata.sync({ testKeys: ["5", "7", "9"] });
+    const keys = catalogue.map(({ key }) => key);
+    base.seedCatalogue(catalogue, []);
+    await base.metadata.sync({ testKeys: keys });
     const createTest = vi.fn();
     const adapter: TraceabilityAdapter = {
-      id: base.id, label: base.label, keyGrammar: base.keyGrammar, metadata: base.metadata,
+      id: base.id, label: base.label, keyGrammar: keyGrammar ?? base.keyGrammar, metadata: base.metadata,
       browseUrl: () => undefined, testAuthoring: { createTest }, ...(remoteSearch ? { remoteSearch } : {}),
     };
-    const editor = stubEditableDocument(source);
+    const editor = stubEditableDocument(source, filePath);
     const ctx = makeContext({ traceabilityAdapter: adapter, config: configWith({ "xray.defaultProjectKey": "CALC" }) });
     const changed = new vscode.EventEmitter<void>();
     const parse = () => buildTraceabilitySnapshot(
@@ -2136,7 +2143,7 @@ describe("traceability tag edits from a parsed feature", () => {
     const manager = makeCommandManager(ctx, {
       traceabilitySubsystem: {
         traceabilityPanelActive: true, connected: true, getActiveAdapter: () => adapter, getSnapshot: () => snapshot,
-        knownTestKeys: () => ["5", "7", "9"], rebuildNow: async () => { rebuild(); }, tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
+        knownTestKeys: () => keys, rebuildNow: async () => { rebuild(); }, tagDerivedProjectKeys: () => [], projectScope: () => NO_PROJECT_SCOPE,
         mappingPageSize: () => NO_MAPPING_PAGE_SIZE, onDidChangeSnapshot: changed.event,
       } as unknown as TraceabilitySubsystem,
     });
@@ -2162,6 +2169,143 @@ describe("traceability tag edits from a parsed feature", () => {
       dispose: () => { manager.dispose(); changed.dispose(); base.dispose(); },
     };
   }
+
+  it.each(["ordinary", "formatted"])("keeps a repeated Jira key actionable across two %s saves", async (mode) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "specwright-link-picker-"));
+    const filePath = path.join(root, "payment.feature");
+    const body = "Scenario: Payment\n  Given x\n";
+    const source = `Feature: F\n\n@smoke @TEST_QA-2 @keep @TEST_QA-2\n${body}`;
+    fs.writeFileSync(filePath, source);
+    const h = await parsedHarness(fs.readFileSync(filePath, "utf8"), undefined, {
+      filePath, keyGrammar: stubAdapter(() => undefined).keyGrammar,
+      catalogue: [{ key: "QA-2", summary: "Verify payment" }],
+    });
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const notes = mode === "formatted" ? "# formatted\n" : "";
+    h.doc.save.mockImplementation(async () => {
+      const current = h.doc.getText();
+      const formatted = current.replace("\n\n@", `\n\n${notes}@`);
+      if (formatted !== current) {h.setText(formatted);}
+      fs.writeFileSync(filePath, h.doc.getText());
+      h.doc.isDirty = false;
+      return true;
+    });
+    const link = h.snapshot().links.find((entry) => entry.testKey === "QA-2")!;
+    const pending = traceabilityCommands(h.manager).linkScenario({ kind: "link", link });
+    const panel = win.__webviewPanels.at(-1)!;
+    const client = await connectBrowserClient(panel as unknown as StubPanel);
+    const document = client.dom.window.document;
+    const unlinkButton = () => [...document.querySelectorAll<HTMLButtonElement>("#link-linked li button")]
+      .find((button) => button.textContent === "Unlink" && button.closest("li")?.textContent?.includes("QA-2"));
+    const linkedPosts = () => boardPosts(panel).filter(({ type }) => type === "linked").length;
+    const unlink = async (remainsLinked: boolean): Promise<void> => {
+      await client.pumpHost();
+      const before = linkedPosts();
+      const button = unlinkButton();
+      expect(button?.disabled).toBe(false);
+      button?.click();
+      await vi.waitFor(async () => {
+        await client.pumpHost();
+        expect(linkedPosts()).toBeGreaterThan(before);
+        await client.pumpHost();
+        expect(unlinkButton() !== undefined).toBe(remainsLinked);
+      });
+    };
+    try {
+      await unlink(true);
+      expect(errors).not.toHaveBeenCalled();
+      expect(fs.readFileSync(filePath, "utf8")).toBe(`Feature: F\n\n${notes}@smoke @keep @TEST_QA-2\n${body}`);
+      expect(h.rebuild().links.map(({ testKey, scenario }) => [testKey, scenario.name, scenario.line])).toEqual([
+        ["QA-2", "Payment", mode === "formatted" ? 5 : 4],
+      ]);
+
+      await unlink(false);
+      expect(errors).not.toHaveBeenCalled();
+      expect(document.getElementById("link-linked-section")?.hidden).toBe(true);
+      expect(fs.readFileSync(filePath, "utf8")).toBe(`Feature: F\n\n${notes}@smoke @keep\n${body}`);
+      expect(h.rebuild().links).toEqual([]);
+    } finally {
+      await receiveBoard(panel, "link", { type: "cancel" });
+      await pending;
+      client.dom.window.close();
+      h.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["Feature", "Rule"])("refuses completion when saving also adds the remaining Jira key to its %s", async (scope) => {
+    const source = "Feature: F\n  Rule: Cards\n    @TEST_QA-2 @TEST_QA-2\n    Scenario: A\n      Given x\n    Scenario: B\n      Given y\n";
+    const h = await parsedHarness(source, undefined, {
+      keyGrammar: stubAdapter(() => undefined).keyGrammar,
+      catalogue: [{ key: "QA-2", summary: "Verify payment" }],
+    });
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const link = h.snapshot().links[0]!;
+    expect(h.snapshot().links.map(({ scenario }) => scenario.name)).toEqual(["A"]);
+    h.doc.save.mockImplementationOnce(async () => {
+      const line = scope === "Feature" ? "Feature: F" : "  Rule: Cards";
+      const indent = scope === "Feature" ? "" : "  ";
+      h.setText(h.doc.getText().replace(line, `${indent}@TEST_QA-2\n${line}`));
+      h.doc.isDirty = false;
+      return true;
+    });
+    try {
+      await h.pick({ kind: "link", link }, { type: "unlink", key: "QA-2" });
+      expect(h.rebuild().links.map(({ scenario }) => scenario.name)).toEqual(["A", "B"]);
+      expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Could not unlink the test tag: the scenario still has a test tag for QA-2"));
+    } finally {h.dispose();}
+  });
+
+  it.each([
+    { remaining: "QA-7", added: "QA-2" },
+    { remaining: "QA-2", added: "QA-7" },
+  ])("keeps the Examples link $remaining when saving adds the masked Feature key $added", async ({ remaining, added }) => {
+    const source = `Feature: F\nScenario Outline: A\n  Given <x>\n  @TEST_QA-2 @TEST_${remaining}\n  Examples: paid\n    | x |\n    | y |\n`;
+    const h = await parsedHarness(source, undefined, {
+      keyGrammar: stubAdapter(() => undefined).keyGrammar,
+      catalogue: [{ key: "QA-2", summary: "Verify payment" }, { key: "QA-7", summary: "Verify card" }],
+    });
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const link = h.snapshot().links.find(({ testKey }) => testKey === "QA-2")!;
+    h.doc.save.mockImplementationOnce(async () => {
+      h.setText(`@TEST_${added}\n${h.doc.getText()}`);
+      h.doc.isDirty = false;
+      return true;
+    });
+    try {
+      await h.pick({ kind: "link", link }, { type: "unlink", key: "QA-2" });
+      expect(h.doc.getText()).toBe(`@TEST_${added}\n${source.replace("  @TEST_QA-2 ", "  ")}`);
+      expect(h.rebuild().links.map(({ testKey, scenario }) => [testKey, scenario.kind, scenario.line])).toEqual([
+        [remaining, "examplesBlock", 6],
+      ]);
+      expect(errors).not.toHaveBeenCalled();
+      expect(boardPosts(win.__webviewPanels.at(-1)!).filter(({ type }) => type === "linked").at(-1))
+        .toMatchObject({ rows: [{ key: remaining }] });
+    } finally {h.dispose();}
+  });
+
+  it("removes the Examples linked row when its last direct copy goes and the outline still has the key", async () => {
+    const h = await parsedHarness(
+      "Feature: F\n@TEST_QA-2\nScenario Outline: A\n  Given <x>\n  @TEST_QA-2 @TEST_QA-2\n  Examples: paid\n    | x |\n    | y |\n",
+      undefined, {
+        keyGrammar: stubAdapter(() => undefined).keyGrammar,
+        catalogue: [{ key: "QA-2", summary: "Verify payment" }],
+      }
+    );
+    const errors = vi.spyOn(vscode.window, "showErrorMessage");
+    const link = h.snapshot().links[0]!;
+    expect(link.scenario).toMatchObject({ kind: "examplesBlock", name: "A · paid", line: 6 });
+    try {
+      await h.pick({ kind: "link", link }, { type: "unlink", key: "QA-2" }, { type: "unlink", key: "QA-2" });
+      expect(h.doc.getText()).toBe("Feature: F\n@TEST_QA-2\nScenario Outline: A\n  Given <x>\n  Examples: paid\n    | x |\n    | y |\n");
+      expect(h.rebuild().links.map(({ testKey, scenario }) => [testKey, scenario.kind, scenario.line])).toEqual([
+        ["QA-2", "outline", 3],
+      ]);
+      const linked = boardPosts(win.__webviewPanels.at(-1)!).filter(({ type }) => type === "linked");
+      expect(linked.slice(-2)).toMatchObject([{ rows: [{ key: "QA-2" }] }, { rows: [] }]);
+      expect(errors).not.toHaveBeenCalled();
+    } finally {h.dispose();}
+  });
 
   it.each([
     ["the board", "a blank line"], ["the board", "the Feature"],

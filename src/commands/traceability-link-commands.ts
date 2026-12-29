@@ -16,6 +16,7 @@ import {
   inheritedTestRefusal,
   linkScenarioPicks,
   ownTestKeys,
+  testKeys,
 } from "../traceability/link-scenario";
 import {
   linkedTestsForScenario,
@@ -224,7 +225,19 @@ export class TraceabilityLinkCommands {
       },
       unlink: async (key) => {
         if (!target) {throw new Error(SCENARIO_LOST);}
-        await this.applyTagRemove(target, key, adapter.keyGrammar, (ref) => {target = ref;});
+        const grammar = adapter.keyGrammar;
+        const canonicalKey = grammar.canonicalizeKey(key);
+        let remainsLinked: boolean | undefined;
+        await this.applyTagRemove(target, key, grammar, (saved) => {
+          target = saved?.ref;
+          if (!saved) {return;}
+          const { lines, ref } = saved;
+          remainsLinked = ref.kind === "examplesBlock"
+            ? ownTestKeys(lines, ref.line, grammar).includes(canonicalKey)
+            : testKeys(lines, ref.line, grammar).has(canonicalKey);
+        });
+        if (remainsLinked === undefined) {throw new Error(SCENARIO_LOST);}
+        return remainsLinked;
       },
       logSearchError: (error) =>
         this.logger.warn("Xray remote search failed", { error: errMsg(error) }),
@@ -308,7 +321,7 @@ export class TraceabilityLinkCommands {
     scenario: ScenarioRef,
     key: string,
     grammar: KeyGrammar,
-    onMoved?: (ref: ScenarioRef | undefined) => void
+    onMoved?: Parameters<typeof removeTag>[4]
   ): Promise<"removed"> {
     this.deps.workspaceTrust.require();
     const { outcome, refusal } = await withRefusal((onRefused) =>

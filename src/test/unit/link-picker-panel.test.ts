@@ -62,7 +62,7 @@ function pendingUnlink(rig: FakeHost) {
   const { surface, ui } = begin(rig);
   let resolve!: () => void;
   let reject!: (error: Error) => void;
-  const unlink = new Promise<void>((yes, no) => {resolve = yes; reject = no;});
+  const unlink = new Promise<boolean>((yes, no) => {resolve = () => yes(false); reject = no;});
   const linkExisting = vi.fn().mockResolvedValue(undefined);
   const logUnlinkError = vi.fn();
   const flow = runLinkPickerFlow({

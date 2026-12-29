@@ -134,7 +134,7 @@ function harness(over: Partial<LinkPickerDeps> = {}): Harness {
     openLinked: (key) => opened.push(key),
     unlink: (key) => {
       unlinked.push(key);
-      return Promise.resolve();
+      return Promise.resolve(false);
     },
     logSearchError: (error) => searchErrors.push(error),
     logUnlinkError: (error) => unlinkErrors.push(error),
@@ -180,7 +180,7 @@ describe("runLinkPickerFlow", () => {
 
   it("keeps a closed picker unchanged when an already admitted unlink finishes", async () => {
     let complete!: () => void;
-    const unlink = vi.fn(() => new Promise<void>((resolve) => {complete = resolve;}));
+    const unlink = vi.fn(() => new Promise<boolean>((resolve) => {complete = () => resolve(false);}));
     const h = harness({
       linkedTests: [{ key: "CALC-1", summary: "Checkout" }, { key: "CALC-2" }],
       orphanSuggestions: ORPHANS,
@@ -527,7 +527,7 @@ describe("runLinkPickerFlow", () => {
 
   it("ignores a second Unlink click for the same key while the first edit is in flight", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<boolean>((resolve) => { release = () => resolve(false); });
     const unlinkCalls: string[] = [];
     const h = harness({
       linkedTests: [{ key: "CALC-1", summary: "Login works" }],
@@ -553,8 +553,8 @@ describe("runLinkPickerFlow", () => {
   it("serializes distinct unlinks and waits for them before confirming another test", async () => {
     let completeFirst!: () => void;
     let completeSecond!: () => void;
-    const first = new Promise<void>((resolve) => {completeFirst = resolve;});
-    const second = new Promise<void>((resolve) => {completeSecond = resolve;});
+    const first = new Promise<boolean>((resolve) => {completeFirst = () => resolve(false);});
+    const second = new Promise<boolean>((resolve) => {completeSecond = () => resolve(false);});
     const unlink = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
     const h = harness({
       linkedTests: [{ key: "CALC-1" }, { key: "CALC-2" }, { key: "CALC-3" }],
@@ -581,7 +581,7 @@ describe("runLinkPickerFlow", () => {
 
   it("keeps the picker open for a fresh confirmation when an earlier unlink fails", async () => {
     let refuseEdit!: (error: Error) => void;
-    const edit = new Promise<void>((_resolve, reject) => {refuseEdit = reject;});
+    const edit = new Promise<boolean>((_resolve, reject) => {refuseEdit = reject;});
     const h = harness({
       linkedTests: [{ key: "CALC-1" }],
       orphanSuggestions: ORPHANS,

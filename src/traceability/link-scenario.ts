@@ -94,11 +94,11 @@ function opensExamples(lines: readonly string[], line: number): boolean {
   return EXAMPLES_KEYWORDS.some((keyword) => target.startsWith(keyword));
 }
 
-function inheritedKeys(
+function inheritedKeyScopes(
   lines: readonly string[], line: number, prefix: string, grammar: KeyGrammar, includeFeature = true
-): string[] {
+): { feature: string[]; rule: string[] } {
   if (prefix === grammar.testPrefix && opensExamples(lines, line)) {
-    return [];
+    return { feature: [], rule: [] };
   }
   const fenced = docStringMask(lines);
   let featureLine = 0;
@@ -109,19 +109,62 @@ function inheritedKeys(
     if (includeFeature && trimmed.startsWith(FEATURE_KEYWORD)) {featureLine = i + 1;}
     if (trimmed.startsWith(RULE_KEYWORD)) {ruleLine = i + 1;}
   }
-  return [...new Set([featureLine, ruleLine].flatMap((header) =>
-    tagsAbove(lines, header, prefix, grammar).map(({ key }) => key)
-  ))];
+  return {
+    feature: tagsAbove(lines, featureLine, prefix, grammar).map(({ key }) => key),
+    rule: tagsAbove(lines, ruleLine, prefix, grammar).map(({ key }) => key),
+  };
+}
+
+function inheritedKeys(
+  lines: readonly string[], line: number, prefix: string, grammar: KeyGrammar, includeFeature = true
+): string[] {
+  const { feature, rule } = inheritedKeyScopes(lines, line, prefix, grammar, includeFeature);
+  return [...new Set([...feature, ...rule])];
+}
+
+function enclosingOutlineLine(lines: readonly string[], line: number): number | undefined {
+  if (!opensExamples(lines, line)) {return undefined;}
+  const outline = [...scenarioOutlineLines(lines, docStringMask(lines))].filter((at) => at < line).at(-1);
+  return outline === undefined ? undefined : outline + 1;
+}
+
+/** Test keys newly applied by any enclosing declaration, even if the scenario already carries the key. */
+export function addedInheritedTestKeys(
+  before: { lines: readonly string[]; line: number },
+  after: { lines: readonly string[]; line: number },
+  grammar: KeyGrammar,
+): Set<string> {
+  // A tagged Examples block supplies its own test links in place of the outline's.
+  if (opensExamples(after.lines, after.line) && ownTestKeys(after.lines, after.line, grammar).length > 0) {
+    return new Set();
+  }
+  const scopes = ({ lines, line }: typeof before) => {
+    const outline = enclosingOutlineLine(lines, line);
+    return {
+      ...inheritedKeyScopes(lines, outline ?? line, grammar.testPrefix, grammar),
+      outline: outline === undefined ? [] : ownTestKeys(lines, outline, grammar),
+    };
+  };
+  const previous = scopes(before);
+  const saved = scopes(after);
+  const added = (left: readonly string[], right: readonly string[]): string[] => {
+    const existing = new Set(left);
+    return right.filter((key) => !existing.has(key));
+  };
+  return new Set([
+    ...added(previous.feature, saved.feature),
+    ...added(previous.rule, saved.rule),
+    ...added(previous.outline, saved.outline),
+  ]);
 }
 
 // Every test the scenario is linked to: its own, then those of its Feature and Rule. An Examples block with none
 // of its own takes its outline's.
 export function testKeys(lines: readonly string[], line: number, grammar: KeyGrammar): Set<string> {
   const own = ownTestKeys(lines, line, grammar);
-  const outline = own.length === 0 && opensExamples(lines, line)
-    ? [...scenarioOutlineLines(lines, docStringMask(lines))].filter((at) => at < line).at(-1) : undefined;
+  const outline = own.length === 0 ? enclosingOutlineLine(lines, line) : undefined;
   return outline === undefined ? new Set([...own, ...inheritedKeys(lines, line, grammar.testPrefix, grammar)])
-    : testKeys(lines, outline + 1, grammar);
+    : testKeys(lines, outline, grammar);
 }
 
 export function inheritedTestRefusal(

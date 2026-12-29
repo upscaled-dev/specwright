@@ -56,8 +56,8 @@ export interface LinkPickerDeps {
   createNew(): Promise<void>;
   // Open the linked test in the tracker's browser view. Fire and forget; the dialog stays open.
   openLinked(key: string): void;
-  // Remove the `@TEST_<key>` tag from the scenario. Resolves once the edit has landed.
-  unlink(key: string): Promise<void>;
+  // Remove one direct tag. Return whether the saved scenario still links to this key.
+  unlink(key: string): Promise<boolean>;
   logSearchError(error: unknown): void;
   logUnlinkError(error: unknown): void;
 }
@@ -193,14 +193,15 @@ export function runLinkPickerFlow(deps: LinkPickerDeps): Promise<void> {
       unlinking.add(key);
       const unlink = async (): Promise<boolean> => {
         if (done) {return false;}
+        let remainsLinked: boolean;
         try {
-          await deps.unlink(key);
+          remainsLinked = await deps.unlink(key);
         } catch (error) {
           deps.logUnlinkError(error);
           return false;
         }
         if (!done) {
-          linked = linked.filter((row) => row.key !== key);
+          if (!remainsLinked) {linked = linked.filter((row) => row.key !== key);}
           supersede();
           ui.setLinked(linked);
           showRows(localPicks(query));
