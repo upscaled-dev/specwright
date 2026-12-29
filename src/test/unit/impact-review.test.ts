@@ -430,3 +430,120 @@ it("cannot run a reviewed selection after the tab is closed and replaced during 
   expect(run).not.toHaveBeenCalled();
   expect(hostWindow.__webviewPanels.at(-1)?.webview.__posted).toEqual([]);
 });
+
+it("runs an ordinary scenario matched through a step and ignores unrelated editor buffers", async () => {
+  await fs.writeFile(file, "Feature: Checkout\n  Scenario: Card declined\n    When I pay by card\n    Then a receipt appears\n");
+  Object.assign(hostWorkspace, { textDocuments: [
+    { uri: vscode.Uri.file(file), isDirty: false },
+    { uri: vscode.Uri.file(path.join(root, "unsaved.feature")), isDirty: true },
+  ] });
+  const { open, confirm, run } = command();
+  const { analyze, results, review } = await open();
+  await analyze("receipt");
+  expect(results().rows).toEqual([{
+    label: "Card declined", description: "checkout.feature:2",
+    detail: expect.stringMatching(/receipt.*receipt appears/), available: true,
+  }]);
+  confirm.mockResolvedValueOnce("Run" as never);
+  await review([0]);
+  expect(run.mock.calls[0]?.[0].intent.targets).toMatchObject([
+    { kind: "scenario", scenario: { filePath: file, line: 2, name: "Card declined" } },
+  ]);
+});
+
+it("reports the confirmation cutoff without truncating the actual selection", async () => {
+  await fs.writeFile(file, feature + Array.from({ length: 8 }, (_, n) => `      | Card${n} |\n`).join(""));
+  const { open, confirm, run } = command();
+  const { analyze, results, review } = await open();
+  await analyze();
+  confirm.mockResolvedValueOnce("Run" as never);
+  await review(results().rows.map((_, i) => i));
+  expect(confirm).toHaveBeenCalledWith("Run 10 selected tests?", expect.objectContaining({
+    detail: expect.stringMatching(/And 2 more selected tests\.$/),
+  }), "Run", "Compare suggestions");
+  const targets = run.mock.calls[0]?.[0].intent.targets;
+  expect(targets).toHaveLength(10);
+  expect(targets).toContainEqual(expect.objectContaining({ scenario: expect.objectContaining({ line: 17 }) }));
+});
+
+it("keeps the exact selection when optional comparison cannot use a truncated title", async () => {
+  await fs.writeFile(file, feature.replace("Pay with <card>", "Pay with <card>…"));
+  const { open, confirm, warning, run } = command();
+  const { analyze, review } = await open();
+  await analyze();
+  confirm.mockResolvedValueOnce("Compare suggestions" as never).mockResolvedValueOnce("Run" as never);
+  warning.mockResolvedValueOnce("Back to confirmation" as never);
+  await review([1]);
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining("incomplete or unusable wording"),
+    { modal: true }, "Back to confirmation");
+  expect(run.mock.calls[0]?.[0].intent.targets).toMatchObject([{ scenario: { line: 9 } }]);
+});
+
+it("cannot reveal pending results or submit a previous selection once trust is lost", async () => {
+  const { open, trust, run, confirm } = command();
+  const { analyze, panel, latest, review } = await open();
+  panel.__setViewState(false);
+  await analyze();
+  await trust.dispose();
+  panel.__setViewState(true);
+  expect(latest()).toMatchObject({ type: "notice", message: expect.stringContaining("Trust this workspace") });
+  await review([0], 1);
+  expect(panel.webview.__posted).toHaveLength(2);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+});
+
+it("rejects overlong wording without scanning and permits a corrected query", async () => {
+  const { open } = command();
+  const { analyze, latest, results } = await open();
+  await analyze("payment ".repeat(101));
+  expect(latest()).toMatchObject({ type: "notice", message: expect.stringContaining("100 words") });
+  expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+  await analyze("Visa");
+  expect(results().rows).toMatchObject([{ label: "Pay with Visa" }]);
+});
+
+it("stops when the Run profile is removed and can retry with a restored profile", async () => {
+  const { open, confirm, warning, run } = command();
+  const { analyze, review, latest } = await open();
+  await analyze();
+  confirm.mockResolvedValue("Run" as never);
+  vi.spyOn(provider, "registeredRunProfiles", "get").mockReturnValueOnce([]);
+  await review([0]);
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining("Run unavailable"));
+  expect(latest()).toEqual({ type: "idle" });
+  expect(run).not.toHaveBeenCalled();
+  await review([0]);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it.each(["start", "source validation", "rediscovery"])("cancels the whole run during %s", async phase => {
+  const { open, confirm, run, controller } = command();
+  const { analyze, review, latest } = await open();
+  await analyze();
+  const source = new vscode.CancellationTokenSource();
+  vi.spyOn(vscode.window, "withProgress").mockImplementationOnce((_, task) => task({ report() {} }, source.token));
+  confirm.mockResolvedValueOnce("Run" as never);
+  if (phase === "start") {source.cancel();}
+  if (phase === "source validation") {
+    const realpath = nodeFs.realpath;
+    vi.spyOn(nodeFs, "realpath").mockImplementationOnce(async file => {
+      source.cancel();
+      return realpath(file);
+    });
+  }
+  if (phase === "rediscovery") {
+    const snapshot = provider.overviewSnapshot.bind(provider);
+    vi.spyOn(provider, "overviewSnapshot").mockImplementationOnce(async () => {
+      const result = await snapshot();
+      source.cancel();
+      return result;
+    });
+  }
+  await review([0, 1]);
+  expect(source.token.isCancellationRequested).toBe(true);
+  expect(latest()).toEqual({ type: "idle" });
+  expect(run).not.toHaveBeenCalled();
+  expect(controller.runs).toHaveLength(0);
+  source.dispose();
+});

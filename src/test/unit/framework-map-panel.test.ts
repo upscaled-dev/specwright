@@ -13,7 +13,7 @@ import { graphPath } from "../../framework-map/storage";
 import type { GraphJob } from "../../framework-map/worker-client";
 import { analyzeImpact, bindImpactGraph, reviewCallers } from "../../impact-analysis/index";
 import { FeatureParser } from "../../parsers/feature-parser";
-import type { MapAction, MapGraph, MapMessage } from "../../webview/framework-map-protocol";
+import type { MapAction, MapGraph, MapMessage, MapNode } from "../../webview/framework-map-protocol";
 import { __fireFileWatcher, __resetFileWatchers, window as hostWindow, workspace as hostWorkspace } from "../__mocks__/vscode";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 
@@ -588,6 +588,245 @@ it.each([
     status: "incomplete", current: [], removed: [], unresolved: [{ caller: { title: "Card audit" }, reason: "unresolved-path" }],
     unresolvedCalls: { after: { uninspectedBodies: 1 } },
   });
+});
+
+function linkedSetup(graph: MapGraph, title: string) {
+  const source = graph.nodes.find(node => node.title === title);
+  expect(source).toBeDefined();
+  const targets = new Set(graph.edges.filter(edge => edge.from === source!.id).map(edge => edge.to));
+  return graph.nodes.filter(node => targets.has(node.id) && ["Fixture", "Hook"].includes(node.type))
+    .map(({ file, line, title, callGaps }) => ({ file, line, title, callGaps }));
+}
+
+it("connects a hook to its fixture method and reports unread fixture bodies as automatic gaps", async () => {
+  const fixtures = "support/fixtures.ts";
+  await setupFiles({
+    "playwright.config.ts": configSource("'support/**'"),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    [fixtures]: [
+      "import { createBdd, test as base } from 'playwright-bdd';",
+      "const test = base.extend({",
+      "  async audit({request, ready}, use) { await request.post('/audit'); await use(ready); },",
+      "  ready: [async ({}, use) => use(true), { auto: enabled }],",
+      "  42: [unknownFixture, { auto: false }],",
+      "  get region() { return readRegion(); },",
+      "  endpoint: ['https://checkout.test', { option: true }],",
+      "  retries: 3, flags: { secure: true }, offset: -1,",
+      "  quota: 1n, pattern: /account/, override: null, status: `ready`,",
+      "});",
+      "const { Before } = createBdd(test, { tags: '@checkout' });",
+      "Before('@checkout', async ({ audit, ready, endpoint }) => {});",
+    ].join("\n"),
+    "unrelated.feature": tracked.replace("@checkout", "@other").replace("Card audit", "Outside audit"),
+  });
+  const snapshot = await scanRevision("a");
+  const { graph } = snapshot;
+  const assignment = (line: number, title: string, callGaps?: MapNode["callGaps"]) =>
+    ({ file: fixtures, line, title, callGaps });
+  const unread = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 };
+  expect(linkedSetup(graph, "Card audit")).toEqual([
+    assignment(12, "Before @checkout"),
+    assignment(4, "ready (auto)"),
+    assignment(5, "42 (auto)", unread),
+    assignment(6, "region (auto)", unread),
+  ]);
+  expect(linkedSetup(graph, "Before @checkout")).toEqual([
+    assignment(3, "audit"), assignment(4, "ready (auto)"),
+  ]);
+  expect(linkedSetup(graph, "Outside audit")).toEqual([]);
+  expect(reviewAudit(snapshot, snapshot).current).toMatchObject([{
+    caller: { title: "Card audit" },
+    path: ["scenario:pay.feature:3", "hook:support/fixtures.ts:12:0", "fixture:support/fixtures.ts:3:2",
+      expect.stringMatching(/^request:support\/fixtures\.ts:3:/)],
+  }]);
+});
+
+it("reads overlapping setup globs once and includes each configured test instance", async () => {
+  await setupFiles({
+    "playwright.config.ts": [
+      "import { defineBddConfig } from 'playwright-bdd';",
+      "defineBddConfig({ steps: ['support/*', 'support/**', 'support/*'], importTestFrom: 'support/fixtures.ts' });",
+      "defineBddConfig({ steps: 'support/hooks.ts', importTestFrom: { file: 'support/fixtures.ts', varName: 'other' } });",
+      "defineBddConfig({ steps: 'support/hooks.ts', importTestFrom: null });",
+    ].join("\n"),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/hooks.ts": [
+      "import './setup';",
+      "import { Before } from '@cucumber/cucumber';",
+      "import * as unused from './unused';",
+      "const unknown = () => loadHook();",
+      "Before(unknown());",
+    ].join("\n"),
+    "support/setup.ts": "import './hooks';",
+    "support/unused.ts": "export const title = 'unused';",
+    "support/fixtures.ts": [
+      "import { test as base } from '@playwright/test';",
+      "const register = async ({ request }, use) => { await request.post('/audit'); await use(true); };",
+      "export const test = base.extend({ audit: [register, { auto: true }] });",
+      "export const other = base.extend({ catalog: [async ({ audit }, use) => use(audit), { auto: true }] });",
+    ].join("\n"),
+  });
+  const snapshot = await scanRevision("b");
+  expect(vi.mocked(vscode.workspace.findFiles).mock.calls.map(([glob]) => typeof glob === "string" ? glob : glob.pattern)
+    .filter(pattern => pattern.startsWith("support/")).sort()).toEqual([
+    "support/**/*.{js,mjs,cjs,ts,mts,cts}", "support/*.{js,mjs,cjs,ts,mts,cts}", "support/hooks.ts",
+  ]);
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([
+    { file: "support/hooks.ts", line: 5, title: "Before", callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 } },
+    { file: "support/fixtures.ts", line: 4, title: "catalog (auto)" },
+    { file: "support/fixtures.ts", line: 3, title: "audit (auto)" },
+  ]);
+  expect(reviewAudit(snapshot, snapshot).current).toMatchObject([{
+    caller: { title: "Card audit" }, path: ["scenario:pay.feature:3", "fixture:support/fixtures.ts:3:34",
+      expect.stringMatching(/^request:support\/fixtures\.ts:2:/)],
+  }]);
+});
+
+it.each([
+  ["null options", "null", false],
+  ["undefined options", "undefined", false],
+  ["null world", "{ worldFixture: null }", false],
+  ["undefined world", "{ worldFixture: undefined }", false],
+  ["empty world name", "{ worldFixture: '' }", false],
+  ["opaque options", "assembleOptions()", true],
+  ["spread options", "{ ...extra }", true],
+])("keeps the hook with %s and represents uncertainty in its fixture links", async (_name, options, gap) => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/hooks.ts": [
+      "import { createBdd, test as base } from 'playwright-bdd';",
+      "const test = base.extend({ audit: [async ({ request }, use) => { await request.post('/audit'); await use(true); }, { auto: true }] });",
+      `const { Before } = createBdd(test, ${options});`,
+      "Before(() => {});",
+    ].join("\n"),
+  });
+  const snapshot = await scanRevision("b");
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([
+    { file: "support/hooks.ts", line: 4, title: "Before" },
+    ...(gap ? [{
+      file: "support/hooks.ts", line: 3, title: "Fixtures not read",
+      callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 },
+    }] : []),
+    { file: "support/hooks.ts", line: 2, title: "audit (auto)" },
+  ]);
+  expect(reviewAudit(snapshot, snapshot).current.map(({ caller }) => caller.title)).toEqual(["Card audit"]);
+});
+
+it.each([
+  ["a reassigned binding", "let selected = base; selected = external;", "selected", 3],
+  ["a circular alias", "const selected = alias; const alias = selected;", "selected", 2],
+  ["a conditional test instance", "const selected = flag ? base : other;", "selected", 2],
+  ["a local factory call", "function factory() { return base; }", "factory()", 3],
+  ["a non-extend method", "", "base.configure({})", 3],
+  ["a nonliteral fixture set", "const fixtures = getFixtures();", "base.extend(fixtures)", 3],
+  ["a missing fixture set", "", "base.extend()", 3],
+])("reports an actionable gap for %s", async (_name, binding, argument, line) => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd, test as base } from 'playwright-bdd';",
+      binding,
+      `const { Given } = createBdd(${argument});`,
+      "Given('I pay', async ({ request }) => { await request.post('/audit'); });",
+    ].join("\n"),
+  });
+  const snapshot = await scanRevision("b");
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([{
+    file: "checkout.steps.ts", line, title: "Fixtures not read",
+    callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 },
+  }]);
+  expect(reviewAudit(snapshot, snapshot).current.map(({ caller }) => caller.title)).toEqual(["Card audit"]);
+});
+
+it("follows re-exported Playwright test and mergeTests without attaching fixtures from the wrong instance", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test as base, combine } from './support/barrel';",
+      "const first = base.extend({ audit: [async ({ request }, use) => { await request.post('/audit'); await use(true); }, { auto: true }] });",
+      "const other = base.extend({ audit: [async ({ request }, use) => { await request.post('/outside'); await use(true); }, { auto: true }] });",
+      "const selected = combine(undefined, null, first);",
+      "const { Given } = createBdd(selected);",
+      "Given('I pay', () => {});",
+    ].join("\n"),
+    "support/barrel.ts": "export { test, mergeTests as combine } from '@playwright/test';",
+  });
+  const snapshot = await scanRevision("b");
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([
+    { file: "checkout.steps.ts", line: 3, title: "audit (auto)" },
+  ]);
+  expect(reviewAudit(snapshot, snapshot).current.map(({ caller }) => caller.title)).toEqual(["Card audit"]);
+  expect(snapshot.graph.nodes.some(({ title }) => title === "POST /outside")).toBe(false);
+});
+
+it("keeps discovered hooks when another setup glob cannot be read", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource("['../outside', 'support/hooks.ts']"),
+    "checkout.steps.ts": "Given('I pay', () => {});",
+    "support/hooks.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "const { Before } = createBdd();",
+      `Before(${auditCall});`,
+    ].join("\n"),
+  });
+  const snapshot = await scanRevision("b");
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([
+    { file: "playwright.config.ts", line: 2, title: "Hooks not read",
+      callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 } },
+    { file: "support/hooks.ts", line: 3, title: "Before" },
+  ]);
+  expect(reviewAudit(snapshot, snapshot)).toMatchObject({
+    status: "incomplete", current: [{ caller: { title: "Card audit" } }],
+  });
+});
+
+it("accepts only a relative file and a static export name for the configured test", async () => {
+  await setupFiles({
+    "playwright.config.ts": [
+      "import { defineBddConfig } from 'playwright-bdd';",
+      "defineBddConfig({ steps: [], importTestFrom: '/outside/fixtures.ts' });",
+      "defineBddConfig({ steps: [], importTestFrom: { file: './support/fixtures.ts', varName: testExport } });",
+    ].join("\n"),
+    "checkout.steps.ts": "Given('I pay', async ({ request }) => { await request.post('/audit'); });",
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({ unsafe: [async ({}, use) => use(true), { auto: true }] });",
+    ].join("\n"),
+  });
+  const snapshot = await scanRevision("b");
+  const callGaps = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 };
+  expect(linkedSetup(snapshot.graph, "Card audit").sort((a, b) => a.line - b.line)).toEqual([
+    { file: "playwright.config.ts", line: 2, title: "Fixtures not read", callGaps },
+    { file: "playwright.config.ts", line: 3, title: "Fixtures not read", callGaps },
+  ]);
+  expect(reviewAudit(snapshot, snapshot).current.map(({ caller }) => caller.title)).toEqual(["Card audit"]);
+});
+
+it("leaves setup unread for an indirect imported step but keeps a Cucumber step independent", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource(),
+    "checkout.steps.ts": [
+      "import { Given } from './support/custom';",
+      "Given('I pay', () => {});",
+      "Given('an unreferenced step', () => {});",
+    ].join("\n"),
+    "support/custom.ts": "export { Given } from '@cucumber/cucumber';",
+    "cucumber.steps.ts": [
+      "import { Given } from '@cucumber/cucumber';",
+      `Given('I reconcile', ${auditCall});`,
+    ].join("\n"),
+    "reconcile.feature": tracked.replace("I pay", "I reconcile").replace("Card audit", "Reconcile audit")
+      .replace("@SW_CASE_pay", "@SW_CASE_reconcile"),
+  });
+  const snapshot = await scanRevision("b");
+  expect(linkedSetup(snapshot.graph, "Card audit")).toEqual([{
+    file: "checkout.steps.ts", line: 2, title: "Fixtures not read",
+    callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 },
+  }]);
+  expect(linkedSetup(snapshot.graph, "Reconcile audit")).toEqual([]);
+  expect(reviewAudit(snapshot, snapshot).current.map(({ caller }) => caller.title)).toEqual(["Reconcile audit"]);
 });
 
 afterEach(async () => {

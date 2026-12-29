@@ -135,6 +135,13 @@ it("reconnects the reviewed Visa row through a full Framework Map export after i
     const moved = await exportMap("c", movedFile, [amex, visa]);
     const oldVisa = { id: "scenario:checkout.feature:7", title: "Authorise Visa", file: beforeFile, line: 7 };
     const request = jsonFile("review", JSON.stringify({ source: before.source, nodeIds: [oldVisa.id] }));
+    for (const invalid of [
+      { source: { ...before.source, revision: "HEAD" }, nodeIds: [oldVisa.id] },
+      { source: before.source, nodeIds: [oldVisa.id, oldVisa.id] },
+    ]) {
+      const bad = jsonFile("invalid", JSON.stringify(invalid));
+      expect(() => runImpact(["--review-moves", before.bound, swapped.bound, bad])).toThrow(/source proof|unique reviewed node IDs/);
+    }
     const oldLink = jsonFile("original-impact", JSON.stringify({
       source: before.source, requirements: [{ id: "PAY-1", text: "authorise card", linked: [oldVisa.id] }],
     }));
@@ -150,7 +157,7 @@ it("reconnects the reviewed Visa row through a full Framework Map export after i
         schemaVersion: 1, scope: "example-moves", beforeSource: before.source, source: after.source,
         results: [{ status: "resolved", before: oldVisa, after: afterVisa }],
       });
-      expect(run("--review-moves", before.bound, after.bound, request).stdout).toBe(review.stdout);
+      expect(runImpact(["--review-moves", before.bound, after.bound, request])).toBe(review.stdout);
       const impactRequest = jsonFile("new-impact", JSON.stringify({
         source: report.source,
         requirements: [{ id: "PAY-1", text: "authorise card", linked: [report.results[0].after.id] }],
@@ -230,6 +237,7 @@ it("reports a deleted caller separately from surviving and new callers in two fu
     const missing = jsonFile("missing", JSON.stringify({ before: null, after: after.reviewed }));
     const afterOnly = run("--review-callers", "-", after.file, missing);
     expect(afterOnly).toMatchObject({ status: 0, stderr: "" });
+    expect(runImpact(["--review-callers", "-", after.file, missing])).toBe(afterOnly.stdout);
     expect(JSON.parse(afterOnly.stdout)).toMatchObject({
       status: "incomplete", reasons: ["missing-before"], current: report.current, removed: [], unresolved: [],
     });
@@ -1125,9 +1133,16 @@ it("compares optional suggestions across pages of a populated impact report", as
       }
       if (page === 2) {expect(primary.results[0].linked).toEqual(["AC1"]);}
       expect(JSON.parse(compared.stdout)).toEqual({ ...primary, suggestionComparison: expected });
+      expect(runImpact([map, input, "--compare-suggestions"])).toBe(compared.stdout);
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it.each(["--review-moves", "--review-callers"])("requires both revisions and a review file for %s", mode => {
+  for (const files of [[], ["before"], ["before", "after"], ["before", "after", "request", "extra"]]) {
+    expect(() => runImpact([mode, ...files])).toThrow(`Usage: node impact.cjs ${mode}`);
   }
 });
 
@@ -1197,9 +1212,21 @@ it("uses the report size limit without discarding primary rows for optional mode
       }));
       writeFileSync(map, JSON.stringify({ ...sample, nodes, edges: [] }));
     }
-    const run = (flag = "--group-wording") => spawnSync(process.execPath, [cli, map, input, flag], {
-      cwd, encoding: "utf8", maxBuffer: maxGraphBytes + 1024, timeout: 10000,
-    });
+    // The embedded command and the bundled CLI must agree on both the retained rows and where the warning goes.
+    const run = (flag = "--group-wording") => {
+      const args = [map, input, flag];
+      const bundled = spawnSync(process.execPath, [cli, ...args], {
+        cwd, encoding: "utf8", maxBuffer: maxGraphBytes + 1024, timeout: 10000,
+      });
+      const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+      try {
+        expect(runImpact(args)).toBe(bundled.stdout);
+        expect(stderr.mock.calls.map(([text]) => text).join("")).toBe(bundled.stderr);
+      } finally {
+        stderr.mockRestore();
+      }
+      return bundled;
+    };
     populate(0);
     const compact = `${JSON.stringify(JSON.parse(runImpact([map, input])))}\n`;
     const appearances = compact.split('"row0"').length - 1;

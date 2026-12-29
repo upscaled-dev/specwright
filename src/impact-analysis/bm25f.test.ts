@@ -203,3 +203,17 @@ it("makes the whole trial unavailable if compact witnesses still exceed the evid
   expect(report.comparison?.bm25f).toEqual({ status: "unavailable" });
   expect(report.warnings).toContain("BM25F comparison limit reached. Narrow the map or requirements and retry.");
 });
+
+it("cites the first matching step once and limits the evidence to four distinct terms", () => {
+  const source = graph([
+    node("refund", "Scenario", "Refund"),
+    node("first", "Step", "issue card payment receipt for customer", 2),
+    node("second", "Step", "email customer receipt", 3),
+  ], [["refund", "first"], ["refund", "second"]]);
+  const index = fieldSearch(impactGraph(source))!;
+  const clause = index.search("issue card payment receipt customer email")!;
+  const matches = index.witnesses(source.nodes[0]!, [clause])!;
+  expect([...matches.get(clause)!.values()]).toEqual([{
+    field: "Step", terms: ["issue", "card", "payment", "receipt"], file: "checkout.feature", line: 2,
+  }]);
+});

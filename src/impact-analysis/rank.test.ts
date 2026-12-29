@@ -567,3 +567,19 @@ it.each([["CheckoutV2", "CheckoutV2 opens"], ["PayPal", "PayPal opens"]])("accep
     })] }),
   ]);
 });
+
+it("keeps correction evidence stable when two misspellings repair to the same word or title", () => {
+  const data: MapGraph = {
+    schemaVersion: 1, scope: "full", edges: [],
+    nodes: [node("card", "payments accounts"), node("other", "payrolladministration")],
+  };
+  for (const text of ["paymentz paymentx accountx", "accountx paymentx paymentz"]) {
+    const report = analyzeImpact(data, { requirements: [{ id: "AC1", text }] });
+    expect(report.results).toMatchObject([{
+      scenario: { id: "card" },
+      evidence: [{ signals: [expect.objectContaining({
+        method: "trigram", correction: { source: "accountx", term: "accounts", similarity: 0.75 },
+      })] }],
+    }]);
+  }
+});

@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { textIndexLimits } from "../framework-map/search";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { analyzeImpact, bindImpactGraph, rankImpact } from "./index";
 
@@ -107,5 +108,34 @@ it("keeps the available baseline when the trial reaches the token limit and with
       ...report, suggestionComparison: { status: "unavailable", reason }, warnings: [...report.warnings, warning],
     });
     expect(report.total).toBe(reason === "budget" ? map.nodes.length : 0);
+  }
+});
+
+it("never returns partial rankings or field evidence when a comparison runs out of work", () => {
+  const ranking = rankImpact(graph(["Refund card", "Refund bank"]), {
+    requirements: [{ id: "AC1", before: "Refund card", after: "Refund bank" }],
+  });
+  const compare = () => [ranking.compareSuggestions(), ranking.comparison(2).bm25f] as const;
+  const complete = compare();
+  expect(complete[0]).toMatchObject({ status: "available", total: 2 });
+  expect(complete[1]).toMatchObject({ status: "available", results: [expect.anything(), expect.anything()] });
+  const original = textIndexLimits.work;
+  try {
+    // Try every interruption point on this small input, including the last evidence lookup.
+    for (let work = 0; work <= 100; work++) {
+      Object.assign(textIndexLimits, { work });
+      const current = compare();
+      for (const [i, result] of current.entries()) {
+        if (result?.status === "available") {expect(result).toEqual(complete[i]);}
+        else {
+          expect(result).toMatchObject({ status: "unavailable" });
+          expect(result).not.toHaveProperty("results");
+          expect(result).not.toHaveProperty("mmr");
+        }
+      }
+    }
+    expect(compare()).toEqual(complete);
+  } finally {
+    Object.assign(textIndexLimits, { work: original });
   }
 });
