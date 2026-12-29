@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { isScenario } from "../framework-map/browser";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { exact, record } from "../webview/protocol-validation";
 import { sourceWarningRules } from "./changes";
-import { rankImpact, type ImpactRequest } from "./index";
+import { prepareImpactRanking, rankImpact, type ImpactRequest } from "./index";
 import { constraintGroups, maxObservationBytes, utcTimestamp } from "./input";
 import { rankOrder, rankWindow, sourceOrder } from "./rank";
 import { sameImpactSource, type ImpactGraph, type ImpactRevision } from "./snapshot";
@@ -78,10 +78,21 @@ function gradeLaterDefects(
   return { total: results.length, ...tested, missingTest, unknown, results };
 }
 
-function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, asOf?: string) {
-  const timeframe = asOf === undefined ? undefined : { asOf, cutoff: replayCutoff(asOf) };
-  const ranking = rankImpact(input, request, revision);
-  const { graph, source } = ranking;
+function replayTimeframe(asOf?: string) {
+  return asOf === undefined ? undefined : { asOf, cutoff: replayCutoff(asOf) };
+}
+
+function mapHashPrefix(graph: MapGraph) {
+  // Preserve the bytes of the compact snapshot array, starting with the map.
+  return createHash("sha256").update(`[${JSON.stringify(graph)},`);
+}
+
+function prepareReplay(
+  ranking: ReturnType<typeof rankImpact>, request: ImpactRequest, revision: ImpactRevision | undefined,
+  timeframe: ReturnType<typeof replayTimeframe>, prefix?: Hash,
+) {
+  const { graph } = ranking;
+  const source = ranking.source && { ...ranking.source };
   const { requirements, changes, changedNodeIds, synonyms, constraints } = request;
   const mapped = ranking.candidates.filter(row => row.mapped);
   const ids = (rows: typeof ranking.candidates) => rows.map(({ node }) => node.id);
@@ -95,15 +106,22 @@ function prepareReplay(input: ImpactGraph, request: ImpactRequest, revision?: Im
   const mappedIds = ids(mapped);
   const suggestionIds = suggestions.selected.map(({ id }) => id);
   const dated = timeframe ? [timeframe.asOf, mappedIds, suggestionIds] : [];
-  const snapshot = createHash("sha256").update(JSON.stringify([
-    graph, requirements, changes, changedNodeIds, synonyms, revision, ...dated, ...(source ? [source] : []),
+  const tail = JSON.stringify([
+    requirements, changes, changedNodeIds, synonyms, revision, ...dated, ...(source ? [source] : []),
     ...(constraints ? [constraintGroups.map((group) => constraints[group])] : []),
-  ])).digest("hex");
+  ]);
+  const snapshot = (prefix?.copy() ?? mapHashPrefix(graph)).update(tail.slice(1)).digest("hex");
   let methods: ReturnType<typeof ranking.comparison> | undefined;
   return {
-    graph, source, timeframe, revision, ranking, snapshot, linkedIds, mappedIds, suggestionIds, tiedIds, suggestionTie: suggestions.tie,
+    graph, source, timeframe, revision: revision && { ...revision }, ranking, snapshot,
+    linkedIds, mappedIds, suggestionIds, tiedIds, suggestionTie: suggestions.tie,
     comparisons: () => methods ??= ranking.comparison(replayLimit),
   };
+}
+
+function prepareSingleReplay(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, asOf?: string) {
+  const timeframe = replayTimeframe(asOf);
+  return prepareReplay(rankImpact(input, request, revision, timeframe !== undefined), request, revision, timeframe);
 }
 
 /** Rank once, before consulting later outcomes. Keep every mapped caller regardless of the display page. */
@@ -186,7 +204,7 @@ function evaluateReplay(prepared: ReturnType<typeof prepareReplay>, labels?: unk
   }
   return {
     snapshot, source, revision, warnings: fielded?.status === "unavailable" ? [...warnings, fielded.warning] : warnings,
-    unresolved, unresolvedCalls, missingTests,
+    unresolved: { ...unresolved }, unresolvedCalls: unresolvedCalls && { ...unresolvedCalls }, missingTests,
     labels: { cases: cases.size, relevant: relevant.size, irrelevant: irrelevant.size,
       unreviewed: cases.size - relevant.size - irrelevant.size },
     links: measure(linkedIds),
@@ -234,14 +252,31 @@ function datedReport<Report extends { snapshot: string; missingTests: unknown },
   return { snapshot, asOf, ...results, laterDefects };
 }
 
+/** Capture one map for a series of independent replay requests. */
+export function prepareImpactReplay(graph: ImpactGraph) {
+  const prepared = prepareImpactRanking(graph);
+  const prefix = mapHashPrefix(prepared.graph);
+  return {
+    replay(request: ImpactRequest, labels?: unknown, revision?: ImpactRevision) {
+      return publicReport(evaluateReplay(prepareReplay(prepared.rank(request, revision), request, revision, undefined, prefix), labels));
+    },
+    datedReplay(request: ImpactRequest, asOf: string, labels?: unknown, revision?: ImpactRevision) {
+      const timeframe = replayTimeframe(asOf);
+      const ranking = prepared.rank(request, revision, timeframe !== undefined);
+      const replay = evaluateReplay(prepareReplay(ranking, request, revision, timeframe, prefix), labels);
+      return datedReport(publicReport(replay), asOf, replay.laterDefects);
+    },
+  };
+}
+
 export function replayImpact(graph: ImpactGraph, request: ImpactRequest, labels?: unknown, revision?: ImpactRevision) {
-  return publicReport(evaluateReplay(prepareReplay(graph, request, revision), labels));
+  return publicReport(evaluateReplay(prepareSingleReplay(graph, request, revision), labels));
 }
 
 export function datedReplayImpact(
   graph: ImpactGraph, request: ImpactRequest, asOf: string, labels?: unknown, revision?: ImpactRevision,
 ) {
-  const replay = evaluateReplay(prepareReplay(graph, request, revision, asOf), labels);
+  const replay = evaluateReplay(prepareSingleReplay(graph, request, revision, asOf), labels);
   return datedReport(publicReport(replay), asOf, replay.laterDefects);
 }
 
@@ -390,7 +425,7 @@ function measureBenchmark(
   graph: ImpactGraph, request: ImpactRequest, labels: unknown, revision?: ImpactRevision, observations?: unknown, asOf?: string,
 ) {
   const start = performance.now();
-  const prepared = prepareReplay(graph, request, revision, asOf);
+  const prepared = prepareSingleReplay(graph, request, revision, asOf);
   return finishBenchmark(prepared.graph, evaluateReplay(prepared, labels), start, observations);
 }
 
@@ -490,7 +525,7 @@ export function pilotImpact(
   graph: ImpactGraph, request: ImpactRequest, form?: unknown, revision?: ImpactRevision, asOf?: string,
 ) {
   const start = performance.now();
-  const prepared = prepareReplay(graph, request, revision, asOf);
+  const prepared = prepareSingleReplay(graph, request, revision, asOf);
   const template = pilotTemplate(prepared);
   if (form === undefined) {return template;}
   const { labels, observations } = pilotReview(form, template);

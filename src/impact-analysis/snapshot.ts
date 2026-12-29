@@ -42,32 +42,45 @@ export function bindImpactGraph(graph: MapGraph, repositoryId: string, revision:
   return { graph, source: { repositoryId, revision, graphFingerprint: fingerprint(graph) } };
 }
 
+export function checkImpactSource(
+  source: ImpactSource | undefined, proof: ImpactSource | undefined, hasNodeIds: boolean, revision?: ImpactRevision, dated = false,
+) {
+  if (!source) {
+    if (dated && revision !== undefined) {
+      throw new Error("Dated Git evaluation requires a graph bound to the Git head. Use --bind-graph.");
+    }
+    if (hasNodeIds || proof !== undefined) {
+      throw new Error("Explicit node IDs and source proof require a bound impact graph. Use --bind-graph.");
+    }
+    return;
+  }
+  if (revision !== undefined && (!record(revision) || !exact(revision, ["base", "head"])
+    || !isFullCommitId(revision.base) || revision.head !== source.revision)) {
+    throw new Error("The graph source revision must match the Git head. Use two full commit IDs.");
+  }
+  if (hasNodeIds && proof === undefined) {
+    throw new Error("Explicit node IDs require the source proof from the original bound graph where those IDs were reviewed.");
+  }
+  if (proof !== undefined && !sameImpactSource(proof, source)) {
+    throw new Error("The request source does not match this graph. Check the repository, revision and graph fingerprint.");
+  }
+}
+
 export function resolveImpactGraph(
-  input: ImpactGraph, proof: ImpactSource | undefined, hasNodeIds: boolean, revision?: ImpactRevision,
+  input: ImpactGraph, proof: ImpactSource | undefined, hasNodeIds: boolean, revision?: ImpactRevision, dated = false,
 ) {
   if (record(input) && ("source" in input || "graph" in input)) {
     const { graph, source } = input;
     if (!exact(input, ["graph", "source"]) || !isImpactSource(source)) {
       throw new Error("Expected a bound impact graph with a valid source identity.");
     }
-    if (revision !== undefined && (!record(revision) || !exact(revision, ["base", "head"])
-      || !isFullCommitId(revision.base) || revision.head !== source.revision)) {
-      throw new Error("The graph source revision must match the Git head. Use two full commit IDs.");
-    }
-    if (hasNodeIds && proof === undefined) {
-      throw new Error("Explicit node IDs require the source proof from the original bound graph where those IDs were reviewed.");
-    }
-    if (proof !== undefined && !sameImpactSource(proof, source)) {
-      throw new Error("The request source does not match this graph. Check the repository, revision and graph fingerprint.");
-    }
+    checkImpactSource(source, proof, hasNodeIds, revision);
     if (source.graphFingerprint !== fingerprint(graph)) {
       throw new Error("The bound impact graph content does not match its source fingerprint.");
     }
     return { graph, source };
   }
   serializeGraph(input as MapGraph);
-  if (hasNodeIds || proof !== undefined) {
-    throw new Error("Explicit node IDs and source proof require a bound impact graph. Use --bind-graph.");
-  }
+  checkImpactSource(undefined, proof, hasNodeIds, revision, dated);
   return { graph: input as MapGraph, source: undefined };
 }

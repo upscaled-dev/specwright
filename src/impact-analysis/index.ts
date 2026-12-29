@@ -1,13 +1,13 @@
 import { isScenario } from "../framework-map/browser";
 import { ranks } from "../framework-map/search";
-import type { MapNode } from "../webview/framework-map-protocol";
+import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { fieldComparison } from "./bm25f";
 import { booleanFilter, booleanLimitWarning } from "./boolean";
 import { inspectSourceChanges } from "./changes";
 import { impactRequest, requirementSides, type ImpactRequest } from "./input";
 import { phraseIndex } from "./phrases";
 import { impactGraph, rankOrder, rankWindow, sourceOrder } from "./rank";
-import { resolveImpactGraph, type ImpactGraph, type ImpactRevision } from "./snapshot";
+import { checkImpactSource, resolveImpactGraph, type ImpactGraph, type ImpactRevision, type ImpactSource } from "./snapshot";
 import { credentialWarning, termSearch } from "./terms";
 import { groupByWording, wordingBudgetWarning } from "./wording-groups";
 
@@ -16,11 +16,45 @@ export { bindImpactGraph, type ImpactGraph, type ImpactSource } from "./snapshot
 export { reviewExampleMoves } from "./example-moves";
 export { reviewCallers } from "./caller-review";
 
-export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision) {
-  const { source: proof, requirements, synonyms, constraints, changedNodeIds, changes, page, pageSize } = impactRequest(request);
-  const hasNodeIds = changedNodeIds.length > 0 || requirements.some(({ linked }) => linked?.length);
-  const { graph, source } = resolveImpactGraph(input, proof, hasNodeIds, revision);
+function referencesNodes({ changedNodeIds, requirements }: ReturnType<typeof impactRequest>) {
+  return changedNodeIds.length > 0 || requirements.some(({ linked }) => linked?.length);
+}
+
+export function rankImpact(input: ImpactGraph, request: ImpactRequest, revision?: ImpactRevision, dated = false) {
+  const parsed = impactRequest(request);
+  const { graph, source } = resolveImpactGraph(input, parsed.source, referencesNodes(parsed), revision, dated);
+  return rankIndexed(graph, source, impactGraph(graph), parsed);
+}
+
+export function prepareImpactRanking(input: ImpactGraph) {
+  const { graph, source } = resolveImpactGraph(structuredClone(input), undefined, false);
+  for (const node of graph.nodes) {
+    Object.freeze(node.caseIdentity);
+    Object.freeze(node.callGaps);
+    Object.freeze(node);
+  }
+  for (const edge of graph.edges) {Object.freeze(edge);}
+  Object.freeze(graph.nodes);
+  Object.freeze(graph.edges);
+  Object.freeze(graph);
+  Object.freeze(source);
   const indexed = impactGraph(graph);
+  Object.freeze(indexed.unresolved);
+  Object.freeze(indexed.callGaps?.counts);
+  return {
+    graph,
+    rank(request: ImpactRequest, revision?: ImpactRevision, dated = false) {
+      const parsed = impactRequest(request);
+      checkImpactSource(source, parsed.source, referencesNodes(parsed), revision, dated);
+      return rankIndexed(graph, source, indexed, parsed);
+    },
+  };
+}
+
+function rankIndexed(
+  graph: MapGraph, source: ImpactSource | undefined, indexed: ReturnType<typeof impactGraph>,
+  { requirements, synonyms, constraints, changedNodeIds, changes, page, pageSize }: ReturnType<typeof impactRequest>,
+) {
   const { index, scenarios, unresolved, callGaps, callers, rank } = indexed;
   const nodeFor = (id: string) => {
     const node = index.nodes.get(id);

@@ -156,7 +156,8 @@ export function run(args: string[]) {
     if (!input || !repositoryId || !revision || options.length !== 2) {
       throw new Error("Usage: node impact.cjs --bind-graph graph.json REPOSITORY_ID FULL_REVISION");
     }
-    return graphJson(bindImpactGraph(readJson(input, maxGraphBytes) as MapGraph, repositoryId, revision));
+    const bound = bindImpactGraph(readJson(input, maxGraphBytes) as MapGraph, repositoryId, revision);
+    return tryGraphJson(bound) ?? graphJson(bound, 0);
   }
   if (map === "--review-moves") {
     const [after, request] = options;

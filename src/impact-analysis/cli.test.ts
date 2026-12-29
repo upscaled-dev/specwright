@@ -69,6 +69,34 @@ it("links the parsed case from its bound export and rejects a new case at the sa
   }
 });
 
+it("binds a full map whose formatted wrapper would exceed the snapshot limit", () => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "impact-large-binding-"));
+  try {
+    const graph: MapGraph = {
+      schemaVersion: 1, scope: "full", edges: [],
+      nodes: Array.from({ length: 4096 }, (_, i) => ({
+        id: `checkout-${i}`, type: "Scenario", title: "", file: "checkout.feature", line: i + 1,
+      })),
+    };
+    const titleLength = Math.floor((maxGraphBytes - Buffer.byteLength(serializeGraph(graph))) / graph.nodes.length);
+    for (const node of graph.nodes) {node.title = "x".repeat(titleLength);}
+    const revision = "a".repeat(40);
+    const bound = bindImpactGraph(graph, "checkout", revision);
+    expect(Buffer.byteLength(JSON.stringify(bound, null, 2))).toBeGreaterThan(maxGraphBytes);
+    const input = path.join(cwd, "graph.json");
+    writeFileSync(input, serializeGraph(graph));
+
+    const result = runImpact(["--bind-graph", input, "checkout", revision]);
+    expect(Buffer.byteLength(result)).toBeLessThanOrEqual(maxGraphBytes);
+    const decoded = JSON.parse(result);
+    expect(decoded.source).toEqual(bound.source);
+    expect(decoded.graph.nodes).toHaveLength(graph.nodes.length);
+    expect(decoded.graph.nodes.at(-1)).toEqual(graph.nodes.at(-1));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 it("reconnects the reviewed Visa row through a full Framework Map export after it swaps with Amex", async () => {
   const cwd = mkdtempSync(path.join(tmpdir(), "impact-moves-"));
   try {
@@ -518,10 +546,21 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     expect(benchmark).toMatchObject({ cases: 3, unresolvedChangedFiles: 0 });
     const cutoff = "2026-12-01T12:00:01.000Z";
     const datedArgs = ["--git", base, head, "--as-of", cutoff];
+    for (const options of [["--replay"], ["--benchmark", labels], ["--pilot"]]) {
+      expect(run(...datedArgs, ...options)).toMatchObject({
+        status: 1, stdout: "", stderr: expect.stringContaining("Use --bind-graph"),
+      });
+    }
+    const binding = spawnSync(process.execPath, [cli, "--bind-graph", map, "checkout", head], {
+      cwd, env, encoding: "utf8", timeout: 10000,
+    });
+    expect(binding).toMatchObject({ status: 0, stderr: "" });
+    const { source } = JSON.parse(binding.stdout);
+    writeFileSync(map, binding.stdout);
     const dated = run(...datedArgs, "--replay");
     expect(dated).toMatchObject({ status: 0, stderr: "" });
     const datedTemplate = JSON.parse(dated.stdout);
-    expect(datedTemplate).toMatchObject({ asOf: cutoff, laterDefects: [] });
+    expect(datedTemplate).toMatchObject({ source: { ...source, revision: head }, asOf: cutoff, laterDefects: [] });
     writeFileSync(labels, JSON.stringify({
       ...datedTemplate,
       laterDefects: [{ id: "SHOP-320", reportedAt: "2026-12-01T12:00:01.001Z", reproducers: [visa] }],
@@ -534,7 +573,7 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     const graded = run(...datedArgs, "--benchmark", labels, observations);
     expect(graded).toMatchObject({ status: 0, stderr: "" });
     expect(JSON.parse(graded.stdout)).toMatchObject({
-      asOf: cutoff, revision: { base, head }, benchmark: {
+      source, asOf: cutoff, revision: { base, head }, benchmark: {
         cases: 3,
         warningQuality: {
           notifications: "disabled",
@@ -549,7 +588,10 @@ it.each(["sha1", "sha256"])("compares full %s commit IDs and prints no report on
     const blinded = run(...datedArgs, "--pilot");
     expect(blinded).toMatchObject({ status: 0, stderr: "" });
     const pilot = JSON.parse(blinded.stdout);
-    expect(pilot).toMatchObject({ asOf: cutoff, revision: { base, head }, changedFiles: ["checkout.ts"], laterDefects: [] });
+    expect(pilot).toMatchObject({
+      source, asOf: cutoff, revision: { base, head }, changedFiles: ["checkout.ts"], laterDefects: [],
+      cases: expect.arrayContaining([{ id: visa, title: "Order with Visa", type: "Example", file: "checkout.feature", line: 7, relevant: null }]),
+    });
     expect(pilot).not.toHaveProperty("missingTests");
     expect(pilot).not.toHaveProperty("warnings");
     const pilotFile = path.join(cwd, "pilot.json");

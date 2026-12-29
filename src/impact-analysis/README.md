@@ -224,6 +224,8 @@ node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/e
 
 In this example the payment change has two relevant callers. The refund suggestion adds one irrelevant case, dropping precision from 1 to 2/3 without improving recall. A synthetic defect without a test is counted separately. Inspect warnings before drawing conclusions from incomplete maps.
 
+To evaluate several changes against one map in TypeScript, call `prepareImpactReplay(graph)` from [replay.ts](replay.ts). Call its `replay(request, labels?, revision?)` or `datedReplay(request, asOf, labels?, revision?)` method for each change. The session captures the map and builds its index once. Each call checks its own request, source proof, Git revisions and labels. Create a new session for a new map export.
+
 ### Compare methods
 
 The labelled report's `comparison` uses one snapshot and the same labels for every method. Each text method adds reciprocal rank contributions across criteria and lists the first ten IDs and outcomes in rank order. Replay orders equal scores by file, line and node ID. The regular paged impact report uses graph order for equal scores. A replay window that splits a tied group includes `tie.size` for the whole group and `tie.taken` for the members shown. This applies to `suggestions` and to both the main and `additional` windows in `comparison`. `missed` counts all relevant cases outside the window and `missedIds` shows up to ten in label order. `comparison.links` and `comparison.changedPaths` each show up to ten IDs and report `omitted`, the count beyond that limit.
@@ -258,7 +260,7 @@ A request with only code changes has empty text windows. A title index limit war
 
 ### Grade defects reported after a cutoff
 
-Put `--as-of` before `--replay` or `--benchmark`. Use UTC with milliseconds, in the form `YYYY-MM-DDTHH:mm:ss.sssZ`. With Git, place `--git BASE HEAD` first. Both commits must have a stored committer timestamp at or before the cutoff.
+Put `--as-of` before `--replay`, `--benchmark` or `--pilot`. Use UTC with milliseconds, in the form `YYYY-MM-DDTHH:mm:ss.sssZ`. With Git, place `--git BASE HEAD` first. Both commits must have a stored committer timestamp at or before the cutoff. Export the map at `HEAD` and run `node out/impact.cjs --bind-graph graph.json REPOSITORY_ID HEAD > bound.json`. Use the full head commit ID in both commands and pass `bound.json` to each dated Git evaluation.
 
 ```sh
 node out/impact.cjs src/impact-analysis/example/graph.json src/impact-analysis/example/request.json \

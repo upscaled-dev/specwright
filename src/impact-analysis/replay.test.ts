@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { expect, expectTypeOf, it, vi } from "vitest";
+import * as storage from "../framework-map/storage";
 import type { MapGraph } from "../webview/framework-map-protocol";
 import { run } from "./cli";
 import sample from "./example/graph.json";
@@ -8,7 +9,8 @@ import labels from "./example/labels.json";
 import datedLabels from "./example/later-defect-labels.json";
 import request from "./example/request.json";
 import * as ranking from "./index";
-import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, replayImpact } from "./replay";
+import * as graphRanking from "./rank";
+import { benchmarkImpact, datedBenchmarkImpact, datedReplayImpact, pilotImpact, prepareImpactReplay, replayImpact } from "./replay";
 
 const graph = sample as MapGraph;
 const input = ["graph", "request"].map(name => path.join(__dirname, "example", name + ".json"));
@@ -63,16 +65,17 @@ it("validates immutable pilot metadata, case order, and editable judgments", () 
   expect(() => score({ ...form, warningJudgments: [{ ...judgment, file: "different.ts" }] })).toThrow(/changed source file/);
   expect(() => score({ ...form, missingTests: ["A", "A"] })).toThrow(/Duplicate review label/);
 
-  const revision = { base: "a", head: "b" };
-  const dated = pilotImpact(graph, request, undefined, revision, cutoff);
-  expect(pilotImpact(graph, request, { ...dated, revision: { head: "b", base: "a" } }, revision, cutoff)).toMatchObject({
+  const revision = { base: "a".repeat(40), head: "b".repeat(40) };
+  const bound = ranking.bindImpactGraph(graph, "checkout", revision.head);
+  const dated = pilotImpact(bound, request, undefined, revision, cutoff);
+  expect(pilotImpact(bound, request, { ...dated, revision: { head: revision.head, base: revision.base } }, revision, cutoff)).toMatchObject({
     revision, asOf: cutoff, laterDefects: { total: 0 },
   });
   for (const altered of [null, { base: "c", head: "b" }, { base: "a", head: "c" }, { base: "a", head: "b", extra: "x" }]) {
-    expect(() => pilotImpact(graph, request, { ...dated, revision: altered }, revision, cutoff)).toThrow(/same graph, change/);
+    expect(() => pilotImpact(bound, request, { ...dated, revision: altered }, revision, cutoff)).toThrow(/same graph, change/);
   }
-  expect(() => pilotImpact(graph, request, dated, revision, reportedAt)).toThrow(/same graph, change/);
-  expect(() => pilotImpact(graph, request, dated, { base: "c", head: "b" }, cutoff)).toThrow(/same graph, change/);
+  expect(() => pilotImpact(bound, request, dated, revision, reportedAt)).toThrow(/same graph, change/);
+  expect(() => pilotImpact(bound, request, dated, { ...revision, base: "c".repeat(40) }, cutoff)).toThrow(/same graph, change/);
   for (const args of [["--pilot", ""], ["--pilot", "form.json", "extra"], ["--as-of", cutoff, "--pilot", ""]]) {
     expect(() => run([...input, ...args])).toThrow(/Usage/);
   }
@@ -338,6 +341,80 @@ it("grades the documented dated checkout example through replay and benchmark", 
   expect(benchmark).toMatchObject({ cases: 3, reviewDurationMs: null, falseChangeWarningCount: null });
 });
 
+it("reuses one validated checkout index for distinct replays without sharing report state", () => {
+  const bound = ranking.bindImpactGraph(structuredClone(graph), "checkout", "a".repeat(40));
+  const revision = { base: "b".repeat(40), head: bound.source.revision };
+  const visa = "scenario:checkout.feature:7";
+  const refund = "scenario:checkout.feature:9";
+  const query = {
+    ...request,
+    source: { ...bound.source },
+    requirements: [{ id: "REFUND-1", text: "Refund", linked: [refund] }],
+  };
+  const historical = datedReplayImpact(bound, query, cutoff, undefined, revision);
+  const reviewed = { ...historical, relevant: [visa, refund], laterDefects: [
+    { id: "SHOP-301", reportedAt, reproducers: [visa] },
+  ] };
+  const expected = datedReplayImpact(bound, query, cutoff, reviewed, revision);
+  const serialized = vi.spyOn(storage, "serializeGraph");
+  const indexed = vi.spyOn(graphRanking, "impactGraph");
+  try {
+    const replay = prepareImpactReplay(bound);
+    const report = replay.datedReplay(query, cutoff, reviewed, revision);
+    expect(report).toEqual(expected);
+    expect(report).toMatchObject({
+      links: { found: 1 }, mapped: { found: 2 },
+      comparison: { links: { results: [{ id: refund, outcome: "relevant" }] } },
+      laterDefects: { results: [{ id: "SHOP-301", status: "mapped" }] },
+    });
+    report.source!.repositoryId = "edited-report";
+    if ("unresolved" in report) {report.unresolved!.missing = 100;}
+    bound.graph.nodes[0]!.title = "Delete account";
+    bound.graph.edges.length = 0;
+    bound.source.repositoryId = "edited-input";
+    query.requirements[0]!.linked = [visa];
+    const next = replay.replay(query, undefined, revision);
+    expect(next.snapshot).not.toBe(historical.snapshot);
+    expect(replay.replay(query, { ...next, relevant: [visa], irrelevant: [refund] }, revision)).toMatchObject({
+      source: { repositoryId: "checkout" }, unresolved: expected.unresolved,
+      comparison: {
+        links: { results: [{ id: visa, outcome: "relevant" }] },
+        changedPaths: { results: [
+          { id: visa, outcome: "relevant" }, { id: "scenario:checkout.feature:8", outcome: "unreviewed" },
+        ] },
+      },
+    });
+    expect(() => replay.datedReplay(query, cutoff, reviewed, revision)).toThrow(/same graph and change/);
+    expect(() => replay.datedReplay({ ...query, source: bound.source }, cutoff, undefined, revision)).toThrow(/request source does not match/);
+    expect(() => replay.datedReplay({ requirements: query.requirements }, cutoff, undefined, revision)).toThrow(/original bound graph/);
+    expect(() => replay.datedReplay(query, cutoff, undefined, { ...revision, head: revision.base })).toThrow(/match the Git head/);
+    expect(() => replay.replay({ ...query, changedNodeIds: ["absent"] })).toThrow(/Unknown node ID/);
+    expect(indexed).toHaveBeenCalledTimes(1);
+    expect(serialized).toHaveBeenCalledTimes(1);
+  } finally {
+    indexed.mockRestore();
+    serialized.mockRestore();
+  }
+  const changed = { ...graph, nodes: graph.nodes.map((node, i) => i === 0 ? { ...node, title: "Delete account" } : node) };
+  expect(() => prepareImpactReplay({ graph: changed, source: query.source })).toThrow(/content does not match/);
+  const unbound = prepareImpactReplay(graph);
+  expect(unbound.replay(request, labels).snapshot).toBe(labels.snapshot);
+  expect(unbound.datedReplay(request, cutoff, datedLabels).snapshot).toBe(datedLabels.snapshot);
+  expect(() => unbound.datedReplay(request, cutoff, undefined, revision)).toThrow(/Use --bind-graph/);
+});
+
+it("checks the bound fingerprint against the captured graph when a title getter changes", () => {
+  const bound = ranking.bindImpactGraph(structuredClone(graph), "checkout", "a".repeat(40));
+  const visa = bound.graph.nodes[0]!;
+  const title = visa.title;
+  let reads = 0;
+  Object.defineProperty(visa, "title", {
+    enumerable: true,
+    get: () => ++reads === 2 ? title : "Delete account",
+  });
+  expect(() => prepareImpactReplay(bound)).toThrow(/content does not match/);
+});
+
 it("rejects stale and mixed replay forms and requires canonical timestamps", () => {
   const template = datedReplayImpact(graph, request, cutoff);
   for (const invalid of [
@@ -348,7 +425,9 @@ it("rejects stale and mixed replay forms and requires canonical timestamps", () 
   const reordered = { ...graph, nodes: [...graph.nodes].reverse() };
   expect(() => datedReplayImpact(reordered, request, cutoff, template)).toThrow(/same graph and change/);
   expect(() => datedReplayImpact(graph, { ...request, changes: [] }, cutoff, template)).toThrow(/same graph and change/);
-  expect(() => datedReplayImpact(graph, request, cutoff, template, { base: "a", head: "b" })).toThrow(/same graph and change/);
+  expect(() => datedReplayImpact(graph, request, cutoff, template, {
+    base: "a".repeat(40), head: "b".repeat(40),
+  })).toThrow(/Use --bind-graph/);
   expect(() => datedReplayImpact(graph, request, reportedAt, template)).toThrow(/same graph and change/);
   expect(() => replayImpact(graph, request, template)).toThrow(/same graph and change/);
   for (const invalid of ["2026-12-01T12:00:00Z", "2026-12-01T12:00:00+00:00", "2026-02-30T12:00:00.000Z",
