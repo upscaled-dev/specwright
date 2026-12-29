@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 ### Added
 
 - Open **Automation > Impact Analysis** in the Specwright sidebar to review a committed Git change, a local pull request or a Jira criterion. Follow the evidence to the exact test and implementation lines, then run only the examples you select. Impact Analysis is experimental. Keep your full regression suite enabled.
