@@ -100,7 +100,7 @@ function groupByCheckout(files: readonly string[]): Map<string, string[]> {
   for (const file of new Set(files)) {
     try {
       if (!fs.lstatSync(file).isFile()) {continue;}
-      const root = rootFor(fs.realpathSync(path.dirname(file)));
+      const root = rootFor(fs.realpathSync.native(path.dirname(file)));
       if (!root) {continue;}
       const group = groups.get(root) ?? [];
       group.push(file);
@@ -111,7 +111,7 @@ function groupByCheckout(files: readonly string[]): Map<string, string[]> {
 }
 
 function relativeFile(root: string, file: string): string {
-  return path.relative(root, path.join(fs.realpathSync(path.dirname(file)), path.basename(file))).split(path.sep).join("/");
+  return path.relative(root, path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file))).split(path.sep).join("/");
 }
 
 /** Read only local commit and tree objects. Feature content is hashed raw, without Git filters. */
@@ -134,7 +134,7 @@ export async function readExecutionGit(
       const output = (await git(root, "rev-parse", "--show-toplevel", "--verify", "--end-of-options", "HEAD^{commit}")).trimEnd();
       const newline = output.lastIndexOf("\n");
       const revision = output.slice(newline + 1);
-      if (newline < 0 || !isFullCommitId(revision) || fs.realpathSync(output.slice(0, newline).replace(/\r$/, "")) !== root) {continue;}
+      if (newline < 0 || !isFullCommitId(revision) || fs.realpathSync.native(output.slice(0, newline).replace(/\r$/, "")) !== root) {continue;}
       const checkout = Object.freeze({ repositoryId, revision });
       if (mode === "checkout") {
         for (const file of group) {checkouts.set(file, checkout);}

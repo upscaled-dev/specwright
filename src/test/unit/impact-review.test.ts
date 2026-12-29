@@ -116,7 +116,7 @@ function command(trusted = true, files = [file]) {
 async function committedFixture(mixed = false) {
   const handler = path.join(root, "pay.ts");
   const branch = "SHOP-142-payment";
-  const git = (...args: string[]) => fixtureGit(root, args);
+  const git = (...args: string[]) => fixtureGit(root, ["-c", "core.autocrlf=false", ...args]);
   const implementation = (version: string) => `export async function pay() {\n  return "${version}";\n}\n`;
   const mapped = feature.replace("  Scenario Outline", "  @REQ_SHOP-142 @AC_SHOP-142_1\n  Scenario Outline");
   const moreCases = mixed ? "\n  Scenario: Pay with Debit\n    When I pay by card\n\n  Scenario: Wallet chargeback\n    When I see payment history\n" : "";
@@ -278,6 +278,7 @@ it("delivers a hidden scan result before the saved story list even if the first 
 });
 
 function watchSourceNavigation() {
+  vi.spyOn(vscode.Uri, "joinPath").mockImplementation((base, ...segments) => vscode.Uri.file(path.join(base.fsPath, ...segments)));
   vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async arg => {
     const uri = arg as vscode.Uri;
     const text = await fs.readFile(uri.fsPath, "utf8");

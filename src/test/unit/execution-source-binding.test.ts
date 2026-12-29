@@ -51,10 +51,12 @@ const FEATURE = `Feature: Checkout
 
 describe("Git-bound execution evidence", () => {
   let root: string;
+  let tempRoot: string;
   let filePath: string;
 
   beforeEach(() => {
-    root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "execution-source-")));
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "execution-source-"));
+    root = fs.realpathSync.native(tempRoot);
     filePath = normalizePath(path.join(root, "test.feature"));
     fs.writeFileSync(filePath, FEATURE);
     fs.mkdirSync(path.join(root, ".features-gen", "features"), { recursive: true });
@@ -359,6 +361,18 @@ describe("Git-bound execution evidence", () => {
       expect(result).toMatchObject({ caseIdentity: { id: "second", example: "selected" }, outcome: "passed" });
       expect(result).not.toHaveProperty("sourceBinding");
     }
+  });
+
+  it("uses the same Git identity for a feature from the temp path and its canonical checkout", async () => {
+    git(["init", "--quiet"]);
+    const revision = recordHead(FEATURE, "initial");
+    const signal = new AbortController().signal;
+    const tempFeature = path.join(tempRoot, "test.feature");
+    const review = await resolveImpactCheckout(root, { mode: "criterion", target: "@AC_SHOP-142_1", baseline: "HEAD" }, signal);
+    const { bindings } = await readExecutionGit([tempFeature], signal, "binding");
+    expect(bindings.get(tempFeature)).toEqual({ repositoryId: review.repositoryId, revision, sourceState: "committed" });
+    const { checkouts } = await readExecutionGit([tempFeature], signal, "checkout");
+    expect(checkouts.get(tempFeature)).toEqual({ repositoryId: review.repositoryId, revision });
   });
 
   it("keeps Git lookups bounded and separates nested repositories across argument batches", async () => {
