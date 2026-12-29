@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-29
+
 ### Added
 
 - Open **Automation > Impact Analysis** in the Specwright sidebar to find tests from requirement wording. Review the reasons and source lines, check individual scenarios or Examples rows, then run the selection in Playwright BDD. **Compare suggestions** previews a different ranking without changing your choices. Impact analysis is experimental. Keep your full regression suite enabled.
