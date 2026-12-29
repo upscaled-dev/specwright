@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-30
+
 ### Changed
 
 - Refresh the README and run guide demos for running tests and changing the Testing view. Add demos for Framework Map and Impact Analysis.
