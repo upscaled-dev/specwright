@@ -21,6 +21,13 @@ const realRoot = (root: string) => fs.realpath(root).catch(() => root);
 const sourceMissing = (node: MapNode) => (node.type === "Hook" || node.type === "Fixture")
   && node.id.endsWith(":unread");
 
+function scanFailureReason(error: unknown): string | undefined {
+  if (error instanceof Error && (error.message.startsWith("Framework Map exceeds")
+    || error.message === "Framework Map could not read the root Playwright config."
+    || error.message === "Framework Map could not parse a step definition file.")) {return error.message;}
+  return undefined;
+}
+
 export class FrameworkMapPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel | undefined;
   private folder: vscode.WorkspaceFolder | undefined;
@@ -153,10 +160,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
         this.render("Could not export. Choose a new file in a writable folder. Existing files are preserved.");
       } else {
         const reason = error instanceof GraphLockError ? error.message : action.type === "cache" ? "Could not update the local cache. Check workspace storage for a .graph.lock file and retry after other writers finish."
-          : error instanceof Error && (error.message.startsWith("Framework Map exceeds")
-            || error.message === "Framework Map could not read the root Playwright config."
-            || error.message === "Framework Map could not parse a step definition file.") ? error.message
-          : "Could not finish this action. Check workspace access, file sizes and feature syntax, then refresh.";
+          : scanFailureReason(error) ?? "Could not finish this action. Check workspace access, file sizes and feature syntax, then refresh.";
         this.render(reason);
       }
     } finally {
@@ -179,7 +183,8 @@ export class FrameworkMapPanel implements vscode.Disposable {
           signal.throwIfAborted();
           if (cached.graph) {
             this.browser = new MapBrowser(cached.graph, this.context.workspaceState.get<string>(this.cacheKey));
-            this.render("Scan failed. Showing the last local cache read-only. Refresh to retry.");
+            const reason = scanFailureReason(error) ?? "Scan failed.";
+            this.render(`${reason} Showing the last local cache read-only. Refresh to retry.`);
             return undefined;
           }
         }

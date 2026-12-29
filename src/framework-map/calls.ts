@@ -247,7 +247,7 @@ function sourceMethods(file: string, bindings: Bindings) {
 }
 
 // Undefined marks an absent candidate. Null marks a candidate that cannot be inspected safely.
-type ReadSource = (file: string) => Promise<string | null | undefined>;
+type ReadSource = (file: string, requiredConfig?: boolean) => Promise<string | null | undefined>;
 
 export { relativeModuleCandidates, relativeModulePath } from "./handlers";
 
@@ -273,11 +273,13 @@ export function frameworkSourceInspector(read: ReadSource) {
     return true;
   };
 
-  const sourceFor = async (file: string): ReturnType<ReadSource> => {
+  const sourceFor = async (file: string, requiredConfig = false): ReturnType<ReadSource> => {
     if (!portablePath(file)) {return null;}
-    if (sources.has(file)) {return sources.get(file);}
-    if (sources.size >= MAX_CODE_READS) {return null;}
-    const text = await read(file);
+    if (sources.has(file)) {
+      const cached = sources.get(file);
+      if (!requiredConfig || cached !== null) {return cached;}
+    } else if (sources.size >= MAX_CODE_READS) {return null;}
+    const text = await read(file, requiredConfig);
     sources.set(file, text);
     return text;
   };
@@ -381,7 +383,7 @@ export function frameworkSourceInspector(read: ReadSource) {
     async setupSources(files: readonly string[], find: (pattern: string) => Promise<readonly string[] | undefined>) {
       configured = true;
       return setup.sources(files, stepFiles, async (file) => {
-        if (await sourceFor(file) === undefined) {return undefined;}
+        if (await sourceFor(file, true) === undefined) {return undefined;}
         const config = await load(file, true);
         if (!config) {throw new Error("Framework Map could not read the root Playwright config.");}
         return config;

@@ -7,7 +7,7 @@ Write Gherkin scenarios, keep them connected to their step definitions, and run 
 [![Install on VS Code Marketplace](https://img.shields.io/badge/Install-VS%20Code%20Marketplace-blue?logo=visualstudiocode)](https://marketplace.visualstudio.com/items?itemName=upscaled-dev.specwright)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-![Run and Debug CodeLens in a feature file](images/running_feature_code_lens.gif)
+![Run a whole feature with the Run Feature File CodeLens](images/running_feature_code_lens.gif)
 
 ## What you can do
 
@@ -25,15 +25,21 @@ Discover features in the Testing view and run a feature, scenario, Scenario Outl
 
 Set breakpoints in `.feature` files or step definitions, then use VS Code's normal Debug action. Specwright generates the necessary specs, mirrors supported feature-file breakpoints, and removes the generated breakpoints when the session ends.
 
-![Run one Scenario Outline Examples row](images/running_example.gif)
+![Run one Scenario Outline row with the Run Example CodeLens](images/running_example.gif)
 
-![Switch between feature, tag, file, scenario-type, and flat test views](images/views.gif)
+![Change how tests are grouped from the Testing view's Group tests by menu](images/views.gif)
 
 ### Manage a growing step library
 
 The Steps panel groups definitions by keyword, highlights unmatched and unused steps, and provides one-click generation. It can also export shareable Markdown catalogs of steps or scenarios.
 
 ![Browse step definitions and their usage in the Steps panel](images/bdd-steps.png)
+
+### Framework Map
+
+Open **Specwright BDD → Automation → Framework Map** in a trusted local workspace. Pick a scenario or Examples row and choose **Gherkin → Code** to see its steps in order. Select a step to inspect its definition, then follow the handler to its source. The [Framework Map guide](docs/framework-map.md#follow-a-scenario) also shows how to find other tests that use the same code.
+
+![Framework Map traces Review payment by Visa from a Gherkin step to its definition and handler](images/framework-map.gif)
 
 ### Review failures in Defects
 
@@ -57,9 +63,11 @@ With Jira Cloud connected, load criteria from the story or its subtasks. Start e
 
 ### Impact analysis (experimental)
 
-Open **Specwright BDD → Automation → Impact Analysis** in a trusted local workspace. Choose a folder if prompted, enter the requirement wording and select **Find tests**. Check the reason and source line for each suggested scenario or Examples row.
+Open **Specwright BDD → Automation → Impact Analysis** at the root of a trusted local Git workspace. Choose **Checked-out branch**, enter the local branch name and a baseline such as `main`, then select **Review change**. Check which scenarios or Examples rows reach the changed code. In the demo, only **Review payment by Visa** is checked before opening **Review selection**.
 
-Check the tests you want, select **Review selection**, then confirm with **Run**. **Compare suggestions** previews an alternative order without changing your selection.
+![Impact Analysis compares a local branch against main and confirms Visa as the only selected test](images/impact-analysis.gif)
+
+To search by requirement wording, choose **Requirement wording**, enter the text and select **Find tests**. Check the reason and source line for each suggestion. Choose **Review selection** to confirm your checked tests, then select **Run**. For wording results, **Compare suggestions** previews an alternative order at confirmation without changing your selection. See the [Impact Analysis guide](src/impact-analysis/README.md#review-a-committed-change-in-vs-code).
 
 Suggestions can miss affected tests or include unrelated ones. Keep your full regression suite enabled.
 

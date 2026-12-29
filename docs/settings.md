@@ -19,7 +19,7 @@ Run, debug, generation, credential access, sync, publishing, attachments, and re
 | `preRunCommand` | empty | A trusted compatibility shell command must finish before every test run, for example to build fixtures or generate current BDD specs. A non-zero exit stops the run. |
 | `featuresGenDir` | `.features-gen` | Your `playwright-bdd` output directory differs from the default. Single-scenario and Examples row runs use generated specs from this directory, and feature-file breakpoints are mapped into them. Feature and folder runs also match specs in other output directories by path. |
 | `workingDirectory` | inferred | Commands must run from a specific folder. By default, Specwright uses the nearest parent `playwright.config.*`, then the workspace folder. |
-| `testFilePattern` | `**/*.feature` | Your feature files live outside the usual locations or use a narrower glob. This also controls the tag index. |
+| `testFilePattern` | `**/*.feature` | Your feature files live outside the usual locations or use a narrower glob. Set it in Workspace settings. This also controls the tag index. |
 | `tags` | empty | You want every run to use a default `bddgen` tag expression, such as `@smoke and not @wip`. |
 | `parallelExecution` | `false` | You want Specwright to pass a worker count to Playwright. This does not enable Playwright's `fullyParallel` mode. |
 | `maxParallelProcesses` | `4` | You need a different Playwright worker count. Valid range: `1` to `16`. |
@@ -33,7 +33,7 @@ Run, debug, generation, credential access, sync, publishing, attachments, and re
 | --- | --- | --- |
 | `enableCodeLens` | `true` | You need to hide Run and Debug links in feature files, for example because another extension supplies conflicting CodeLens items. |
 | `stepDefinitionPaths` | `features/steps/**/*.{ts,mts,cts,js,mjs,cjs}`, `tests/steps/**/*.{ts,mts,cts,js,mjs,cjs}`, `steps/**/*.{ts,mts,cts,js,mjs,cjs}` | Your step definitions use another directory or file type. The defaults cover `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, and `.cjs` equally in all three roots. This setting is resource-scoped, so each monorepo package can use its own paths. Framework Map also reads hooks and fixtures from the root Playwright BDD config’s literal `steps` globs. |
-| `stepDefinitionExcludePaths` | empty | Generated or report files look like step definitions. Built-in exclusions already cover `node_modules`, the generated features directory, `playwright-report`, and `test-results`. |
+| `stepDefinitionExcludePaths` | empty | Generated or report files look like step definitions. Built-in exclusions cover `node_modules`, the generated features directory, `playwright-report`, `test-results`, `.vscode-test`, and `.claude/worktrees` subtrees. |
 | `enableStepDefinitionNavigation` | `true` | You need to turn off Go to Definition from a feature step to its matching step definition. |
 | `enableStepDiagnostics` | `true` | You need to turn off missing-step, ambiguous-step, and Scenario Outline diagnostics. |
 | `enableStepsPanel` | `true` | You need to hide the Steps panel and release its index and file watchers. |

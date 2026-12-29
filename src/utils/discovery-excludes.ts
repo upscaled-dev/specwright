@@ -13,6 +13,7 @@ const DEFAULT_FEATURES_GEN_DIR = ".features-gen";
  * definitions, inflated usage counts, duplicate tests, and stray tags.
  */
 export const ALWAYS_EXCLUDED_DIRS = ["node_modules", "playwright-report", "test-results"];
+export const DISCOVERY_SCRATCH_DIRS = [".vscode-test", ".claude/worktrees"] as const;
 
 export function normalizeDirFragment(dir: string): string {
   return dir.replaceAll("\\", "/").replace(/^\.?\//, "").replace(/\/+$/, "");
@@ -25,10 +26,10 @@ export function readFeaturesGenDir(resource: vscode.Uri | undefined): string {
   return value.trim() === "" ? DEFAULT_FEATURES_GEN_DIR : value;
 }
 
-/** Built-in excluded directory names for one config scope (folder or global). */
+/** Built-in excluded directory fragments for one config scope (folder or global). */
 export function excludedDirFragments(resource: vscode.Uri | undefined): string[] {
   const gen = normalizeDirFragment(readFeaturesGenDir(resource));
-  const dirs = [...ALWAYS_EXCLUDED_DIRS];
+  const dirs = [...ALWAYS_EXCLUDED_DIRS, ...DISCOVERY_SCRATCH_DIRS];
   if (gen && !dirs.includes(gen)) {dirs.push(gen);}
   return dirs;
 }

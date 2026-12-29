@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh the README and run guide demos for running tests and changing the Testing view. Add demos for Framework Map and Impact Analysis.
+
+### Fixed
+
+- Skip `.vscode-test` and `.claude/worktrees` inside the workspace when discovering features, step definitions, and Framework Map setup.
+- When Framework Map hits its 3,000-file scan limit, show which settings narrow the scan, including when the panel falls back to its read-only cache.
+
 ## [0.14.0] - 2026-12-29
 
 ### Added

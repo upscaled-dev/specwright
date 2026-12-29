@@ -15,14 +15,14 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 | Where you are working | What you can do |
 | --- | --- |
 | **Testing** view | Run, debug, stop, or inspect features, scenarios, outlines, and Examples rows. |
-| **Feature editor** | Use CodeLens above a feature, scenario, outline, or Examples row. |
+| **Feature editor** | Choose **Run Feature File** at the top of the file. With tests grouped by **Feature**, you can also click the run icon beside `Feature:`. Use CodeLens above a scenario, outline, or Examples row to target it directly. |
 | **Editor context menu** | Place the cursor inside a scenario or on an Examples row and choose **Specwright > Run Scenario** or **Debug Scenario**. |
 | **Explorer context menu** | Select one `.feature` file and choose **Specwright > Run Feature File**. For **Run and Publish**, select one feature or folder. |
 | **Command Palette** | Use commands under the **Specwright** category. Run and debug commands use the open `.feature` file, or let you pick one. |
 
-![Run and Debug CodeLens in a feature file](../images/running_feature_code_lens.gif)
+![Run a whole feature with the Run Feature File CodeLens](../images/running_feature_code_lens.gif)
 
-![Run a feature or scenario from the editor gutter](../images/running_feature_gutter.gif)
+![Run a whole feature from the gutter icon beside the Feature line](../images/running_feature_gutter.gif)
 
 ## Run a test
 
@@ -46,7 +46,7 @@ Finishing the steps does not finish the run: After hooks, browser context and vi
 
 Use **Stop** in Testing to cancel a run. Testing keeps completed verdicts and marks interrupted or unstarted tests as skipped. Test Results output identifies interrupted tests, and the saved run records the interruption. A test that already failed or reached its configured timeout keeps its failure result.
 
-![Run a scenario directly from its editor action](../images/running_scenario_side.gif)
+![Run one scenario with the Run Scenario CodeLens](../images/running_scenario_side.gif)
 
 ### Run one Scenario Outline row
 
@@ -60,7 +60,7 @@ Choose **Run Example** or **Debug Example** above that row to target it. Code ge
 
 When BDD projects use different tag filters, a selected scenario or Examples row runs or debugs in every project that generated it. If any selected case is missing from all generated projects, Specwright stops before launching Playwright.
 
-![Run one Scenario Outline Examples row](../images/running_example.gif)
+![Run one Scenario Outline row with the Run Example CodeLens](../images/running_example.gif)
 
 ### Run by tag
 
@@ -80,7 +80,7 @@ Set `playwrightBddRunner.preRunCommand` when a build, fixture setup, or other lo
 
 ## Organize the Testing view
 
-Use **Group tests by** to choose:
+In **Testing**, right-click a Specwright test and open **Group tests by**.
 
 - Tags
 - File
@@ -88,9 +88,9 @@ Use **Group tests by** to choose:
 - None
 - Feature
 
-The selection changes only the Testing view. It does not move or modify feature files.
+Changing the grouping changes the Testing view and can change which run icons appear in the editor gutter. It does not move or modify feature files.
 
-![Switch between test-organization views](../images/views.gif)
+![Change how tests are grouped from the Testing view's Group tests by menu](../images/views.gif)
 
 ## Debug with breakpoints
 
