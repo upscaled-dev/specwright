@@ -31,8 +31,9 @@ export function sourceFileVersion(file: string): string | undefined {
 
 export async function readFileVersion(file: string, kind: "evidence" | "source" = "evidence"): Promise<string | undefined> {
   try {
-    const read = kind === "source" ? fs.promises.stat : fs.promises.lstat;
-    const stat = await read(file, { bigint: true });
+    const stat = kind === "source"
+      ? await fs.promises.stat(file, { bigint: true })
+      : await fs.promises.lstat(file, { bigint: true });
     return stat.isFile() ? fileVersion(stat) : undefined;
   } catch {
     return undefined;

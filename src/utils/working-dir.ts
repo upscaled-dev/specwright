@@ -17,7 +17,7 @@ interface FolderLike {
 }
 
 /** A file must be strictly below the root. A sibling, the root itself and other drives are excluded. */
-export function relativeChildPath(root: string, file: string, paths: path.PlatformPath = path): string | undefined {
+export function relativeChildPath(root: string, file: string, paths: typeof path.posix = path): string | undefined {
   const relative = paths.relative(root, file);
   return relative && relative !== ".." && !relative.startsWith(`..${paths.sep}`) && !paths.isAbsolute(relative)
     ? relative : undefined;
