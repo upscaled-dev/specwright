@@ -704,19 +704,27 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
     expect(String(shown[0])).toContain("End the leftover processes in Task Manager");
   });
 
-  it("marks a passing scenario PASSED in the tree (the report→item mapping holds)", async () => {
+  it("runs a discovered scenario with its source snapshot and marks it passed", async () => {
     const shell: ShellRunner = async (_cmd, _dir, env) => {
       const out = reportJson(fixture, [{ title: "Passing scenario", line: 6, status: "passed" }]);
       if (env?.["PLAYWRIGHT_JSON_OUTPUT_NAME"]) {fs.writeFileSync(env["PLAYWRIGHT_JSON_OUTPUT_NAME"], out);}
       return { success: true, output: "", error: "", returnCode: 0 };
     };
-    const { provider, controller } = buildProvider(shell);
+    const { provider, controller, gateway } = buildProvider(shell);
+    const prepare = vi.spyOn(gateway, "prepare");
     await provider.discoverTests();
 
     const leaf = controller.find(`${fixture.featurePath}:4`);
     expect(leaf, "scenario leaf should be discovered at its feature line").toBeTruthy();
 
+    const version = sourceFileVersion(fixture.featurePath);
+    expect(version).toEqual(expect.any(String));
     await runItem(controller, leaf!);
+
+    expect(prepare.mock.calls[0]?.[0]).toMatchObject({
+      targets: [{ kind: "scenario", scenario: { filePath: fixture.featurePath, line: 4, name: "Passing scenario" } }],
+      sourceSnapshots: [{ filePath: fixture.featurePath, version }],
+    });
     const last = controller.runs.at(-1)!;
     expect(last.outcome.passed).toContain(`${fixture.featurePath}:4`);
     expect(last.outcome.skipped).not.toContain(`${fixture.featurePath}:4`);

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DetailBudget } from "./execution-limits";
+import { liveScenarioGroup } from "./live-reporter-protocol";
+import { liveResultGroup } from "./live-run-session";
 import {
   MAX_PARALLEL_PROCESSES_MAX,
   MAX_PARALLEL_PROCESSES_MIN,
@@ -25,7 +27,7 @@ import { artifactCaptureTarget } from "../traceability/batch-selection";
 import type { ArtifactCaptureTarget } from "../traceability/run-artifact-store";
 import type { RunArtifactState } from "../traceability/contracts";
 import type { OutlineExampleRow } from "../types";
-import { normalizePath, refIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
+import { normalizePath, reportIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
 import { errorMessage } from "../utils/text";
 import type { ScenarioResult } from "../utils/playwright-json-parser";
 import { BoundedCommandOutput } from "./bounded-command-runner";
@@ -125,11 +127,18 @@ function progressForChild(progress: RunProgressObserver, isLast: boolean): RunPr
 }
 
 function resultKey(result: ExecutionCaseResult): string {
-  return refIdentity(result.scenario);
+  return reportIdentity(result.scenario);
+}
+
+function mappedLiveGroup(scenario: ScenarioRef): string | undefined {
+  return scenario.line > 0 ? liveScenarioGroup(scenario.filePath, scenario.line) : undefined;
 }
 
 function resultSignature(result: ExecutionCaseResult): string {
-  return `${result.outcome}\0${result.durationMs}\0${result.errorMessage ?? ""}\0${result.errorStack ?? ""}`;
+  return [
+    reportIdentity(result.scenario), result.outcome, result.durationMs, result.project ?? "",
+    result.errorMessage ?? "", result.errorStack ?? "",
+  ].join("\0");
 }
 
 const OUTCOME_SEVERITY: Record<ExecutionCaseResult["outcome"], number> = {
@@ -140,9 +149,9 @@ const OUTCOME_SEVERITY: Record<ExecutionCaseResult["outcome"], number> = {
   failed: 4,
 };
 
-function resolveAggregate(results: Iterable<ExecutionCaseResult>): ExecutionCaseResult {
+function resolveAggregate(results: Iterable<RetainedCase>): ExecutionCaseResult {
   let aggregate: ExecutionCaseResult | undefined;
-  for (const result of results) {
+  for (const { result } of results) {
     if (aggregate === undefined) {
       aggregate = result;
       continue;
@@ -167,24 +176,39 @@ function resolveAggregate(results: Iterable<ExecutionCaseResult>): ExecutionCase
 }
 
 interface ScenarioResultState {
-  readonly byProject: Map<string, RetainedCase>;
+  readonly byExecution: Map<string, RetainedCase>;
   aggregate: ExecutionCaseResult;
+}
+
+const LIVE_GROUP_PREFIX = "live\0";
+
+function projectKey(detail: ScenarioResult): string {
+  return `project\0${detail.projectName ?? ""}`;
 }
 
 class RunResultAccumulator {
   private readonly byScenario = new Map<string, ScenarioResultState>();
+  private readonly scenarioByLiveGroup = new Map<string, string>();
 
   constructor(private readonly budget: DetailBudget) {}
 
   /** Fold each project's repetitions after Playwright has resolved retries within each entry. */
   public *finalize(details: readonly ScenarioResult[]): Iterable<ExecutionCaseResult> {
     const repetitions = new Map<string, { scenario: ScenarioRef; detail: ScenarioResult }>();
+    const reported = new Set<string>();
     for (const detail of details) {
-      const scenario = Object.freeze(scenarioRefFromResult(detail));
-      const key = `${refIdentity(scenario)}\0${detail.projectName ?? ""}`;
+      const liveGroup = liveResultGroup(detail);
+      const scenario = liveGroup?.reportedScenario ?? Object.freeze(scenarioRefFromResult(detail));
+      const identity = reportIdentity(scenario);
+      if (liveGroup) {this.discardLiveGroup(liveGroup.key, identity);}
+      const project = projectKey(detail);
+      const key = `${identity}\0${project}`;
       const prior = repetitions.get(key)?.detail;
       if (!prior) {
-        this.release(scenario, detail);
+        if (!reported.has(identity)) {this.discardCoveredLiveGroups(scenario, identity);}
+        const executions = this.byScenario.get(identity)?.byExecution;
+        reported.add(identity);
+        this.release(executions?.get(project));
         repetitions.set(key, { scenario, detail });
       } else if (prior !== detail) {
         const worst = OUTCOME_SEVERITY[detail.outcome ?? detail.status] > OUTCOME_SEVERITY[prior.outcome ?? prior.status]
@@ -203,35 +227,74 @@ class RunResultAccumulator {
       if (detail.status === "failed") {failures.set(key, retainCase(detail, scenario, this.budget));}
     }
     for (const [key, { scenario, detail }] of repetitions) {
-      yield this.record(detail.projectName ?? "", failures.get(key) ?? retainCase(detail, scenario, this.budget));
+      this.record(projectKey(detail), failures.get(key) ?? retainCase(detail, scenario, this.budget));
+    }
+    for (const identity of reported) {
+      const aggregate = this.byScenario.get(identity)?.aggregate;
+      if (aggregate) {yield aggregate;}
     }
   }
 
   public update(detail: ScenarioResult): ExecutionCaseResult {
     const scenario = Object.freeze(scenarioRefFromResult(detail));
-    this.release(scenario, detail);
-    return this.record(detail.projectName ?? "", retainCase(detail, scenario, this.budget));
+    const identity = reportIdentity(scenario);
+    const liveGroup = liveResultGroup(detail)?.key;
+    const execution = liveGroup === undefined ? projectKey(detail) : LIVE_GROUP_PREFIX + liveGroup;
+    if (liveGroup !== undefined) {
+      if (this.scenarioByLiveGroup.get(liveGroup) !== identity) {this.discardLiveGroup(liveGroup, identity);}
+      this.scenarioByLiveGroup.set(liveGroup, identity);
+    }
+    this.release(this.byScenario.get(identity)?.byExecution.get(execution));
+    return this.record(execution, retainCase(detail, scenario, this.budget));
   }
 
-  private release(scenario: ScenarioRef, detail: ScenarioResult): void {
-    const replaced = this.byScenario.get(refIdentity(scenario))?.byProject.get(detail.projectName ?? "");
-    if (replaced) {this.budget.release(replaced.detailBytes, replaced.paidShare);}
+  private discardCoveredLiveGroups(scenario: ScenarioRef, identity: string): void {
+    // The executor has already reconciled the report with live recovery. A project-specific
+    // title in the report can differ from the title last streamed for the same feature row.
+    const mapped = mappedLiveGroup(scenario);
+    if (mapped !== undefined) {this.discardLiveGroup(mapped, identity);}
+    const executions = this.byScenario.get(identity)?.byExecution;
+    for (const group of executions?.keys() ?? []) {
+      if (group.startsWith(LIVE_GROUP_PREFIX)) {
+        this.discardLiveGroup(group.slice(LIVE_GROUP_PREFIX.length), identity);
+      }
+    }
   }
 
-  private record(project: string, retained: RetainedCase): ExecutionCaseResult {
+  private discardLiveGroup(group: string, nextIdentity: string): void {
+    const previousIdentity = this.scenarioByLiveGroup.get(group);
+    if (previousIdentity === undefined) {return;}
+    this.scenarioByLiveGroup.delete(group);
+    const state = this.byScenario.get(previousIdentity);
+    if (!state) {return;}
+    const execution = LIVE_GROUP_PREFIX + group;
+    this.release(state.byExecution.get(execution));
+    state.byExecution.delete(execution);
+    // The next record will recompute its own aggregate after cleanup.
+    if (previousIdentity === nextIdentity) {return;}
+    if (state.byExecution.size === 0) {
+      this.byScenario.delete(previousIdentity);
+    } else {
+      state.aggregate = resolveAggregate(state.byExecution.values());
+    }
+  }
+
+  private release(retained: RetainedCase | undefined): void {
+    if (retained) {this.budget.release(retained.detailBytes, retained.paidShare);}
+  }
+
+  private record(execution: string, retained: RetainedCase): ExecutionCaseResult {
     const key = resultKey(retained.result);
     const state = this.byScenario.get(key);
     if (state === undefined) {
       this.byScenario.set(key, {
-        byProject: new Map([[project, retained]]),
+        byExecution: new Map([[execution, retained]]),
         aggregate: retained.result,
       });
       return retained.result;
     }
-    state.byProject.set(project, retained);
-    state.aggregate = resolveAggregate(
-      [...state.byProject.values()].map(({ result }) => result)
-    );
+    state.byExecution.set(execution, retained);
+    state.aggregate = resolveAggregate(state.byExecution.values());
     return state.aggregate;
   }
 
@@ -440,7 +503,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       onTestEnd: (detail, completed, total) => {
         if (finished) {return;}
         const aggregate = runResults.update(detail);
-        const key = resultKey(aggregate);
+        const key = mappedLiveGroup(aggregate.scenario) ?? resultKey(aggregate);
         liveSignatures.set(key, resultSignature(aggregate));
         emit({ kind: "case-finished", result: aggregate, completed, total });
       },
@@ -453,7 +516,7 @@ export class LegacyDirectExecutionGateway implements ExecutionServiceGateway {
       }
       const finalDetails = output.scenarioDetails ?? [];
       for (const aggregate of runResults.finalize(finalDetails)) {
-        const key = resultKey(aggregate);
+        const key = mappedLiveGroup(aggregate.scenario) ?? resultKey(aggregate);
         if (liveSignatures.get(key) !== resultSignature(aggregate)) {
           liveSignatures.set(key, resultSignature(aggregate));
           emit({

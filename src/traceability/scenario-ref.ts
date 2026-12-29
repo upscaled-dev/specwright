@@ -28,6 +28,11 @@ export function refIdentity(ref: ScenarioRef): string {
   return `${normalizePathKey(ref.filePath)}|${ref.line}|${ref.name}|${ref.kind}`;
 }
 
+/** Reported example titles can repeat under different outlines at the same mapped location. */
+export function reportIdentity(ref: ScenarioRef): string {
+  return `${normalizePathKey(ref.filePath)}\0${ref.line}\0${ref.kind}\0${ref.outlineName ?? ""}\0${ref.name}`;
+}
+
 // Two refs name the same executable unit when they share a file and either the same 1-based line or
 // the same title. A plain scenario never matches an outline-shaped unit. Outline rows reported by
 // Playwright carry an example-row line, so the title fallback reunites outlines and Examples blocks.

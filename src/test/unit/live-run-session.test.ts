@@ -5,12 +5,17 @@ import * as path from "node:path";
 import type { LiveReporterRecord, LiveTestEndRecord } from "../../core/live-reporter-protocol";
 import { LIVE_REPORT_FILE_ENV } from "../../core/live-reporter-protocol";
 import { DetailBudget } from "../../core/execution-limits";
+import { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
+import { startExecution, type ExecutionCaseResult } from "../../core/run-contracts";
+import { FeatureParser } from "../../parsers/feature-parser";
+import { Logger } from "../../utils/logger";
+import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { openLiveRunSession, type LiveRunHandle } from "../../core/live-run-session";
 import type { ScenarioResult } from "../../utils/playwright-json-parser";
 import type { RunProgress } from "../../core/run-progress";
 import type { FullConfig, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import SpecwrightLiveReporter from "../../test-providers/specwright-live-reporter";
-import type { ShellRunner } from "../../core/test-executor";
+import type { RunOutputResult, ShellRunner, TestExecutor } from "../../core/test-executor";
 import { makeConfig, makeExecutor } from "./helpers/test-executor-driver";
 
 describe("openLiveRunSession", () => {
@@ -99,13 +104,15 @@ describe("openLiveRunSession", () => {
     }
   });
 
-  interface ReportedTest { file: string; line: number; title: string; project: string }
-  type ReportedAttempt = readonly [test: ReportedTest, status: "passed" | "failed", retry: number];
+  interface ReportedTest { file: string; line: number; title: string; project: string; outlineName?: string }
+  interface ReportedFinalTest extends ReportedTest { finalStatus?: "passed" | "failed" }
+  type ReportedAttempt = readonly [test: ReportedTest, status: "passed" | "failed", retry: number, message?: string];
 
   /** One executor run whose shell drives the real reporter, then is cancelled or leaves a final report. */
-  async function runReported(
+  function reportedRun(
     attempts: readonly ReportedAttempt[],
-    final?: { readonly tests: readonly ReportedTest[]; readonly globalError?: string }
+    final?: { readonly tests: readonly ReportedFinalTest[]; readonly globalError?: string },
+    afterAttempt?: (attempt: ReportedAttempt) => Promise<void>
   ) {
     fs.writeFileSync(path.join(root, "playwright.config.ts"), "export default {};");
     const config = { rootDir: root, configFile: path.join(root, "playwright.config.ts") };
@@ -114,16 +121,18 @@ describe("openLiveRunSession", () => {
       vi.stubEnv(LIVE_REPORT_FILE_ENV, extraEnv?.[LIVE_REPORT_FILE_ENV]);
       const reporter = new SpecwrightLiveReporter();
       const cases = new Map([...new Set(attempts.map(([test]) => test))].map((test, index) => [test, {
-        id: String(index), title: test.title, titlePath: () => ["Sample", test.title],
+        id: String(index), title: test.title, titlePath: () => [test.outlineName ?? "Sample", test.title],
         location: { file: test.file, line: test.line, column: 1 }, retries: 1, expectedStatus: "passed",
         parent: { project: () => ({ name: test.project }) },
       } as unknown as TestCase]));
       reporter.onBegin(config as FullConfig, { allTests: () => [...cases.values()] } as Suite);
-      for (const [test, status, retry] of attempts) {
+      for (const attempt of attempts) {
+        const [test, status, retry, message = `${test.project} timed out`] = attempt;
         reporter.onTestEnd(cases.get(test)!, {
           status, retry, duration: 1,
-          ...(status === "failed" ? { error: { message: `${test.project} timed out` } } : {}),
+          ...(status === "failed" ? { error: { message, stack: "at step (steps.ts:4:1)" } } : {}),
         } as TestResult);
+        await afterAttempt?.(attempt);
       }
       if (final === undefined) {
         controller.abort();
@@ -131,18 +140,34 @@ describe("openLiveRunSession", () => {
         fs.writeFileSync(extraEnv!["PLAYWRIGHT_JSON_OUTPUT_NAME"]!, JSON.stringify({
           config,
           ...(final.globalError ? { errors: [{ message: final.globalError }] } : {}),
-          suites: [{ title: "Sample", specs: final.tests.map((test) => ({
-            title: test.title, file: path.relative(root, test.file), line: test.line,
-            tests: [{ projectName: test.project, expectedStatus: "passed", results: [{ status: "passed" }] }],
-          })) }],
+          suites: final.tests.map((test) => ({
+            title: test.outlineName ?? "Sample",
+            specs: [{
+              title: test.title, file: path.relative(root, test.file), line: test.line,
+              tests: [{ projectName: test.project, expectedStatus: "passed", results: [{ status: test.finalStatus ?? "passed" }] }],
+            }],
+          })),
         }));
       }
-      return { success: final !== undefined && final.globalError === undefined, output: "", error: "", returnCode: 1 };
+      const success = final !== undefined && final.globalError === undefined && !final.tests.some(({ finalStatus }) => finalStatus === "failed");
+      return { success, output: "", error: "", returnCode: success ? 0 : 1 };
     };
-    try {
-      const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: root }), shell);
-      return await executor.runSuiteWithOutput(controller.signal, undefined, {});
-    } finally {vi.unstubAllEnvs();}
+    const { executor } = makeExecutor(makeConfig({ bddgenCommand: "", workingDirectory: root }), shell);
+    return { executor, signal: controller.signal, cancel: () => controller.abort() };
+  }
+
+  async function runReported(...args: Parameters<typeof reportedRun>): Promise<RunOutputResult> {
+    const { executor, signal } = reportedRun(...args);
+    try {return await executor.runSuiteWithOutput(signal, undefined, {});}
+    finally {vi.unstubAllEnvs();}
+  }
+
+  function runGateway(executor: TestExecutor, signal: AbortSignal, onCase: (result: ExecutionCaseResult) => void) {
+    const gateway = new LegacyDirectExecutionGateway(executor, FeatureParser.create(Logger.create()), trustedWorkspace());
+    return startExecution(gateway, { mode: "run", targets: [{ kind: "suite" }] }, {
+      signal,
+      onEvent: (event) => {if (event.kind === "case-finished") {onCase(event.result);}},
+    });
   }
 
   it("reports a cancelled run as passed after the failing project changed between retries", async () => {
@@ -153,6 +178,208 @@ describe("openLiveRunSession", () => {
     ]);
     expect(result.scenarioDetails?.map(({ scenarioName, status }) => [scenarioName, status]))
       .toEqual([["First title", "passed"]]);
+  });
+
+  it.each(["identical", "distinct"])("replaces %s project failures through retries in gateway events and cancellation", async (errors) => {
+    const chromium = { file: specPath, line: 7, title: "First title", project: "chromium" };
+    const firefox = { ...chromium, project: "firefox" };
+    const chromiumMessage = "chromium timed out";
+    const firefoxMessage = errors === "identical" ? chromiumMessage : "firefox timed out";
+    const cases: ExecutionCaseResult[] = [];
+    const { executor, signal } = reportedRun([
+      [chromium, "failed", 0, chromiumMessage], [firefox, "failed", 0, firefoxMessage],
+      [chromium, "passed", 1], [firefox, "passed", 1],
+    ], undefined, async ([test, status]) => {
+      if (test === firefox && status === "failed") {
+        await vi.waitFor(() => expect(cases.at(-1)).toMatchObject({
+          outcome: "failed", project: "chromium", errorMessage: chromiumMessage,
+        }));
+      }
+      if (test === firefox && status === "passed") {
+        await vi.waitFor(() => expect(cases.at(-1)?.outcome).toBe("passed"));
+      }
+    });
+    const run = vi.spyOn(executor, "runSuiteWithOutput");
+    try {
+      const completion = await runGateway(executor, signal, (result) => cases.push(result));
+
+      expect(await run.mock.results[0]?.value).toMatchObject({
+        scenarioDetails: [{ scenarioName: "First title", status: "passed", attempts: 2 }],
+      });
+      expect(cases.map(({ scenario, outcome, project, errorMessage }) => [scenario.name, outcome, project, errorMessage])).toEqual([
+        ["First title", "failed", "chromium", chromiumMessage],
+        ["First title", "failed", "firefox", firefoxMessage],
+        ["First title", "passed", "chromium", undefined],
+      ]);
+      expect(completion).toMatchObject({ state: "cancelled", passed: 1, failed: 0, results: [
+        { scenario: { name: "First title", line: 4 }, outcome: "passed", attempts: 2 },
+      ] });
+    } finally {vi.unstubAllEnvs();}
+  });
+
+  it.each(["complete", "partial"])("reconciles the latest live project with a %s JSON report", async (report) => {
+    const chromium = { file: specPath, line: 7, title: "First title", project: "chromium" };
+    const firefox = { ...chromium, project: "firefox" };
+    const complete = report === "complete";
+    const cases: ExecutionCaseResult[] = [];
+    const { executor, signal } = reportedRun([
+      [chromium, "failed", 0, "same timeout"], [firefox, "failed", 0, "same timeout"], [chromium, "passed", 1],
+    ], complete ? { tests: [chromium, firefox] } : { tests: [chromium], globalError: "worker teardown failed" },
+    async ([test, status]) => {
+      if (test === chromium && status === "passed") {
+        await vi.waitFor(() => expect(cases.at(-1)).toMatchObject({ outcome: "failed", project: "firefox" }));
+      }
+    });
+
+    try {
+      const execution = runGateway(executor, signal, (result) => cases.push(result));
+      if (complete) {
+        await expect(execution).resolves.toMatchObject({
+          state: "complete", passed: 1, failed: 0,
+          results: [{ scenario: { name: "First title" }, outcome: "passed", multipleProjects: true }],
+        });
+        expect(cases.at(-1)).toMatchObject({ outcome: "passed", multipleProjects: true });
+      } else {
+        await expect(execution).rejects.toMatchObject({ completion: {
+          state: "partial", failure: "Playwright reported a global error: worker teardown failed", passed: 0, failed: 1,
+          results: [{ scenario: { name: "First title" }, outcome: "failed", errorMessage: "same timeout", multipleProjects: true }],
+        } });
+        expect(cases.every(({ outcome }) => outcome === "failed")).toBe(true);
+      }
+    } finally {vi.unstubAllEnvs();}
+  });
+
+  it.each(["cancelled", "partial"])("reconciles project-specific titles for one mapped row in a %s run", async (state) => {
+    const firefoxPath = path.join(path.dirname(specPath), "firefox", "sample.feature.spec.js");
+    fs.mkdirSync(path.dirname(firefoxPath), { recursive: true });
+    fs.copyFileSync(specPath, firefoxPath);
+    const chromium = { file: specPath, line: 7, title: "Example #1", project: "chromium" };
+    const firefox = { file: firefoxPath, line: 7, title: "Card Visa", project: "firefox" };
+    const message = "same timeout";
+    const cases: ExecutionCaseResult[] = [];
+    const { executor, signal } = reportedRun([
+      [chromium, "failed", 0, message], [firefox, "failed", 0, message],
+      [chromium, "passed", 1], [firefox, "passed", 1],
+    ], state === "cancelled" ? undefined : { tests: [chromium], globalError: "worker teardown failed" },
+    async ([test, status]) => {
+      if (test === chromium && status === "passed") {
+        await vi.waitFor(() => expect(cases.at(-1)).toMatchObject({
+          scenario: { name: "Card Visa", line: 4 }, outcome: "failed",
+        }));
+      }
+    });
+    const run = vi.spyOn(executor, "runSuiteWithOutput");
+    try {
+      const execution = runGateway(executor, signal, (result) => cases.push(result));
+      const expected = {
+        state, passed: 1, failed: 0, results: [{ scenario: { name: "Example #1", line: 4 }, outcome: "passed" }],
+      };
+      if (state === "cancelled") {await expect(execution).resolves.toMatchObject(expected);}
+      else {await expect(execution).rejects.toMatchObject({ completion: expected });}
+      expect((await run.mock.results[0]?.value)?.scenarioDetails).toMatchObject([
+        { lineNumber: 4, scenarioName: "Example #1", status: "passed" },
+      ]);
+      expect(cases.at(-1)).toMatchObject({ scenario: { name: "Example #1", line: 4 }, outcome: "passed" });
+    } finally {vi.unstubAllEnvs();}
+  });
+
+  it.each([
+    ["chromium", "passed"], ["chromium", "failed"], ["firefox", "passed"], ["firefox", "failed"],
+  ] as const)("reconciles a partial %s report with the other project's %s retry", async (reportedProject, status) => {
+    const firefoxPath = path.join(path.dirname(specPath), "firefox", "sample.feature.spec.js");
+    fs.mkdirSync(path.dirname(firefoxPath), { recursive: true });
+    fs.copyFileSync(specPath, firefoxPath);
+    const chromium = { file: specPath, line: 7, title: "Example #1", project: "chromium" };
+    const firefox = { file: firefoxPath, line: 7, title: "Card Visa", project: "firefox" };
+    const [reported, missing] = reportedProject === "chromium" ? [chromium, firefox] : [firefox, chromium];
+    const message = "same timeout";
+    const cases: ExecutionCaseResult[] = [];
+    const { executor, signal } = reportedRun([
+      [missing, "failed", 0, message], [reported, "failed", 0, message],
+      [reported, "passed", 1], [missing, status, 1, message],
+    ], { tests: [reported], globalError: "worker teardown failed" });
+
+    try {
+      const verdict = {
+        scenario: { name: reported.title, line: 4 }, outcome: status, attempts: 2, multipleProjects: true,
+        ...(status === "failed" ? { errorMessage: message, errorStack: "at step (steps.ts:4:1)" } : {}),
+      };
+      await expect(runGateway(executor, signal, (result) => cases.push(result))).rejects.toMatchObject({ completion: {
+        state: "partial", passed: Number(status === "passed"), failed: Number(status === "failed"), results: [verdict],
+      } });
+      expect(cases.at(-1)).toMatchObject(verdict);
+    } finally {vi.unstubAllEnvs();}
+  });
+
+  it.each(["no live result", "a replaced live result", "an unreconciled live result"])(
+    "preserves contradictory final identities at one source location with %s", async (live) => {
+      const chromium = { file: specPath, line: 7, title: "Original payment", project: "chromium" };
+      const firefox = { ...chromium, title: "Alternate payment", project: "firefox", finalStatus: "failed" as const };
+      const unreconciled = live === "an unreconciled live result";
+      const attempts: ReportedAttempt[] = live === "no live result" ? [] : [
+        [{ ...chromium, title: "Live payment", project: unreconciled ? "webkit" : chromium.project }, "failed", 0],
+      ];
+      const cases: ExecutionCaseResult[] = [];
+      const { executor, signal } = reportedRun(attempts, { tests: [chromium, firefox] });
+      try {
+        const completion = await runGateway(executor, signal, (result) => cases.push(result));
+        expect(completion).toMatchObject({ state: "complete", passed: 1, failed: unreconciled ? 2 : 1, results: [
+          ...(unreconciled ? [{ scenario: { name: "Live payment", line: 4 }, outcome: "failed", project: "webkit" }] : []),
+          { scenario: { name: "Original payment", line: 4 }, outcome: "passed", project: "chromium" },
+          { scenario: { name: "Alternate payment", line: 4 }, outcome: "failed", project: "firefox" },
+        ] });
+        expect(cases.slice(-2).map(({ scenario, outcome }) => [scenario.name, outcome])).toEqual([
+          ["Original payment", "passed"], ["Alternate payment", "failed"],
+        ]);
+      } finally {vi.unstubAllEnvs();}
+    });
+
+  it.each(["chromium", "firefox"])("preserves distinct final outlines at one mapped row with %s first", async (first) => {
+    const featurePath = path.join(root, "features", "sample.feature");
+    fs.mkdirSync(path.dirname(featurePath), { recursive: true });
+    fs.writeFileSync(featurePath, "Feature: Payment\nScenario Outline: Checkout\n  Given <card>\n  Examples:\n    | card |\n    | Visa |\n");
+    fs.writeFileSync(specPath, fs.readFileSync(specPath, "utf8").replace('"pickleLine":4', '"pickleLine":6'));
+
+    const chromium = { file: specPath, line: 7, title: "Example #1", outlineName: "Charge invoice", project: "chromium" };
+    const firefox = { ...chromium, outlineName: "Cancel invoice", project: "firefox" };
+    const webkit = { ...chromium, title: "Pay Visa", outlineName: "Checkout", project: "webkit" };
+    const tests = first === "chromium" ? [chromium, firefox] : [firefox, chromium];
+    const { executor, signal } = reportedRun([[webkit, "failed", 0, "card declined"]], { tests });
+    const cases: ExecutionCaseResult[] = [];
+    try {
+      const completion = await runGateway(executor, signal, (result) => cases.push(result));
+      expect(completion).toMatchObject({ state: "complete", passed: 2, failed: 1, results: [
+        { scenario: { name: "Pay Visa", outlineName: "Checkout", line: 6 }, outcome: "failed", project: "webkit", errorMessage: "card declined" },
+        ...tests.map(({ outlineName, project }) => ({
+          scenario: { name: "Example #1", outlineName, line: 6 }, outcome: "passed", project,
+        })),
+      ] });
+      expect(cases.slice(-2).map(({ scenario, outcome }) => [scenario.outlineName, outcome])).toEqual(
+        tests.map(({ outlineName }) => [outlineName, "passed"]),
+      );
+    } finally {vi.unstubAllEnvs();}
+  });
+
+  it("publishes the project's recovered failure when cancellation interrupts the live correction", async () => {
+    const chromium = { file: specPath, line: 7, title: "First title", project: "chromium" };
+    const firefox = { ...chromium, project: "firefox" };
+    const message = "same timeout";
+    const cases: ExecutionCaseResult[] = [];
+    const { executor, signal, cancel } = reportedRun([
+      [chromium, "failed", 0, message], [firefox, "failed", 0, message], [chromium, "passed", 1],
+    ], undefined, async ([test]) => {
+      if (test === firefox) {await vi.waitFor(() => expect(signal.aborted).toBe(true));}
+    });
+    try {
+      const completion = await runGateway(executor, signal, (result) => {
+        cases.push(result);
+        if (cases.length === 1) {cancel();}
+      });
+      expect(completion).toMatchObject({
+        state: "cancelled", failed: 1, results: [{ outcome: "failed", project: "firefox", errorMessage: message }],
+      });
+      expect(cases.map(({ outcome, project }) => [outcome, project])).toEqual([["failed", "chromium"], ["failed", "firefox"]]);
+    } finally {vi.unstubAllEnvs();}
   });
 
   describe("without a feature line map", () => {
@@ -192,6 +419,24 @@ describe("openLiveRunSession", () => {
         expect(new Set(Object.values(result.scenarioResults ?? {}))).toEqual(new Set(["failed"]));
       }
     );
+
+    it("retires the relative report's live setup copy without losing another setup at the same line", async () => {
+      const reported = unmapped("tests/auth.setup.ts", 5, "setup");
+      const missing = unmapped("tests/data.setup.ts", 5, "setup");
+      const { executor, signal } = reportedRun(
+        [[reported, "passed", 0], [missing, "failed", 0]],
+        { tests: [reported], globalError: "worker teardown failed" },
+      );
+      const cases: ExecutionCaseResult[] = [];
+      try {
+        await expect(runGateway(executor, signal, (result) => cases.push(result))).rejects.toMatchObject({ completion: {
+          state: "partial", passed: 1, failed: 1, results: [
+            { scenario: { filePath: missing.file, name: "Pay" }, outcome: "failed" },
+            { scenario: { filePath: "tests/auth.setup.ts", name: "Pay" }, outcome: "passed" },
+          ],
+        } });
+      } finally {vi.unstubAllEnvs();}
+    });
 
     it("lets a complete final report replace every live copy", async () => {
       const tests = [
@@ -334,7 +579,7 @@ describe("openLiveRunSession", () => {
       ...Array.from({ length: cases }, (_, index): LiveTestEndRecord => ({
         kind: "test-end",
         file: specPath,
-        line: 7,
+        line: 7 + index,
         title: `Scenario ${index}`,
         titlePath: ["chromium", "sample.feature.spec.js", "Sample", `Scenario ${index}`],
         status: index % 10 === 0 ? "failed" : "passed",
@@ -378,7 +623,7 @@ describe("openLiveRunSession", () => {
       ...Array.from({ length: cases }, (_, index): LiveTestEndRecord => ({
         kind: "test-end",
         file: specPath,
-        line: 7,
+        line: 7 + index,
         title: `Scenario ${index}`,
         titlePath: ["chromium", "sample.feature.spec.js", "Sample", `Scenario ${index}`],
         status: "failed",

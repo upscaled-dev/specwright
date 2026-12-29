@@ -695,8 +695,10 @@ export class PlaywrightBddTestProvider {
         roots,
         mode,
         scenarioFor: (id) => this.scenarioByTestId.get(id),
-        sourceVersionFor: (item) => this.sourceVersionFor(item),
-        scenariosInFile: (filePath) => this.scenariosInFile(filePath),
+        sourceSnapshotFor: (item) => {
+          const version = this.sourceVersionFor(item);
+          return version === undefined || !item.uri ? undefined : { filePath: item.uri.fsPath, version };
+        },
         isFeatureFile: (id) => this.isFeatureFileTest(id),
         ...(maxWorkers !== undefined ? { maxWorkers } : {}),
       });
@@ -1096,16 +1098,6 @@ export class PlaywrightBddTestProvider {
     if (!match) {return undefined;}
     const n = parseInt(match[1] ?? "0", 10);
     return n > 0 ? n : undefined;
-  }
-
-  /** Every discovered scenario of one feature, however the tree happens to group them. */
-  private scenariosInFile(filePath: string): Scenario[] {
-    const file = normalizePathKey(filePath);
-    const seen = new Set<Scenario>();
-    for (const scenario of this.scenarioByTestId.values()) {
-      if (normalizePathKey(scenario.filePath) === file) {seen.add(scenario);}
-    }
-    return [...seen];
   }
 
   private isFeatureFileTest(testId: string): boolean {

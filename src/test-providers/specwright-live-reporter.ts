@@ -11,6 +11,7 @@ import { bddExampleOutlineName, parseBddSourceData, type BddSourceData } from ".
 import { resolveTestStatus, type LogicalTestStatus } from "../core/test-result-status";
 import {
   LIVE_REPORT_FILE_ENV,
+  liveScenarioGroup,
   type LiveReporterRecord,
   type LiveRunBeginRecord,
   type LiveTestEndRecord,
@@ -32,8 +33,8 @@ interface LiveScenarioGroup {
 function scenarioKey(test: TestCase, source: BddSourceData | undefined): string {
   const line = source?.lineNumbers.get(test.location.line);
   return source && line !== undefined
-    ? `${source.featurePath}\0${line}`
-    : `${test.location.file}\0${test.location.line}\0${test.title}`;
+    ? liveScenarioGroup(source.featurePath, line)
+    : liveScenarioGroup(test.location.file, test.location.line, test.title);
 }
 
 /**
@@ -180,6 +181,7 @@ function sameAggregate(previous: LiveTestEndRecord, current: LiveTestEndRecord):
   if (recordStatus(previous) !== status) {return false;}
   if (status !== "failed") {return true;}
   return previous.status === current.status &&
+    previous.projectName === current.projectName &&
     previous.retry === current.retry &&
     previous.errorMessage === current.errorMessage &&
     previous.errorStack === current.errorStack;

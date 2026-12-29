@@ -1,5 +1,13 @@
+import { normalizePathKey } from "../utils/path-keys";
+
 /** Environment variable carrying the JSONL file written by the live reporter. */
 export const LIVE_REPORT_FILE_ENV = "SPECWRIGHT_LIVE_REPORT_FILE";
+
+/** A mapped feature row has one identity across projects. A generated location also needs its title. */
+export function liveScenarioGroup(file: string, line: number | undefined, title?: string): string {
+  const location = `${normalizePathKey(file)}\0${line}`;
+  return title === undefined ? location : `${location}\0${title}`;
+}
 
 export type LiveTestStatus =
   | "passed"

@@ -23,17 +23,6 @@ function scenario(filePath: string, name: string, lineNumber: number): Scenario 
   };
 }
 
-type PlanOptions = Parameters<typeof testExplorerRunIntent>[0];
-
-// The per-file scenario universe is what proves a title names only itself, so a test that does not
-// declare one is asserting the unbatched, line-precise shape.
-function planIntent(
-  options: Omit<PlanOptions, "scenariosInFile"> &
-    { scenariosInFile?: PlanOptions["scenariosInFile"] }
-): ClientRunIntent {
-  return testExplorerRunIntent({ scenariosInFile: () => [], ...options });
-}
-
 describe("requestedTestItems", () => {
   it("splits an included ancestor around excluded descendants", () => {
     const controller = new FakeTestController();
@@ -57,7 +46,7 @@ describe("requestedTestItems", () => {
 describe("testExplorerRunIntent", () => {
   it("uses one suite target for an unfiltered run and carries the worker bound", () => {
     const request = new vscode.TestRunRequest() as vscode.TestRunRequest;
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request,
       roots: [],
       mode: "run",
@@ -77,7 +66,7 @@ describe("testExplorerRunIntent", () => {
 
   it("keeps a debug feature request as a path target", () => {
     const feature = new FakeTestItem("file:/ws/a.feature", "A", { fsPath: "/ws/a.feature" });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([feature as unknown as vscode.TestItem]),
       roots: [feature] as unknown as vscode.TestItem[],
       mode: "debug",
@@ -93,7 +82,7 @@ describe("testExplorerRunIntent", () => {
     const parsed = scenario("/ws/a.feature", "A", 3);
     const first = new FakeTestItem("scenario-a", "A", { fsPath: parsed.filePath });
     const duplicate = new FakeTestItem("scenario-a-copy", "A", { fsPath: parsed.filePath });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([
         first as unknown as vscode.TestItem,
         duplicate as unknown as vscode.TestItem,
@@ -114,7 +103,7 @@ describe("testExplorerRunIntent", () => {
     const parsed = scenario("/ws/a.feature", "A", 3);
     const stale = new FakeTestItem("old", "A", { fsPath: parsed.filePath });
     const current = new FakeTestItem("new", "A", { fsPath: parsed.filePath });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([
         stale as unknown as vscode.TestItem,
         current as unknown as vscode.TestItem,
@@ -122,7 +111,7 @@ describe("testExplorerRunIntent", () => {
       roots: [stale, current] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: () => parsed,
-      sourceVersionFor: (item) => item.id === stale.id ? "before" : "after",
+      sourceSnapshotFor: (item) => ({ filePath: parsed.filePath, version: item.id === stale.id ? "before" : "after" }),
       isFeatureFile: () => false,
     });
 
@@ -134,12 +123,12 @@ describe("testExplorerRunIntent", () => {
 
   it("keeps a stale leaf snapshot even after that item no longer resolves", () => {
     const stale = new FakeTestItem("old", "Old", { fsPath: "/ws/a.feature" });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([stale as unknown as vscode.TestItem]),
       roots: [stale] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: () => undefined,
-      sourceVersionFor: () => "before",
+      sourceSnapshotFor: () => ({ filePath: "/ws/a.feature", version: "before" }),
       isFeatureFile: () => false,
     });
 
@@ -150,7 +139,7 @@ describe("testExplorerRunIntent", () => {
   it("keeps an exact leaf snapshot beside a selected broad feature", () => {
     const feature = new FakeTestItem("feature", "Feature", { fsPath: "/ws/a.feature" });
     const stale = new FakeTestItem("old", "Old", { fsPath: "/ws/b.feature" });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([
         feature as unknown as vscode.TestItem,
         stale as unknown as vscode.TestItem,
@@ -158,7 +147,7 @@ describe("testExplorerRunIntent", () => {
       roots: [feature, stale] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: () => undefined,
-      sourceVersionFor: (item) => item.id === stale.id ? "before" : "feature",
+      sourceSnapshotFor: (item) => ({ filePath: item.uri!.fsPath, version: item.id === stale.id ? "before" : "feature" }),
       isFeatureFile: (id) => id === feature.id,
     });
 
@@ -169,7 +158,7 @@ describe("testExplorerRunIntent", () => {
   it("does not mark Debug sessions as selected-test batches", () => {
     const parsed = scenario("/ws/a.feature", "A", 3);
     const item = new FakeTestItem("a", "A", { fsPath: parsed.filePath });
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([item as unknown as vscode.TestItem]),
       roots: [item] as unknown as vscode.TestItem[],
       mode: "debug",
@@ -184,22 +173,22 @@ describe("testExplorerRunIntent", () => {
     const parsed = scenario("/ws/a.feature", "A", 3);
     const leaf = new FakeTestItem("a", "A", { fsPath: parsed.filePath });
     const feature = new FakeTestItem("file", "Feature", { fsPath: parsed.filePath });
-    const sourceVersionFor = () => "version";
+    const sourceSnapshotFor = () => ({ filePath: parsed.filePath, version: "version" });
 
-    const debug = planIntent({
+    const debug = testExplorerRunIntent({
       request: new vscode.TestRunRequest([leaf as unknown as vscode.TestItem]),
       roots: [leaf] as unknown as vscode.TestItem[],
       mode: "debug",
       scenarioFor: () => parsed,
-      sourceVersionFor,
+      sourceSnapshotFor,
       isFeatureFile: () => false,
     });
-    const broad = planIntent({
+    const broad = testExplorerRunIntent({
       request: new vscode.TestRunRequest([feature as unknown as vscode.TestItem]),
       roots: [feature] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: () => undefined,
-      sourceVersionFor,
+      sourceSnapshotFor,
       isFeatureFile: (id) => id === feature.id,
     });
 
@@ -209,7 +198,7 @@ describe("testExplorerRunIntent", () => {
 
   it("keeps a single feature root identical to command feature intent", () => {
     const feature = new FakeTestItem("file:/ws/a.feature", "A", { fsPath: "/ws/a.feature" });
-    const explorer = planIntent({
+    const explorer = testExplorerRunIntent({
       request: new vscode.TestRunRequest([feature as unknown as vscode.TestItem]),
       roots: [feature] as unknown as vscode.TestItem[],
       mode: "run",
@@ -228,7 +217,7 @@ describe("testExplorerRunIntent", () => {
     const tagged = new FakeTestItem("tag:@smoke and not @wip", "smoke");
     tagged.children.add(new FakeTestItem("a", "A", { fsPath: "/ws/a.feature" }));
     const hiddenSameTag = scenario("/ws/hidden.feature", "Hidden", 11);
-    const explorer = planIntent({
+    const explorer = testExplorerRunIntent({
       request: new vscode.TestRunRequest([tagged as unknown as vscode.TestItem]),
       roots: [tagged] as unknown as vscode.TestItem[],
       mode: "run",
@@ -257,7 +246,7 @@ describe("testExplorerRunIntent", () => {
     group.children.add(chosen);
     const parsed = scenario("/ws/a.feature", "A", 3);
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([group as unknown as vscode.TestItem]),
       roots: [group] as unknown as vscode.TestItem[],
       mode: "run",
@@ -281,7 +270,7 @@ describe("testExplorerRunIntent", () => {
     regression.children.add(new FakeTestItem("b", "B", { fsPath: "/ws/b.feature" }));
     const shared = scenario("/ws/a.feature", "A", 3);
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([
         smoke as unknown as vscode.TestItem,
         regression as unknown as vscode.TestItem,
@@ -303,25 +292,20 @@ describe("testExplorerRunIntent", () => {
 
   it("keeps every case in a multi-file group as an exact line-bearing target", () => {
     const group = new FakeTestItem("group:Smoke", "Smoke");
-    const discovered = new Map<string, Scenario[]>([["/ws/a.feature", []], ["/ws/b.feature", []]]);
     const byId = new Map<string, Scenario>();
     for (const [file, line] of [["a", 3], ["a", 9], ["b", 4], ["b", 11]] as const) {
       const filePath = `/ws/${file}.feature`;
       const id = `${filePath}:${line}`;
       const parsed = scenario(filePath, `${file}${line}`, line);
       byId.set(id, parsed);
-      discovered.get(filePath)!.push(parsed);
       group.children.add(new FakeTestItem(id, parsed.name, { fsPath: filePath }));
     }
-    // One scenario of a.feature stays unselected, so a whole-file target would run it.
-    discovered.get("/ws/a.feature")!.push(scenario("/ws/a.feature", "unselected", 15));
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([group as unknown as vscode.TestItem]),
       roots: [group] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: (id) => byId.get(id),
-      scenariosInFile: (filePath) => discovered.get(filePath) ?? [],
       isFeatureFile: (id) => !id.includes(":"),
     });
 
@@ -339,7 +323,6 @@ describe("testExplorerRunIntent", () => {
     const group = new FakeTestItem("group:Smoke", "Smoke");
     const unique = scenario("/ws/a.feature", "Checkout", 3);
     const ambiguous = scenario("/ws/a.feature", "Checkout", 9);
-    const suffixed = scenario("/ws/a.feature", "Fast Checkout", 21);
     const alsoSelected = scenario("/ws/a.feature", "Refund", 30);
     for (const parsed of [unique, ambiguous, alsoSelected]) {
       group.children.add(new FakeTestItem(
@@ -350,12 +333,11 @@ describe("testExplorerRunIntent", () => {
     }
     const byLine = new Map([unique, ambiguous, alsoSelected].map((s) => [`/ws/a.feature:${s.lineNumber}`, s]));
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([group as unknown as vscode.TestItem]),
       roots: [group] as unknown as vscode.TestItem[],
       mode: "run",
       scenarioFor: (id) => byLine.get(id),
-      scenariosInFile: () => [unique, ambiguous, suffixed, alsoSelected],
       isFeatureFile: (id) => !id.includes(":"),
     });
 
@@ -372,7 +354,7 @@ describe("testExplorerRunIntent", () => {
     tagged.children.add(new FakeTestItem("a-copy", "A", { fsPath: "/ws/a.feature" }));
     const parsed = scenario("/ws/a.feature", "A", 3);
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest([tagged as unknown as vscode.TestItem]),
       roots: [tagged] as unknown as vscode.TestItem[],
       mode: "debug",
@@ -397,7 +379,7 @@ describe("testExplorerRunIntent", () => {
     regression.children.add(new FakeTestItem("a-regression", "A", { fsPath: "/ws/a.feature" }));
     regression.children.add(new FakeTestItem("b", "B", { fsPath: "/ws/b.feature" }));
 
-    const intent = planIntent({
+    const intent = testExplorerRunIntent({
       request: new vscode.TestRunRequest(),
       roots: [smoke, regression] as unknown as vscode.TestItem[],
       mode: "debug",
@@ -424,10 +406,9 @@ describe("testExplorerRunIntent", () => {
   });
 
   describe("exact group targets", () => {
-    it("keeps a joined-chain counterexample line-precise", () => {
+    it("keeps selected multiword and single-word titles line-precise", () => {
       const multiWord = scenario("/ws/c.feature", "Add to cart", 7);
       const alsoSelected = scenario("/ws/c.feature", "Refund", 12);
-      const sibling = scenario("/ws/c.feature", "cart", 3);
       const group = new FakeTestItem("group:Smoke", "Smoke");
       const byId = new Map<string, Scenario>();
       for (const parsed of [multiWord, alsoSelected]) {
@@ -436,12 +417,11 @@ describe("testExplorerRunIntent", () => {
         group.children.add(new FakeTestItem(id, parsed.name, { fsPath: "/ws/c.feature" }));
       }
 
-      const intent = planIntent({
+      const intent = testExplorerRunIntent({
         request: new vscode.TestRunRequest([group as unknown as vscode.TestItem]),
         roots: [group] as unknown as vscode.TestItem[],
         mode: "run",
         scenarioFor: (id) => byId.get(id),
-        scenariosInFile: () => [sibling, multiWord, alsoSelected],
         isFeatureFile: (id) => !id.includes(":"),
       });
 
@@ -480,7 +460,7 @@ describe("testExplorerRunIntent", () => {
     }
 
     function explorerIntent(item: FakeTestItem, scenario: Scenario): ClientRunIntent {
-      return planIntent({
+      return testExplorerRunIntent({
         request: new vscode.TestRunRequest([item as unknown as vscode.TestItem]),
         roots: [item] as unknown as vscode.TestItem[],
         mode: "run",
@@ -554,7 +534,7 @@ describe("testExplorerRunIntent", () => {
       const file = new FakeTestItem(filePath, "outline.feature", { fsPath: filePath });
       const leaf = new FakeTestItem(`${filePath}:${firstRow.lineNumber}`, firstRow.name, { fsPath: filePath });
 
-      const intent = planIntent({
+      const intent = testExplorerRunIntent({
         request: new vscode.TestRunRequest([file, leaf] as unknown as vscode.TestItem[]),
         roots: [file, leaf] as unknown as vscode.TestItem[],
         mode: "run",
@@ -575,7 +555,7 @@ describe("testExplorerRunIntent", () => {
       );
       const leaf = new FakeTestItem(`${filePath}:${firstRow.lineNumber}`, firstRow.name, { fsPath: filePath });
 
-      const intent = planIntent({
+      const intent = testExplorerRunIntent({
         request: new vscode.TestRunRequest([node, leaf] as unknown as vscode.TestItem[]),
         roots: [node, leaf] as unknown as vscode.TestItem[],
         mode: "run",
@@ -601,7 +581,7 @@ describe("testExplorerRunIntent", () => {
       }
       const byId = new Map(parsed.scenarios.map((row) => [`${filePath}:${row.lineNumber}`, row]));
 
-      const intent = planIntent({
+      const intent = testExplorerRunIntent({
         request: new vscode.TestRunRequest([node as unknown as vscode.TestItem]),
         roots: [node] as unknown as vscode.TestItem[],
         mode: "debug",
@@ -632,7 +612,7 @@ describe("testExplorerRunIntent", () => {
         [node.id, ownRow], [ownLeaf.id, ownRow], [otherLeaf.id, otherRow],
       ]);
 
-      const intent = planIntent({
+      const intent = testExplorerRunIntent({
         request: new vscode.TestRunRequest([node, ownLeaf, otherLeaf] as unknown as vscode.TestItem[]),
         roots: [node, ownLeaf, otherLeaf] as unknown as vscode.TestItem[],
         mode: "run",

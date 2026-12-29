@@ -8,7 +8,7 @@ import {
   scenarioRefFromScenario,
   type ScenarioRef,
 } from "../traceability/scenario-ref";
-import type { Scenario } from "../types";
+import type { Scenario, SourceSnapshot } from "../types";
 import {
   withExecutionClientContext,
   type ClientRunIntent,
@@ -123,31 +123,22 @@ interface RunPlanOptions {
   readonly roots: readonly vscode.TestItem[];
   readonly mode: RunIntent["mode"];
   readonly scenarioFor: (id: string) => Scenario | undefined;
-  readonly sourceVersionFor?: ((item: vscode.TestItem) => string | undefined) | undefined;
-  // Retained as part of the planner port for callers that already provide discovery's file view.
-  // Exact refs no longer need a title-based batching proof.
-  readonly scenariosInFile: (filePath: string) => readonly Scenario[];
+  readonly sourceSnapshotFor?: ((item: vscode.TestItem) => SourceSnapshot | undefined) | undefined;
   readonly isFeatureFile: (id: string) => boolean;
   readonly maxWorkers?: number | undefined;
 }
 
-function sourceSnapshotsUnder(
-  roots: readonly vscode.TestItem[],
-  scenarioFor: (id: string) => Scenario | undefined,
-  isFeatureFile: (id: string) => boolean,
-  sourceVersionFor: ((item: vscode.TestItem) => string | undefined) | undefined
-) {
-  if (sourceVersionFor === undefined) {return [];}
-  const snapshots = new Map<string, { filePath: string; version: string }>();
+function sourceSnapshotsUnder({ roots, scenarioFor, isFeatureFile, sourceSnapshotFor }: RunPlanOptions): SourceSnapshot[] {
+  if (sourceSnapshotFor === undefined) {return [];}
+  const snapshots = new Map<string, SourceSnapshot>();
   const visit = (item: vscode.TestItem): void => {
     // A selected feature owns a broad path target. Its descendants are not exact selections.
     if (item.uri && isFeatureFile(item.id)) {return;}
-    const version = sourceVersionFor(item);
-    if ((scenarioFor(item.id) !== undefined || item.children.size === 0) &&
-      version !== undefined && item.uri) {
+    if (item.uri && (scenarioFor(item.id) !== undefined || item.children.size === 0)) {
+      const snapshot = sourceSnapshotFor(item);
       // A stale and a refreshed TestItem can coexist briefly while the Testing tree updates.
       // Keep each version, so one naturally rejects instead of silently making the old item current.
-      snapshots.set(`${normalizePath(item.uri.fsPath)}\0${version}`, { filePath: item.uri.fsPath, version });
+      if (snapshot) {snapshots.set(`${normalizePath(snapshot.filePath)}\0${snapshot.version}`, snapshot);}
     }
     item.children.forEach(visit);
   };
@@ -206,7 +197,7 @@ export function testExplorerRunIntent(options: RunPlanOptions): ClientRunIntent 
   const seen = new Set<string>();
   const selection = selectionFor(options, wholeSuite, only);
   const sourceSnapshots = options.mode === "run" && !wholeSuite
-    ? sourceSnapshotsUnder(options.roots, options.scenarioFor, options.isFeatureFile, options.sourceVersionFor)
+    ? sourceSnapshotsUnder(options)
     : [];
   return withExecutionClientContext({
     mode: options.mode,

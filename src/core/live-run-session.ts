@@ -1,10 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { LIVE_REPORT_FILE_ENV } from "./live-reporter-protocol";
+import { LIVE_REPORT_FILE_ENV, liveScenarioGroup } from "./live-reporter-protocol";
 import { LiveRunStream } from "./live-run-stream";
 import { reportRunProgress, type RunProgressObserver } from "./run-progress";
 import { DetailBudget } from "./execution-limits";
-import { refIdentity, scenarioRefFromResult } from "../traceability/scenario-ref";
+import { reportIdentity, scenarioRefFromResult, type ScenarioRef } from "../traceability/scenario-ref";
 import { scenarioReportContext, type ScenarioResult } from "../utils/playwright-json-parser";
 
 export interface LiveRunHandle {
@@ -28,11 +28,23 @@ interface RetainedResult {
   readonly detailBytes: number;
 }
 
+interface LiveResultGroup {
+  readonly key: string;
+  readonly reportedScenario?: ScenarioRef | undefined;
+}
+
+const groupsByResult = new WeakMap<ScenarioResult, LiveResultGroup>();
+
+/** The reporter group that produced a live aggregate or matches a final report entry. */
+export function liveResultGroup(result: ScenarioResult): LiveResultGroup | undefined {
+  return groupsByResult.get(result);
+}
+
 /** As fine as the reporter's grouping: without a feature line, only the generated location separates tests. */
 function groupKey(result: ScenarioResult, generatedFile: string, generatedLine: number | undefined): string {
   return result.lineNumber === undefined
-    ? `${generatedFile}\0${generatedLine}\0${result.scenarioName}`
-    : refIdentity(scenarioRefFromResult(result));
+    ? liveScenarioGroup(generatedFile, generatedLine, result.scenarioName)
+    : liveScenarioGroup(result.featurePath, result.lineNumber);
 }
 
 /** Create one extension-owned reporter side channel. Failure leaves the test run usable. */
@@ -71,10 +83,9 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
         options.progress.onBegin?.(record.total);
       },
       onTestEnd: (result, record) => {
-        const observed = retain(
-          groupKey(result, record.file, record.line),
-          { ...result, projectName: record.projectName }
-        );
+        const key = groupKey(result, path.resolve(rootDir, record.file), record.line);
+        const observed = retain(key, { ...result, projectName: record.projectName });
+        groupsByResult.set(observed, { key });
         if (options.signal?.aborted) {return;}
         completed = record.completed;
         total = record.total;
@@ -96,15 +107,34 @@ export function openLiveRunSession(options: LiveRunSessionOptions): LiveRunHandl
       recoverResults: (finalResults) => {
         // The final report now owns these executions. Refund each live copy exactly once. A report
         // that lacks the live copy's project has not replaced it.
+        const reportedScenarios = new Map<string, ScenarioRef | null>();
         for (const result of finalResults) {
           const reported = scenarioReportContext(result);
           const key = groupKey(result, path.resolve(rootDir, reported?.generatedFile ?? ""), reported?.generatedLine);
           const live = resultByGroup.get(key);
-          if (live?.result.projectName !== (result.projectName ?? "")) {continue;}
-          budget.release(live.detailBytes, live.result);
-          resultByGroup.delete(key);
+          if (!live) {continue;}
+          groupsByResult.set(result, { key });
+          if (live.result.projectName === (result.projectName ?? "")) {
+            budget.release(live.detailBytes, live.result);
+            resultByGroup.delete(key);
+          } else if (result.lineNumber !== undefined) {
+            const scenario = Object.freeze(scenarioRefFromResult(result));
+            const previous = reportedScenarios.get(key);
+            if (previous === undefined) {
+              reportedScenarios.set(key, scenario);
+            } else if (previous !== null && reportIdentity(scenario) !== reportIdentity(previous)) {
+              reportedScenarios.set(key, null);
+            }
+          }
         }
-        return [...resultByGroup.values()].map(({ result }) => result).concat(finalResults);
+        const recovered: ScenarioResult[] = [];
+        for (const [key, { result }] of resultByGroup) {
+          // A unique mapped row can supply the display identity for the unreported aggregate.
+          // Keep the budgeted result itself, including the project that supplied its verdict.
+          groupsByResult.set(result, { key, reportedScenario: reportedScenarios.get(key) ?? undefined });
+          recovered.push(result);
+        }
+        return recovered.concat(finalResults);
       },
       env: {
         [LIVE_REPORT_FILE_ENV]: options.liveReportPath,
