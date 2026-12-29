@@ -54,6 +54,14 @@ function requireSource(node: t.Node | null | undefined, bindings: Bindings): str
   return literalString(node.arguments[0]);
 }
 
+export function factoryDefaultTags(call: t.CallExpression): string | null | undefined {
+  const [test, options] = call.arguments;
+  const tags = test?.type === "SpreadElement" ? null
+    : options?.type === "ObjectExpression" ? staticProperty(options, "tags")
+      : options === undefined || options.type === "NullLiteral" ? undefined : null;
+  return tags === undefined ? undefined : literalString(tags) ?? null;
+}
+
 export function bindBddFactories(program: t.Program, bindings: Bindings): void {
   const destructuring = destructuredCalls(program);
   for (const { pattern, call } of destructuring) {
@@ -67,11 +75,7 @@ export function bindBddFactories(program: t.Program, bindings: Bindings): void {
   }
   for (const { pattern, call } of destructuring) {
     if (bddCallName(call, bindings) !== "createBdd") {continue;}
-    const [test, options] = call.arguments;
-    const tagValue = test?.type === "SpreadElement" ? null
-      : options?.type === "ObjectExpression" ? staticProperty(options, "tags")
-        : options === undefined || options.type === "NullLiteral" ? undefined : null;
-    const defaultTags = tagValue === undefined ? undefined : literalString(tagValue) ?? null;
+    const defaultTags = factoryDefaultTags(call);
     for (const property of pattern.properties) {
       if (property.type === "ObjectProperty" && !property.computed && property.key.type === "Identifier"
         && REGISTRATIONS.has(property.key.name) && property.value.type === "Identifier") {

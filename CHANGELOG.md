@@ -10,11 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Refresh the README and run guide demos for running tests and changing the Testing view. Add demos for Framework Map and Impact Analysis.
+- Raise the Framework Map scan ceiling to 30,000 source files.
 
 ### Fixed
 
 - Skip `.vscode-test` and `.claude/worktrees` inside the workspace when discovering features, step definitions, and Framework Map setup.
-- When Framework Map hits its 3,000-file scan limit, show which settings narrow the scan, including when the panel falls back to its read-only cache.
+- When Framework Map hits the file scan limit, show which settings narrow the scan, including when the panel falls back to its read-only cache.
+- Stop the scan if a shared factory that can change a step's tags or keyword cannot be read or inspected within the scan limits.
 
 ## [0.14.0] - 2026-12-29
 

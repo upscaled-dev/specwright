@@ -30,6 +30,7 @@ vi.mock(import("../../framework-map/worker-client"), async (original) => ({
 
 const featurePattern = "**/*.feature";
 const stepPattern = "**/*.steps.ts";
+const sourceFileLimit = 30_000;
 const config = { testFilePattern: featurePattern, stepDefinitionPaths: [stepPattern] } as ExtensionConfig;
 const scenario = (title: string) => [
   "Feature: Checkout", `  Scenario: ${title}`, "    When I pay", "    Then a receipt appears", "",
@@ -1043,17 +1044,17 @@ it("shows file limit guidance on initial and repeated scans with a read-only cac
   live.panel.dispose();
 
   const find = vi.mocked(vscode.workspace.findFiles);
-  find.mockResolvedValueOnce(Array.from({ length: 3001 }, (_, index) => uri(`file-${index}.feature`)));
+  find.mockResolvedValueOnce(Array.from({ length: sourceFileLimit + 1 }, (_, index) => uri(`file-${index}.feature`)));
   const restored = open();
   const ui = await mount(restored.host);
   const notice = () => ui.find("#notice").textContent;
   const cacheNotice = "Showing the last local cache read-only. Refresh to retry.";
-  expect(notice()).toBe(`Framework Map exceeds the limit of 3,000 source files. Narrow playwrightBddRunner.testFilePattern in Workspace settings. ${cacheNotice}`);
+  expect(notice()).toBe(`Framework Map exceeds the limit of 30,000 source files. Narrow playwrightBddRunner.testFilePattern in Workspace settings. ${cacheNotice}`);
   expect(ui.find("#heading").textContent).toBe("Pay by card");
   expect(ui.find("#source").disabled).toBe(true);
 
   find.mockResolvedValueOnce([uri("pay.feature")])
-    .mockResolvedValueOnce(Array.from({ length: 3000 }, (_, index) => uri(`file-${index}.steps.ts`)));
+    .mockResolvedValueOnce(Array.from({ length: sourceFileLimit }, (_, index) => uri(`file-${index}.steps.ts`)));
   await ui.click("#refresh");
   expect(notice()).toContain("Narrow playwrightBddRunner.testFilePattern in Workspace settings.");
   expect(notice()).toContain(`Narrow playwrightBddRunner.stepDefinitionPaths for the selected workspace folder. ${cacheNotice}`);
@@ -1456,7 +1457,7 @@ it("renders the discovered scenarios and setup with over-limit scratch copies", 
     const files = await glob(include.pattern, { cwd, dot: true, nodir: true, ...(exclude && { ignore: exclude }) });
     // Expand each matching shadow file before applying the search cap.
     const hits = files.flatMap(file => path.basename(file).startsWith("shadow.")
-      ? Array.from({ length: 3001 }, (_, index) => path.join(cwd, path.dirname(file), `${index}-${path.basename(file)}`))
+      ? Array.from({ length: sourceFileLimit + 1 }, (_, index) => path.join(cwd, path.dirname(file), `${index}-${path.basename(file)}`))
       : [path.join(cwd, file)]);
     return hits.sort().slice(0, maxResults).map(file => vscode.Uri.file(file));
   });
@@ -1476,7 +1477,7 @@ it("renders the discovered scenarios and setup with over-limit scratch copies", 
 
   await fs.rename(scratch, path.join(project, "source-features"));
   await ui.click("#refresh");
-  expect(ui.find("#notice").textContent).toBe("Framework Map exceeds the limit of 3,000 source files. Narrow playwrightBddRunner.testFilePattern in Workspace settings.");
+  expect(ui.find("#notice").textContent).toBe("Framework Map exceeds the limit of 30,000 source files. Narrow playwrightBddRunner.testFilePattern in Workspace settings.");
   expect(ui.find("#banner").textContent).toContain("Map out of date");
   expect(ui.find("#heading").textContent).toBe("Pay by card");
   expect(ui.find("#source").disabled).toBe(true);
@@ -1494,11 +1495,11 @@ it("drops files outside the chosen root and rejects incomplete discovery at the 
   await h.send({ type: "refresh" });
   expect(h.view()).toMatchObject({ total: 1, stale: true, notice: expect.stringContaining("Could not finish") });
   expect(h.view().diagram?.heading).toBe("Pay by card");
-  find.mockResolvedValueOnce(Array.from({ length: 3001 }, (_, index) => uri(`file-${index}.feature`)));
+  find.mockResolvedValueOnce(Array.from({ length: sourceFileLimit + 1 }, (_, index) => uri(`file-${index}.feature`)));
   await h.send({ type: "refresh" });
-  expect(h.view().notice).toContain("limit of 3,000 source files");
+  expect(h.view().notice).toContain("limit of 30,000 source files");
   find.mockResolvedValueOnce([uri("pay.feature")])
-    .mockResolvedValueOnce(Array.from({ length: 3000 }, (_, index) => uri(`file-${index}.steps.ts`)));
+    .mockResolvedValueOnce(Array.from({ length: sourceFileLimit }, (_, index) => uri(`file-${index}.steps.ts`)));
   await h.send({ type: "refresh" });
   expect(h.view()).toMatchObject({ total: 1, stale: true, notice: expect.stringContaining("playwrightBddRunner.stepDefinitionPaths") });
 });
@@ -1531,6 +1532,26 @@ it("shows how to fix over-limit step exclusions and refresh the map", async () =
   expect(ui.find("#source").disabled).toBe(false);
 });
 
+function featurePadding(maxCount: number) {
+  const padding = Array.from({ length: maxCount }, (_, index) => uri(`padding-${index}.feature`));
+  const paddingPaths = new Set(padding.map(({ fsPath }) => fsPath));
+  const paddingFeature = "Feature: File limit padding\n";
+  const text = Buffer.from(paddingFeature);
+  const parsedPadding = FeatureParser.create().parseFeatureContent(paddingFeature);
+  const { parseFeatureContent } = FeatureParser.prototype;
+  vi.spyOn(FeatureParser.prototype, "parseFeatureContent").mockImplementation(function (this: FeatureParser, content, options) {
+    return content === paddingFeature ? parsedPadding : parseFeatureContent.call(this, content, options);
+  });
+  const { captureDefectFile, readDefectFile } = evidence;
+  vi.spyOn(evidence, "captureDefectFile").mockImplementation(async (...args) => {
+    const [file, root] = args;
+    return paddingPaths.has(file) ? { id: file, file, root, version: "padding", size: text.length } : captureDefectFile(...args);
+  });
+  vi.spyOn(evidence, "readDefectFile").mockImplementation(async (...args) =>
+    paddingPaths.has(args[0].file) ? text : readDefectFile(...args));
+  return (count: number) => [...padding.slice(0, count), uri("pay.feature")];
+}
+
 it("counts a present Playwright config at the file limit and keeps optional setup as a gap", async () => {
   const configFile = path.join(project, "playwright.config.ts");
   await fs.writeFile(configFile, `${configSource("['checkout.steps.ts', 'checkout.setup.ts']")}
@@ -1543,42 +1564,102 @@ export { createBdd as createCheckoutBdd } from 'playwright-bdd';`);
   await fs.writeFile(path.join(project, "checkout.setup.ts"),
     "import { createBdd } from 'playwright-bdd';\nconst { Before } = createBdd();\nBefore(() => {});");
 
-  const padding = Array.from({ length: 2998 }, (_, index) => uri(`padding-${index}.feature`));
-  const paddingPaths = new Set(padding.map(({ fsPath }) => fsPath));
-  const text = Buffer.from("Feature: File limit padding\n");
-  const { captureDefectFile, readDefectFile } = evidence;
-  vi.spyOn(evidence, "captureDefectFile").mockImplementation(async (...args) => {
-    const [file, root] = args;
-    return paddingPaths.has(file) ? { id: file, file, root, version: "padding", size: text.length } : captureDefectFile(...args);
-  });
-  vi.spyOn(evidence, "readDefectFile").mockImplementation(async (...args) =>
-    paddingPaths.has(args[0].file) ? text : readDefectFile(...args));
-
-  let paddingCount = 2997;
+  const paddedFeatures = featurePadding(sourceFileLimit - 2);
+  let paddingCount = sourceFileLimit - 3;
   const find = vi.mocked(vscode.workspace.findFiles);
   const defaultFind = find.getMockImplementation()!;
   find.mockImplementation(async (include, ...args) => {
-    if (typeof include !== "string" && include.pattern === featurePattern) {return [uri("pay.feature"), ...padding.slice(0, paddingCount)];}
+    if (typeof include !== "string" && include.pattern === featurePattern) {return paddedFeatures(paddingCount);}
     if (typeof include !== "string" && include.pattern === "checkout.setup.ts") {return [uri("checkout.setup.ts")];}
     return defaultFind(include, ...args);
   });
 
   const h = open();
   const ui = await mount(h.host);
-  expect(ui.find("#heading").textContent).toBe("Pay by card");
+  expect(ui.find("#heading").textContent, ui.find("#notice").textContent ?? undefined).toBe("Pay by card");
   expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:3");
   expect(ui.find("#setup").textContent).toContain("Hooks not readcheckout.setup.ts:1");
   expect(ui.find("#source").disabled).toBe(false);
 
   paddingCount++;
   await ui.click("#refresh");
-  expect(ui.find("#notice").textContent).toContain("Framework Map exceeds the limit of 3,000 source files.");
+  expect(ui.find("#notice").textContent).toContain("Framework Map exceeds the limit of 30,000 source files.");
   expect(ui.find("#source").disabled).toBe(true);
 
   await fs.rm(configFile);
   await ui.click("#refresh");
   expect(ui.find("#heading").textContent).toBe("Pay by card");
   expect(ui.find("#setup").textContent).toContain("Hooks not readplaywright.config.ts:1");
+  expect(ui.find("#source").disabled).toBe(false);
+});
+
+it("stops the scan when a required shared factory exceeds a file or size limit", async () => {
+  const factoryFile = path.join(project, "member.ts");
+  await Promise.all([
+    fs.rm(path.join(project, "playwright.config.ts")),
+    fs.writeFile(factoryFile, "export { createBdd as memberBdd } from 'playwright-bdd';"),
+    fs.writeFile(path.join(project, "pay.feature"), [
+      "Feature: Checkout",
+      "  @gold", "  Scenario: Pay with Gold", "    When I pay",
+      "  @silver", "  Scenario: Pay with Silver", "    When I pay",
+    ].join("\n")),
+    fs.writeFile(path.join(project, "checkout.steps.ts"), [
+      "import { memberBdd } from './member';",
+      "const { When } = memberBdd(undefined, { tags: '@gold' });",
+      "When('I pay', () => {});",
+    ].join("\n")),
+  ]);
+  const paddedFeatures = featurePadding(sourceFileLimit - 2);
+  let paddingCount = sourceFileLimit - 3;
+  const find = vi.mocked(vscode.workspace.findFiles);
+  const defaultFind = find.getMockImplementation()!;
+  find.mockImplementation(async (include, ...args) => typeof include !== "string" && include.pattern === featurePattern
+    ? paddedFeatures(paddingCount) : defaultFind(include, ...args));
+
+  const h = open();
+  const ui = await mount(h.host);
+  expect(ui.find("#heading").textContent).toBe("Pay with Gold");
+  expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:3");
+  await ui.click("#example");
+  await ui.click('#results button[data-node="scenario:pay.feature:6"]');
+  expect(ui.find("#heading").textContent).toBe("Pay with Silver");
+  expect(ui.find("#steps").textContent).toContain("When I payMissing definition");
+
+  paddingCount++;
+  await ui.click("#refresh");
+  expect(ui.find("#notice").textContent).toContain("Framework Map exceeds the limit of 30,000 source files.");
+  expect(ui.find("#steps").textContent).toContain("When I payMissing definition");
+  expect(ui.find("#source").disabled).toBe(true);
+
+  paddingCount = 0;
+  for (const [size, reason] of [
+    [1024 * 1024 + 1, "Framework Map exceeds the code inspection limit."],
+    [2 * 1024 * 1024 + 1, "Framework Map exceeds the source file or size limit."],
+    [5 * 1024 * 1024 + 1, "Framework Map could not read a shared step factory."],
+  ] as const) {
+    await fs.truncate(factoryFile, size);
+    await ui.click("#refresh");
+    expect(ui.find("#notice").textContent).toContain(reason);
+    expect(ui.find("#source").disabled).toBe(true);
+  }
+});
+
+it("keeps unrelated steps mapped when an optional hook factory exceeds the inspection budget", async () => {
+  await setupFiles({
+    "checkout.steps.ts": [
+      "import { scoped } from './hook-wrapper.ts';",
+      "const { Before } = scoped();",
+      "Before(() => {});",
+      "Given('I pay', () => {});",
+    ].join("\n"),
+    "hook-wrapper.ts": "export { createBdd as scoped } from 'playwright-bdd';".padEnd(1024 * 1024 + 1),
+  });
+
+  const h = open();
+  const ui = await mount(h.host);
+  expect(ui.find("#heading").textContent, ui.find("#notice").textContent ?? undefined).toBe("Card audit");
+  expect(ui.find("#steps").textContent).toContain("Given I paycheckout.steps.ts:4");
+  expect(ui.find("#setup").textContent).toContain("Hooks not read");
   expect(ui.find("#source").disabled).toBe(false);
 });
 

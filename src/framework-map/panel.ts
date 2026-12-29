@@ -9,6 +9,7 @@ import { usableDefectFile } from "../defects/defect-evidence";
 import type { FeatureParser } from "../parsers/feature-parser";
 import { mapAction, type MapAction, type MapMessage, type MapNode } from "../webview/framework-map-protocol";
 import { MapBrowser, diagramSvg } from "./browser";
+import { sharedFactoryReadFailure } from "./calls";
 import { mapDocument } from "./document";
 import { scanFramework, sourceSnippet, type FrameworkScan } from "./scan";
 import { clearCachedGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
@@ -24,7 +25,8 @@ const sourceMissing = (node: MapNode) => (node.type === "Hook" || node.type === 
 function scanFailureReason(error: unknown): string | undefined {
   if (error instanceof Error && (error.message.startsWith("Framework Map exceeds")
     || error.message === "Framework Map could not read the root Playwright config."
-    || error.message === "Framework Map could not parse a step definition file.")) {return error.message;}
+    || error.message === "Framework Map could not parse a step definition file."
+    || error.message === sharedFactoryReadFailure)) {return error.message;}
   return undefined;
 }
 

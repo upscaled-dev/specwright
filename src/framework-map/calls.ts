@@ -6,7 +6,7 @@ import { bodyWrites, classWrites, constructionMayInvoke, handlerBindings, import
   type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope } from "./bindings";
 import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
-import { BDD_PACKAGE, HOOKS, REGISTRATIONS, bddCallName, bindBddFactories, destructuredCalls, hookOptions, setupRegistrations, member, registration, staticProperty,
+import { BDD_PACKAGE, HOOKS, REGISTRATIONS, bddCallName, bindBddFactories, destructuredCalls, factoryDefaultTags, hookOptions, setupRegistrations, member, registration, staticProperty,
   type RegistrationCall } from "./registrations";
 import { requestNode } from "./requests";
 import type { StepRegistration } from "./matching";
@@ -30,6 +30,9 @@ const MAX_CODE_READS = 12_000;
 const MAX_PARSED_CHARACTERS = 8 * 1024 * 1024;
 // Factory modules have their own allowance so they never displace a step file or page object.
 const MAX_FACTORY_CHARACTERS = 1024 * 1024;
+export const narrowStepPaths = "Narrow playwrightBddRunner.stepDefinitionPaths for the selected workspace folder.";
+export const sharedFactoryReadFailure = "Framework Map could not read a shared step factory.";
+const codeInspectionLimit = `Framework Map exceeds the code inspection limit. ${narrowStepPaths}`;
 export const parserOptions: ParserOptions = { sourceType: "unambiguous", plugins: ["typescript", "decorators-legacy"], attachComment: false };
 const standardDecorators: ParserOptions = { ...parserOptions, plugins: ["typescript", "decorators", "decoratorAutoAccessors"] };
 
@@ -247,13 +250,24 @@ function sourceMethods(file: string, bindings: Bindings) {
 }
 
 // Undefined marks an absent candidate. Null marks a candidate that cannot be inspected safely.
-type ReadSource = (file: string, requiredConfig?: boolean) => Promise<string | null | undefined>;
+type ReadSource = (file: string, required?: "source" | "config") => Promise<string | null | undefined>;
+
+function registeredNames(program: t.Program, text: string, bindings: Bindings): Set<string> {
+  const names = new Set<string>();
+  for (const node of syntax(program, () => true)) {
+    if (node.type === "CallExpression" && node.callee.type === "Identifier" && registration(node, text, bindings)) {
+      names.add(node.callee.name);
+    }
+  }
+  return names;
+}
 
 export { relativeModuleCandidates, relativeModulePath } from "./handlers";
 
 export function frameworkSourceInspector(read: ReadSource) {
   let parser: Promise<typeof import("@babel/parser")> | undefined;
   const modules = new Map<string, ModuleSource | undefined>();
+  const requiredModules = new Set<string>();
   const packageExports = (names: string[]): ModuleExports => new Map(names.map(name => [
     name, { name, line: 1, column: 0, span: { start: 0, end: 0, line: 1, column: 0 } },
   ]));
@@ -273,31 +287,37 @@ export function frameworkSourceInspector(read: ReadSource) {
     return true;
   };
 
-  const sourceFor = async (file: string, requiredConfig = false): ReturnType<ReadSource> => {
+  const sourceFor: ReadSource = async (file, required) => {
     if (!portablePath(file)) {return null;}
     if (sources.has(file)) {
       const cached = sources.get(file);
-      if (!requiredConfig || cached !== null) {return cached;}
-    } else if (sources.size >= MAX_CODE_READS) {return null;}
-    const text = await read(file, requiredConfig);
+      if (!required || cached !== null) {return cached;}
+    } else if (sources.size >= MAX_CODE_READS) {
+      if (required) {throw new Error(codeInspectionLimit);}
+      return null;
+    }
+    const text = await read(file, required);
     sources.set(file, text);
     return text;
   };
   const load = async (file: string, required = false, budget = inspection): Promise<ModuleSource | undefined> => {
-    if (modules.has(file)) {return modules.get(file);}
-    const text = await sourceFor(file);
+    const cached = modules.get(file);
+    if (required ? requiredModules.has(file) : modules.has(file)) {return cached;}
+    const text = await sourceFor(file, required ? "source" : undefined);
     let result: ModuleSource | undefined;
     if (typeof text === "string") {
-      if (!reserveParse(text.length, budget)) {
-        if (required) {throw new Error("Framework Map exceeds the code inspection limit.");}
-        return undefined;
-      }
-      const { parse } = await (parser ??= import("@babel/parser"));
-      let program: t.Program | undefined;
-      try {
-        program = parseProgram(text, parse);
-      } catch {
-        // An unparseable module supplies no verified registrations or call sites.
+      let program = cached?.program;
+      if (!program) {
+        if (!reserveParse(text.length, budget)) {
+          if (required) {throw new Error(codeInspectionLimit);}
+          return undefined;
+        }
+        const { parse } = await (parser ??= import("@babel/parser"));
+        try {
+          program = parseProgram(text, parse);
+        } catch {
+          // An unparseable module supplies no verified registrations or call sites.
+        }
       }
       if (program) {
         const scope = moduleScope(program);
@@ -306,7 +326,7 @@ export function frameworkSourceInspector(read: ReadSource) {
         if (program.body.some(statement => statement.type === "ExportAllDeclaration" && statement.exportKind !== "type")) {
           starExports.add(file);
         }
-        await bindSharedFactories(program, scope.bindings, file);
+        await bindSharedFactories(program, text, scope.bindings, file, required);
         const definitions = new Map<t.Node, StepRegistration>();
         const module = inspectModule(program, text, definitions, scope);
         const { imports, exports, uses } = moduleNamedHandlers(program, definitions, module);
@@ -318,6 +338,7 @@ export function frameworkSourceInspector(read: ReadSource) {
         result = { ...module, namedHandlers: { imports, exports }, localHandlers };
       }
     }
+    if (required) {requiredModules.add(file);}
     modules.set(file, result);
     return result;
   };
@@ -335,34 +356,54 @@ export function frameworkSourceInspector(read: ReadSource) {
     }
     return undefined;
   };
-  const resolveFile = async (source: string, from: string): Promise<string | undefined> => {
+  const resolveFile = async (source: string, from: string, required = false): Promise<string | undefined> => {
     const base = relativeModulePath(source, from);
     if (base === undefined) {return undefined;}
     if (resolutions.has(base)) {return resolutions.get(base);}
     const possible = relativeModuleCandidates(base);
-    if (sources.size + possible.filter((file) => !sources.has(file)).length > MAX_CODE_READS) {return undefined;}
+    if (sources.size + possible.filter((file) => !sources.has(file)).length > MAX_CODE_READS) {
+      if (required) {throw new Error(codeInspectionLimit);}
+      return undefined;
+    }
     let resolved: string | undefined;
     for (const file of possible) {
-      const text = await sourceFor(file);
+      const text = await sourceFor(file, required ? "source" : undefined);
       if (text === undefined) {continue;}
-      if (text === null || resolved) {resolved = undefined; break;}
+      if (text === null) {
+        if (required) {throw new Error(sharedFactoryReadFailure);}
+        return undefined;
+      }
+      if (resolved) {resolved = undefined; break;}
       resolved = file;
     }
     resolutions.set(base, resolved);
     return resolved;
   };
-  const exportResolver = (budget: typeof inspection) => importedHandlerResolver(async (file) => {
-    if (!exportsByFile.has(file)) {await load(file, false, budget);}
+  const exportResolver = (budget: typeof inspection, required = false) => importedHandlerResolver(async (file) => {
+    if (!exportsByFile.has(file)) {
+      const module = await load(file, required, budget);
+      if (!module && required) {throw new Error(sharedFactoryReadFailure);}
+    }
     return exportsByFile.get(file);
-  }, async (source, from) => (source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE ? source : resolveFile(source, from)),
+  }, async (source, from) => (source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE ? source : resolveFile(source, from, required)),
   file => starExports.has(file));
   const resolveFactory = exportResolver(factories);
-  const bindSharedFactories = async (program: t.Program, bindings: Bindings, file: string): Promise<void> => {
-    for (const { pattern, call: { callee } } of destructuredCalls(program)) {
+  const resolveRequiredFactory = exportResolver(factories, true);
+  const bindSharedFactories = async (program: t.Program, text: string, bindings: Bindings, file: string, required: boolean): Promise<void> => {
+    let names: Set<string> | undefined;
+    for (const { pattern, call } of destructuredCalls(program)) {
+      const { callee } = call;
       const binding = callee.type === "Identifier" ? bindings.get(callee.name) : undefined;
-      if (callee.type !== "Identifier" || binding?.kind !== "import" || !pattern.properties.some((property) =>
-        property.type === "ObjectProperty" && property.key.type === "Identifier" && (REGISTRATIONS.has(property.key.name) || HOOKS.has(property.key.name)))) {continue;}
-      const found = await resolveFactory(binding, file);
+      if (callee.type !== "Identifier" || binding?.kind !== "import") {continue;}
+      const properties = pattern.properties.flatMap((property) => (property.type === "ObjectProperty" && property.key.type === "Identifier"
+        ? [{ name: property.key.name, local: !property.computed && property.value.type === "Identifier" ? property.value.name : undefined }] : []));
+      if (!properties.some(({ name }) => REGISTRATIONS.has(name) || HOOKS.has(name))) {continue;}
+      const tags = factoryDefaultTags(call);
+      const canSetTags = tags !== undefined && tags !== "";
+      const requiredFactory = required && properties.some(({ name, local }) => REGISTRATIONS.has(name) && local !== undefined
+        && (canSetTags || name !== local) && (names ??= registeredNames(program, text, bindings)).has(local));
+      const resolve = requiredFactory ? resolveRequiredFactory : resolveFactory;
+      const found = await resolve(binding, file);
       if (found?.node.file === BDD_PACKAGE && found.node.title === "createBdd") {bindings.set(callee.name, { kind: "import", source: BDD_PACKAGE, name: "createBdd" });}
     }
   };
@@ -383,7 +424,7 @@ export function frameworkSourceInspector(read: ReadSource) {
     async setupSources(files: readonly string[], find: (pattern: string) => Promise<readonly string[] | undefined>) {
       configured = true;
       return setup.sources(files, stepFiles, async (file) => {
-        if (await sourceFor(file, true) === undefined) {return undefined;}
+        if (await sourceFor(file, "config") === undefined) {return undefined;}
         const config = await load(file, true);
         if (!config) {throw new Error("Framework Map could not read the root Playwright config.");}
         return config;

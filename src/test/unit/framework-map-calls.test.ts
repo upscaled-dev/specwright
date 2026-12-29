@@ -385,6 +385,88 @@ it("checks static Cucumber registration options and rejects ambiguous or dynamic
   ]);
 });
 
+it("rejects a scan before a Visa-only factory can lose its tag at the code read limit", async () => {
+  const steps = [
+    "import { sharedBdd } from './factory';",
+    "const { When } = sharedBdd(undefined, { tags: '@visa' });",
+    "When('I pay', () => {});",
+  ].join("\n");
+  const definitions = extractStepDefsFromSource(steps);
+  const factoryFile = "steps/factory.ts";
+  const files = new Map([
+    [stepsFile, steps],
+    [factoryFile, "export { createBdd as sharedBdd } from 'playwright-bdd';"],
+    ["playwright.config.ts", "import { defineBddConfig } from 'playwright-bdd'; defineBddConfig({ matchKeywords: true, steps: [] });"],
+  ]);
+  const healthy = frameworkSourceInspector(async (file) => files.get(file));
+  const mappedDefinitions = (await healthy.registrations(stepsFile, definitions))
+    .map((definition) => ({ ...definition, filePath: path.join(root, stepsFile) }));
+  const feature = FeatureParser.create().parseFeatureContent([
+    "Feature: Checkout",
+    "  @visa", "  Scenario: Visa payment", "    When I pay",
+    "  @amex", "  Scenario: Amex payment", "    When I pay",
+  ].join("\n"), { captureStepLocations: true })!;
+  const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") }));
+  const graph = buildFrameworkGraph(root, scenarios, mappedDefinitions);
+  expect(graph.edges.filter(({ to }) => to === `definition:${stepsFile}:3`)).toEqual([
+    { from: "step:pay.feature:3:4", to: `definition:${stepsFile}:3` },
+  ]);
+
+  // Each extensionless import probes twelve candidate paths and each step file needs one read.
+  for (let index = 0; index < 923; index++) {
+    const extension = index === 922 ? ".ts" : "";
+    files.set(`padding-${index}.steps.ts`, steps.replace("./factory", `./missing-${index}${extension}`));
+  }
+  const read = vi.fn(async (file: string) => files.get(file));
+  const bounded = frameworkSourceInspector(read);
+  for (let index = 0; index < 923; index++) {
+    await bounded.registrations(`padding-${index}.steps.ts`, definitions);
+  }
+  await expect(bounded.registrations(stepsFile, definitions))
+    .rejects.toThrow("Framework Map exceeds the code inspection limit.");
+  expect(read.mock.calls.some(([file]) => file === factoryFile)).toBe(false);
+  expect((await bounded.setupSources(["playwright.config.ts"], async () => [])).matchKeywords).toBe(true);
+});
+
+it("rechecks a shared step factory previously unavailable during optional setup inspection", async () => {
+  const steps = [
+    "import { sharedBdd } from './factory.ts';",
+    "const { When } = sharedBdd(undefined, { tags: '@visa' });",
+    "When('I pay', () => {});",
+  ].join("\n");
+  const factoryFile = "steps/factory.ts";
+  const files = new Map([
+    [stepsFile, steps],
+    ["playwright.config.ts", `import { defineBddConfig } from 'playwright-bdd'; defineBddConfig({ steps: ['${stepsFile}'] });`],
+  ]);
+  const read = vi.fn(async (file: string, required?: "source" | "config") => {
+    if (file === factoryFile) {return required ? "export { createBdd as sharedBdd } from 'playwright-bdd';" : null;}
+    return files.get(file);
+  });
+  const inspector = frameworkSourceInspector(read);
+  await inspector.setupSources(["playwright.config.ts"], async () => [stepsFile]);
+  expect(await inspector.registrations(stepsFile, extractStepDefsFromSource(steps)))
+    .toMatchObject([{ pattern: "I pay", defaultTags: "@visa" }]);
+  expect(read.mock.calls.filter(([file]) => file === factoryFile)).toEqual([[factoryFile, undefined], [factoryFile, "source"]]);
+});
+
+it.each([
+  "const { Given: When } = bdd();",
+  "const { When } = bdd(undefined, options);",
+])("requires inspection of an unavailable shared step factory for %s", async (binding) => {
+  const steps = ["import { bdd } from './factory.ts';", binding, "When('I pay', () => {});"].join("\n");
+  const inspector = frameworkSourceInspector(async (file) => file === stepsFile ? steps : null);
+  await expect(inspector.registrations(stepsFile, extractStepDefsFromSource(steps)))
+    .rejects.toThrow("Framework Map could not read a shared step factory.");
+});
+
+it.each(["{ testMode: true }", "{ tags: '' }"])("keeps a plain registration with unavailable factory options %s", async (options) => {
+  const steps = ["import { bdd } from './factory.ts';", `const { When } = bdd(undefined, ${options});`, "When('I pay', () => {});"].join("\n");
+  const inspector = frameworkSourceInspector(async (file) => file === stepsFile ? steps : null);
+  expect(await inspector.registrations(stepsFile, extractStepDefsFromSource(steps)))
+    .toEqual([{ keyword: "When", line: 2, pattern: "I pay", isRegex: false }]);
+});
+
 it("recognizes unique named handlers for comparing changes but leaves shared references and pre-declaration uses unverified", () => {
   const text = [
     "function handler() { return 1; }",

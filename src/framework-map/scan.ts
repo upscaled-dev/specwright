@@ -10,19 +10,18 @@ import type { Scenario } from "../types";
 import { buildExcludeGlob, DISCOVERY_SCRATCH_DIRS, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
 import { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../utils/path-keys";
 import { PLAYWRIGHT_CONFIG_NAMES } from "../utils/working-dir";
-import { frameworkSourceInspector } from "./calls";
+import { frameworkSourceInspector, narrowStepPaths } from "./calls";
 import { pathTags } from "./matching";
 import { portablePath, serializeGraph } from "./storage";
 import { graphInWorker, matchingDefinitionSize } from "./worker-client";
 
-const maxFiles = 3000;
+const maxFiles = 30_000;
 const maxFileBytes = 2 * 1024 * 1024;
 const maxTotalBytes = 32 * 1024 * 1024;
 const maxFeatureExpansion = 16 * 1024 * 1024;
 const fileLimit = `${maxFiles.toLocaleString("en-US")} source files`;
 const fileLimitExceeded = `Framework Map exceeds the limit of ${fileLimit}.`;
 const narrowFeatures = "Narrow playwrightBddRunner.testFilePattern in Workspace settings.";
-const narrowStepPaths = "Narrow playwrightBddRunner.stepDefinitionPaths for the selected workspace folder.";
 const narrowSources = `${narrowFeatures} ${narrowStepPaths}`;
 const setupExclude = buildExcludeGlob(["node_modules", ...DISCOVERY_SCRATCH_DIRS]);
 
@@ -119,8 +118,7 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
         if (scenarios.length > 50000) {throw new Error("Framework Map exceeds the scenario limit.");}
       }
     }
-    const code = frameworkSourceInspector(async (file, requiredConfig) =>
-      (isStepSourceFile(file) ? read(file, requiredConfig ? "config" : undefined) : undefined));
+    const code = frameworkSourceInspector(async (file, requirement) => (isStepSourceFile(file) ? read(file, requirement) : undefined));
     const perFile = [];
     for (const file of steps) {
       const local = relative(file);
