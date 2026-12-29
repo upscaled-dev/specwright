@@ -34,12 +34,12 @@ async function repositories() {
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   const repository = (name: string) => {
     const cwd = path.join(root, name);
-    const git = (args: string[], input = "") => exec("git",
+    const git = (args: string[], input: string | Buffer = "") => exec("git",
       ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", ...args],
       { cwd, env: clean, input, encoding: "utf8" }).trim();
     exec("git", ["init", "--bare", "--quiet", cwd], { env: clean });
     const commit = (...rows: string[]) => git(["commit-tree", git(["mktree"], rows.join("")), "-m", "fixture"]);
-    const row = (file: string, text: string, mode = "100644") => `${mode} blob ${git(["hash-object", "-w", "--stdin"], text)}\t${file}\n`;
+    const row = (file: string, text: string | Buffer, mode = "100644") => `${mode} blob ${git(["hash-object", "-w", "--stdin"], text)}\t${file}\n`;
     return { cwd, commit, row };
   };
   const readFrom = (cwd: string) => vi.mocked(execFileSync).mockImplementation(((file: string, args: string[], options: object) =>
@@ -299,3 +299,21 @@ it("reports the first unreadable, binary or oversized file even when the batch i
   objects(base, head, `${changed(1)}:000000 160000 ${"0".repeat(40)} ${head} A\0module\0`, blob(head, "private\0"));
   expect(() => gitChanges(base, head)).toThrow(/binary/);
 });
+
+it.each([
+  ["more than 50 files", Array.from({ length: 51 }, (_, i) => [`${i}.ts`, "x"] as const), /at most 50 files/],
+  ["invalid UTF-8", [["a.ts", Buffer.from([0x61, 0xff])] as const], /Cannot read local/],
+])("rejects %s in a real repository", async (_name, files, reason) => {
+  const { root, repository, readFrom } = await repositories();
+  try {
+    const { cwd, commit, row } = repository("checkout");
+    const start = commit();
+    const end = commit(...files.map(([file, text]) => row(file, text)));
+    readFrom(cwd);
+    const requestFile = path.join(root, "input.json");
+    writeFileSync(requestFile, "{}");
+    expect(() => run([map, requestFile, "--git", start, end])).toThrow(reason);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20000);

@@ -380,6 +380,7 @@ it.each([
   });
   expect(reviewAudit(before, after)).toMatchObject({
     status: "incomplete", current: [], removed: [], unresolved: [{ caller: { title: "Card audit" }, reason: "unresolved-path" }],
+    unresolvedCalls: { after: { uninspectedBodies: 1 } },
   });
 });
 
@@ -585,6 +586,7 @@ it.each([
   });
   expect(reviewAudit(before, after)).toMatchObject({
     status: "incomplete", current: [], removed: [], unresolved: [{ caller: { title: "Card audit" }, reason: "unresolved-path" }],
+    unresolvedCalls: { after: { uninspectedBodies: 1 } },
   });
 });
 
