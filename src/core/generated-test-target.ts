@@ -37,15 +37,14 @@ export async function scopedGeneratedSpecFilter(workingDir: string, featuresGenD
   if (candidates === undefined && !(await isMissing(root))) {
     throw new Error(`Could not scan generated specs in ${root}. Run bddgen and check playwrightBddRunner.featuresGenDir before retrying.`);
   }
-  const physicalRoot = path.resolve(await realpath(workingDir), featuresGenDir);
-  const physical = (value: string): string => path.join(physicalRoot, path.relative(root, value));
+  const aliases = candidates?.length ? await generatedRootAliases(root, workingDir, featuresGenDir) : [];
   const scopes = new Map<string, string | undefined>();
   const newest = new Map<string, string>();
   for (const spec of candidates ?? []) {
     signal?.throwIfAborted();
     const stem = spec.match(/^(.*\.feature)\.spec\.[jt]s$/u)?.[1];
     if (stem === undefined) {continue;}
-    scopes.set(physical(spec), undefined);
+    scopes.set(spec, undefined);
     const selected = newest.has(stem) ? newestGeneratedSpecPath(stem) : spec;
     if (selected === undefined) {throw new Error(`Generated specs for ${stem} changed during selection. Run bddgen and retry.`);}
     newest.set(stem, selected);
@@ -59,7 +58,7 @@ export async function scopedGeneratedSpecFilter(workingDir: string, featuresGenD
     }
     if (isSameOrInsideDir(source, target)) {
       matched = true;
-      scopes.set(physical(spec), physical(mirroredDirectory(stem, path.relative(target, source)) ?? spec));
+      scopes.set(spec, mirroredDirectory(stem, path.relative(target, source)) ?? spec);
     }
   }
   // Another project may still generate a feature of this project, so Playwright decides whether anything matches.
@@ -69,7 +68,23 @@ export async function scopedGeneratedSpecFilter(workingDir: string, featuresGenD
   signal?.throwIfAborted();
   // A target that holds the whole project has no path of its own to look for in another output directory.
   const elsewhere = isSameOrInsideDir(workingDir, target) ? "//" : toPathFilterRegex(workingDir, target);
-  return generatedSpecFilter(physicalRoot, scopes, elsewhere);
+  return generatedSpecFilter(root, scopes, elsewhere, ...aliases);
+}
+
+async function generatedRootAliases(root: string, workingDir: string, featuresGenDir: string): Promise<string[]> {
+  const physicalRoot = await realpath(root);
+  if (physicalRoot === root) {return [];}
+  if (path.isAbsolute(featuresGenDir)) {return [physicalRoot];}
+
+  // Playwright may resolve outputDir from a physical working directory and retain the output link.
+  const physicalWorkspace = await realpath(workingDir).catch(() => undefined);
+  if (physicalWorkspace === undefined) {return [physicalRoot];}
+  const fromPhysicalWorkspace = path.resolve(physicalWorkspace, featuresGenDir);
+  if (fromPhysicalWorkspace === root || fromPhysicalWorkspace === physicalRoot) {return [physicalRoot];}
+  const resolved = await realpath(fromPhysicalWorkspace).catch(() => undefined);
+  return resolved !== undefined && samePath(resolved, physicalRoot)
+    ? [physicalRoot, fromPhysicalWorkspace]
+    : [physicalRoot];
 }
 
 async function isMissing(file: string): Promise<boolean> {

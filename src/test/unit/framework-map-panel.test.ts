@@ -1093,7 +1093,7 @@ it("names a held save lock, then saves once the lock is old enough to be a crash
   await fs.mkdir(path.dirname(lock));
   await fs.writeFile(lock, "another window");
   await h.send({ type: "save", replace: false });
-  expect(h.view().notice).toContain(lock);
+  expect(h.view().notice).toContain(await fs.realpath(lock));
   expect(await fs.readFile(lock, "utf8")).toBe("another window");
   const crashed = new Date(Date.now() - 10 * 60_000);
   await fs.utimes(lock, crashed, crashed);

@@ -160,22 +160,35 @@ export function toPathFilterRegex(workingDir: string, target: string, kind: "sou
  * every known `.feature` spec. An unselected spec maps to undefined. A selected spec maps to the
  * directory whose contents all belong to the run, or to its own path when it stands alone. Such a
  * directory becomes one wildcard unless an unselected spec sits inside it, so the command does not
- * grow with the number of features. Outside `root`, any `.feature` spec matching `elsewhere` is selected.
+ * grow with the number of features. The root spellings refer to the scanned directory. Elsewhere,
+ * any `.feature` spec matching `elsewhere` is selected.
  */
-export function generatedSpecFilter(root: string, scopes: ReadonlyMap<string, string | undefined>, elsewhere: string): string {
+export function generatedSpecFilter(
+  root: string, scopes: ReadonlyMap<string, string | undefined>, elsewhere: string, ...alternateRoots: string[]
+): string {
   const syntax = pathSyntax([root]);
+  const { paths } = syntax;
+  const prefixes = [root, ...alternateRoots].map((directory) => {
+    const normalized = canonicalCwd(directory, syntax.windows);
+    return pathPattern(normalized.endsWith(paths.sep) ? normalized : normalized + paths.sep, syntax);
+  });
+  const prefix = anyOf([...new Set(prefixes)]);
   const alternatives = [".js", ".ts"].flatMap((extension) => {
     const ending = `.feature.spec${extension}`;
-    const specs = [...scopes].filter(([spec]) => spec.endsWith(ending)).map(([spec, scope]) => ({
-      parts: canonicalCwd(spec.slice(0, -ending.length), syntax.windows).split(syntax.paths.sep),
-      coveredFrom: scope === undefined ? undefined : scope.split(syntax.paths.sep).length,
-    }));
+    const specs = [...scopes].filter(([spec]) => spec.endsWith(ending)).map(([spec, scope]) => {
+      const relativeSpec = paths.relative(root, spec);
+      return {
+        parts: relativeSpec.slice(0, -ending.length).split(paths.sep),
+        coveredFrom: scope === undefined ? undefined : (relativeChildPath(root, scope, paths)?.split(paths.sep).length ?? 0),
+      };
+    });
     return specs.some(isSelected) ? [specPattern(specs, 0, syntax) + escapeRegex(ending)] : [];
   });
   // With no spec known in `root` there is nothing to keep out, and a later generation may still fill it.
-  const notInRoot = scopes.size === 0 ? "" : `(?!${pathPattern(canonicalCwd(root, syntax.windows), syntax)}${syntax.separator})`;
+  const notInRoot = scopes.size === 0 ? "" : `(?!${prefix})`;
   const outside = String.raw`${notInRoot}(?=.*\.feature\.spec\.[jt]s$).*?${elsewhere.slice(1, -1)}`;
-  return `/^${anyOf([...alternatives.map((alternative) => `${alternative}$`), outside])}/`;
+  const inside = alternatives.length ? [`${prefix}${anyOf(alternatives)}$`] : [];
+  return `/^${anyOf([...inside, outside])}/`;
 }
 
 interface SpecNode {

@@ -78,7 +78,7 @@ describe("generated test targets", () => {
       : { reason: expect.stringContaining("does not identify a generated test registration") });
   });
 
-  it("matches the physical generated root and chooses the newest spec suffix", async () => {
+  it("selects the newest spec under both physical and editor paths without matching a foreign source", async () => {
     const generated = path.join(root, ".features-gen", "cards");
     fs.mkdirSync(generated, { recursive: true });
     const old = path.join(generated, "a.feature.spec.js");
@@ -86,12 +86,68 @@ describe("generated test targets", () => {
     fs.writeFileSync(old, "// Generated from: features/a.feature\n");
     fs.writeFileSync(recent, "// Generated from: features/a.feature\n");
     fs.utimesSync(old, 1, 1);
+    const foreign = path.join(root, ".features-gen", "features", "a.feature.spec.ts");
+    fs.mkdirSync(path.dirname(foreign), { recursive: true });
+    fs.writeFileSync(foreign, "// Generated from: archive/features/a.feature\n");
     const alias = path.join(root, "editor-link");
     fs.symlinkSync(root, alias, "junction");
-    const filter = await scopedGeneratedSpecFilter(alias, ".features-gen", path.join(alias, "features", "a.feature"));
-    const regex = new RegExp(filter.slice(1, -1));
-    expect(regex.test(fs.realpathSync(recent))).toBe(true);
-    expect(regex.test(fs.realpathSync(old))).toBe(false);
+    const physical = await fileIO.realpath(root);
+    for (const workspace of [root, alias]) {
+      const filter = await scopedGeneratedSpecFilter(workspace, ".features-gen", path.join(workspace, "features", "a.feature"));
+      const regex = new RegExp(filter.slice(1, -1));
+      for (const spelling of [workspace, physical]) {
+        const candidates = [recent, old, foreign].map(file => path.join(spelling, path.relative(root, file)));
+        expect(candidates.filter(file => regex.test(file))).toEqual([candidates[0]]);
+      }
+    }
+  });
+
+  it("uses the verified scope through both workspace and generated output junctions", async () => {
+    const workspace = path.join(root, "workspace");
+    const alias = path.join(root, "editor");
+    const output = path.join(workspace, "generated");
+    fs.mkdirSync(path.join(output, "cards"), { recursive: true });
+    fs.mkdirSync(path.join(output, "features"), { recursive: true });
+    fs.symlinkSync(workspace, alias, "junction");
+    fs.symlinkSync(output, path.join(workspace, ".features-gen"), "junction");
+    const selected = path.join("cards", "a.feature.spec.ts");
+    const foreign = path.join("features", "a.feature.spec.ts");
+    fs.writeFileSync(path.join(output, selected), "// Generated from: features/a.feature\n");
+    fs.writeFileSync(path.join(output, foreign), "// Generated from: archive/features/a.feature\n");
+
+    const pattern = await scopedGeneratedSpecFilter(alias, ".features-gen", path.join(alias, "features", "a.feature"));
+    const filter = new RegExp(pattern.slice(1, -1));
+    const spellings = [
+      path.join(alias, ".features-gen"),
+      path.join(await fileIO.realpath(workspace), ".features-gen"),
+      await fileIO.realpath(output),
+    ];
+    expect(new Set(spellings).size).toBe(3);
+    for (const directory of spellings) {
+      const candidates = [selected, foreign].map(file => path.join(directory, file));
+      expect(candidates.filter(file => filter.test(file))).toEqual([candidates[0]]);
+    }
+  });
+
+  it("resolves the scanned output path when the config uses a parent directory beside a workspace link", async () => {
+    const editor = path.join(root, "editor");
+    const physical = path.join(root, "project");
+    const alias = path.join(editor, "workspace");
+    const spec = path.join("cards", "a.feature.spec.ts");
+    const output = path.join(editor, "output");
+    fs.mkdirSync(path.join(output, "cards"), { recursive: true });
+    fs.mkdirSync(path.join(root, "output", "cards"), { recursive: true });
+    fs.mkdirSync(physical);
+    fs.symlinkSync(physical, alias, "junction");
+    const selected = path.join(output, spec);
+    const unrelated = path.join(root, "output", spec);
+    fs.writeFileSync(selected, "// Generated from: features/a.feature\n");
+    fs.writeFileSync(unrelated, "// Generated from: archive/features/a.feature\n");
+
+    const pattern = await scopedGeneratedSpecFilter(alias, "../output", path.join(alias, "features", "a.feature"));
+    const filter = new RegExp(pattern.slice(1, -1));
+    const expected = [selected, await fileIO.realpath(selected)];
+    expect([...expected, unrelated, await fileIO.realpath(unrelated)].filter(file => filter.test(file))).toEqual(expected);
   });
 
   it("reads fragmented generated headers and refuses a scope with an unidentified spec", async () => {

@@ -887,7 +887,7 @@ describe("PlaywrightBddTestProvider: discover → run → status (integration)",
       expect(failed).toHaveBeenCalledExactlyOnceWith(item, expect.objectContaining({
         message: expect.stringContaining("Expected checkout total to be 42"),
         location: expect.objectContaining({
-          uri: expect.objectContaining({ fsPath: fixture.featurePath }),
+          uri: expect.objectContaining({ fsPath: pathKind === "relative" ? fixture.featurePath : normalizePathKey(fixture.featurePath) }),
           range: expect.objectContaining({ start: expect.objectContaining({ line: 3, character: 0 }) }),
         }),
       }), 5);

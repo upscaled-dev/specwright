@@ -110,8 +110,7 @@ export default defineConfig({ projects: [
   });
 
   it("is exact for a root folder in the configured directory and also takes a deeper match elsewhere", async () => {
-    const filter = new RegExp((await scoped("spec")).slice(1, -1));
     const extra = ["admin", "linked", "nested", "outside"].map((name) => `${name} features/spec/nested.feature`);
-    expect(describeTests(collected.filter(({ file }) => filter.test(file)))).toEqual([...inEveryProject("spec/top.feature"), ...extra].sort());
-  });
+    expect(describeTests(list(await scoped("spec")))).toEqual([...inEveryProject("spec/top.feature"), ...extra].sort());
+  }, 120_000);
 });

@@ -143,6 +143,39 @@ it.each([
   }
 );
 
+it("uses and redacts multiple Windows spellings of the configured generated root", () => {
+  const workspace = String.raw`C:\Users\RUNNER~1\shop`;
+  const physical = String.raw`C:\Users\runneradmin\shop`;
+  const root = path.win32.join(workspace, ".features-gen");
+  const linkedRoot = path.win32.join(physical, ".features-gen");
+  const physicalRoot = path.win32.join(physical, "generated");
+  const selected = String.raw`Chrome+CI\spec\top.feature.spec.ts`;
+  const excluded = String.raw`Chrome+CI\features\spec\nested.feature.spec.ts`;
+  const dotted = String.raw`Chrome+CI\spec\...feature.spec.ts`;
+  const scopes = new Map<string, string | undefined>([[path.win32.join(root, excluded), undefined]]);
+  for (const file of [selected, dotted]) {
+    const spec = path.win32.join(root, file);
+    scopes.set(spec, spec);
+  }
+  const selector = generatedSpecFilter(root, scopes, toPathFilterRegex(workspace, path.win32.join(workspace, "spec")),
+    linkedRoot, physicalRoot, linkedRoot);
+  const filter = new RegExp(selector.slice(1, -1));
+  for (const spelling of [root, linkedRoot, physicalRoot]) {
+    expect(filter.test(path.win32.join(spelling, selected))).toBe(true);
+    expect(filter.test(path.win32.join(spelling, dotted))).toBe(true);
+    expect(filter.test(path.win32.join(spelling, excluded))).toBe(false);
+  }
+  expect(filter.test(String.raw`D:\outside\features\spec\nested.feature.spec.ts`)).toBe(true);
+  const command = `npx playwright test ${quoteExecutableArgument(selector)}`;
+  const redacted = parseExecutableCommand(redactWorkspaceCommand(command, workspace, physical)).args[3]!;
+  expect(redacted).not.toMatch(/RUNNER~1|runneradmin|C:/u);
+  const reported = new RegExp(redacted.slice(1, -1));
+  for (const directory of [".features-gen", "generated"]) {
+    expect(reported.test(path.win32.join(directory, selected))).toBe(true);
+    expect(reported.test(path.win32.join(directory, excluded))).toBe(false);
+  }
+});
+
 it("preserves workspace-shaped directories within selected spec paths and relative fallbacks", () => {
   const workspace = "/app";
   const elsewhere = toPathFilterRegex(workspace, "features/app/pay.feature");

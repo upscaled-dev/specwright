@@ -9,6 +9,7 @@ import { LegacyDirectExecutionGateway } from "../../core/execution-gateway";
 import { startExecution, type ExecutionCaseResult } from "../../core/run-contracts";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
+import { normalizePathKey } from "../../utils/path-keys";
 import { trustedWorkspace } from "./helpers/test-workspace-trust";
 import { openLiveRunSession, type LiveRunHandle } from "../../core/live-run-session";
 import type { ScenarioResult } from "../../utils/playwright-json-parser";
@@ -431,7 +432,7 @@ describe("openLiveRunSession", () => {
       try {
         await expect(runGateway(executor, signal, (result) => cases.push(result))).rejects.toMatchObject({ completion: {
           state: "partial", passed: 1, failed: 1, results: [
-            { scenario: { filePath: missing.file, name: "Pay" }, outcome: "failed" },
+            { scenario: { filePath: normalizePathKey(missing.file), name: "Pay" }, outcome: "failed" },
             { scenario: { filePath: "tests/auth.setup.ts", name: "Pay" }, outcome: "passed" },
           ],
         } });

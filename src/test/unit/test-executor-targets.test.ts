@@ -129,9 +129,13 @@ describe("TestExecutor working-directory inference (monorepo)", () => {
     const result = await executor.runPathFilterWithOutput(feature);
 
     expect(result.infrastructureFailure ?? "").not.toContain("Run bddgen and check playwrightBddRunner.featuresGenDir");
-    expect(calls.flatMap(({ command }) => parseExecutableCommand(command).args)).toContainEqual(expect.stringContaining(String.raw`features/pay\.feature\.spec\.[jt]s$`));
     const { args } = parseExecutableCommand(calls[0]!.command);
-    const filter = new RegExp(args[args.indexOf("test") + 1]!.slice(1, -1));
+    const selector = args[args.indexOf("test") + 1]!;
+    expect(selector).toMatch(/^\/.*\/$/);
+    const filter = new RegExp(selector.slice(1, -1));
+    const otherProject = nodePath.join(tmpDir, ".other-gen", "Chrome+CI", "features");
+    expect(filter.test(nodePath.join(otherProject, "pay.feature.spec.ts"))).toBe(true);
+    expect(filter.test(nodePath.join(otherProject, "repay.feature.spec.ts"))).toBe(false);
     if (exists) {expect(filter.test(nodePath.join(tmpDir, ".features-gen/archive/features/pay.feature.spec.js"))).toBe(false);}
   });
 

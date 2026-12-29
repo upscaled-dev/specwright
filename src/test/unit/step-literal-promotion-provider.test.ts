@@ -83,7 +83,7 @@ function makeRange(line: number, char: number): vscode.Range {
 
 function definitionDiagnostics(definition: string): number[] {
   const file = "/ws/steps/cart.ts";
-  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, types: [], skipLibCheck: true };
+  const options: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, lib: ["lib.es2015.d.ts"], types: [], skipLibCheck: true };
   const source = ts.createSourceFile(file, [
     "declare function Given(pattern: string, handler: (...args: never[]) => unknown): void;",
     definition,
