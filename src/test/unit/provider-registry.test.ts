@@ -204,7 +204,10 @@ describe("ProviderRegistry", () => {
     const watch = vi.spyOn(vscode.workspace, "createFileSystemWatcher");
     const file = vscode.Uri.file("/lib/custom/cart.ts");
     const find = vi.spyOn(vscode.workspace, "findFiles").mockImplementation(async (include, exclude) => {
-      if (typeof include === "string") {return [vscode.Uri.file("/app/cart.feature")];}
+      if (typeof include === "string") {return [];}
+      if (include.baseUri.fsPath === "/app" && include.pattern === "**/*.feature") {
+        return [vscode.Uri.file("/app/cart.feature")];
+      }
       return include.baseUri.fsPath === "/lib" && include.pattern === "custom/*.ts" &&
         !String(exclude).includes("**/custom/**") ? [file] : [];
     });
@@ -556,7 +559,7 @@ describe("ProviderRegistry", () => {
       traceabilityTestTagPrefix: { get: () => "test_" },
       traceabilityReqTagPrefix: { get: () => "req_" },
     });
-    const files = ["one.feature", "two.feature", "three.feature"].map((file) =>
+    const files = ["a.feature", "b.feature", "c.feature"].map((file) =>
       vscode.Uri.file(`/workspace/features/${file}`)
     );
     const findFiles = vi.spyOn(vscode.workspace, "findFiles").mockResolvedValue(files);
@@ -567,7 +570,7 @@ describe("ProviderRegistry", () => {
       maxActiveReads = Math.max(maxActiveReads, activeReads);
       await Promise.resolve();
       activeReads -= 1;
-      return Buffer.from(uri.fsPath.endsWith("two.feature")
+      return Buffer.from(uri.fsPath.endsWith("b.feature")
         ? "@TeSt_APP-1\nScenario: tagged"
         : "Scenario: untagged");
     });

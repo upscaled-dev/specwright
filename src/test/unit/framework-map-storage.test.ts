@@ -2,7 +2,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearCachedGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, maxGraphBytes, saveSnapshot, serializeGraph } from "../../framework-map/storage";
+import { encodeSnapshot } from "../../framework-map/snapshot-codec";
+import { clearCachedGraph, exportFullGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, maxGraphBytes, prepareSnapshot, saveSnapshot, serializeGraph } from "../../framework-map/storage";
 import { mapAction, type MapGraph } from "../../webview/framework-map-protocol";
 
 vi.mock("node:fs/promises", async (original) => {
@@ -342,6 +343,170 @@ describe("Framework Map repository storage", () => {
     expect(await fs.readFile(file, "utf8")).toBe(old);
   });
 
+  it("round-trips pinned compact records and compares normalized graphs across formats", async () => {
+    const value: MapGraph = {
+      schemaVersion: 2, scope: "full",
+      nodes: [
+        { file: "pay.feature", id: "scenario", title: "Pay", type: "Example", line: 3, caseIdentity: { outlineLine: 2, id: "pay", example: "card" } },
+        { id: "step", file: "pay.feature", title: "Pay", line: 4, type: "Step" },
+        { id: "before", type: "Hook", file: "hooks.ts", line: 4, title: "Before", callGaps: { skippedBodies: 2, uninspectedBodies: 3, unclassifiedCalls: 1 } },
+      ],
+      edges: [{ to: "before", from: "scenario" }, { from: "scenario", to: "step" }],
+    };
+    const compact = encodeSnapshot(value, 0);
+    const raw = [...compact.records()].join("");
+    expect(JSON.parse(raw)).toEqual({
+      schemaVersion: 3, scope: "full", graphVersion: 2,
+      files: ["pay.feature", "hooks.ts"], titles: ["Pay", "Before"],
+      nodes: [
+        ["scenario", "Example", 0, 0, 3, { id: "pay", outlineLine: 2, example: "card" }, null],
+        ["step", "Step", 0, 0, 4, null, null],
+        ["before", "Hook", 1, 1, 4, null, { unclassifiedCalls: 1, skippedBodies: 2, uninspectedBodies: 3 }],
+      ],
+      edges: [[0, 2], [0, 1]],
+    });
+    const sortedRoot: MapGraph = { edges: value.edges, nodes: value.nodes, schemaVersion: value.schemaVersion, scope: value.scope };
+    const plain = serializeGraph(sortedRoot);
+    expect(plain).toBe(`${JSON.stringify(sortedRoot, null, 2)}\n`);
+    await saveSnapshot(root, compact, { status: "absent" }, false, signal);
+    expect(await inspectSnapshot(root, "")).toMatchObject({ status: "different", graph: value });
+    expect(await inspectSnapshot(root, prepareSnapshot(value))).toMatchObject({ status: "current" });
+    await fs.writeFile(file, serializeGraph(value));
+    expect(await inspectSnapshot(root, compact)).toMatchObject({ status: "current" });
+    await fs.writeFile(file, plain.replaceAll("\n", "\r\n"));
+    expect(await inspectSnapshot(root, compact)).toMatchObject({ status: "current" });
+    expect(await inspectSnapshot(root, plain)).toMatchObject({ status: "current" });
+    expect(await inspectSnapshot(root, "")).toMatchObject({ status: "different", graph: value });
+  });
+
+  it("rejects malformed compact indexes, truncated files and hand edits without replacing them", async () => {
+    const plan = encodeSnapshot(graph("Pay by card"), 0);
+    const raw = [...plan.records()].join("");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    for (const text of [
+      raw.replace('[0,1]', '[0,99]'),
+      raw.replace('[0,1]', '["0",1]'),
+      raw.replace('"Scenario",0,0', '"Scenario",0,-1'),
+      raw.replace('"Scenario",0,0', '"Scenario",0,0.5'),
+      raw.replace('[0,1]', '[0,1,1]'),
+      raw.replace('"graphVersion": 1', '"graphVersion": 4'),
+      raw.replace('[0,1]', '[0, 1]'),
+      raw.replace('"pay.feature"', '"../pay.feature"'),
+      raw.replace('"pay.feature"', "7"),
+      raw.replace('"Pay by card"', 'null'),
+      raw.replace('"Pay by card"', `"${"x".repeat(30_000)}"`),
+      raw.replace('    "pay.feature"', " ".repeat(66_000)),
+      raw.replace('"graphVersion": 1,', '"ignoredVersion": 1,'),
+      raw.replace('"scope": "full"', '"scope": "view"'),
+      raw.replace('"nodes": [', '"nodes": {'),
+      raw.replace('  ],\n  "titles"', '  ],\n  "wrongField"'),
+      raw.replace('"pay.feature"', Array.from({ length: 50_001 }, () => '"pay.feature"').join(",\n    ")),
+      raw.replace('["scenario:pay.feature:2","Scenario",0,0,2,null,null]', '["scenario:pay.feature:2","Example",0,0,2]'),
+      raw.replace('"Scenario",0,0,2,null,null', '"Scenario",0,0,2,{"id":"bad id"},null'),
+      raw.replace('"Step",1,0,3,null,null', '"Step",1,0,3,{"id":"pay"},null'),
+      raw.replace('"Step",1,0,3,null,null', '"Step",1,0,3,null,{"skippedBodies":1}'),
+      raw.replace('  ]\n}\n', '  ]\n[]\n'),
+      raw.slice(0, -4),
+    ]) {
+      expect(text).not.toBe(raw);
+      await fs.writeFile(file, text);
+      const checked = await inspectSnapshot(root, plan);
+      expect(checked).toEqual({ status: "protected" });
+      await expect(saveSnapshot(root, plan, checked, true)).rejects.toThrow("protected");
+      expect(await fs.readFile(file, "utf8")).toBe(text);
+    }
+    await fs.writeFile(file, Buffer.concat([Buffer.from(raw.slice(0, -2)), Buffer.from([0xc3, 0x28])]));
+    expect(await inspectSnapshot(root, plan)).toEqual({ status: "protected" });
+  });
+
+  it("rejects malformed graph metadata before snapshot or full export writes", async () => {
+    const value = graph("Pay by card");
+    const sample = value.nodes[1]!;
+    const malformed = [
+      { ...value, nodes: [null], edges: [] },
+      { ...value, nodes: [...value.nodes, { ...sample, caseIdentity: { id: "pay" } }] },
+      { ...value, nodes: [...value.nodes, { ...sample, callGaps: { skippedBodies: 1 } }] },
+      { ...value, edges: [...value.edges, null] },
+      { ...value, nodes: [{ id: "hook", title: "setup", type: "Hook", file: "setup.ts", line: 1,
+        callGaps: { unclassifiedCalls: 1 } }], edges: [], schemaVersion: 2 },
+    ];
+    for (const input of malformed) {expect(() => prepareSnapshot(input as MapGraph)).toThrow("Invalid framework map.");}
+    const destination = path.join(root, "full.json");
+    await fs.writeFile(destination, "existing");
+    await expect(exportFullGraph(destination, malformed[0] as MapGraph, signal, () => {})).rejects.toThrow("Invalid framework map.");
+    expect(await fs.readFile(destination, "utf8")).toBe("existing");
+    expect(await fs.readdir(root)).toEqual(["full.json"]);
+  });
+
+  it("accepts an outline identity with no example ID in either format", async () => {
+    const value: MapGraph = {
+      schemaVersion: 2, scope: "full", nodes: [
+        { id: "example", title: "Pay by card", file: "pay.feature", line: 6, type: "Example",
+          caseIdentity: { id: "pay", outlineLine: 2 } },
+      ], edges: [],
+    };
+    await saveSnapshot(root, encodeSnapshot(value, 0), { status: "absent" }, false, signal);
+    expect(await inspectSnapshot(root, "")).toMatchObject({ status: "different", graph: value });
+    expect(await inspectSnapshot(root, prepareSnapshot(value))).toMatchObject({ status: "current" });
+  });
+
+  it("guards against replacement while a snapshot is being streamed", async () => {
+    await saveSnapshot(root, old, { status: "absent" }, false);
+    const open = vi.mocked(fs.open).getMockImplementation()!;
+    vi.mocked(fs.open).mockImplementationOnce(async (...args) => {
+      const handle = await open(...args);
+      const read = handle.read.bind(handle);
+      vi.spyOn(handle, "read").mockImplementationOnce(async (buffer) => {
+        await fs.rename(file, `${file}.old`);
+        await fs.writeFile(file, current);
+        return read(buffer);
+      });
+      return handle;
+    });
+    expect(await inspectSnapshot(root, old)).toEqual({ status: "protected" });
+    expect(await fs.readFile(file, "utf8")).toBe(current);
+  });
+
+  it("accepts both portable and compact snapshots larger than sixteen MiB", async () => {
+    const title = "€".repeat(3700);
+    const nodes = Array.from({ length: 1600 }, (_, i) => ({
+      id: `case-${i}`, type: "Scenario" as const, file: "pay.feature", line: i + 1, title: `${title}${i}`,
+    }));
+    const value: MapGraph = { schemaVersion: 2, scope: "full", nodes, edges: [] };
+    const plan = prepareSnapshot(value);
+    expect(plan.storedBytes).toBeGreaterThan(maxGraphBytes);
+    expect(plan.snapshotBytes).toBeGreaterThan(maxGraphBytes);
+    expect(() => serializeGraph(value)).toThrow("snapshot size limit");
+    await saveSnapshot(root, plan, { status: "absent" }, false, signal);
+    expect((await fs.stat(file)).size).toBe(plan.storedBytes);
+    const packed = await inspectSnapshot(root, "");
+    expect(packed.graph?.nodes.length).toBe(nodes.length);
+    expect(packed.graph?.nodes.at(-1)).toEqual(nodes.at(-1));
+    const portable = encodeSnapshot(value, Number.POSITIVE_INFINITY);
+    await saveSnapshot(root, portable, packed, true, signal);
+    expect((await fs.stat(file)).size).toBe(plan.snapshotBytes);
+    expect(await inspectSnapshot(root, plan)).toMatchObject({ status: "current" });
+  }, 15_000);
+
+  it.each(["cancellation", "stale source"])("does not publish a packed write after %s", async (reason) => {
+    await saveSnapshot(root, old, { status: "absent" }, false);
+    const controller = new AbortController();
+    const plan = encodeSnapshot(graph("New title"), 0);
+    const checked = await inspectSnapshot(root, plan);
+    const writer = pauseWriter();
+    let stale = false;
+    const pending = saveSnapshot(root, plan, checked, true, controller.signal, () => {
+      if (stale) {throw new Error("Source changed.");}
+    });
+    await writer.reached;
+    if (reason === "cancellation") {controller.abort();}
+    else {stale = true;}
+    writer.resume();
+    await expect(pending).rejects.toThrow();
+    expect(await fs.readFile(file, "utf8")).toBe(old);
+    expect(await entries()).toEqual(["graph.json"]);
+  });
+
   it("does not accept paths or file payloads in panel actions", () => {
     for (const input of [{ type: "delete" }, { type: "select", id: 1 }, { type: "save", replace: true, path: "/tmp/elsewhere" }, { type: "save", replace: 1 },
       { type: "source", id: "outside" }, { type: "export", format: "svg", contents: "payload" },
@@ -399,4 +564,13 @@ describe("Framework Map repository storage", () => {
       expect(await fs.readFile(file, "utf8")).toBe(json);
     }
   });
+});
+
+it("measures UTF-8 graph bytes and preserves the saved format and validation", () => {
+  const value = graph("Payer en €");
+  const json = serializeGraph(value);
+  const snapshot = prepareSnapshot(value);
+  expect([...snapshot.records()].join("")).toBe(json);
+  expect(snapshot).toMatchObject({ snapshotBytes: Buffer.byteLength(json), storedBytes: Buffer.byteLength(json), compact: false });
+  expect(() => prepareSnapshot({ ...value, edges: [] })).toThrow("Invalid framework map.");
 });

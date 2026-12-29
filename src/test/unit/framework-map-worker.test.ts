@@ -8,6 +8,7 @@ import { LegacyExecutionDiscovery } from "../../core/legacy-discovery";
 import type { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { frameworkSourceInspector } from "../../framework-map/calls";
 import { sourceSnippet } from "../../framework-map/scan";
+import { maxGraphBytes, prepareSnapshot } from "../../framework-map/storage";
 import { graphInWorker, matchingDefinitionSize, matchingInput } from "../../framework-map/worker-client";
 import { FeatureParser, scenarioDisplayName } from "../../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
@@ -364,3 +365,26 @@ it("rejects an oversized registration count and treats an early worker exit as a
   await expect(graphInWorker({ root: temporary, scenarios: [], definitions: [] }, new AbortController().signal, emptyWorker))
     .rejects.toThrow("worker exited before returning a result");
 });
+
+it("keeps the strict worker budget and prepares compact storage from its live graph", async () => {
+  // A repeated path appears in each step ID and on both ends of every scenario edge.
+  const feature = FeatureParser.create().parseFeatureContent(
+    "Feature: Checkout\nScenario: Audit\n" + "  Given I pay\n".repeat(16_000), { captureStepLocations: true })!;
+  const file = "customer-accounts/".repeat(15) + "checkout.feature";
+  const scenarios = feature.scenarios.map(row => ({ ...row, filePath: path.join(temporary, file) }));
+  const job = { root: temporary, scenarios, definitions: [] };
+  const signal = new AbortController().signal;
+  await expect(graphInWorker(job, signal, worker)).rejects.toThrow("snapshot size limit");
+  const graph = await graphInWorker({ ...job, live: true }, signal, worker);
+  expect(graph.edges).toHaveLength(16_000);
+  expect(graph.nodes.at(-1)).toMatchObject({ file, line: 16_002, title: "Given I pay" });
+  const snapshot = prepareSnapshot(graph);
+  expect(snapshot.snapshotBytes).toBeGreaterThan(maxGraphBytes);
+  expect(snapshot.compact).toBe(true);
+  expect(snapshot.storedBytes).toBeLessThan(maxGraphBytes);
+  const longer = file.repeat(2);
+  const oversized = scenarios.map(row => ({ ...row, filePath: path.join(temporary, longer) }));
+  const larger = await graphInWorker({ ...job, scenarios: oversized, live: true }, signal, worker);
+  expect(prepareSnapshot(larger).snapshotBytes).toBeGreaterThan(32 * 1024 * 1024);
+  expect(larger.edges.at(-1)?.to).toBe(larger.nodes.at(-1)?.id);
+}, 15_000);

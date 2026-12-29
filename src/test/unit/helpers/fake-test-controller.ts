@@ -80,6 +80,11 @@ export class FakeTestController {
   public refreshHandler: (() => void | Promise<void>) | undefined;
   public readonly profiles: FakeRunProfile[] = [];
   public readonly runs: FakeTestRun[] = [];
+  public readonly retired: FakeTestItem[] = [];
+
+  invalidateTestResults(items: readonly FakeTestItem[]): void {
+    this.retired.push(...items);
+  }
 
   createTestItem(id: string, label: string, uri?: { fsPath: string }): FakeTestItem {
     return new FakeTestItem(id, label, uri);

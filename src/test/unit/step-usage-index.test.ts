@@ -162,6 +162,65 @@ describe("StepUsageIndex", () => {
     if (stage === "definitions") { expect(findFilesMock).not.toHaveBeenCalled(); }
   });
 
+  function holdFirstBatch() {
+    const source = "Feature: Cart\nScenario: Order\nGiven a basket";
+    for (let i = 0; i < 70; i++) {featureContents.set(`/ws/cart-${i}.feature`, source);}
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {release = resolve;});
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {start = resolve;});
+    readFileMock.mockImplementationOnce(async () => {start(); await held; return encode(source);});
+    return { started, release };
+  }
+
+  it("bounds initial reads and gives watcher updates priority over queued files", async () => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const changed = vscode.Uri.file("/ws/cart-68.feature");
+    const removed = vscode.Uri.file("/ws/cart-69.feature");
+    const { started, release } = holdFirstBatch();
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([def]), stubLogger);
+    const completed = vi.fn();
+    const usages = index.getUsagesForDef(def).then((result) => {completed(); return result;});
+    const summary = index.cachedSummary();
+    await started;
+    expect(readFileMock).toHaveBeenCalledTimes(32);
+    expect(completed).not.toHaveBeenCalled();
+
+    featureContents.set(changed.fsPath, "Feature: Cart\nScenario: Order\nWhen I pay");
+    featureContents.delete(removed.fsPath);
+    watchers[0]!.triggerChange(changed);
+    watchers[0]!.triggerDelete(removed);
+    release();
+
+    const found = await usages;
+    expect(found).toHaveLength(68);
+    expect(found.map(({ featurePath }) => featurePath)).not.toContain(changed.fsPath);
+    expect(readFileMock.mock.calls.filter(([uri]) => uri.fsPath === changed.fsPath)).toHaveLength(1);
+    expect(readFileMock.mock.calls.filter(([uri]) => uri.fsPath === removed.fsPath)).toHaveLength(0);
+    expect((await index.getUnmatchedSteps()).get(changed.fsPath)?.map(({ text }) => text)).toEqual(["I pay"]);
+    expect(await summary).toEqual({ definitions: 1, unmatched: 1 });
+    index.dispose();
+  });
+
+  it.each(["refresh", "dispose"] as const)("drops queued reads on %s", async (retire) => {
+    const def = defOf("a basket", "/ws/steps/a.ts", 0);
+    const { started, release } = holdFirstBatch();
+    const index = new StepUsageIndex(makeConfig({}), makeResolverWithDefs([def]), stubLogger);
+    const pending = index.getUsagesForDef(def);
+    await started;
+    expect(readFileMock).toHaveBeenCalledTimes(32);
+    const replacement = "/ws/replacement.feature";
+    featureContents.clear();
+    featureContents.set(replacement, "Feature: Cart\nScenario: Order\nGiven a basket");
+    if (retire === "refresh") {await index.refresh();}
+    else {index.dispose();}
+    release();
+
+    expect((await pending).map(({ featurePath }) => featurePath)).toEqual(retire === "refresh" ? [replacement] : []);
+    expect(readFileMock).toHaveBeenCalledTimes(retire === "refresh" ? 33 : 32);
+    index.dispose();
+  });
+
   it.each(["success", "error"] as const)("ignores late %s from retired definition scans", async (result) => {
     const def = defOf("a basket", "/ws/steps/a.ts", 0);
     const resolver = makeResolverWithDefs([def]);
@@ -471,19 +530,13 @@ describe("StepUsageIndex", () => {
     expect(readFileMock).toHaveBeenCalledTimes(reads);
   });
 
-  it("uses default feature discovery for a blank pattern without installing empty step watchers", async () => {
+  it("does not discover or watch features for a blank pattern", async () => {
     const def = defOf("a basket", "/ws/steps/a.ts", 0);
     featureContents.set("/ws/checkout.feature", "Feature: Checkout\nScenario: Pay\nGiven a basket\n");
     const idx = new StepUsageIndex(makeConfig({ pattern: "  ", stepPaths: [] }), makeResolverWithDefs([def]), stubLogger);
-    expect(await idx.countUsagesForDef(def)).toBe(1);
-    expect(watchers.map((watcher) => watcher.pattern)).toEqual(["**/*.feature"]);
-    const reads = readFileMock.mock.calls.length;
-    for (const watcher of watchers) {
-      watcher.triggerCreate(vscode.Uri.file("/ws/node_modules/vendor.feature"));
-      watcher.triggerDelete(vscode.Uri.file("/ws/.features-gen/vendor.feature"));
-    }
-    expect(await idx.countUsagesForDef(def)).toBe(1);
-    expect(readFileMock).toHaveBeenCalledTimes(reads);
+    expect(await idx.countUsagesForDef(def)).toBe(0);
+    expect(watchers).toEqual([]);
+    expect(readFileMock).not.toHaveBeenCalled();
     idx.dispose();
   });
 

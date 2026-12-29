@@ -1,11 +1,11 @@
 import * as vscode from "vscode";
 import { tagTokens } from "../parsers/tag-regex";
-import { workspaceExcludeGlob } from "../utils/discovery-excludes";
+import { featureDiscovery, type FeaturePatternSetting } from "../utils/feature-paths";
 import { errMsg } from "../utils/text";
 import type { Logger } from "../utils/logger";
 
 export interface TraceabilityEvidenceConfig {
-  readonly testFilePattern: string;
+  readonly testFilePattern: FeaturePatternSetting;
   readonly traceabilityTestTagPrefix: string;
   readonly traceabilityReqTagPrefix: string;
 }
@@ -22,10 +22,7 @@ export async function hasTraceabilityTagEvidence(
     config.traceabilityTestTagPrefix.toUpperCase(),
     config.traceabilityReqTagPrefix.toUpperCase(),
   ];
-  const files = await vscode.workspace.findFiles(
-    config.testFilePattern,
-    workspaceExcludeGlob()
-  );
+  const files = await featureDiscovery(config.testFilePattern).find((message) => logger.warn(message));
   for (const file of files) {
     let bytes: Uint8Array;
     try {

@@ -21,6 +21,7 @@ import { trackingScope } from "./defects/defect-tracking-scope";
 import { DefectsPanel } from "./defects/defects-panel";
 import { ProjectPanel } from "./stories/project-panel";
 import { StoryPanel } from "./stories/story-panel";
+import { discoveredScenarios } from "./framework-map/focus";
 import { FrameworkMapPanel } from "./framework-map/panel";
 import { ObservationImportStore } from "./impact-analysis/observation-import-store";
 import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
@@ -485,7 +486,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
     );
     context.subscriptions.push(testProvider);
 
-    const frameworkMap = new FrameworkMapPanel(context, config, featureParser, workspaceTrust);
+    const mapController = testController;
+    const mapProvider = testProvider;
+    const frameworkMap = new FrameworkMapPanel(context, config, featureParser, workspaceTrust,
+      (folder) => (mapProvider.needsDiscoveryRefresh ? undefined : discoveredScenarios(folder, mapController, mapProvider)),
+      () => mapProvider.overviewSnapshot(), logger);
     context.subscriptions.push(frameworkMap);
     sharedContext.frameworkMap = frameworkMap;
     const overview = new WorkspaceOverview(testProvider, providerRegistry, activeTestInsights, defectHistory);

@@ -248,6 +248,17 @@ describe("ExtensionConfig.validate", () => {
     ).toThrow(/reporter/);
   });
 
+  it("accepts a feature glob array and validates both setting shapes", () => {
+    const patterns = ["apps/ui/**/*.feature", "apps/api/**/*.feature"];
+    const config = ExtensionConfig.create(configReturning({ testFilePattern: patterns }), false);
+    expect(config.testFilePattern).toEqual(patterns);
+    expect(() => config.validate()).not.toThrow();
+
+    for (const testFilePattern of [[], ["valid", 10], Array(65).fill("*.feature"), "a".repeat(2049), ["a".repeat(2049)]]) {
+      expect(() => ExtensionConfig.create(configReturning({ testFilePattern }), false).validate()).toThrow(/testFilePattern/);
+    }
+  });
+
   it("accepts extra built-ins, module paths, and comma-separated reporter lists", () => {
     for (const reporter of ["github", "blob", "null", "list,json", "./my-reporter.ts", "reporters/custom.js"]) {
       expect(() =>

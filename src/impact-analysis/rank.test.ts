@@ -44,6 +44,18 @@ it("returns the stationary PageRank mass for shared callers and fuses tied ranks
   }
 });
 
+it("finds a requirement across an in-budget Impact graph above the Map browsing title-work cap", () => {
+  const data: MapGraph = {
+    schemaVersion: 2, scope: "full", edges: [],
+    nodes: Array.from({ length: 25_000 }, (_, index) => node(`payment-${index}`,
+      `Generated transaction ${index} ${"orderreference ".repeat(17)}${index === 0 ? "refund" : "charge"}`, "Scenario", index + 1)),
+  };
+  const report = analyzeImpact(data, { requirements: [{ id: "PAY-3", text: "refund" }] });
+  expect(report.requirements).toEqual([{ id: "PAY-3", textMatches: 1, linked: 0, status: "unlinked" }]);
+  expect(report.results.map(({ scenario }) => scenario.id)).toEqual(["payment-0"]);
+  expect(report.results[0]?.evidence[0]?.signals[0]).toMatchObject({ method: "bm25", terms: ["refund"] });
+});
+
 it("reweights a stronger shared seed when a lower ranked seed is specific to a single test", () => {
   const data = graph();
   const analysis = impactGraph(data);

@@ -1,7 +1,6 @@
 import * as path from "node:path";
 
-export const MAX_ONE_SHOT_GLOBS = 64;
-export const MAX_ONE_SHOT_GLOB_LENGTH = 2048;
+export { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../webview/glob-limits";
 
 /**
  * Canonical form for status-map keys: forward slashes on every platform, so keys built from

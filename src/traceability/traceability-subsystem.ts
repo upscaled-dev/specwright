@@ -28,6 +28,7 @@ import { ProjectScopeStore, projectScopeStore } from "./project-scope";
 import { resolveTraceabilityPanelEnabled } from "../core/onboarding";
 import { parseXrayRegion } from "../xray/xray-region";
 import { normalizeSiteUrl } from "../xray/xray-adapter";
+import { featureDiscovery } from "../utils/feature-paths";
 
 const FALLBACK_PROVIDER_ID = "xray";
 const CONNECTED_CONTEXT_KEY = "playwrightBddRunner.traceability.connected";
@@ -80,6 +81,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   // so "synced Nm ago" updates without re-running the (network) verify.
   private lastConnection: { state: ConnectionIndicator["state"]; label: string; message: string } | undefined;
   private readonly configChangeDisposable: vscode.Disposable;
+  private readonly foldersChangeDisposable: vscode.Disposable;
   private disposed = false;
   private warnedUnknownProvider = false;
   private activationEpoch = 0;
@@ -112,6 +114,9 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     private readonly traceabilityView?: TraceabilityViewProvider
   ) {
     this.configChangeDisposable = config.addChangeListener(() => {
+      this.reconcile().catch(() => undefined);
+    });
+    this.foldersChangeDisposable = vscode.workspace.onDidChangeWorkspaceFolders(() => {
       this.reconcile().catch(() => undefined);
     });
     // The store outlives model rebuilds and provider swaps, so subscribe once here: a Test Explorer
@@ -497,7 +502,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
   private signature(id: string, adapter: TraceabilityAdapter): string {
     return [
       id,
-      this.config.testFilePattern,
+      featureDiscovery(this.config.testFilePattern).key,
       adapter.keyGrammar.testPrefix,
       adapter.keyGrammar.reqPrefix,
       id === "xray" ? parseXrayRegion(this.config.xrayApiRegion) : "",
@@ -541,13 +546,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
 
   private setupWatchers(): void {
     const rebuild = (): void => this.scheduleRebuild();
-    const featureWatcher = vscode.workspace.createFileSystemWatcher(this.config.testFilePattern);
-    this.watcherDisposables.push(
-      featureWatcher,
-      featureWatcher.onDidCreate(rebuild),
-      featureWatcher.onDidChange(rebuild),
-      featureWatcher.onDidDelete(rebuild)
-    );
+    this.watcherDisposables.push(featureDiscovery(this.config.testFilePattern).watch(rebuild));
     for (const glob of REPORT_WATCH_GLOBS) {
       const reportWatcher = vscode.workspace.createFileSystemWatcher(glob);
       this.watcherDisposables.push(
@@ -566,29 +565,24 @@ export class TraceabilitySubsystem implements vscode.Disposable {
       this.config.traceabilityPanelPreference === undefined &&
       !this.config.hasExplicitXrayConfiguration &&
       !this.panelAttached;
-    const signature = shouldWatch
+    const discovery = shouldWatch ? featureDiscovery(this.config.testFilePattern) : undefined;
+    const signature = discovery
       ? [
-          this.config.testFilePattern,
+          discovery.key,
           this.config.traceabilityTestTagPrefix,
           this.config.traceabilityReqTagPrefix,
         ].join("|")
       : undefined;
     if (signature === this.evidenceWatcherSignature) {return;}
     this.disposeEvidenceWatcher();
-    if (!signature) {return;}
+    if (!discovery) {return;}
 
     const generation = this.evidenceWatcherGeneration;
     const reconcile = (): void => {
       if (this.disposed || this.panelAttached || generation !== this.evidenceWatcherGeneration) {return;}
       this.applyCurrent().catch(() => undefined);
     };
-    const watcher = vscode.workspace.createFileSystemWatcher(this.config.testFilePattern);
-    this.evidenceWatcherDisposables.push(
-      watcher,
-      watcher.onDidCreate(reconcile),
-      watcher.onDidChange(reconcile),
-      watcher.onDidDelete(reconcile)
-    );
+    this.evidenceWatcherDisposables.push(discovery.watch(reconcile));
     this.evidenceWatcherSignature = signature;
   }
 
@@ -653,6 +647,7 @@ export class TraceabilitySubsystem implements vscode.Disposable {
     this.activationAbort?.abort();
     this.activationAbort = undefined;
     this.configChangeDisposable.dispose();
+    this.foldersChangeDisposable.dispose();
     this.runResultSubscription.dispose();
     this.disposeEvidenceWatcher();
     this.shutdownPromise = this.reconcileTail.then(async () => {

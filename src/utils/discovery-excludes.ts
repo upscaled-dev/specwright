@@ -34,28 +34,10 @@ export function excludedDirFragments(resource: vscode.Uri | undefined): string[]
   return dirs;
 }
 
-/**
- * Built-in excluded directory names across every workspace folder, for
- * workspace-wide findFiles calls and watcher event filters, where per-folder
- * resolution isn't possible. Folder-scoped `featuresGenDir` overrides are unioned.
- */
-export function workspaceExcludeFragments(): string[] {
-  const set = new Set<string>(excludedDirFragments(undefined));
-  for (const folder of vscode.workspace.workspaceFolders ?? []) {
-    for (const dir of excludedDirFragments(folder.uri)) {set.add(dir);}
-  }
-  return Array.from(set);
-}
-
 // Brace-glob for findFiles' exclude parameter (one "**/<dir>/**" entry per fragment).
 export function buildExcludeGlob(fragments: string[], extraGlobs: string[] = []): string {
   const patterns = [...fragments.map((d) => `**/${d}/**`), ...extraGlobs];
   return `{${patterns.join(",")}}`;
-}
-
-/** Workspace-wide built-in exclude glob for findFiles. */
-export function workspaceExcludeGlob(): string {
-  return buildExcludeGlob(workspaceExcludeFragments());
 }
 
 /**
@@ -65,6 +47,10 @@ export function workspaceExcludeGlob(): string {
 export function isUnderExcludedDir(fsPath: string, fragments: string[]): boolean {
   const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(fsPath));
   const relative = folder && relativeChildPath(folder.uri.fsPath, fsPath);
-  const normalized = (relative ? `/${relative}` : fsPath).replaceAll("\\", "/");
+  return isUnderDirFragment(relative ?? fsPath, fragments);
+}
+
+export function isUnderDirFragment(path: string, fragments: readonly string[]): boolean {
+  const normalized = `/${path.replaceAll("\\", "/")}`;
   return fragments.some((frag) => normalized.includes(`/${frag}/`));
 }

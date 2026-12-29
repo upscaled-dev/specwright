@@ -183,9 +183,18 @@
           },
           "playwrightBddRunner.testFilePattern": {
             "order": 60,
-            "type": "string",
+            "type": ["string", "array"],
+            "scope": "resource",
+            "maxLength": 2048,
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
             "default": "**/*.feature",
-            "description": "Glob pattern for feature file discovery"
+            "description": "Glob or list of globs for feature files, relative to each workspace folder. Enter separate globs as a JSON array."
           },
           "playwrightBddRunner.parallelExecution": {
             "order": 70,

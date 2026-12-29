@@ -8,7 +8,7 @@ import type { OutlineExampleRow, Scenario } from "../types";
 import { compareText, escapeRegex, replaceBounded } from "../utils/text";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { pathTags, type FrameworkStepDefinition, type StepRegistration } from "./matching";
-import { MAX_DEFINITIONS, MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import { MAX_DEFINITIONS, MAX_STEP_TEXT, REDACTED, SECRET_HEADER, ensureFrameworkGraphRoom, frameworkMapLabel, scenarioNodeId } from "./presentation";
 import type { HookSite } from "./setup";
 import { portablePath } from "./storage";
 
@@ -149,7 +149,7 @@ export function buildFrameworkGraph(
   let checks = 0;
   const chargeChecks = (count: number) => {
     checks += count;
-    if (checks > MAX_MATCH_CHECKS) {throw new Error("Framework Map exceeds the step matching limit.");}
+    if (checks > MAX_MATCH_CHECKS) {throw new Error(`Framework Map exceeds the step matching limit. More than ${MAX_MATCH_CHECKS.toLocaleString("en-US")} checks are needed. Choose fewer feature or step paths.`);}
   };
 
   const seenScenarios = new Set<string>();
@@ -164,7 +164,7 @@ export function buildFrameworkGraph(
   for (const { scenario, file, line } of leaves) {
     const example = isOutlineExampleRow(scenario) ? scenario : undefined;
     const type = example ? "Example" : "Scenario";
-    const id = `scenario:${file}:${line}`;
+    const id = scenarioNodeId(file, line);
     if (seenScenarios.has(id)) {continue;}
     seenScenarios.add(id);
 

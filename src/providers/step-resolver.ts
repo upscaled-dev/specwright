@@ -60,6 +60,10 @@ export function isStepSourceFile(fsPath: string): boolean {
   return STEP_FILE_EXTENSIONS.has(fsPath.slice(dot).toLowerCase());
 }
 
+export function stepPatterns(folder: vscode.WorkspaceFolder, fallback: readonly string[]): readonly string[] {
+  return discoverySettings(folder, fallback).globs;
+}
+
 function discoverySettings(folder: vscode.WorkspaceFolder | undefined, fallbackGlobs: readonly string[]) {
   const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE, folder?.uri);
   return {
@@ -191,6 +195,7 @@ export async function findStepFilesInFolder(
   fallbackGlobs: readonly string[],
   maxFiles: number,
   token: vscode.CancellationToken,
+  selected?: readonly string[],
 ): Promise<string[] | undefined> {
   if (token.isCancellationRequested || maxFiles < 0 || !Number.isSafeInteger(maxFiles + 1)) {return undefined;}
   const settings = discoverySettings(folder, fallbackGlobs);
@@ -198,11 +203,13 @@ export async function findStepFilesInFolder(
     !Array.isArray(globs) || globs.length > MAX_ONE_SHOT_GLOBS
     || globs.some((glob) => typeof glob !== "string" || glob.length > MAX_ONE_SHOT_GLOB_LENGTH))) {return undefined;}
 
+  if (selected?.some(glob => !settings.globs.includes(glob))) {return undefined;}
   const target = discoveryTarget(folder, settings);
   const root = folder.uri.fsPath;
   const folderKey = folder.uri.toString();
   const files = new Set<string>();
   for (const glob of new Set(target.globs)) {
+    if (selected && !selected.includes(glob)) {continue;}
     const uris = await vscode.workspace.findFiles(stepPattern(target, glob), target.exclude, maxFiles + 1, token);
     if (token.isCancellationRequested || uris.length > maxFiles) {return undefined;}
     for (const uri of uris) {

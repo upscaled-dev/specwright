@@ -25,7 +25,7 @@ export class FrameworkRetrieval {
   public readonly back = new Map<string, MapNode[]>();
   private search?: TitleSearch;
 
-  constructor(public readonly graph: MapGraph) {
+  constructor(public readonly graph: MapGraph, private readonly maxTitleWork?: number) {
     for (const node of graph.nodes) {this.nodes.set(node.id, node);}
     for (const { from, to } of graph.edges) {
       const parent = this.nodes.get(from);
@@ -38,7 +38,7 @@ export class FrameworkRetrieval {
   }
 
   public get titles(): TitleSearch {
-    return this.search ??= new TitleSearch(this.graph.nodes);
+    return this.search ??= new TitleSearch(this.graph.nodes, this.maxTitleWork);
   }
 
   /** Return the definition count only when a step cannot be resolved. */

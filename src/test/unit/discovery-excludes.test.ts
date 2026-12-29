@@ -5,7 +5,6 @@ import {
   excludedDirFragments,
   isUnderExcludedDir,
   normalizeDirFragment,
-  workspaceExcludeFragments,
 } from "../../utils/discovery-excludes";
 
 const originalGetConfiguration = vscode.workspace.getConfiguration;
@@ -63,8 +62,8 @@ describe("discovery-excludes", () => {
     });
   });
 
-  describe("workspaceExcludeFragments", () => {
-    it("unions per-folder featuresGenDir overrides across all folders", () => {
+  describe("generated directory exclusions", () => {
+    it("keeps the generated exclusion for each discovery target separate", () => {
       const app = { name: "app", index: 0, uri: vscode.Uri.file("/repo/app") };
       const lib = { name: "lib", index: 1, uri: vscode.Uri.file("/repo/lib") };
       (vscode.workspace as { workspaceFolders: unknown }).workspaceFolders = [app, lib];
@@ -73,10 +72,13 @@ describe("discovery-excludes", () => {
         [lib.uri.fsPath]: "build/.bdd-gen",
       });
 
-      const fragments = workspaceExcludeFragments();
-      expect(fragments).toContain(".features-gen");
-      expect(fragments).toContain("build/.bdd-gen");
-      expect(fragments).toContain("node_modules");
+      const appDirs = excludedDirFragments(app.uri);
+      const libDirs = excludedDirFragments(lib.uri);
+      expect(appDirs).toContain(".features-gen");
+      expect(appDirs).not.toContain("build/.bdd-gen");
+      expect(libDirs).toContain("build/.bdd-gen");
+      expect(libDirs).not.toContain(".features-gen");
+      expect(libDirs).toContain("node_modules");
     });
   });
 

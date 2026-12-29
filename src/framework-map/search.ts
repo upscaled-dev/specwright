@@ -1,6 +1,7 @@
 import type { MapNode } from "../webview/framework-map-protocol";
 
-const normalize = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+const fold = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+const normalize = (value: string) => fold(value.normalize("NFKC"));
 // Twenty words per title at the 50,000 node limit cost 0.7 s and 119 MiB of heap when measured, and about twice that if
 // every word sits in a camel-case name. Cost climbs faster beyond that.
 export const textIndexLimits = { titleWords: 1_000_000, tokens: 500_000, vocabulary: 100_000, work: 20_000_000 } as const;
@@ -8,13 +9,17 @@ export const textIndexLimits = { titleWords: 1_000_000, tokens: 500_000, vocabul
 type WordGroup = [string, ...string[]];
 type WordSelection = "all" | ((whole: string) => boolean);
 
-export function* wordGroups(value: string): Iterable<WordGroup> {
-  for (const token of value.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
+function* normalizedGroups(value: string): Iterable<WordGroup> {
+  for (const token of value.match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
     const whole = token.toLowerCase();
     // CheckoutV2 and S3Uploader hold separate words. E2E is one.
     const parts = token.split(/(?=\p{Lu})(?<=\p{Ll}\p{M}*)|(?=\p{Lu}\p{M}*\p{Ll})(?<=\p{N})/u);
     yield parts.length > 1 ? [whole, ...parts.map(part => part.toLowerCase())] : [whole];
   }
+}
+
+export function* wordGroups(value: string): Iterable<WordGroup> {
+  yield* normalizedGroups(value.normalize("NFKC"));
 }
 
 export function* selectWords(groups: Iterable<WordGroup>, select?: WordSelection) {
@@ -45,32 +50,46 @@ export function wordLimit(maxWords: number) {
 }
 
 // Index titles only. File names, node types and line numbers must not distort term statistics.
-function indexTitles(nodes: readonly MapNode[]) {
+function indexTitles(nodes: readonly MapNode[], literals: Map<string, string>, maxTitleWork: number) {
   const postings = new Map<string, Map<MapNode, number>>();
   const lengths = new Map<MapNode, number>();
   const compoundAliases = new Set<string>();
+  const groupsByTitle = new Map<string, WordGroup[]>();
   const exceeds = wordLimit(textIndexLimits.titleWords);
   let count = 0;
+  let work = 0;
+  const cutoff = (limit: string, position: number) =>
+    `${limit} within the first ${(position + 1).toLocaleString("en-US")} of ${nodes.length.toLocaleString("en-US")} titles`;
   for (const [position, node] of nodes.entries()) {
-    const groups = Array.from(wordGroups(node.title));
-    const terms = groups.flat();
+    let groups = groupsByTitle.get(node.title);
+    if (!groups) {
+      const normalized = node.title.normalize("NFKC");
+      const literal = fold(normalized);
+      work += normalized.length + literal.length;
+      groups = [];
+      for (const group of normalizedGroups(normalized)) {
+        for (const term of group) {work += term.length;}
+        groups.push(group);
+      }
+      if (work > maxTitleWork) {return cutoff(`${maxTitleWork.toLocaleString("en-US")} normalized title characters`, position);}
+      literals.set(node.title, literal);
+      groupsByTitle.set(node.title, groups);
+    }
     count += groups.length;
     // A compact graph can still contain millions of distinct terms. Keep exact lookup available.
     const limit = exceeds(groups);
-    if (limit) {
-      return `${limit} within the first ${(position + 1).toLocaleString("en-US")} of ${nodes.length.toLocaleString("en-US")} titles`;
-    }
+    if (limit) {return cutoff(limit, position);}
     lengths.set(node, groups.length);
     for (const group of groups) {
       if (group.length > 1) {compoundAliases.add(group[0]);}
-    }
-    for (const term of terms) {
-      let matches = postings.get(term);
-      if (!matches) {
-        matches = new Map();
-        postings.set(term, matches);
+      for (const term of group) {
+        let matches = postings.get(term);
+        if (!matches) {
+          matches = new Map();
+          postings.set(term, matches);
+        }
+        matches.set(node, (matches.get(node) ?? 0) + 1);
       }
-      matches.set(node, (matches.get(node) ?? 0) + 1);
     }
   }
   return { postings, lengths, compoundAliases, average: count / nodes.length || 1 };
@@ -121,12 +140,18 @@ export class TitleSearch {
   private readonly index: Exclude<ReturnType<typeof indexTitles>, string> | undefined;
   /** The exceeded limit and how many titles fit under it. */
   public readonly limit: string | undefined;
-  private readonly titles = new Map<MapNode, string>();
+  private readonly titles = new Map<string, string>();
+  private readonly documents: number;
 
-  constructor(nodes: readonly MapNode[]) {
-    const index = indexTitles(nodes);
+  constructor(nodes: readonly MapNode[], maxTitleWork = Number.POSITIVE_INFINITY) {
+    this.documents = nodes.length;
+    const index = indexTitles(nodes, this.titles, maxTitleWork);
     if (typeof index === "string") {this.limit = index;} else {this.index = index;}
-    for (const node of nodes) {this.titles.set(node, normalize(node.title));}
+  }
+
+  private literal(node: MapNode): string {
+    // Literal fallback still compares uncached titles without retaining their expanded text.
+    return this.titles.get(node.title) ?? normalize(node.title);
   }
 
   public get limited(): boolean {return !this.index;}
@@ -147,7 +172,7 @@ export class TitleSearch {
     const location = /^(.*\.[a-z0-9]+|):(\d+)$/i.exec(query.trim());
     if (!location) {return undefined;}
     const phrase = normalize(query);
-    const exact = candidates.filter((node) => this.titles.get(node) === phrase);
+    const exact = candidates.filter((node) => this.literal(node) === phrase);
     if (exact.length) {return exact.map((node) => ({ node, match: "exact", score: 1 }));}
     const file = (location[1] ?? "").replaceAll("\\", "/");
     const line = Number(location[2]);
@@ -165,7 +190,7 @@ export class TitleSearch {
     const terms = tokens.map((token) => {
       const matches = index?.postings.get(token);
       const frequency = matches?.size ?? 0;
-      const idf = bm25Idf(this.titles.size, frequency);
+      const idf = bm25Idf(this.documents, frequency);
       return { matches, idf };
     }).sort((a, b) => (a.matches?.size ?? 0) - (b.matches?.size ?? 0));
     // Intersect from the rarest posting for pickers. Evidence also admits partial text matches.
@@ -200,7 +225,7 @@ export class TitleSearch {
     const tokens = [...new Set(words(query, term => {
       const matches = this.index?.postings.get(term);
       if (!matches) {return false;}
-      if (candidates.length === this.titles.size) {return true;}
+      if (candidates.length === this.documents) {return true;}
       scope ??= new Set(candidates);
       for (const node of matches.keys()) {
         if (scope.has(node)) {return true;}
@@ -211,7 +236,7 @@ export class TitleSearch {
     const parts = phrase.split(" ");
     const hits: SearchHit[] = [];
     for (const node of candidates) {
-      const title = this.titles.get(node) ?? "";
+      const title = this.literal(node);
       const exact = title === phrase;
       const sum = scores.get(node);
       const score = sum?.value ?? 0;

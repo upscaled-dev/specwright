@@ -19,7 +19,7 @@ Run, debug, generation, credential access, sync, publishing, attachments, and re
 | `preRunCommand` | empty | A trusted compatibility shell command must finish before every test run, for example to build fixtures or generate current BDD specs. A non-zero exit stops the run. |
 | `featuresGenDir` | `.features-gen` | Your `playwright-bdd` output directory differs from the default. Single-scenario and Examples row runs use generated specs from this directory, and feature-file breakpoints are mapped into them. Feature and folder runs also match specs in other output directories by path. |
 | `workingDirectory` | inferred | Commands must run from a specific folder. By default, Specwright uses the nearest parent `playwright.config.*`, then the workspace folder. |
-| `testFilePattern` | `**/*.feature` | Your feature files live outside the usual locations or use a narrower glob. Set it in Workspace settings. This also controls the tag index. |
+| `testFilePattern` | `**/*.feature` | Use a glob or a list of globs to select feature directories. Globs are relative to each workspace folder. This controls Testing, Framework Map, tag autocomplete, step usage and traceability. |
 | `tags` | empty | You want every run to use a default `bddgen` tag expression, such as `@smoke and not @wip`. |
 | `parallelExecution` | `false` | You want Specwright to pass a worker count to Playwright. This does not enable Playwright's `fullyParallel` mode. |
 | `maxParallelProcesses` | `4` | You need a different Playwright worker count. Valid range: `1` to `16`. |
@@ -97,6 +97,24 @@ Xray support is experimental and available only for Xray Cloud. See [Xray tracea
 | `xray.attachTo` | `evidence` | You want per-test evidence sent as Xray evidence, Jira issue attachments, or both. Valid values: `evidence`, `issue`, and `both`. |
 
 ## Examples
+
+### Select feature directories in a monorepo
+
+In VS Code Settings, search for `playwrightBddRunner.testFilePattern` and use **Edit in settings.json** to enter a list. In a multi-root workspace, set the paths in the settings for each workspace folder that needs its own selection.
+
+```json
+{
+  "playwrightBddRunner.testFilePattern": [
+    "apps/app1/ui/**/*.feature",
+    "apps/app1/api/**/*.feature",
+    "apps/app2/ui/**/*.feature"
+  ]
+}
+```
+
+Use one string for a single glob, including VS Code brace syntax such as `{ui,api}/**/*.feature`. A bare comma matches a literal comma. Use an array to enter separate globs. Each folder accepts up to 64 globs with up to 2,048 characters per glob. An invalid setting skips that folder and records the reason in the Specwright output. Built-in exclusions for generated features, reports, dependencies and scratch directories still apply. In multi-root workspaces, set `featuresGenDir` at workspace level. Use narrower feature paths for folders with different output directories.
+
+Changing the selected feature paths or workspace folders marks earlier Testing results as outdated. Run the tests again to get current results. Reordering the same globs keeps the results.
 
 ### Use pnpm in a monorepo
 

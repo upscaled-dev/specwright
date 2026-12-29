@@ -78,9 +78,22 @@ export function redactSharedEvidenceText(text: string): string {
   return redactFrameworkMapText(text.replace(/(\b[a-z][a-z\d+.-]*:\/\/)[^\s/?#]+@/giu, "$1[redacted]@"));
 }
 
+export function scenarioNodeId(file: string, line: number): string {
+  return `scenario:${file}:${line}`;
+}
+
 export function frameworkMapLabel(text: string): string {
   if (text.length > MAX_STEP_TEXT) {return "[long label]";}
   return truncate(redactFrameworkMapText(text), MAX_TITLE);
+}
+
+// Keep references to existing IDs. Concatenating them duplicates long paths for every edge.
+export function addEdgeOnce(links: Map<string, Set<string>>, from: string, to: string): boolean {
+  const children = links.get(from);
+  if (!children) {links.set(from, new Set([to]));}
+  else if (children.has(to)) {return false;}
+  else {children.add(to);}
+  return true;
 }
 
 export function ensureFrameworkGraphRoom(graph: MapGraph, nodes: number, edges: number): void {

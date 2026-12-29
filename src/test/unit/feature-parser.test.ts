@@ -727,9 +727,9 @@ describe("FeatureParser.parseFeatureContent: zero-Examples Scenario Outline", ()
     expect(s.outlineLineNumber).toBeDefined();
     expect(s.outlineLineNumber).toBe(s.line);
 
-    expect(logger.warn).toHaveBeenCalled();
-    const warnMessages = (logger.warn as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]));
-    expect(warnMessages.some((m) => m.includes("Adding") && m.includes("no Examples rows"))).toBe(true);
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      "Scenario Outline at line 3 needs an Examples row to run from the Test Explorer."
+    );
   });
 });
 

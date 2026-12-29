@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { Worker } from "node:worker_threads";
 import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { Scenario } from "../types";
-import type { MapGraph } from "../webview/framework-map-protocol";
+import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import type { FrameworkStepDefinition } from "./matching";
 import { MAX_DEFINITIONS, MAX_NODES } from "./presentation";
 import type { HookSite } from "./setup";
@@ -12,10 +12,12 @@ export interface GraphJob {
   scenarios: readonly Scenario[];
   definitions: readonly FrameworkStepDefinition[];
   matchKeywords?: boolean;
+  live?: boolean;
   hooks?: readonly HookSite[];
 }
 
-export type GraphResult = { graph: MapGraph } | { error: string };
+// Structured clone preserves object references, but repeats primitive strings across edges.
+export type GraphResult = { graph: Omit<MapGraph, "edges">; links: { from: MapNode; to: MapNode }[] } | { error: string };
 
 const MAX_MATCHING_INPUT = 16 * 1024 * 1024;
 
@@ -91,7 +93,9 @@ export async function graphInWorker(
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       worker.terminate().then(() => {
-        if ("graph" in result) {resolve(result.graph);}
+        if ("graph" in result) {
+          resolve({ ...result.graph, edges: result.links.map(({ from, to }) => ({ from: from.id, to: to.id })) });
+        }
         else {reject("failure" in result ? result.failure : new Error(result.error));}
       }, reject);
     };

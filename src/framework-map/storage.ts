@@ -1,12 +1,11 @@
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { trackingId } from "../defects/execution-case";
-import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { fileVersion } from "../traceability/file-version";
-import { CALL_GAP_FIELDS, MAP_TYPES, type MapGraph, type MapNode, type SnapshotStatus } from "../webview/framework-map-protocol";
-import { exact, record } from "../webview/protocol-validation";
-import { MAX_EDGES, MAX_NODES } from "./presentation";
+import type { MapGraph, SnapshotStatus } from "../webview/framework-map-protocol";
+import { encodeSnapshot, graphRecords, readSnapshot, type SnapshotEncoding, validGraph } from "./snapshot-codec";
+
+export { maxPortablePathLength, portablePath } from "./snapshot-codec";
 
 export const graphPath = ".specwright/graph.json";
 const stagingPath = ".specwright/.graph.lock";
@@ -16,20 +15,6 @@ const lockLeaseMs = 2 * 60 * 1000;
 // Linux reports EPERM and Windows reports EISDIR on file systems without hard links.
 const linkUnsupported = new Set(["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM", "EISDIR"]);
 export const maxGraphBytes = 16 * 1024 * 1024;
-export const maxPortablePathLength = 2048;
-
-const allowedTargets: Record<MapNode["type"], readonly MapNode["type"][]> = {
-  Scenario: ["Step", "Hook", "Fixture"],
-  Example: ["Step", "Hook", "Fixture"],
-  Step: ["Step definition"],
-  "Step definition": ["Handler", "Fixture", "Method", "API request"],
-  Hook: ["Fixture", "Method", "API request"],
-  Handler: ["Fixture", "Method", "API request"],
-  Fixture: ["Method", "API request"],
-  Method: ["API request"],
-  "API request": [],
-};
-
 export interface Snapshot {
   status: SnapshotStatus;
   graph?: MapGraph;
@@ -49,78 +34,18 @@ export function tryGraphJson(value: object, spaces = 2, replacer?: JsonReplacer)
   return Buffer.byteLength(text) <= maxGraphBytes ? text : undefined;
 }
 
-export function portablePath(file: string): boolean {
-  return file.length > 0 && file.length <= maxPortablePathLength && !/[\\:\x00-\x1f]/.test(file)
-    && file.split("/").every((part) => part !== "" && part !== "." && part !== "..");
-}
-
-function validCaseIdentity(value: unknown, type: MapNode["type"], line: number): boolean {
-  if (!record(value) || !trackingId(value["id"])) {return false;}
-  if (type === "Scenario") {return exact(value, ["id"]);}
-  if (type !== "Example") {return false;}
-  const outlineLine = value["outlineLine"];
-  const hasExample = "example" in value;
-  return exact(value, hasExample ? ["id", "outlineLine", "example"] : ["id", "outlineLine"])
-    && typeof outlineLine === "number" && Number.isSafeInteger(outlineLine) && outlineLine > 0 && outlineLine < line
-    && (!hasExample || trackingId(value["example"]) !== undefined);
-}
-
-function validCallGaps(value: unknown, type: MapNode["type"]): boolean {
-  if (type !== "Step definition" && type !== "Handler" && type !== "Method" && type !== "Hook" && type !== "Fixture") {return false;}
-  if (!record(value) || !exact(value, CALL_GAP_FIELDS)) {return false;}
-  return CALL_GAP_FIELDS.every(key => {
-    const count = value[key];
-    // Bound every count so aggregating all nodes stays within safe integers.
-    return typeof count === "number" && Number.isInteger(count) && count >= 0 && count <= 0xffffffff;
-  }) && CALL_GAP_FIELDS.some(key => value[key] !== 0);
-}
-
-function validGraph(value: unknown): value is MapGraph {
-  if (!record(value) || !exact(value, ["schemaVersion", "scope", "nodes", "edges"])
-    || (value["schemaVersion"] !== 1 && value["schemaVersion"] !== 2) || value["scope"] !== "full") {return false;}
-  const nodes = value["nodes"];
-  const edges = value["edges"];
-  if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > MAX_NODES || edges.length > MAX_EDGES) {return false;}
-  const types = new Map<string, MapNode["type"]>();
-  for (const node of nodes) {
-    if (!record(node)) {return false;}
-    const hasIdentity = "caseIdentity" in node;
-    const hasCallGaps = "callGaps" in node;
-    if (!exact(node, ["id", "type", "title", "file", "line",
-      ...(hasIdentity ? ["caseIdentity"] : []), ...(hasCallGaps ? ["callGaps"] : [])])) {return false;}
-    const id = node["id"];
-    const title = node["title"];
-    const file = node["file"];
-    const line = node["line"];
-    const type = MAP_TYPES.find((kind) => kind === node["type"]);
-    if (!type || (value["schemaVersion"] === 1 && (type === "Hook" || type === "Fixture")) || typeof id !== "string" || !id || id.length > 4096 || types.has(id)
-      || typeof file !== "string" || !portablePath(file) || typeof line !== "number" || !Number.isSafeInteger(line) || line < 1
-      || typeof title !== "string" || title.length > 4096 || /[\x00-\x08\x0b-\x1f]/.test(title)
-      || (hasIdentity && !validCaseIdentity(node["caseIdentity"], type, line))
-      || (hasCallGaps && !validCallGaps(node["callGaps"], type))) {return false;}
-    types.set(id, type);
-  }
-  const seen = new Set<string>();
-  const targets = new Set<string>();
-  for (const edge of edges) {
-    if (!record(edge) || !exact(edge, ["from", "to"])) {return false;}
-    const from = edge["from"];
-    const to = edge["to"];
-    if (typeof from !== "string" || typeof to !== "string") {return false;}
-    const start = types.get(from);
-    const end = types.get(to);
-    if (!start || !end || !allowedTargets[start].includes(end)) {return false;}
-    const pair = JSON.stringify([from, to]);
-    if (seen.has(pair)) {return false;}
-    seen.add(pair);
-    targets.add(to);
-  }
-  return [...types].every(([id, type]) => type === "Scenario" || type === "Example" || targets.has(id));
-}
-
 export function serializeGraph(graph: MapGraph): string {
   if (!validGraph(graph)) {throw new Error("Invalid framework map.");}
+  let bytes = 0;
+  for (const record of graphRecords(graph, false)) {
+    bytes += Buffer.byteLength(record);
+    if (bytes > maxGraphBytes) {throw new Error("Framework Map exceeds the snapshot size limit.");}
+  }
   return graphJson(graph);
+}
+
+export function prepareSnapshot(graph: MapGraph, signal?: AbortSignal): SnapshotEncoding {
+  return encodeSnapshot(graph, maxGraphBytes, signal);
 }
 
 async function statOrMissing(file: string) {
@@ -234,28 +159,72 @@ async function hasOneOwner(root: string, stat: BigIntStats): Promise<boolean> {
     || (stat.nlink === 2n && (await statOrMissing(path.join(root, stagingPath)))?.ino === stat.ino);
 }
 
-export async function inspectSnapshot(root: string, current: string): Promise<Snapshot> {
+export async function inspectSnapshot(root: string, current: string | SnapshotEncoding, signal?: AbortSignal): Promise<Snapshot> {
   try {
     if (!await checkedDirectory(root, false)) {return { status: "absent" };}
     const file = path.join(root, graphPath);
     const stat = await statOrMissing(file);
     if (!stat) {return { status: "absent" };}
-    if (!stat.isFile() || !await hasOneOwner(root, stat) || stat.size > BigInt(maxGraphBytes)) {return { status: "protected" };}
+    if (!stat.isFile() || !await hasOneOwner(root, stat)) {return { status: "protected" };}
     const version = fileVersion(stat);
-    const bytes = await nodeEvidenceFs.read(file, maxGraphBytes, version);
-    if (!bytes) {return { status: "protected" };}
-    const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replaceAll("\r\n", "\n");
-    if (raw === current) {return { status: "current", version };}
-    const graph: unknown = JSON.parse(raw);
-    // Only replace a complete, canonical snapshot. Preserve custom keys and hand-edited files.
-    if (!validGraph(graph) || graphJson(graph) !== raw) {return { status: "protected" };}
-    return { status: "different", graph, version };
+    const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || fileVersion(opened) !== version) {return { status: "protected" };}
+      const legacyBytes = stat.size <= BigInt(maxGraphBytes) ? Number(stat.size) : undefined;
+      const snapshot = await readSnapshot(handle, current, legacyBytes, signal);
+      const latest = await statOrMissing(file);
+      if (!latest || fileVersion(latest) !== version || fileVersion(await handle.stat({ bigint: true })) !== version) {
+        return { status: "protected" };
+      }
+      return snapshot.current ? { status: "current", version } : { status: "different", graph: snapshot.graph, version };
+    } finally {await handle.close();}
   } catch {
+    signal?.throwIfAborted();
     return { status: "protected" };
   }
 }
 
-export async function saveSnapshot(root: string, current: string, checked: Snapshot, replace: boolean, signal?: AbortSignal): Promise<Snapshot> {
+async function writeRecords(handle: fs.FileHandle, records: Iterable<string>, signal?: AbortSignal): Promise<void> {
+  let batch = "";
+  for (const record of records) {
+    batch += record;
+    if (batch.length < 64 * 1024) {continue;}
+    signal?.throwIfAborted();
+    await handle.writeFile(batch);
+    batch = "";
+  }
+  if (batch) {signal?.throwIfAborted(); await handle.writeFile(batch);}
+}
+
+async function publishNew(staged: string, file: string): Promise<void> {
+  await fs.link(staged, file).catch((error: NodeJS.ErrnoException) => {
+    if (!linkUnsupported.has(error.code ?? "")) {throw error;}
+    return fs.copyFile(staged, file, fs.constants.COPYFILE_EXCL);
+  });
+}
+
+export async function exportFullGraph(file: string, graph: MapGraph, signal: AbortSignal, assertCurrent: () => void): Promise<void> {
+  signal.throwIfAborted();
+  assertCurrent();
+  if (!validGraph(graph)) {throw new Error("Invalid framework map.");}
+  const directory = await fs.mkdtemp(path.join(path.dirname(file), ".framework-map-"));
+  const staged = path.join(directory, "graph.json");
+  try {
+    const handle = await fs.open(staged, "wx", 0o600);
+    try {await writeRecords(handle, graphRecords(graph, false), signal);}
+    finally {await handle.close();}
+    signal.throwIfAborted();
+    assertCurrent();
+    await publishNew(staged, file);
+  } finally {
+    await removeFile(staged);
+    await fs.rmdir(directory);
+  }
+}
+
+export async function saveSnapshot(root: string, current: string | SnapshotEncoding, checked: Snapshot, replace: boolean,
+  signal?: AbortSignal, assertCurrent?: () => void): Promise<Snapshot> {
   if (checked.status !== "absent" && !(checked.status === "different" && replace && checked.version)) {
     throw new Error("The snapshot is protected.");
   }
@@ -269,19 +238,17 @@ export async function saveSnapshot(root: string, current: string, checked: Snaps
   const readyToPublish = async () => {
     if (!await usable()) {throw lostLock(temp);}
     signal?.throwIfAborted();
+    assertCurrent?.();
   };
   let renamed = false;
   try {
-    await handle.writeFile(current);
+    if (typeof current === "string") {await handle.writeFile(current);}
+    else {await writeRecords(handle, current.records(), signal);}
     await handle.sync();
     if (checked.status === "absent") {
       await readyToPublish();
       // An exclusive link publishes the entire file or leaves a concurrent creator alone.
-      await fs.link(temp, file).catch((error: NodeJS.ErrnoException) => {
-        if (!linkUnsupported.has(error.code ?? "")) {throw error;}
-        // A copy is not atomic, but it still refuses a file that already exists.
-        return fs.copyFile(temp, file, fs.constants.COPYFILE_EXCL);
-      });
+      await publishNew(temp, file);
     } else {
       const stat = await statOrMissing(file);
       // Breaking the lock of a finished first save removes a link, which changes only the ctime.

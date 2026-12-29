@@ -5,7 +5,7 @@ import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { bodyWrites, classWrites, constructionMayInvoke, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
   type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope } from "./bindings";
 import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
-import { ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
+import { addEdgeOnce, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
 import { BDD_PACKAGE, HOOKS, REGISTRATIONS, bddCallName, bindBddFactories, destructuredCalls, factoryDefaultTags, hookOptions, setupRegistrations, member, registration, staticProperty,
   type RegistrationCall } from "./registrations";
 import { requestNode } from "./requests";
@@ -466,16 +466,15 @@ async function enrichGraph(
     methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites>; constructionMayInvoke: boolean;
   }>();
   const ids = new Set(graph.nodes.map((node) => node.id));
-  const links = new Set(graph.edges.map((link) => `${link.from}\0${link.to}`));
+  const links = new Map<string, Set<string>>();
+  for (const edge of graph.edges) {addEdgeOnce(links, edge.from, edge.to);}
   const inspectedHandlers = new Set<string>();
   const inspectedMethods = new Set<string>();
   const append = (from: MapNode, node: MapNode): void => {
-    const link = `${from.id}\0${node.id}`;
-    if (links.has(link)) {return;}
+    if (!addEdgeOnce(links, from.id, node.id)) {return;}
     const fresh = !ids.has(node.id);
     ensureFrameworkGraphRoom(graph, fresh ? 1 : 0, 1);
     if (fresh) {graph.nodes.push(node); ids.add(node.id);}
-    links.add(link);
     graph.edges.push({ from: from.id, to: node.id });
   };
   async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, name: string) {

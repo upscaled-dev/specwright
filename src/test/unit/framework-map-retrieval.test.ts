@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { MapBrowser } from "../../framework-map/browser";
 import { redactFrameworkMapText } from "../../framework-map/presentation";
 import { FrameworkRetrieval } from "../../framework-map/retrieval";
-import { TitleSearch } from "../../framework-map/search";
+import { textIndexLimits, TitleSearch } from "../../framework-map/search";
 import { serializeGraph } from "../../framework-map/storage";
 import type { MapGraph, MapNode } from "../../webview/framework-map-protocol";
 
@@ -195,6 +195,31 @@ it("preserves source order for an unmatched selection and bounds evidence from a
   expect(browser.slice()).toBeUndefined();
   expect(browser.search({ type: "search", filter: "steps", query: "", page: 0 }).rows).toEqual([]);
   expect(browser.search({ type: "search", filter: "related", query: "", page: 0 }).rows).toEqual([]);
+});
+
+it("retains one compatibility-expanded literal for a shared title even after index fallback", () => {
+  const title = "\ufdfa".repeat(4090) + " tail";
+  const nodes = Array.from({ length: 256 }, (_, index) => node(String(index), title));
+  const index = new TitleSearch(nodes, textIndexLimits.work);
+  expect(index.limited).toBe(true);
+  const retained = (index as unknown as { titles: ReadonlyMap<string, string> }).titles;
+  expect(retained.size).toBe(1);
+  expect(index.rank("tail", nodes).map(({ node }) => node.id)).toEqual(nodes.map(({ id }) => id));
+});
+
+it("bounds normalized single-token titles and still finds uncached compatibility matches", () => {
+  const prefix = "\u2167".repeat(4090);
+  const nodes = Array.from({ length: 600 }, (_, index) => node(String(index), `${prefix}${index}`));
+  const last = node("last", `${prefix} ﬃlast`);
+  nodes.push(last);
+  const index = new TitleSearch(nodes, textIndexLimits.work);
+  expect(index.limit).toContain("20,000,000 normalized title characters");
+  const retained = (index as unknown as { titles: ReadonlyMap<string, string> }).titles;
+  expect(retained.has(last.title)).toBe(false);
+  expect(index.rank("ffilast", nodes).map(({ node }) => node.id)).toEqual(["last"]);
+  const response = new MapBrowser(graph(nodes)).search({ type: "search", filter: "scenarios", query: "ffilast", page: 0 });
+  expect(response.rows).toEqual([last]);
+  expect(response.summary).toContain("Index limit reached. Using literal search.");
 });
 
 it("falls back to literal evidence search when vocabulary indexing would exceed the budget", () => {

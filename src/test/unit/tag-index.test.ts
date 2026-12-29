@@ -167,6 +167,23 @@ describe("TagIndex", () => {
     idx.dispose();
   });
 
+  it("does not restore deleted tags when an earlier read finishes", async () => {
+    const path = "/ws/a.feature";
+    fileContents.set(path, "@before\nFeature: A");
+    const idx = new TagIndex(stubLogger, makeConfig());
+    expect(await idx.getAllTags()).toEqual(["@before"]);
+    let finish!: (bytes: Uint8Array) => void;
+    const pending = new Promise<Uint8Array>((resolve) => {finish = resolve;});
+    readFileMock.mockReturnValueOnce(pending);
+
+    watchers[0]!.triggerChange(vscode.Uri.file(path));
+    watchers[0]!.triggerDelete(vscode.Uri.file(path));
+    finish(encode("@stale\nFeature: A"));
+
+    expect(await idx.getAllTags()).toEqual([]);
+    idx.dispose();
+  });
+
   it("dispose() disposes all watchers", async () => {
     fileContents.set("/ws/a.feature", "@alpha\nFeature: A\n");
     const idx = new TagIndex(stubLogger, makeConfig());
@@ -241,10 +258,11 @@ describe("TagIndex", () => {
     expect(tags).toEqual(["@alpha", "@beta", "@gamma", "@shared"]);
     idx.dispose();
   });
-  it.each(["", "   "])("falls back from an empty feature pattern %j", async pattern => {
+  it.each(["", "   "])("does not broaden an empty feature pattern %j", async pattern => {
     const idx = new TagIndex(stubLogger, makeConfig(pattern));
-    await idx.getAllTags();
-    expect(findFilesMock).toHaveBeenCalledWith("**/*.feature", expect.any(String));
+    expect(await idx.getAllTags()).toEqual([]);
+    expect(findFilesMock).not.toHaveBeenCalled();
+    expect(watchers).toEqual([]);
     idx.dispose();
   });
 

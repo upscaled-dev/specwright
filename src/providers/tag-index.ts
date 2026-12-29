@@ -3,13 +3,7 @@ import { ExtensionConfig } from "../core/extension-config";
 import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { collectTagNames } from "../parsers/tag-regex";
-import {
-  isUnderExcludedDir,
-  workspaceExcludeFragments,
-  workspaceExcludeGlob,
-} from "../utils/discovery-excludes";
-
-const DEFAULT_FEATURE_PATTERN = "**/*.feature";
+import { featureDiscovery } from "../utils/feature-paths";
 
 export class TagIndex implements vscode.Disposable {
   private readonly logger: Logger;
@@ -17,7 +11,8 @@ export class TagIndex implements vscode.Disposable {
   private readonly tagsByFile = new Map<string, Set<string>>();
   private flattenedMemo: string[] | undefined;
   private scanPromise: Promise<void> | undefined;
-  private readonly watchers: vscode.FileSystemWatcher[] = [];
+  private watcher: vscode.Disposable | undefined;
+  private readonly reads = new Map<string, symbol>();
   private disposed = false;
 
   constructor(logger: Logger, config: ExtensionConfig) {
@@ -41,20 +36,31 @@ export class TagIndex implements vscode.Disposable {
 
   public dispose(): void {
     this.disposed = true;
-    for (const w of this.watchers) {
-      try { w.dispose(); } catch { /* ignore */ }
-    }
-    this.watchers.length = 0;
+    this.watcher?.dispose();
+    this.watcher = undefined;
+    this.reads.clear();
     this.tagsByFile.clear();
     this.flattenedMemo = undefined;
   }
 
   private async scanWorkspace(): Promise<void> {
-    const pattern = this.resolveFeaturePattern();
-    this.installWatcher(pattern);
+    if (this.disposed) {return;}
+    const discovery = featureDiscovery(this.config.testFilePattern);
+    let changes: Map<string, vscode.Uri | undefined> | undefined = new Map();
+    this.watcher = discovery.watch((kind, uri) => {
+      if (changes) {
+        changes.set(uri.fsPath, kind === "delete" ? undefined : uri);
+      } else if (kind !== "delete") {
+        return this.indexFile(uri);
+      } else {
+        this.reads.delete(uri.fsPath);
+        if (this.tagsByFile.delete(uri.fsPath)) {this.flattenedMemo = undefined;}
+      }
+      return undefined;
+    });
     let uris: vscode.Uri[];
     try {
-      uris = await vscode.workspace.findFiles(pattern, workspaceExcludeGlob());
+      uris = await discovery.find((message) => this.logger.warn(message));
     } catch (error) {
       this.logger.warn("TagIndex: findFiles failed", {
         error: errMsg(error),
@@ -62,49 +68,30 @@ export class TagIndex implements vscode.Disposable {
       uris = [];
     }
     if (this.disposed) {return;}
-    await Promise.all(uris.map((uri) => this.indexFile(uri)));
-  }
-
-  private installWatcher(pattern: string): void {
-    if (this.disposed) {return;}
-    const excluded = workspaceExcludeFragments();
-    const isIgnored = (uri: vscode.Uri): boolean =>
-      isUnderExcludedDir(uri.fsPath, excluded);
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const refresh = (uri: vscode.Uri): void => {
-      if (isIgnored(uri)) {return;}
-      this.indexFile(uri).catch(() => { /* logged inside */ });
-    };
-    watcher.onDidChange(refresh);
-    watcher.onDidCreate(refresh);
-    watcher.onDidDelete((uri) => {
-      if (isIgnored(uri)) {return;}
-      if (this.tagsByFile.delete(uri.fsPath)) {
-        this.flattenedMemo = undefined;
-      }
-    });
-    this.watchers.push(watcher);
+    const files = new Map(uris.map((uri) => [uri.fsPath, uri]));
+    for (const [path, uri] of changes) {
+      if (uri) {files.set(path, uri);}
+      else {files.delete(path);}
+    }
+    changes = undefined;
+    await Promise.all(Array.from(files.values(), (uri) => this.indexFile(uri)));
   }
 
   private async indexFile(uri: vscode.Uri): Promise<void> {
-    let bytes: Uint8Array;
+    const ticket = Symbol();
+    this.reads.set(uri.fsPath, ticket);
     try {
-      bytes = await vscode.workspace.fs.readFile(uri);
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      if (this.reads.get(uri.fsPath) !== ticket) {return;}
+      const content = Buffer.from(bytes).toString("utf-8");
+      this.tagsByFile.set(uri.fsPath, collectTagNames(content.split("\n")));
+      this.flattenedMemo = undefined;
     } catch (error) {
       this.logger.warn(`TagIndex: could not read ${uri.fsPath}`, {
         error: errMsg(error),
       });
-      return;
+    } finally {
+      if (this.reads.get(uri.fsPath) === ticket) {this.reads.delete(uri.fsPath);}
     }
-    if (this.disposed) {return;}
-    const content = Buffer.from(bytes).toString("utf-8");
-    const tags = collectTagNames(content.split("\n"));
-    this.tagsByFile.set(uri.fsPath, tags);
-    this.flattenedMemo = undefined;
-  }
-
-  private resolveFeaturePattern(): string {
-    const raw = this.config.testFilePattern;
-    return raw && raw.trim() !== "" ? raw : DEFAULT_FEATURE_PATTERN;
   }
 }

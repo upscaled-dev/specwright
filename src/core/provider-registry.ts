@@ -22,7 +22,7 @@ import { StepsTreeDataProvider } from "../providers/steps-tree-data-provider";
 import { WorkspaceNavigationTreeDataProvider } from "../providers/workspace-navigation-tree-data-provider";
 import type { ConnectionsPanel } from "../connections/connections-panel";
 import { isCucumberAutocompletePresent } from "../utils/cucumber-autocomplete-detector";
-import { workspaceExcludeGlob } from "../utils/discovery-excludes";
+import { featureDiscovery } from "../utils/feature-paths";
 import type { ProjectCapabilities } from "./onboarding";
 import { hasTraceabilityTagEvidence } from "./traceability-evidence";
 import { sourceTextFingerprint } from "../traceability/file-version";
@@ -72,7 +72,7 @@ export class ProviderRegistry implements vscode.Disposable {
   private stepsTreeView: vscode.Disposable | undefined;
   private readonly workspaceNavigationViews: readonly vscode.Disposable[];
   private readonly workspaceNavigationProviders: ReadonlyMap<string, WorkspaceNavigationTreeDataProvider>;
-  private lastTagIndexPattern: string | undefined;
+  private lastTagDiscoveryKey: string | undefined;
   private lastStepPaths: readonly string[] | undefined;
   private stepDiscoveryKey: string | undefined;
   private lastCompletionStepPaths: readonly string[] | undefined;
@@ -227,7 +227,7 @@ export class ProviderRegistry implements vscode.Disposable {
 
   public async projectCapabilities(): Promise<ProjectCapabilities> {
     const [features, definitions] = await Promise.all([
-      vscode.workspace.findFiles(this.config.testFilePattern, workspaceExcludeGlob()),
+      featureDiscovery(this.config.testFilePattern).find((message) => this.logger.warn(message)),
       this.stepResolver.loadAllStepDefs(this.config.stepDefinitionPaths),
     ]);
     return {
@@ -319,22 +319,22 @@ export class ProviderRegistry implements vscode.Disposable {
       if (this.tagIndex) {
         this.tagIndex.dispose();
         this.tagIndex = undefined;
-        this.lastTagIndexPattern = undefined;
+        this.lastTagDiscoveryKey = undefined;
       }
       return;
     }
-    const currentPattern = this.config.testFilePattern;
-    if (this.tagIndex && this.lastTagIndexPattern !== currentPattern) {
+    const key = featureDiscovery(this.config.testFilePattern).key;
+    if (this.tagIndex && this.lastTagDiscoveryKey !== key) {
       this.tagCompletionDisposable?.dispose();
       this.tagCompletionDisposable = undefined;
       this.tagIndex.dispose();
       this.tagIndex = undefined;
-      this.lastTagIndexPattern = undefined;
+      this.lastTagDiscoveryKey = undefined;
     }
     if (this.tagCompletionDisposable) {return;}
     if (!this.tagIndex) {
       this.tagIndex = new TagIndex(this.logger, this.config);
-      this.lastTagIndexPattern = currentPattern;
+      this.lastTagDiscoveryKey = key;
     }
     this.tagCompletionDisposable = vscode.languages.registerCompletionItemProvider(
       FEATURE_SELECTORS,
@@ -555,7 +555,7 @@ export class ProviderRegistry implements vscode.Disposable {
     this.tagCompletionDisposable = undefined;
     this.tagIndex?.dispose();
     this.tagIndex = undefined;
-    this.lastTagIndexPattern = undefined;
+    this.lastTagDiscoveryKey = undefined;
     this.hoverDisposable?.dispose();
     this.hoverDisposable = undefined;
     this.lastHoverStepPaths = undefined;

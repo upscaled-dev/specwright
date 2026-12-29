@@ -68,6 +68,8 @@ suite(".feature FileSystemWatcher reacts to create/change/delete", () => {
 
   suiteSetup(async () => {
     provider = await getProvider();
+    // Watchers update an existing Testing tree. Discovery stays lazy until a consumer requests it.
+    await vscode.commands.executeCommand("playwrightBddRunner.discoverTests");
     scratchDir = scratchDirUri();
     await vscode.workspace.fs.createDirectory(scratchDir);
 
@@ -167,5 +169,33 @@ suite(".feature FileSystemWatcher reacts to create/change/delete", () => {
       !mapHasScenarioNamed(provider, unique),
       `expected scenario "${unique}" to be gone after delete`
     );
+  });
+
+  test("rooted paths rebind after a settings change and keep only one row per scenario", async () => {
+    const config = vscode.workspace.getConfiguration("playwrightBddRunner", scratchDir);
+    const prior = config.inspect<string | string[]>("testFilePattern")?.workspaceValue;
+    const name = `Shop checkout ${Date.now()}`;
+    const other = `Shop history ${Date.now()}`;
+    const checkout = vscode.Uri.joinPath(scratchDir, "shop", "checkout.feature");
+    const history = vscode.Uri.joinPath(scratchDir, "history", "orders.feature");
+    const root = "features/watcher-scratch";
+    try {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(scratchDir, "history"));
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(scratchDir, "shop"));
+      await vscode.workspace.fs.writeFile(history, featureContent(other));
+      await waitUntil(() => mapHasScenarioNamed(provider, other), WATCH_TIMEOUT_MS, "initial history scenario");
+      await config.update("testFilePattern", [`${root}/shop/**/*.feature`, `${root}/shop/*.feature`],
+        vscode.ConfigurationTarget.Workspace);
+      await waitUntil(() => !mapHasScenarioNamed(provider, other), WATCH_TIMEOUT_MS, "history to leave Testing");
+      await vscode.workspace.fs.writeFile(checkout, featureContent(name));
+      await waitUntil(() => mapHasScenarioNamed(provider, name), WATCH_TIMEOUT_MS, "the new shop scenario");
+      const matches = [...provider.testIdToScenarioMap.values()].filter(item => item.name === name);
+      assert.deepEqual(matches.map(item => [item.filePath, item.lineNumber]), [[checkout.fsPath, 3]]);
+      await config.update("testFilePattern", `${root}/history/**/*.feature`, vscode.ConfigurationTarget.Workspace);
+      await waitUntil(() => mapHasScenarioNamed(provider, other) && !mapHasScenarioNamed(provider, name),
+        WATCH_TIMEOUT_MS, "only history after switching paths");
+    } finally {
+      await config.update("testFilePattern", prior, vscode.ConfigurationTarget.Workspace);
+    }
   });
 });

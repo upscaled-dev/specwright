@@ -8,16 +8,22 @@ import * as vscode from "vscode";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import * as evidence from "../../defects/defect-evidence";
+import { FeatureIndex, parseFeatures } from "../../framework-map/feature-index";
+import { discoveredScenarios, focusUnavailable } from "../../framework-map/focus";
 import { buildFrameworkGraph } from "../../framework-map/graph";
 import { FrameworkMapPanel } from "../../framework-map/panel";
+import { SECRET_HEADER } from "../../framework-map/presentation";
 import { scanFramework } from "../../framework-map/scan";
-import { graphPath } from "../../framework-map/storage";
+import { graphPath, maxGraphBytes } from "../../framework-map/storage";
 import type { GraphJob } from "../../framework-map/worker-client";
 import { analyzeImpact, bindImpactGraph, reviewCallers } from "../../impact-analysis/index";
 import { FeatureParser } from "../../parsers/feature-parser";
+import { sourceFileVersion } from "../../traceability/file-version";
+import { Logger } from "../../utils/logger";
 import type { MapAction, MapGraph, MapMessage, MapNode } from "../../webview/framework-map-protocol";
 import { __fireFileWatcher, __resetFileWatchers, window as hostWindow, workspace as hostWorkspace } from "../__mocks__/vscode";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
+import { FakeTestController } from "./helpers/fake-test-controller";
 
 // Test the production scanner and graph in-process. The worker tests cover the same job over IPC.
 vi.mock(import("../../framework-map/worker-client"), async (original) => ({
@@ -846,7 +852,9 @@ afterEach(async () => {
   await fs.rm(directory, { recursive: true, force: true });
 });
 
-function open(storageUri = vscode.Uri.file(storage)) {
+function open(storageUri = vscode.Uri.file(storage), discover?: ConstructorParameters<typeof FrameworkMapPanel>[4],
+  loadTests?: ConstructorParameters<typeof FrameworkMapPanel>[5], logger?: ConstructorParameters<typeof FrameworkMapPanel>[6],
+  parser = FeatureParser.create(), panelConfig = config) {
   const workspaceState = {
     get: (key: string) => state.get(key),
     update: async (key: string, value: string | undefined) => {
@@ -856,7 +864,7 @@ function open(storageUri = vscode.Uri.file(storage)) {
   };
   const extensionUri = vscode.Uri.file(directory);
   const panel = new FrameworkMapPanel({ extensionUri, storageUri, workspaceState } as unknown as vscode.ExtensionContext,
-    config, FeatureParser.create(), trust);
+    panelConfig, parser, trust, discover, loadTests, logger);
   panels.push(panel);
   panel.open();
   const host = hostWindow.__webviewPanels.at(-1)!;
@@ -892,6 +900,898 @@ async function mount(host: ReturnType<typeof open>["host"]) {
   return { click, find, settle, window: browser.window };
 }
 
+async function discovered(...files: string[]) {
+  const controller = new FakeTestController();
+  const parser = FeatureParser.create();
+  const features = await Promise.all(files.map(async (filePath) => {
+    const text = await fs.readFile(filePath, "utf8");
+    return parser.parseFeatureContent(text)!.scenarios.map((item) => ({ ...item, filePath }));
+  }));
+  const versions = new Map(files.map((file) => [file, sourceFileVersion(file)]));
+  const testIdToScenarioMap = new Map(features.flat().map((item) => {
+    const id = `${item.filePath}:${item.lineNumber}`;
+    const leaf = controller.createTestItem(id, item.name, vscode.Uri.file(item.filePath));
+    leaf.range = new vscode.Range(item.lineNumber - 1, 0, item.lineNumber - 1, 0);
+    controller.items.add(leaf);
+    return [id, item];
+  }));
+  return (root: vscode.WorkspaceFolder) => discoveredScenarios(root, controller as unknown as vscode.TestController, {
+    hasCurrentDiscovery: true, testIdToScenarioMap, sourceVersionFor: (item) => versions.get(item.uri!.fsPath),
+  });
+}
+
+it("scans chosen app paths with shared steps, refreshes that scope and restores the full folder", async () => {
+  await setupFiles({ "shop/pay.feature": scenario("Shop"), "returns/refund.feature": scenario("Returns"),
+    "returns/refund.steps.ts": "Then('a receipt appears', async () => {});" });
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  const apps = ["returns/**/*.feature", "shop/**/*.feature"];
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? apps
+    : key === "stepDefinitionPaths" ? ["returns/**/*.ts", "checkout.steps.ts"] : fallback);
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  await ui.click("#feature-paths input");
+  await ui.click("#step-paths input");
+  await ui.click("#paths-scan");
+  expect(h.view()).toMatchObject({ scope: "paths", total: 1, canStore: false, diagram: { scenario: { title: "Shop" } } });
+  expect(ui.find("#banner").textContent).toContain("Selected paths");
+  expect(ui.find("#steps").textContent).toContain("Missing definition");
+  await ui.click("#steps button");
+  expect(h.view().diagram?.selected).toMatchObject({ file: "checkout.steps.ts", line: 2 });
+  await ui.click("#refresh");
+  expect(h.view()).toMatchObject({ scope: "paths", total: 1 });
+  await ui.click("#paths-open");
+  expect(ui.find<HTMLInputElement>("#feature-paths input").checked).toBe(false);
+  await ui.click("#paths-close");
+  await ui.click("#scan");
+  expect(h.view()).toMatchObject({ scope: "full", total: 2, canStore: true });
+  expect(ui.find("#steps").textContent).toContain("returns/refund.steps.ts");
+});
+
+it("narrows the default glob to literal folders without changing the full snapshot or cache", async () => {
+  await setupFiles({ "apps/shop/pay.feature": scenario("Shop"), "apps/other/pay.feature": scenario("Other") });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await ui.click("#storage-open");
+  await ui.click("#save");
+  await ui.click("#cache");
+  await ui.click("#storage-close");
+  const prior = new Map(state);
+  const [key] = state.keys();
+  const cache = path.join(storage, key!, graphPath);
+  const saved = path.join(project, graphPath);
+  const full = await fs.readFile(saved, "utf8");
+  expect(await fs.readFile(cache, "utf8")).toBe(full);
+  await ui.click("#paths-open");
+  await ui.click("#step-paths input");
+  await ui.click("#paths-scan");
+  expect(ui.find("#paths-error").textContent).toContain("Select a feature path");
+  await ui.click("#step-paths input");
+  const folders = ui.find<HTMLTextAreaElement>("#feature-folders");
+  folders.value = "../outside";
+  await ui.click("#paths-scan");
+  expect(ui.find("#paths-error").textContent).toContain("relative folders");
+  folders.value = "apps/shop\napps/shop\n";
+  await ui.click("#paths-scan");
+  expect(h.view()).toMatchObject({ scope: "paths", cached: true, total: 1, diagram: { scenario: { title: "Shop" } } });
+  expect(ui.find("#storage-open").disabled).toBe(true);
+  expect(ui.find("#export").disabled).toBe(true);
+  await h.send({ type: "cache", enabled: false });
+  await h.send({ type: "cache", enabled: true });
+  await h.send({ type: "save", replace: true });
+  await h.send({ type: "export", format: "full" });
+  expect(state).toEqual(prior);
+  expect(await fs.readFile(cache, "utf8")).toBe(full);
+  expect(await fs.readFile(saved, "utf8")).toBe(full);
+  await ui.click("#paths-open");
+  expect(folders.value).toBe("apps/shop");
+  await ui.click("#paths-close");
+  await h.send({ type: "root", index: 1 });
+  await ui.click("#paths-open");
+  expect(folders.value).toBe("");
+});
+
+it("lets the user replace a folder filter after the default feature pattern is removed", async () => {
+  await setupFiles({ "shop/pay.feature": scenario("Shop"), "returns/pay.feature": scenario("Returns") });
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  let patterns = [featurePattern];
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? patterns : fallback);
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  ui.find<HTMLTextAreaElement>("#feature-folders").value = "shop";
+  await ui.click("#paths-scan");
+  expect(h.view().diagram?.scenario.title).toBe("Shop");
+  patterns = ["returns/**/*.feature", "shop/**/*.feature"];
+  await ui.click("#refresh");
+  expect(h.view().notice).toContain("Scan paths changed");
+  await ui.click("#paths-open");
+  expect(ui.find("#folder-options").hidden).toBe(true);
+  await ui.click("#feature-paths input");
+  await ui.click("#paths-scan");
+  expect(h.view().diagram?.scenario.title).toBe("Returns");
+});
+
+it("checks path requests against the current folder and rejects paths withdrawn before refresh", async () => {
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  let patterns = [featurePattern];
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? patterns : fallback);
+  const h = open();
+  const ui = await mount(h.host);
+  const paths = { features: patterns, steps: [stepPattern], folders: [] };
+  await h.send({ type: "scan-paths", index: 1, paths });
+  for (const change of [{ features: ["other/**"] }, { steps: ["outside/*.ts"] }, { steps: [] }]) {
+    await h.send({ type: "scan-paths", index: 0, paths: { ...paths, ...change } });
+    expect(h.view().notice).toContain("Scan paths changed");
+  }
+  expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+  await h.send({ type: "scan-paths", index: 0, paths });
+  patterns = ["other/*.feature"];
+  await ui.click("#refresh");
+  expect(h.view()).toMatchObject({ stale: true, notice: expect.stringContaining("Scan paths changed") });
+  await h.send({ type: "scan-paths", index: 0, paths: { ...paths, features: patterns, folders: ["apps"] } });
+  expect(h.view().notice).toContain("Scan paths changed");
+  patterns = [];
+  await ui.click("#paths-open");
+  expect(h.view().notice).toContain("testFilePattern");
+  await ui.click("#scan");
+  expect(h.view().notice).toContain("testFilePattern");
+});
+
+it("rechecks dirty Testing discovery on focused refresh and still refuses a replaced target", async () => {
+  const payment = uri("pay.feature").fsPath;
+  const original = await discovered(payment);
+  let dirty = false;
+  let current = original;
+  const load = vi.fn(async () => {current = await discovered(payment); dirty = false;});
+  const h = open(undefined, root => dirty ? undefined : current(root), load);
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click("#results button");
+  dirty = true;
+  await fs.unlink(uri("refund.feature").fsPath);
+  await ui.click("#refresh");
+  expect(h.view()).toMatchObject({ stale: false, scope: "focus", diagram: { scenario: { title: "Pay by card" } } });
+  expect(load).toHaveBeenCalledOnce();
+  dirty = true;
+  await fs.writeFile(payment, scenario("Replace order"));
+  await ui.click("#refresh");
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(h.view()).toMatchObject({ stale: true, notice: focusUnavailable });
+  expect(ui.find("#source").disabled).toBe(true);
+});
+
+it("refreshes dirty Testing discovery when Focus opens and keeps the matching source line", async () => {
+  const discover = await discovered(uri("refund.feature").fsPath);
+  let dirty = true;
+  const load = vi.fn(async () => {dirty = false;});
+  const h = open(undefined, root => dirty ? undefined : discover(root), load);
+  const ui = await mount(h.host);
+  expect(load).not.toHaveBeenCalled();
+  await ui.click("#focus");
+  await ui.settle();
+  expect(load).toHaveBeenCalledOnce();
+  expect(ui.find("#results").textContent).toContain("Refund a payment");
+  await ui.click("#results button");
+  expect(h.view().diagram?.scenario).toMatchObject({ file: "refund.feature", line: 2 });
+});
+
+it("distinguishes combined source bytes from one oversized source and omits paths from the log", async () => {
+  const max = 2 * 1024 * 1024;
+  const source = (scenario("Payment") + "#").padEnd(max, "x");
+  await setupFiles(Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`private/${i}.feature`, source])));
+  const logger = { info: vi.fn(), warn: vi.fn(), showOutput: vi.fn() };
+  const h = open(undefined, undefined, undefined, logger);
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(h.view().notice).toMatch(/Adding private\/\d+\.feature .*32 MiB combined source limit/);
+  expect(logger.warn.mock.calls[0]?.[1].reason).toMatch(/Source size limit exceeded\. \d+ bytes, limit 33554432 bytes/);
+  await fs.truncate(path.join(project, "pay.feature"), max + 1);
+  await ui.click("#scan");
+  expect(h.view().notice).toContain("pay.feature is 2,097,153 bytes, above the 2 MiB per-file limit.");
+  expect(logger.warn.mock.calls[1]?.[1].reason).toContain("2097153 bytes, limit 2097152 bytes");
+  expect(JSON.stringify(logger.warn.mock.calls)).not.toMatch(/private|pay\.feature/);
+});
+
+it("opens a discovered case on demand and carries the selection into the full folder map", async () => {
+  let discover = await discovered();
+  const h = open(undefined, (root) => discover(root));
+  const find = vi.mocked(vscode.workspace.findFiles);
+  const ui = await mount(h.host);
+  expect(find).not.toHaveBeenCalled();
+  expect(ui.find("#board").hidden).toBe(true);
+  await ui.click("#focus");
+  expect(ui.find("#results").textContent).toContain("Testing has no discovered scenarios");
+  await ui.click("#picker-close");
+
+  discover = await discovered(uri("pay.feature").fsPath, uri("refund.feature").fsPath, path.join(sibling, "return.feature"));
+  await ui.click("#focus");
+  const refund = '#results [data-node="scenario:refund.feature:2"]';
+  expect(ui.find(refund).textContent).toBe("Refund a paymentScenario · refund.feature:2");
+  expect(ui.find("#results").textContent).not.toContain("Return an order");
+  await ui.click(refund);
+  expect(find.mock.calls.some(([include]) => typeof include !== "string" && include.pattern === featurePattern)).toBe(false);
+  expect(ui.find("#heading").textContent).toBe("Refund a payment");
+  expect(ui.find("#banner").textContent).toContain("Focused scenario or example");
+  expect(ui.find("#counts").textContent).toContain("1 scenario ·");
+  await ui.click("#gherkin");
+  expect(ui.find("#source").textContent).toBe("checkout.steps.ts:2");
+  const range = new vscode.Range(1, 0, 1, registration.split("\n")[1]!.length);
+  const document = { uri: uri("checkout.steps.ts"), isDirty: false, lineCount: 2, lineAt: vi.fn(() => ({ range })) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
+  expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(1);
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+
+  expect(ui.find("#usage").hidden).toBe(true);
+  expect(ui.find("#export").disabled).toBe(true);
+  await ui.click("#find");
+  expect(ui.find("#evidence-options").hidden).toBe(true);
+  await ui.click("#picker-close");
+  await ui.click("#storage-open");
+  expect(ui.find("#save").disabled).toBe(true);
+  expect(ui.find("#cache").disabled).toBe(true);
+  await ui.click("#storage-close");
+  const exportDialog = vi.spyOn(vscode.window, "showSaveDialog");
+  const messages = h.messages.length;
+  await h.send({ type: "usage" });
+  await h.send({ type: "search", filter: "evidence", query: "/payments", page: 0 });
+  await h.send({ type: "search", filter: "usage", query: "", page: 0 });
+  await h.send({ type: "save", replace: false });
+  await h.send({ type: "export", format: "full" });
+  await h.send({ type: "cache", enabled: true });
+  expect(h.messages).toHaveLength(messages);
+  expect(exportDialog).not.toHaveBeenCalled();
+  expect(state.size).toBe(0);
+  await expect(fs.stat(path.join(project, graphPath))).rejects.toMatchObject({ code: "ENOENT" });
+
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Pay by card");
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Pay by card");
+  expect(ui.find("#banner").textContent).toBe("");
+  expect(ui.find("#counts").textContent).toContain("2 scenarios and examples");
+  expect(ui.find("#export").disabled).toBe(false);
+  await ui.click("#storage-open");
+  await ui.click("#cache");
+  await ui.click("#storage-close");
+  const [key] = state.keys();
+  const cachePath = path.join(storage, key!, graphPath);
+  const previousCache = await fs.readFile(cachePath, "utf8");
+  await ui.click("#focus");
+  await ui.click(refund);
+  expect(ui.find("#heading").textContent).toBe("Refund a payment");
+  expect(await fs.readFile(cachePath, "utf8")).toBe(previousCache);
+  expect(state.get(key!)).toBe("scenario:pay.feature:2");
+});
+
+it("rejects a picker row replaced on disk since the picker opened", async () => {
+  const file = uri("pay.feature").fsPath;
+  let discover = await discovered(file);
+  const h = open(undefined, (root) => discover(root));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  expect(ui.find("#results button").textContent).toContain("Pay by card");
+  await fs.writeFile(file, scenario("Pay by bank transfer"));
+  discover = await discovered(file);
+  await ui.click("#results button");
+  expect(ui.find("#notice").textContent).toBe(focusUnavailable);
+  expect(ui.find("#board").hidden).toBe(true);
+  expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+  await ui.click("#focus");
+  await ui.click("#results button");
+  expect(ui.find("#heading").textContent).toBe("Pay by bank transfer");
+});
+
+it("omits sensitive feature and code previews from the focused and full maps", async () => {
+  const outline = [
+    "Feature: Checkout",
+    "  Scenario Outline: Pay with <method>",
+    '    When I pay with "<method>" and key "<api_key>"',
+    "    Examples:",
+    "      | method | api_key |",
+    "      | Cash | EXAMPLEPRIVATEVALUE |",
+  ].join("\n");
+  const feature = uri("pay.feature").fsPath;
+  await fs.writeFile(feature, outline);
+  await fs.writeFile(uri("checkout.steps.ts").fsPath, [
+    "import { Checkout } from './checkout.page';",
+    "When(/^I pay with .+ and key .+$/, async () => new Checkout().submit());",
+    "When('I pay', async () => new Checkout().submit());",
+  ].join("\n"));
+  await fs.writeFile(uri("checkout.page.ts").fsPath, [
+    "export class Checkout {",
+    "  async submit() {",
+    '    const api_key = "CODEPRIVATEVALUE";',
+    "    await this.request.post('/payments');",
+    "  }",
+    "}",
+  ].join("\n"));
+  const discover = await discovered(feature);
+  const h = open(undefined, discover);
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  expect(ui.find("#results button").textContent).toContain("pay.feature:6");
+  await ui.click("#results button");
+  expect(ui.find("#heading").textContent).toBe("Pay with Cash");
+  expect(ui.find("#counts").textContent).toContain("1 example ·");
+  expect(ui.find("#source").textContent).toBe("pay.feature:6");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  const range = new vscode.Range(5, 0, 5, outline.split("\n")[5]!.length);
+  const document = { uri: uri("pay.feature"), isDirty: false, lineCount: 6, lineAt: vi.fn(() => ({ range })) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: feature }));
+  expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(5);
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+
+  await ui.click("#gherkin");
+  expect(ui.find("#title").textContent).toBe("When step definition");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("Checkout.submit");
+  expect(ui.find("#source").textContent).toBe("checkout.page.ts:2");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Pay with Cash");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  expect(JSON.stringify(h.messages)).not.toMatch(/EXAMPLEPRIVATEVALUE|CODEPRIVATEVALUE|I pay with \.\+ and key \.\+/);
+  expect(ui.window.document.documentElement.textContent).not.toMatch(/EXAMPLEPRIVATEVALUE|CODEPRIVATEVALUE/);
+});
+
+it("hides copied protected values in code previews for focused siblings and shared usage", async () => {
+  const feature = uri("pay.feature").fsPath;
+  await fs.writeFile(feature, [
+    "Feature: Sign in",
+    "  Scenario Outline: Sign in",
+    "    When I log in using <api_key>",
+    "    Examples:",
+    "      | api_key |",
+    "      | PRIVATEEXAMPLEVALUE |",
+    "  Scenario: Guest",
+    "    When I log in using guest",
+  ].join("\n"));
+  const registration = "When('I log in using {word}', async ({}, key) => { expect(key).toBe('PRIVATEEXAMPLEVALUE'); });";
+  await fs.writeFile(uri("checkout.steps.ts").fsPath, registration);
+  const h = open(undefined, await discovered(feature));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:7"]');
+  expect(ui.find("#heading").textContent).toBe("Guest");
+  await ui.click("#gherkin");
+  expect(ui.find("#title").textContent).toBe("When I log in using {word}");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Guest");
+  await ui.click("#gherkin");
+  await ui.click("#usage");
+  expect(ui.find("#summary").textContent).toContain("2 of 2");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:6"]');
+  expect(ui.find("#source").textContent).toBe("pay.feature:6");
+  await ui.click("#gherkin");
+  expect(ui.find("#title").textContent).toBe("When I log in using {word}");
+  expect(ui.find("#source").textContent).toBe("checkout.steps.ts:1");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  expect(JSON.stringify(h.messages)).not.toContain("PRIVATEEXAMPLEVALUE");
+  expect(ui.window.document.documentElement.textContent).not.toContain("PRIVATEEXAMPLEVALUE");
+
+  const range = new vscode.Range(0, 0, 0, registration.length);
+  const document = { uri: uri("checkout.steps.ts"), isDirty: false, lineCount: 1,
+    lineAt: vi.fn(() => ({ range })) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
+  expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(0);
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+});
+
+it("keeps a focused map stale while Testing rechecks membership after the feature pattern changes", async () => {
+  const file = uri("pay.feature").fsPath;
+  let discover = await discovered(file);
+  let finish!: () => void;
+  const loaded = new Promise<void>((resolve) => {finish = resolve;});
+  const load = vi.fn(async () => {
+    await loaded;
+    discover = await discovered(uri("refund.feature").fsPath);
+  });
+  const h = open(undefined, (root) => discover(root), load);
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click("#results button");
+  expect(ui.find("#source").disabled).toBe(false);
+  expect(load).not.toHaveBeenCalled();
+  const find = vi.mocked(vscode.workspace.findFiles);
+  find.mockClear();
+  settings.fire({ affectsConfiguration: (key) => key === "playwrightBddRunner.testFilePattern" });
+  ui.find("#refresh").click();
+  expect(load).toHaveBeenCalledOnce();
+  expect(ui.find("#source").disabled).toBe(true);
+  finish();
+  await ui.settle();
+  expect(find).not.toHaveBeenCalled();
+  expect(ui.find("#heading").textContent).toBe("Pay by card");
+  expect(ui.find("#notice").textContent).toBe(focusUnavailable);
+  expect(ui.find("#source").disabled).toBe(true);
+  await ui.click("#focus");
+  expect(ui.find("#results").textContent).toBe("Refund a paymentScenario · refund.feature:2");
+  expect(ui.find("#page").textContent).toBe("1 match · Page 1 of 1");
+});
+
+it("loads Testing only from the empty picker and applies the current search after loading", async () => {
+  const results = await discovered(uri("pay.feature").fsPath, uri("refund.feature").fsPath);
+  let discover = await discovered();
+  let finish!: () => void;
+  const loaded = new Promise<void>((resolve) => {finish = resolve;});
+  const load = vi.fn(async () => {
+    await loaded;
+    discover = results;
+  }).mockRejectedValueOnce(new Error("Testing discovery failed."));
+  const h = open(undefined, (root) => discover(root), load);
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  expect(load).not.toHaveBeenCalled();
+  expect(ui.find("#test-discovery-controls").hidden).toBe(false);
+  await ui.click("#load-tests");
+  expect(ui.find("#test-discovery-status").textContent).toContain("Could not load tests");
+  ui.find("#load-tests").click();
+  expect(ui.find("#load-tests").disabled).toBe(true);
+  expect(ui.find("#test-discovery-status").textContent).toBe("Loading tests from Testing…");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "Refund";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  finish();
+  await ui.settle();
+  expect(query.value).toBe("Refund");
+  expect(ui.find("#results").textContent).toBe("Refund a paymentScenario · refund.feature:2");
+  expect(ui.find("#test-discovery-controls").hidden).toBe(true);
+  expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+  await ui.click("#results button");
+  expect(ui.find("#heading").textContent).toBe("Refund a payment");
+});
+
+it("drops a pending Testing load when the selected folder changes", async () => {
+  let rootDiscovery = await discovered();
+  const results = await discovered(uri("pay.feature").fsPath, path.join(sibling, "return.feature"));
+  let finish!: () => void;
+  const loaded = new Promise<void>((resolve) => {finish = resolve;});
+  const h = open(undefined, (root) => rootDiscovery(root), async () => {
+    await loaded;
+    rootDiscovery = results;
+  });
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  ui.find("#load-tests").click();
+  await h.send({ type: "root", index: 1 });
+  expect(ui.find<HTMLDialogElement>("#picker").open).toBe(false);
+  const messageCount = h.messages.length;
+  finish();
+  await ui.settle();
+  expect(h.messages).toHaveLength(messageCount);
+  await ui.click("#focus");
+  expect(ui.find("#results").textContent).toBe("Return an orderScenario · return.feature:2");
+});
+
+it("cancels a folder scan from the visible progress and retries it without a partial graph", async () => {
+  const logger = { info: vi.fn(), warn: vi.fn(), showOutput: vi.fn() };
+  const h = open(undefined, undefined, undefined, logger);
+  const ui = await mount(h.host);
+  const canceled = vi.fn();
+  let entered!: () => void;
+  const ready = new Promise<void>((resolve) => {entered = resolve;});
+  vi.mocked(vscode.workspace.findFiles).mockImplementationOnce(async (_include, _exclude, _limit, token) => {
+    await new Promise<void>((resolve) => {
+      token?.onCancellationRequested(() => {canceled(); resolve();});
+      entered();
+    });
+    return [uri("pay.feature")];
+  });
+  ui.find("#scan").click();
+  await ready;
+  expect(ui.find("#scan-status").hidden).toBe(false);
+  expect(ui.find("#scan-progress").textContent).toBe("Scanning folder…");
+  await ui.click("#cancel");
+  expect(canceled).toHaveBeenCalledOnce();
+  expect(ui.find("#scan-status").hidden).toBe(true);
+  expect(ui.find("#notice").textContent).toBe("Scan canceled.");
+  expect(logger.info.mock.calls).toContainEqual(["Framework Map scan canceled.", { scope: "folder", durationMs: expect.any(Number) }]);
+  expect(logger.warn).not.toHaveBeenCalled();
+  expect(ui.find("#board").hidden).toBe(true);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Pay by card");
+  expect(ui.find("#counts").textContent).toContain("2 scenarios and examples");
+});
+
+it("distinguishes direct automatic setup from a hidden step path to the same fixture", async () => {
+  await setupFiles({
+    "pay.feature": "Feature: Cart\n  Scenario: Audit\n    Given a warehouse",
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/fixtures';",
+      "const { Given } = createBdd(test);",
+      "Given('a warehouse', async ({ audit }) => {});",
+    ].join("\n"),
+    "playwright.config.ts": configSource(),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({ audit: [async ({}, run) => run(true), { auto: true }] });",
+    ].join("\n"),
+  });
+  const ui = await mount(open().host);
+  await ui.click("#scan");
+  await ui.click("#filters");
+  await ui.click("#hide-steps");
+  await ui.click("#hide-step-definitions");
+  const canvas = ui.find("#canvas");
+  expect(canvas.querySelector('path[stroke-dasharray]')).toBeNull();
+  await ui.click("#steps button");
+  expect(ui.find("#setup button").textContent).toContain("audit");
+  expect(canvas.querySelectorAll('path[data-traced="true"][stroke-dasharray]')).toHaveLength(1);
+});
+
+it("keeps untraced bridges from hidden setup and steps attached to their own origins", async () => {
+  await setupFiles({
+    "pay.feature": "Feature: Shipping\n  Scenario: Ship an order\n    When I print a label\n    Then I ship the order",
+    "checkout.steps.ts": [
+      "import { createBdd } from 'playwright-bdd';",
+      "import { test } from './support/fixtures';",
+      "const { When, Then, Before } = createBdd(test);",
+      "Before({ name: 'Auth' }, async ({ request }) => { await request.post('/sign-in'); });",
+      "When('I print a label', async ({ labelPrinter }) => {});",
+      "Then('I ship the order', async ({ request }) => { await request.post('/ship'); });",
+    ].join("\n"),
+    "playwright.config.ts": configSource(),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({",
+      "  labelPrinter: async ({ request }, use) => { await request.get('/printer'); await use(true); },",
+      "});",
+    ].join("\n"),
+  });
+  const ui = await mount(open().host);
+  const canvas = ui.find("#canvas");
+  const dashed = () => [...canvas.querySelectorAll("path[stroke-dasharray]")];
+  const bridge = (title: string) => {
+    const card = [...canvas.querySelectorAll("g[data-node]")].find(node => node.querySelector("title")?.textContent?.startsWith(title))!;
+    const [x, y] = card.getAttribute("transform")!.match(/\d+/g)!.map(Number);
+    return dashed().find(path => path.getAttribute("d")?.endsWith(`V${y! + 48} H${x}`))!;
+  };
+  const stepOrigin = (number: number) => Number(canvas.querySelector(`[data-step-number="${number}"]`)?.getAttribute("y")) - 4;
+  const setupOrigin = () => {
+    const anchor = canvas.querySelector('[aria-label="Hooks and fixtures"] circle')!;
+    return `M${anchor.getAttribute("cx")} ${anchor.getAttribute("cy")}`;
+  };
+  await ui.click("#scan");
+  await ui.click("#filters");
+  await ui.click("#hide-hooks");
+  expect(dashed()).toHaveLength(1);
+  expect(bridge("POST /sign-in").getAttribute("d")).toMatch(new RegExp(`^${setupOrigin()} V`));
+  expect(bridge("POST /sign-in").hasAttribute("data-traced")).toBe(false);
+
+  await ui.click("#hide-hooks");
+  await ui.click("#hide-steps");
+  await ui.click("#hide-step-definitions");
+  expect(dashed()).toHaveLength(2);
+  expect(bridge("labelPrinter").getAttribute("d")).toMatch(new RegExp(`^M\\d+ ${stepOrigin(1)} `));
+  const ship = dashed().find(path => new RegExp(`^M\\d+ ${stepOrigin(2)} `).test(path.getAttribute("d") ?? ""));
+  expect(ship).toBeDefined();
+
+  await ui.click("#hide-hooks");
+  await ui.click("#hide-fixtures");
+  expect(dashed()).toHaveLength(3);
+  expect(bridge("POST /sign-in").getAttribute("d")).toMatch(new RegExp(`^${setupOrigin()} V`));
+  expect(dashed().some(path => new RegExp(`^M\\d+ ${stepOrigin(1)} `).test(path.getAttribute("d") ?? ""))).toBe(true);
+  expect(dashed().some(path => new RegExp(`^M\\d+ ${stepOrigin(2)} `).test(path.getAttribute("d") ?? ""))).toBe(true);
+  expect([...canvas.querySelectorAll("[data-step-number]")].map(node => node.textContent)).toEqual(["1", "2"]);
+});
+
+it("reveals the late step occurrence instead of its shared or hidden definition", async () => {
+  const checks = Array.from({ length: 12 }, (_, index) => `record check ${index + 1}`);
+  await setupFiles({
+    "pay.feature": [
+      "Feature: Checkout", "  Background:", "    Given I open the cart", "", "  Scenario: Return to the cart",
+      ...checks.map(name => `    When I ${name}`), "    Then I open the cart",
+    ].join("\n"),
+    "checkout.steps.ts": [
+      "import { Checkout } from './checkout.page';",
+      "Given('I open the cart', async () => new Checkout().submit());",
+      ...checks.map(name => `When('I ${name}', async () => {});`),
+    ].join("\n"),
+  });
+  const ui = await mount(open().host);
+  const canvas = ui.find("#canvas");
+  const sharedStep = "step:pay.feature:5:18";
+  const uniqueStep = "step:pay.feature:5:17";
+  const step = (id: string) => `#steps [data-step="${id}"]`;
+  const selected = () => canvas.querySelector('[aria-pressed="true"]');
+  await ui.click("#scan");
+  const scroll = vi.spyOn(ui.window.Element.prototype, "scrollIntoView");
+  await ui.click(step(sharedStep));
+  expect(ui.find("#source").textContent).toBe("checkout.steps.ts:2");
+  expect(selected()?.getAttribute("data-node")).toBe("definition:checkout.steps.ts:2");
+  expect(scroll.mock.contexts.at(-1)).toBe(canvas.querySelector(`[data-node="${sharedStep}"]`));
+  await ui.click("#fit");
+  await ui.click("#fit");
+  expect(scroll.mock.contexts.at(-1)).toBe(canvas.querySelector(`[data-node="${sharedStep}"]`));
+
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("Checkout.submit");
+  expect(scroll.mock.contexts.at(-1)).toBe(selected());
+  await ui.click("#filters");
+  await ui.click("#hide-step-definitions");
+  await ui.click(step(uniqueStep));
+  expect(selected()).toBeNull();
+  expect(scroll.mock.contexts.at(-1)).toBe(canvas.querySelector(`[data-node="${uniqueStep}"]`));
+  await ui.click(step(sharedStep));
+  await ui.click("#hide-steps");
+  expect(canvas.querySelector("[data-trace-origin]")?.textContent).toBe("14");
+  expect(scroll.mock.contexts.at(-1)).toBe(canvas.querySelector("[data-trace-origin]"));
+});
+
+it("keeps a long outline title accessible without letting it consume the drawing area", async () => {
+  const title = "A parcel delivery spanning several distinct locations in a complex order ".repeat(5).slice(0, 300).trim();
+  await fs.writeFile(uri("pay.feature").fsPath, [
+    "Feature: Checkout", `  Scenario Outline: ${title}`, "    When I pay", "    Examples:", "      | method |", "      | card |",
+  ].join("\n"));
+  const ui = await mount(open().host);
+  await ui.click("#scan");
+  const heading = ui.find("#heading");
+  const canvas = ui.find("#canvas");
+  const styles = ui.window.getComputedStyle.bind(ui.window);
+  expect(heading.textContent).toBe(title);
+  expect(ui.find("#inspector #title").textContent).toBe(title);
+  expect(heading.tabIndex).toBe(0);
+  expect(styles(heading).maxHeight).toBe("49.3px");
+  expect(styles(heading).overflow).toBe("auto");
+  expect(styles(ui.find("#map header")).maxHeight).toBe("150px");
+  expect(styles(canvas).minHeight).toBe("180px");
+  expect(canvas.querySelector("svg")).not.toBeNull();
+});
+
+it("renders a 12-step example in Gherkin order with aligned definitions and separate unordered setup", async () => {
+  const stepNames = ["sign in as a buyer", "open the catalogue", "pick a blue shirt", "add it to the cart", "enter my address",
+    "choose express post", "apply a discount", "choose card", "confirm the total", "place the order", "see my order number", "receive a receipt"];
+  const hooks = ["Seed inventory", "Reset buyer", "Start capture", "Save receipt", "Clear orders"];
+  const fixtures = ["buyerSession", "productStock", "deliveryRates", "cardGateway", "mailbox"];
+  const definitions = [
+    "import { createBdd } from 'playwright-bdd';", "import { test } from './support/fixtures';",
+    "const { When, Before, After } = createBdd(test);",
+    ...hooks.map((name, index) => `${index < 3 ? "Before" : "After"}({ name: '${name}' }, async () => {});`),
+    ...[...stepNames].reverse().map((name) => `When('I ${name}', async () => {});`),
+  ];
+  await setupFiles({
+    "pay.feature": [
+      "Feature: Checkout", "  Scenario Outline: Order by <payment>",
+      ...stepNames.map((name, index) => `    ${index ? "And" : "When"} I ${index === 7 ? "choose <payment>" : name}`),
+      "    Examples:", "      | payment |", "      | card |",
+    ].join("\n"),
+    "checkout.steps.ts": definitions.join("\n"),
+    "playwright.config.ts": configSource(),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';", "export const test = base.extend({",
+      ...fixtures.map(name => `  ${name}: [async ({}, use) => use(true), { auto: true }],`),
+      "});",
+    ].join("\n"),
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Order by card");
+  const canvas = ui.find("#canvas");
+  const numbers = () => [...canvas.querySelectorAll("[data-step-number]")].map(node => Number(node.textContent));
+  const card = (id: string) => canvas.querySelector(`[data-node="${id}"]`)!;
+  const position = (node: Element) => node.getAttribute("transform")!.match(/\d+/g)!.map(Number);
+  const stepIds = stepNames.map((_, index) => `step:pay.feature:17:${index + 3}`);
+  const expectedNumbers = stepNames.map((_, index) => index + 1);
+  expect(numbers()).toEqual(expectedNumbers);
+  const rows = stepIds.map(id => position(card(id))[1]!);
+  expect(rows.every((y, index) => index === 0 || y > rows[index - 1]!)).toBe(true);
+  for (const [index, name] of stepNames.entries()) {
+    const line = definitions.findIndex(source => source.startsWith(`When('I ${name}'`)) + 1;
+    expect(position(card(`definition:checkout.steps.ts:${line}`))[1]).toBe(rows[index]);
+  }
+  expect(canvas.querySelector('[aria-label="Hooks and fixtures"]')).not.toBeNull();
+  const [rootX, rootY] = position(card("scenario:pay.feature:17"));
+  const rootWidth = Number(card("scenario:pay.feature:17").querySelector("rect")?.getAttribute("width"));
+  const rootHeight = Number(card("scenario:pay.feature:17").querySelector("rect")?.getAttribute("height"));
+  const rootCenter = `M${rootX! + rootWidth} ${rootY! + rootHeight / 2}`;
+  expect([...canvas.querySelectorAll("g[marker-end] path")].filter(path => (path.getAttribute("d") ?? "").startsWith(rootCenter))).toHaveLength(0);
+  expect(ui.find("#setup").querySelectorAll("button")).toHaveLength(10);
+  Object.defineProperties(canvas, { clientWidth: { value: 620 }, clientHeight: { value: 500, configurable: true } });
+  const svg = canvas.querySelector("svg")!;
+  expect(Number.parseInt(svg.style.height, 10)).toBeGreaterThan(canvas.clientHeight);
+  await ui.click("#fit");
+  expect(ui.find("#fit").getAttribute("aria-pressed")).toBe("true");
+  expect(Number.parseInt(svg.style.height, 10)).toBeLessThanOrEqual(canvas.clientHeight);
+  expect(Number.parseInt(svg.style.width, 10)).toBeLessThanOrEqual(canvas.clientWidth);
+  await ui.click("#fit");
+  expect(Number.parseInt(svg.style.height, 10)).toBeGreaterThan(canvas.clientHeight);
+  Object.defineProperty(canvas, "clientHeight", { value: 150 });
+  await ui.click("#fit");
+  const fitted = Number.parseInt(svg.style.height, 10);
+  await ui.click("#out");
+  expect(Number.parseInt(svg.style.height, 10)).toBeLessThan(fitted);
+
+  const lastRow = `#steps [data-step="${stepIds.at(-1)}"]`;
+  const stepList = ui.find("#steps");
+  const inspector = ui.find("#inspector");
+  Object.defineProperty(stepList, "clientHeight", { value: 110 });
+  Object.defineProperty(inspector, "clientHeight", { value: 200 });
+  const Rect = ui.window["DOMRect"];
+  const originalBounds = ui.window.HTMLElement.prototype.getBoundingClientRect;
+  const bounds = vi.spyOn(ui.window.HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this === inspector) {return new Rect(0, 0, 200, 200);}
+    if (this === stepList) {return new Rect(0, 150 - inspector.scrollTop, 200, 110);}
+    if (this.dataset["step"] === stepIds.at(-1)) {
+      return new Rect(0, 330 - stepList.scrollTop - inspector.scrollTop, 200, 24);
+    }
+    return originalBounds.call(this);
+  });
+  ui.find(lastRow).focus();
+  await ui.click(lastRow);
+  expect(stepList.scrollTop).toBeGreaterThan(0);
+  expect(inspector.scrollTop).toBeGreaterThan(0);
+  expect(ui.find(lastRow).getBoundingClientRect().bottom).toBeLessThanOrEqual(inspector.clientHeight);
+  expect(ui.window.document.activeElement).toBe(ui.find(lastRow));
+  bounds.mockRestore();
+  const scroll = vi.spyOn(ui.window.Element.prototype, "scrollIntoView");
+  await ui.click("#fit");
+  await ui.click("#fit");
+  expect(scroll.mock.contexts.at(-1)).toBe(canvas.querySelector(`[data-node="${stepIds.at(-1)}"]`));
+  expect(scroll).toHaveBeenLastCalledWith({ block: "nearest", inline: "nearest" });
+  expect(numbers()).toEqual(expectedNumbers);
+  expect(card(stepIds.at(-1)!).getAttribute("data-traced")).toBe("true");
+  await ui.click("#filters");
+  await ui.click("#hide-step-definitions");
+  expect(numbers()).toEqual(expectedNumbers);
+  expect(stepIds.map(id => position(card(id))[1])).toEqual(rows);
+  await ui.click("#reset-filters");
+  const jsonPath = path.join(directory, "ordered-flow.json");
+  const svgPath = path.join(directory, "ordered-flow.svg");
+  vi.spyOn(vscode.window, "showSaveDialog").mockResolvedValueOnce(vscode.Uri.file(jsonPath)).mockResolvedValueOnce(vscode.Uri.file(svgPath));
+  await ui.click("#export");
+  ui.find<HTMLInputElement>('input[value="view"]').checked = true;
+  await ui.click("#export-save");
+  const graph = JSON.parse(await fs.readFile(jsonPath, "utf8")) as MapGraph;
+  expect(graph.edges.filter(({ from }) => from === "scenario:pay.feature:17")).toHaveLength(22);
+  expect(graph.edges.filter(({ from, to }) => stepIds.includes(from) && stepIds.includes(to))).toHaveLength(0);
+  await ui.click("#export");
+  await ui.click("#export-save");
+  const exported = new JSDOM(await fs.readFile(svgPath, "utf8"));
+  expect([...exported.window.document.querySelectorAll("[data-step-number]")].map(node => Number(node.textContent))).toEqual(expectedNumbers);
+  exported.window.close();
+});
+
+it("traces one repeated step through hidden nodes while preserving source, setup and exports", async () => {
+  const steps = [
+    "import { createBdd } from 'playwright-bdd';",
+    "import { test } from './support/fixtures';",
+    "import { Checkout } from './checkout.page';",
+    "const { When, Then, Before } = createBdd(test);",
+    "Before({ name: 'Cart audit' }, async ({ request }) => { await request.post('/audit'); });",
+    "When('I pay for {word}', async ({ audit }) => new Checkout().submit());",
+    "Then('I review', async ({ request }) => { await request.get('/orders'); });",
+  ];
+  await setupFiles({
+    "pay.feature": [
+      "Feature: Cart", "  Scenario: Pay twice", "    When I pay for card", "    And I pay for voucher", "    Then I review",
+    ].join("\n"),
+    "checkout.steps.ts": steps.join("\n"),
+    "playwright.config.ts": configSource(),
+    "support/fixtures.ts": [
+      "import { test as base } from 'playwright-bdd';",
+      "export const test = base.extend({ audit: [async ({}, run) => run(true), { auto: true }] });",
+    ].join("\n"),
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  const canvas = ui.find("#canvas");
+  const card = (id: string) => canvas.querySelector(`[data-node="${id}"]`);
+  const titles = () => [...canvas.querySelectorAll("g[data-node] > title")].map((node) => node.textContent).join("\n");
+  const first = "step:pay.feature:2:3";
+  const second = "step:pay.feature:2:4";
+  const definition = "definition:checkout.steps.ts:6";
+  const row = (id: string) => `#steps button[data-step="${id}"]`;
+  const counts = () => ui.find("#counts").textContent;
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Pay twice");
+  const total = counts();
+  expect(titles()).toContain("Before Cart audit");
+  expect(titles()).toContain("audit (auto)");
+  expect(card(first)).not.toBeNull();
+  expect(card(definition)).not.toBeNull();
+
+  await ui.click("#filters");
+  expect(ui.find("#filters").getAttribute("aria-expanded")).toBe("true");
+  expect(ui.find("#diagram-filters").hidden).toBe(false);
+  await ui.click("#hide-hooks");
+  expect(titles()).not.toContain("Before Cart audit");
+  expect(titles()).toContain("audit (auto)");
+  await ui.click("#hide-fixtures");
+  expect(titles()).not.toContain("audit (auto)");
+  await ui.click("#hide-step-definitions");
+  expect(card(definition)).toBeNull();
+  expect(card(second)).not.toBeNull();
+
+  ui.find(row(second)).focus();
+  await ui.click(row(second));
+  expect(ui.window.document.activeElement).toBe(ui.find(row(second)));
+  expect(ui.find(row(first)).getAttribute("aria-pressed")).toBe("false");
+  expect(ui.find(row(first)).classList.contains("trace-unrelated")).toBe(true);
+  expect(ui.find(row(second)).getAttribute("aria-pressed")).toBe("true");
+  expect(ui.find(row(second)).classList.contains("trace-unrelated")).toBe(false);
+  expect(card(first)?.getAttribute("opacity")).toBe("0.32");
+  expect(card(second)?.getAttribute("data-traced")).toBe("true");
+  expect(canvas.querySelector('path[data-traced="true"][stroke-dasharray]')).not.toBeNull();
+  expect(ui.find("#setup").querySelectorAll("button.trace-unrelated")).toHaveLength(1);
+  expect(ui.find("#related button").textContent).toContain("Checkout.submit");
+  expect(ui.find("#related button").classList.contains("trace-unrelated")).toBe(false);
+
+  await ui.click("#usage");
+  expect(ui.find("#heading").textContent).toContain("Used by");
+  await ui.click(row(second));
+  expect(ui.find("#flow").getAttribute("aria-pressed")).toBe("true");
+  expect(canvas.querySelector('g[data-traced="true"][data-node^="method:"]')).not.toBeNull();
+
+  await ui.click("#hide-steps");
+  expect(card(first)).toBeNull();
+  expect(card(second)).toBeNull();
+  expect(card(definition)).toBeNull();
+  expect(canvas.querySelector('path[data-traced="true"][stroke-dasharray]')).not.toBeNull();
+  expect(ui.find(row(second)).getAttribute("aria-pressed")).toBe("true");
+  await ui.click("#hide-fixtures");
+  const fixture = [...canvas.querySelectorAll("g[data-node]")].find(node => node.querySelector("title")?.textContent?.startsWith("audit (auto)"))!;
+  expect(fixture.getAttribute("data-traced")).toBe("true");
+  const fixtureX = fixture.getAttribute("transform")!.match(/\d+/g)![0]!;
+  expect([...canvas.querySelectorAll('path[data-traced="true"][stroke-dasharray]')]
+    .some(path => path.getAttribute("d")?.endsWith(`H${fixtureX}`))).toBe(true);
+  expect(counts()).toBe(total);
+  const range = new vscode.Range(5, 0, 5, steps[5]!.length);
+  const document = { uri: uri("checkout.steps.ts"), isDirty: false, lineCount: steps.length,
+    lineAt: vi.fn(() => ({ range })) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  expect(ui.find("#source").textContent).toBe("checkout.steps.ts:6");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
+  expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(5);
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+
+  const exportPath = path.join(directory, "trace-view.json");
+  vi.spyOn(vscode.window, "showSaveDialog").mockResolvedValue(vscode.Uri.file(exportPath));
+  await ui.click("#export");
+  ui.find<HTMLInputElement>('input[value="view"]').checked = true;
+  await ui.click("#export-save");
+  const exported = JSON.parse(await fs.readFile(exportPath, "utf8"));
+  expect(exported).toMatchObject({ edges: expect.arrayContaining([
+    { from: "scenario:pay.feature:2", to: first }, { from: first, to: definition }, { from: second, to: definition },
+  ]) });
+
+  ui.find("#reset-filters").focus();
+  await ui.click("#reset-filters");
+  expect(ui.window.document.activeElement?.id).toBe("hide-steps");
+  expect(ui.find<HTMLInputElement>("#hide-hooks").checked).toBe(false);
+  expect(titles()).toContain("audit (auto)");
+  expect(card(definition)?.getAttribute("data-traced")).toBe("true");
+  const pressEnter = async (id: string) => {
+    card(id)?.dispatchEvent(new ui.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await ui.settle();
+  };
+  await pressEnter(first);
+  expect(card(first)?.getAttribute("data-traced")).toBe("true");
+  expect(ui.find(row(first)).getAttribute("aria-pressed")).toBe("true");
+  await pressEnter("scenario:pay.feature:2");
+  expect(canvas.querySelector("[data-traced=true]")).toBeNull();
+  expect(ui.find("#inspector").querySelector(".trace-unrelated")).toBeNull();
+});
+
 it("lists mapped setup separately, pages it, and opens a hook at its source line", async () => {
   const hooks = [
     "import { createBdd } from 'playwright-bdd';",
@@ -918,6 +1818,7 @@ it("lists mapped setup separately, pages it, and opens a hook at its source line
   });
   const host = open();
   const ui = await mount(host.host);
+  await ui.click("#scan");
   await host.send({ type: "select", id: "scenario:pay.feature:3" });
   expect(ui.find("#steps").textContent).toBe("Given I paycheckout.steps.ts:4");
   expect(ui.find("#scenario-setup h3").textContent).toBe("Hooks and fixtures");
@@ -947,6 +1848,7 @@ it("disables navigation for an absent gap file and keeps the live map usable", a
   await fs.rm(path.join(project, "playwright.config.ts"));
   const host = open();
   const ui = await mount(host.host);
+  await ui.click("#scan");
   await ui.click("#setup button");
   expect(ui.find("#title").textContent).toBe("Hooks not read");
   expect(ui.find("#source").disabled).toBe(true);
@@ -969,6 +1871,7 @@ it("opens mapped source at the exact line, saves the live graph, and browses the
   await fs.writeFile(capabilities, '{"approved":true}');
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   h.panel.open();
   expect(hostWindow.__webviewPanels).toHaveLength(1);
   expect(h.host.__revealCount).toBe(1);
@@ -1012,9 +1915,9 @@ it("opens mapped source at the exact line, saves the live graph, and browses the
   expect(ui.find("#source").disabled).toBe(false);
 });
 
-it("separates the optional local cache, restores the selected scenario, and shows it read-only after a failed scan", async () => {
+it("opens the opted-in cache with the last selection before any scan, keeps it read-only, and can clear it", async () => {
   const live = open();
-  await live.send({ type: "ready" });
+  await live.send({ type: "scan" });
   await live.send({ type: "cache", enabled: true });
   const [key] = state.keys();
   const cached = path.join(storage, key!, graphPath);
@@ -1026,20 +1929,184 @@ it("separates the optional local cache, restores the selected scenario, and show
   expect(state.get(key!)).toBe(result.rows[0]!.id);
   live.panel.dispose();
   await fs.writeFile(path.join(project, "pay.feature"), "not Gherkin");
+  const find = vi.mocked(vscode.workspace.findFiles);
+  find.mockClear();
   const restored = open();
-  await restored.send({ type: "ready" });
-  expect(restored.view()).toMatchObject({ stale: true, cached: true, diagram: { heading: "Refund a payment", snippet: "" },
-    notice: "Scan failed. Showing the last local cache read-only. Refresh to retry." });
-  await restored.send({ type: "cache", enabled: false });
+  const ui = await mount(restored.host);
+  expect(find).not.toHaveBeenCalled();
+  expect(ui.find("#heading").textContent).toBe("Refund a payment");
+  expect(ui.find("#banner").textContent).toContain("Local cache · Read-only");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  expect(ui.find("#source").disabled).toBe(true);
+  expect(ui.find("#export").disabled).toBe(true);
+  await ui.click("#refresh");
+  expect(ui.find("#notice").textContent).toBe("Scan failed. Showing the last local cache read-only. Refresh to retry.");
+  expect(ui.find("#heading").textContent).toBe("Refund a payment");
+  await ui.click("#storage-open");
+  expect(ui.find("#save").disabled).toBe(true);
+  await ui.click("#cache");
+  await ui.click("#storage-close");
+  expect(ui.find("#board").hidden).toBe(true);
   expect(restored.view()).not.toHaveProperty("diagram");
   expect(restored.view().cached).toBe(false);
   await expect(fs.stat(cached)).rejects.toMatchObject({ code: "ENOENT" });
   await expect(fs.stat(path.join(project, graphPath))).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-it("shows file limit guidance on initial and repeated scans with a read-only cache", async () => {
+it("saves and reopens a large discovered graph and still exports the full portable JSON", async () => {
+  const nested = "customer-accounts/".repeat(15) + "checkout.feature";
+  const rows = 16_000;
+  await setupFiles({
+    [nested]: "Feature: Checkout\nScenario: Large audit\n" + "  Given a receipt\n".repeat(rows),
+    "pay.feature": scenario("Pay by card"),
+  });
+  const initial = open();
+  const ui = await mount(initial.host);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Large audit");
+  expect(initial.view().compactStorage?.bytes).toBeGreaterThan(maxGraphBytes);
+  expect(ui.find("#snapshot-storage").textContent).toBe("");
+  await ui.click("#storage-open");
+  expect(ui.find("#status").textContent).toMatch(/Compact snapshot [\d.]+ MiB · Full JSON [\d.]+ MiB/);
+  expect(ui.find("#save").disabled).toBe(false);
+  await ui.click("#save");
+  expect(ui.find("#status").textContent).toContain("Saved graph matches this workspace.");
+  await ui.click("#cache");
+  await ui.click("#storage-close");
+
+  const repositoryGraph = path.join(project, graphPath);
+  const snapshot = JSON.parse(await fs.readFile(repositoryGraph, "utf8"));
+  expect(snapshot).toMatchObject({ schemaVersion: 3, graphVersion: 2, scope: "full" });
+  expect(snapshot.files).toContain(nested);
+  expect(snapshot.edges[0]).toEqual([0, 1]);
+  expect(snapshot.edges.filter(([from]: [number, number]) => from === 0)).toHaveLength(rows);
+  const [key] = state.keys();
+  expect((await fs.stat(path.join(storage, key!, graphPath))).size).toBe((await fs.stat(repositoryGraph)).size);
+  expect((await fs.stat(repositoryGraph)).size).toBe(initial.view().compactStorage?.storedBytes);
+
+  const full = path.join(directory, "full.json");
+  vi.spyOn(vscode.window, "showSaveDialog").mockResolvedValueOnce(vscode.Uri.file(full));
+  await ui.click("#export");
+  ui.find<HTMLInputElement>('input[value="full"]').checked = true;
+  await ui.click("#export-save");
+  expect((await fs.stat(full)).size).toBe(initial.view().compactStorage?.bytes);
+  const portable = JSON.parse(await fs.readFile(full, "utf8")) as MapGraph;
+  expect(portable.schemaVersion).toBe(2);
+  expect(portable.nodes[0]).toMatchObject({ title: "Large audit", file: nested, line: 2 });
+  expect(portable.edges.filter(({ from }) => from === `scenario:${nested}:2`).at(-1)).toEqual({
+    from: `scenario:${nested}:2`, to: `step:${nested}:2:${rows + 2}`,
+  });
+
+  initial.panel.dispose();
+  ui.window.close();
+  const find = vi.mocked(vscode.workspace.findFiles);
+  find.mockClear();
+  const reopened = open();
+  const cached = await mount(reopened.host);
+  expect(find).not.toHaveBeenCalled();
+  expect(cached.find("#banner").textContent).toContain("Local cache · Read-only");
+  expect(cached.find("#heading").textContent).toBe("Large audit");
+  expect(cached.find("#steps").textContent).toContain("Given a receipt");
+  await cached.click("#storage-open");
+  await cached.click("#cache");
+  expect(reopened.view().cached).toBe(false);
+  expect((await fs.stat(repositoryGraph)).size).toBeGreaterThan(0);
+}, 15_000);
+
+it.skipIf(process.platform === "win32")("allows view exports but protects full JSON when a workspace path cannot be serialized", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource("'setup/**/*.js'"),
+    "setup/pay:weekly.js": "import { createBdd } from 'playwright-bdd';\nconst { Before } = createBdd();\nBefore(() => {});",
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Card audit");
+  expect(ui.find("#setup").textContent).toContain("Hooks not read");
+  expect(h.view().canStore).toBe(false);
+  const picker = vi.spyOn(vscode.window, "showSaveDialog");
+  await h.send({ type: "export", format: "full" });
+  expect(picker).not.toHaveBeenCalled();
+  await ui.click("#export");
+  expect(ui.find<HTMLInputElement>('input[value="full"]').disabled).toBe(true);
+  expect(ui.find<HTMLInputElement>('input[value="svg"]').disabled).toBe(false);
+  const destination = path.join(directory, "view.svg");
+  picker.mockResolvedValueOnce(vscode.Uri.file(destination));
+  await ui.click("#export-save");
+  expect(await fs.readFile(destination, "utf8")).toContain("Card audit");
+});
+
+it("opens Framework Map logs and records safe outcomes and exact snapshot bytes", async () => {
+  const logger = { info: vi.fn(), warn: vi.fn(), showOutput: vi.fn() };
+  const h = open(undefined, undefined, undefined, logger);
+  const ui = await mount(h.host);
+  await ui.click("#show-logs");
+  expect(logger.showOutput).toHaveBeenCalledOnce();
+  await ui.click("#scan");
+  await ui.click("#storage-open");
+  await ui.click("#cache");
+  await ui.click("#storage-close");
+  const [key] = state.keys();
+  const cached = await fs.readFile(path.join(storage, key!, graphPath));
+  expect(logger.info.mock.calls).toContainEqual(["Framework Map opened."]);
+  expect(logger.info.mock.calls).toContainEqual(["Framework Map scan started.", { scope: "folder" }]);
+  expect(logger.info.mock.calls).toContainEqual(["Framework Map scan completed.", {
+    scope: "folder", durationMs: expect.any(Number), snapshotBytes: cached.byteLength, storedBytes: cached.byteLength,
+    sourceFiles: 5, featureFiles: 2, scenarios: 2, nodes: 9, edges: 8,
+  }]);
+  h.panel.dispose();
+  const reopened = open(undefined, undefined, undefined, logger);
+  await reopened.send({ type: "ready" });
+  expect(logger.info.mock.calls).toContainEqual(["Framework Map opened the local cache."]);
+  vi.mocked(vscode.workspace.findFiles).mockRejectedValueOnce(new Error(`Private path: ${project}`));
+  await reopened.send({ type: "refresh" });
+  expect(logger.warn.mock.calls).toContainEqual(["Framework Map scan failed.", {
+    scope: "folder", durationMs: expect.any(Number), reason: "Scan failed.",
+  }]);
+  vi.mocked(vscode.workspace.findFiles).mockRejectedValueOnce(new Error(`Framework Map exceeds the step matching limit. ${project}`));
+  await reopened.send({ type: "refresh" });
+  expect(logger.warn.mock.calls).toContainEqual(["Framework Map scan failed.", {
+    scope: "folder", durationMs: expect.any(Number), reason: "Scan exceeded the step matching limit.",
+  }]);
+  const logged = JSON.stringify([...logger.info.mock.calls, ...logger.warn.mock.calls]);
+  expect(logged).not.toContain(project);
+  expect(logged).not.toContain("Pay by card");
+});
+
+it("opens logs for a real parser warning without exposing the outline title", async () => {
+  const privateTitle = "api_key=PRIVATEOUTLINETITLE";
+  await fs.writeFile(uri("pay.feature").fsPath, [
+    "Feature: Checkout",
+    "  Scenario: Pay by card",
+    "    When I pay",
+    `  Scenario Outline: ${privateTitle}`,
+    "    When I pay with <card>",
+    "    Examples:",
+    "      | card |",
+  ].join("\n"));
+  const lines: string[] = [];
+  const show = vi.fn();
+  const channel = { appendLine: (line: string) => lines.push(line), show, dispose: () => {} } as unknown as vscode.OutputChannel;
+  const logger = Logger.create(channel);
+  try {
+    const h = open(undefined, undefined, undefined, logger, FeatureParser.create(logger));
+    const ui = await mount(h.host);
+    await ui.click("#scan");
+    expect(ui.find("#heading").textContent).toBe("Pay by card");
+    await ui.click("#show-logs");
+    expect(show).toHaveBeenCalledOnce();
+    const output = lines.join("\n");
+    expect(output).toContain("Scenario Outline at line 4 needs an Examples row");
+    expect(output).toContain("Framework Map scan completed.");
+    expect(output).not.toContain("PRIVATEOUTLINETITLE");
+  } finally {
+    logger.dispose();
+  }
+});
+
+it("shows file limit guidance on requested scans with a read-only cache", async () => {
   const live = open();
-  await live.send({ type: "ready" });
+  await live.send({ type: "scan" });
   await live.send({ type: "cache", enabled: true });
   live.panel.dispose();
 
@@ -1049,6 +2116,8 @@ it("shows file limit guidance on initial and repeated scans with a read-only cac
   const ui = await mount(restored.host);
   const notice = () => ui.find("#notice").textContent;
   const cacheNotice = "Showing the last local cache read-only. Refresh to retry.";
+  expect(notice()).toBe("");
+  await ui.click("#refresh");
   expect(notice()).toBe(`Framework Map exceeds the limit of 30,000 source files. Narrow playwrightBddRunner.testFilePattern in Workspace settings. ${cacheNotice}`);
   expect(ui.find("#heading").textContent).toBe("Pay by card");
   expect(ui.find("#source").disabled).toBe(true);
@@ -1064,11 +2133,19 @@ it("shows file limit guidance on initial and repeated scans with a read-only cac
   find.mockRejectedValueOnce(new Error(`Search failed inside ${project}`));
   await ui.click("#refresh");
   expect(notice()).toBe(`Scan failed. ${cacheNotice}`);
+
+  await fs.writeFile(uri("pay.feature").fsPath, scenario("Pay after refresh"));
+  await ui.click("#refresh");
+  expect(ui.find("#heading").textContent).toBe("Pay after refresh");
+  expect(ui.find("#banner").textContent).toBe("");
+  expect(ui.find("#source").disabled).toBe(false);
+  const [key] = state.keys();
+  expect(await fs.readFile(path.join(storage, key!, graphPath), "utf8")).toContain("Pay after refresh");
 });
 
 it("refreshes changed source before saving, preserves an external replacement, and switches roots without leaking scenarios", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   await __fireFileWatcher("change", uri("node_modules/dependency.ts"));
   await __fireFileWatcher("change", vscode.Uri.file(path.join(sibling, "return.feature")));
   settings.fire({ affectsConfiguration: (key) => key === "editor.tabSize" });
@@ -1093,6 +2170,8 @@ it("refreshes changed source before saving, preserves an external replacement, a
   await h.send({ type: "root", index: 2 });
   expect(h.view().diagram?.heading).toBe("Pay with cash");
   await h.send({ type: "root", index: 1 });
+  expect(h.view()).toMatchObject({ total: 0, scope: "empty", index: 1 });
+  await h.send({ type: "scan" });
   expect(h.view()).toMatchObject({ total: 1, index: 1, diagram: { heading: "Return an order" } });
   roots.fire({ added: [], removed: [folder(sibling, 1)] });
   expect(h.host.__disposed).toBe(true);
@@ -1100,7 +2179,7 @@ it("refreshes changed source before saving, preserves an external replacement, a
 
 it("redraws the held map when its tab is shown again, keeping the selection and any missed change", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   await h.send({ type: "select", id: "step:pay.feature:2:3" });
   const shown = h.view();
   const find = vi.mocked(vscode.workspace.findFiles);
@@ -1120,7 +2199,7 @@ it("redraws the held map when its tab is shown again, keeping the selection and 
 
 it("names a held save lock, then saves once the lock is old enough to be a crash leftover", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   const lock = path.join(project, ".specwright", ".graph.lock");
   await fs.mkdir(path.dirname(lock));
   await fs.writeFile(lock, "another window");
@@ -1139,7 +2218,7 @@ it("refuses to save when the linked workspace folder now leads somewhere else", 
   await fs.symlink(project, alias, "junction");
   hostWorkspace.workspaceFolders = [folder(alias, 0)];
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   const copy = path.join(directory, "copy");
   await fs.cp(project, copy, { recursive: true });
   await fs.unlink(alias);
@@ -1159,7 +2238,7 @@ it("saves in a workspace opened through a link but never through a linked .specw
   await fs.symlink(project, alias, "junction");
   hostWorkspace.workspaceFolders = [folder(alias, 0)];
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   expect(h.view()).toMatchObject({ snapshot: "absent", diagram: { heading: "Pay by card" } });
   await h.send({ type: "save", replace: false });
   expect(h.view().snapshot).toBe("current");
@@ -1179,6 +2258,7 @@ it("saves in a workspace opened through a link but never through a linked .specw
 it("exports populated views and evidence, and preserves existing and reserved destinations", async () => {
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   const destination = (name: string) => path.join(directory, name);
   const picker = vi.spyOn(vscode.window, "showSaveDialog");
   await h.send({ type: "export", format: "evidence" });
@@ -1239,7 +2319,7 @@ it("exports populated views and evidence, and preserves existing and reserved de
 
 it("defers source navigation until the saved file and editor still match the map", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   const makeDocument = (isDirty: boolean, lineCount: number) => ({ isDirty, lineCount }) as vscode.TextDocument;
   const openText = vi.spyOn(vscode.workspace, "openTextDocument")
     .mockResolvedValueOnce(makeDocument(true, 4)).mockResolvedValueOnce(makeDocument(false, 1));
@@ -1257,7 +2337,7 @@ it("defers source navigation until the saved file and editor still match the map
 
 it("keeps scanning read-only when cache writes fail and lets the user clear the private copy", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   await h.send({ type: "cache", enabled: true });
   const [key] = state.keys();
   const cacheDir = path.dirname(path.join(storage, key!, graphPath));
@@ -1276,7 +2356,7 @@ it("keeps scanning read-only when cache writes fail and lets the user clear the 
   expect(await fs.readdir(cacheDir)).toEqual([]);
 
   const unavailable = open(vscode.Uri.parse("remote:/storage"));
-  await unavailable.send({ type: "ready" });
+  await unavailable.send({ type: "scan" });
   await unavailable.send({ type: "cache", enabled: true });
   expect(unavailable.view()).toMatchObject({ cached: false, diagram: { heading: "Pay after refresh" },
     notice: expect.stringContaining("Could not update the local cache") });
@@ -1295,8 +2375,8 @@ it("requires a trusted local folder and keeps initial failures from exposing a p
   expect(h.view().total).toBe(0);
   const feature = path.join(project, "pay.feature");
   await fs.writeFile(feature, Buffer.alloc(2 * 1024 * 1024 + 1, 88));
-  await h.send({ type: "ready" });
-  expect(h.view()).toMatchObject({ total: 0, notice: "Framework Map exceeds the source file or size limit." });
+  await h.send({ type: "scan" });
+  expect(h.view()).toMatchObject({ total: 0, notice: expect.stringContaining("pay.feature is 2,097,153 bytes, above the 2 MiB per-file limit.") });
   await fs.writeFile(feature, scenario("Pay by card"));
   const configPath = path.join(project, "playwright.config.ts");
   await fs.rm(configPath);
@@ -1317,15 +2397,15 @@ it("requires a trusted local folder and keeps initial failures from exposing a p
 
 it("keeps a scan stale if discovery changes mid-flight and cancels when the panel closes", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   const find = vi.mocked(vscode.workspace.findFiles);
   let complete!: (files: vscode.Uri[]) => void;
   const discovery = new Promise<vscode.Uri[]>(resolve => {complete = resolve;});
   find.mockReturnValueOnce(discovery);
   const refresh = h.send({ type: "refresh" });
-  expect(h.messages.at(-1)).toEqual({ type: "busy", busy: true });
+  expect(h.messages.at(-1)).toEqual({ type: "busy", busy: true, scan: "folder" });
   await h.send({ type: "ready" });
-  expect(h.messages.at(-1)).toEqual({ type: "busy", busy: true });
+  expect(h.messages.at(-1)).toEqual({ type: "busy", busy: true, scan: "folder" });
   await h.send({ type: "root", index: 1 });
   await __fireFileWatcher("change", uri("pay.feature"));
   complete([uri("pay.feature")]);
@@ -1360,6 +2440,7 @@ it("navigates the rendered map and paged suggestions by key, distinguishing miss
     Array.from({ length: 27 }, () => "Then('review the payment', () => {});").join("\n"));
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   const focused = () => ui.window.document.activeElement;
   const key = async (selector: string, value: string) => {
     const target = ui.find(selector);
@@ -1464,6 +2545,7 @@ it("renders the discovered scenarios and setup with over-limit scratch copies", 
 
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#counts").textContent).toContain("3 scenarios and examples");
   await ui.click("#example");
   expect(ui.find("#results").textContent).toContain("Archive a paymentScenario · packages/.claude/archive.feature:2");
@@ -1488,7 +2570,7 @@ it("drops files outside the chosen root and rejects incomplete discovery at the 
   const find = vi.mocked(vscode.workspace.findFiles);
   find.mockResolvedValueOnce([vscode.Uri.parse("remote:/pay.feature"),
     vscode.Uri.file(path.join(sibling, "return.feature")), uri("checkout.page.ts"), uri("pay.feature")]);
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   expect(h.view()).toMatchObject({ total: 1, diagram: { heading: "Pay by card" } });
   await fs.symlink(sibling, path.join(project, "alias"), "junction");
   find.mockResolvedValueOnce([uri("pay.feature"), uri("alias/return.feature")]);
@@ -1513,6 +2595,7 @@ it("shows how to fix over-limit step exclusions and refresh the map", async () =
 
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#heading").textContent).toBe("Pay by card");
   expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:2");
 
@@ -1576,6 +2659,7 @@ export { createBdd as createCheckoutBdd } from 'playwright-bdd';`);
 
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#heading").textContent, ui.find("#notice").textContent ?? undefined).toBe("Pay by card");
   expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:3");
   expect(ui.find("#setup").textContent).toContain("Hooks not readcheckout.setup.ts:1");
@@ -1618,6 +2702,7 @@ it("stops the scan when a required shared factory exceeds a file or size limit",
 
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#heading").textContent).toBe("Pay with Gold");
   expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:3");
   await ui.click("#example");
@@ -1634,8 +2719,8 @@ it("stops the scan when a required shared factory exceeds a file or size limit",
   paddingCount = 0;
   for (const [size, reason] of [
     [1024 * 1024 + 1, "Framework Map exceeds the code inspection limit."],
-    [2 * 1024 * 1024 + 1, "Framework Map exceeds the source file or size limit."],
-    [5 * 1024 * 1024 + 1, "Framework Map could not read a shared step factory."],
+    [2 * 1024 * 1024 + 1, "2 MiB per-file limit."],
+    [5 * 1024 * 1024 + 1, "2 MiB per-file limit."],
   ] as const) {
     await fs.truncate(factoryFile, size);
     await ui.click("#refresh");
@@ -1657,6 +2742,7 @@ it("keeps unrelated steps mapped when an optional hook factory exceeds the inspe
 
   const h = open();
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#heading").textContent, ui.find("#notice").textContent ?? undefined).toBe("Card audit");
   expect(ui.find("#steps").textContent).toContain("Given I paycheckout.steps.ts:4");
   expect(ui.find("#setup").textContent).toContain("Hooks not read");
@@ -1668,6 +2754,7 @@ it("renders an empty local project with storage controls unable to publish an em
   await fs.unlink(path.join(project, "pay.feature"));
   await fs.unlink(path.join(project, "refund.feature"));
   const ui = await mount(h.host);
+  await ui.click("#scan");
   expect(ui.find("#empty").hidden).toBe(false);
   expect(ui.find("#board").hidden).toBe(true);
   await ui.click("#storage-open");
@@ -1682,7 +2769,7 @@ it("marks the map stale when the workspace itself sits under an excluded directo
   await fs.rename(project, nested);
   hostWorkspace.workspaceFolders = [folder(nested, 0)];
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   await __fireFileWatcher("change", vscode.Uri.file(path.join(nested, "test-results", "copy.feature")));
   expect(h.view().stale).toBe(false);
   await __fireFileWatcher("change", vscode.Uri.file(path.join(nested, "pay.feature")));
@@ -1691,7 +2778,7 @@ it("marks the map stale when the workspace itself sits under an excluded directo
 
 it("cancels a pending export if files change while destination selection is open", async () => {
   const h = open();
-  await h.send({ type: "ready" });
+  await h.send({ type: "scan" });
   let choose!: (uri: vscode.Uri) => void;
   const destination = new Promise<vscode.Uri>(resolve => {choose = resolve;});
   vi.spyOn(vscode.window, "showSaveDialog").mockReturnValue(destination);
@@ -1706,7 +2793,7 @@ it("cancels a pending export if files change while destination selection is open
 
 it("leaves the last local map unavailable when the retained copy was removed and refresh fails", async () => {
   const original = open();
-  await original.send({ type: "ready" });
+  await original.send({ type: "scan" });
   await original.send({ type: "cache", enabled: true });
   original.panel.dispose();
   const [key] = state.keys();
@@ -1714,6 +2801,181 @@ it("leaves the last local map unavailable when the retained copy was removed and
   await fs.writeFile(path.join(project, "pay.feature"), "invalid feature");
   const recreated = open();
   await recreated.send({ type: "ready" });
+  expect(recreated.view()).toMatchObject({ cached: true, total: 0, scope: "empty" });
+  await recreated.send({ type: "scan" });
   expect(recreated.view()).toMatchObject({ cached: true, total: 0, notice: expect.stringContaining("Could not finish") });
   expect(recreated.view()).not.toHaveProperty("diagram");
+});
+
+it("reuses only unchanged features while rebuilding the step matches and removing deleted scenarios", async () => {
+  const features = new FeatureIndex();
+  const parser = FeatureParser.create();
+  const parse = vi.spyOn(parser, "parseFeatureContent");
+  const read = vi.spyOn(evidence, "readDefectFile");
+  const readFeatures = () => read.mock.calls.map(([ref]) => ref.file).filter(file => file.endsWith(".feature"));
+  const root = folder(project, 0);
+  const scan = () => scanFramework(root, config, parser, new AbortController().signal, { features });
+  const pay = uri("pay.feature").fsPath;
+  const refund = uri("refund.feature").fsPath;
+  const first = await scan();
+  expect(parse).toHaveBeenCalledTimes(2);
+  expect(readFeatures().sort()).toEqual([pay, refund]);
+  read.mockClear();
+  expect((await scan()).json).toBe(first.json);
+  expect(readFeatures()).toEqual([]);
+  expect(parse).toHaveBeenCalledTimes(2);
+
+  await fs.writeFile(refund, scenario("Partial refund"));
+  await fs.writeFile(uri("duplicate.steps.ts").fsPath, "When('I pay', async () => {});");
+  const next = await scan();
+  expect(readFeatures()).toEqual([refund]);
+  expect(parse).toHaveBeenCalledTimes(3);
+  expect(next.json).toContain("Partial refund");
+  expect(next.json).not.toContain("Refund a payment");
+  const definitions = (graph: MapGraph) => graph.edges.filter(edge => edge.from === "step:pay.feature:2:3").map(edge => edge.to);
+  expect(definitions(next.graph)).toHaveLength(2);
+  const [focus] = (await discovered(pay))(root);
+  const focused = await scanFramework(root, config, parser, new AbortController().signal, { features, focus: focus! });
+  expect(definitions(focused.graph)).toEqual(definitions(next.graph));
+  expect(focused.sources.has("refund.feature")).toBe(false);
+  expect(focused.json).not.toContain("Partial refund");
+  await fs.unlink(refund);
+  expect((await scan()).json).toBe(focused.json);
+  expect(features.lookup(next.sources.get("refund.feature")!.ref)).toBeUndefined();
+  features.clear();
+  expect(features.lookup(next.sources.get("pay.feature")!.ref)).toBeUndefined();
+});
+
+it("focuses one outline row without showing secret cells in the picker or accepting a stale file version", async () => {
+  const file = uri("pay.feature").fsPath;
+  const text = [
+    "Feature: Pay", "  Scenario Outline: Pay as <password>", "    When I pay",
+    "    Examples:", "      | password |", "      | first-secret |", "      | second-secret |",
+  ].join("\n");
+  await fs.writeFile(file, text);
+  const root = folder(project, 0);
+  const targets = (await discovered(file))(root);
+  expect(targets.map(({ node }) => node.line)).toEqual([6, 7]);
+  expect(JSON.stringify(targets)).not.toContain("-secret");
+  const focus = targets[1]!;
+  const scan = () => scanFramework(root, config, FeatureParser.create(), new AbortController().signal, { focus });
+  const selected = await scan();
+  expect(selected.graph.nodes.filter(node => node.type === "Example").map(node => node.line)).toEqual([7]);
+  expect(selected.json).not.toContain("-secret");
+  await fs.writeFile(file, text.replace("second-secret", "other-secret"));
+  await expect(scan()).rejects.toThrow(focusUnavailable);
+});
+
+it("stops scheduling feature reads on cancellation and never parses a partial batch", async () => {
+  const paths = Array.from({ length: 12 }, (_, n) => n + ".feature");
+  const controller = new AbortController();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {release = resolve;});
+  const read = vi.fn(async (file: string) => {
+    await gate;
+    return { ref: { file, id: file, version: "v1", size: 1 }, text: scenario("Pay") };
+  });
+  const parser = FeatureParser.create();
+  const parse = vi.spyOn(parser, "parseFeatureContent");
+  const pending = parseFeatures(paths, read, parser, controller.signal, new FeatureIndex());
+  expect(read).toHaveBeenCalledTimes(4);
+  controller.abort();
+  release();
+  await expect(pending).rejects.toBe(controller.signal.reason);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(parse).not.toHaveBeenCalled();
+});
+
+it("removes a missing optional factory from the unavailable list after a successful required retry", async () => {
+  await setupFiles({
+    "checkout.steps.ts": [
+      "import { scoped } from './factory.ts';",
+      "const { Before } = scoped();",
+      "Before(() => {});",
+      "const { Given } = scoped(undefined, { tags: '@checkout' });",
+      "Given('I pay', () => {});",
+    ].join("\n"),
+    "factory.ts": "export { createBdd as scoped } from 'playwright-bdd';",
+  });
+  const original = evidence.readDefectFile;
+  let attempts = 0;
+  vi.spyOn(evidence, "readDefectFile").mockImplementation(async (...args) => {
+    if (args[0].file === uri("factory.ts").fsPath && ++attempts === 1) {throw new Error("Read interrupted");}
+    return original(...args);
+  });
+  const result = await scanFramework(folder(project, 0), config, FeatureParser.create(), new AbortController().signal,
+    { captureUnavailable: true });
+  expect(attempts).toBe(2);
+  expect(result.sources.has("factory.ts")).toBe(true);
+  expect(result.unavailable.has("factory.ts")).toBe(false);
+  expect(result.graph.nodes.map(node => node.id)).toContain("definition:checkout.steps.ts:5");
+});
+
+it("charges cached outline rows against the same expansion budget as a fresh parse", async () => {
+  // Each file expands to over 8 MiB of titles. Neither file exceeds the limit on its own.
+  const text = [
+    "Feature: Orders", "  Scenario Outline: " + "x".repeat(3000) + " <id>", "    Given I pay",
+    "    Examples:", "      | id |", "      | 1 |\n".repeat(1500),
+  ].join("\n");
+  const parser = FeatureParser.create();
+  const signal = new AbortController().signal;
+  const features = new FeatureIndex();
+  const read = async (file: string) => ({ ref: { file, id: file, version: "1", size: text.length }, text });
+  const first = await parseFeatures(["a.feature"], read, parser, signal, features);
+  expect(first.scenarios).toHaveLength(1500);
+  features.replace(first.entries);
+  const files = ["b.feature", "a.feature"];
+  await expect(parseFeatures(files, read, parser, signal, features)).rejects.toThrow("feature expansion limit");
+  await expect(parseFeatures(files, read, parser, signal)).rejects.toThrow("feature expansion limit");
+});
+
+it("opens a current Testing selection without listing every match of its folder override", async () => {
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? ["pay*.feature"] : fallback);
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath), undefined, undefined, undefined,
+    { ...config, testFilePattern: [] } as unknown as ExtensionConfig);
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click("#results button");
+  expect(h.view().diagram?.scenario).toMatchObject({ title: "Pay by card", file: "pay.feature", line: 2 });
+  expect(vi.mocked(vscode.workspace.findFiles).mock.calls.some(([glob]) =>
+    typeof glob !== "string" && glob.pattern === "pay*.feature")).toBe(false);
+});
+
+it("checks a focused test against a different folder pattern before reading its source", async () => {
+  const root = folder(project, 0);
+  const pay = uri("pay.feature");
+  const refund = uri("refund.feature");
+  const [focus] = (await discovered(pay.fsPath))(root);
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? "r*.feature" : fallback);
+  const read = vi.spyOn(evidence, "readDefectFile");
+  const scan = () => scanFramework(root, config, FeatureParser.create(), new AbortController().signal, { focus: focus! });
+  vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([refund]);
+  await expect(scan()).rejects.toThrow(focusUnavailable);
+  expect(read).not.toHaveBeenCalled();
+  vi.mocked(settings.get).mockImplementation((key, fallback) => key === "testFilePattern" ? "*.feature" : fallback);
+  vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([pay, refund]);
+  const result = await scan();
+  expect(result.json).toContain("Pay by card");
+  expect(result.sources.has("refund.feature")).toBe(false);
+});
+
+it("checks a shared Examples header once across short rows and reuses the result on refresh", async () => {
+  const text = [
+    "Feature: Orders", "  Scenario Outline: Audit", "    Given I pay",
+    "    Examples:", "      |" + " |".repeat(2000), "      | 1 |\n".repeat(250),
+  ].join("\n");
+  const check = vi.spyOn(SECRET_HEADER, "test");
+  const parser = FeatureParser.create();
+  const features = new FeatureIndex();
+  const read = async (file: string) => ({ ref: { file, id: file, version: "1", size: text.length }, text });
+  const load = () => parseFeatures(["order.feature"], read, parser, new AbortController().signal, features);
+  const result = await load();
+  expect(result.scenarios).toHaveLength(250);
+  expect(result.hasProtectedExamples).toBe(false);
+  expect(check).toHaveBeenCalledTimes(2000);
+  features.replace(result.entries);
+  await load();
+  expect(check).toHaveBeenCalledTimes(2000);
 });

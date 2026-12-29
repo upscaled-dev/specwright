@@ -2,13 +2,25 @@
 
 Open **Specwright > Automation > Framework Map** in a trusted local workspace. If VS Code has several folders open, choose the one to inspect. The map uses saved files in that folder. It runs offline without executing project code, generating tests, or connecting to a model or service.
 
+## Scan part of a monorepo
+
+1. Open **Scan paths**. Check the feature paths for the app you want to inspect. With the default `**/*.feature` pattern, you can enter folders such as `apps/shop/ui` and `apps/shop/api`, one per line, relative to the selected workspace folder.
+2. Keep the app's step definition paths and any shared steps it uses. Select **Scan selected paths**. The map still follows imports and reads the root Playwright setup. Leaving out a step path can make a definition appear missing.
+3. Select a step and open its file and line. Search, usage counts and **Refresh** apply to the selected paths. Reopen **Scan paths** to change them. Choose **Scan folder** to restore the full map and enable storage and exports.
+
+This selection lasts only in the open map. It leaves Testing, workspace settings, the saved graph and the local cache unchanged. To configure several feature paths for the whole workspace, set [testFilePattern](settings.md#execution) to a JSON list of globs, one per entry.
+
 ## Follow a scenario
 
-1. Choose the scenario button and search by title or by a location such as `checkout.feature:10`. The picker shows 25 results per page. Each Scenario Outline row has its own source line.
-2. Choose **Gherkin → Code** to start with the first step. The inspector lists background and scenario steps in order. Choose a step to see its definition, or select its card to inspect the Gherkin. Missing and ambiguous steps are labelled. When several definitions match, inspect the candidates before choosing one.
-3. Open a hook or fixture under **Hooks and fixtures**, or follow a handler, method or API request. Select its file and line in the inspector to open the source beside the map. Use **Find a node** to search across the graph.
-4. Select **Used by** on a definition, hook, handler, fixture, method or request to see the paths leading to it. The preview includes up to three scenarios. **Browse all usages** opens the complete paged list. Choose a scenario to follow its flow.
-5. Save edits in the editor and select **Refresh** to rebuild the map. Source navigation and writes are disabled while the map is out of date.
+1. Select **Focus scenario or example** to pick a test already discovered in Testing. If there are no discovered tests yet, select **Load tests** in the picker. Testing reads the workspace feature files during its first discovery. If a file edit leaves those results out of date, reopening the picker refreshes them. Search by title or by a location such as `checkout.feature:10`. The picker shows 25 results per page. Each Scenario Outline row shows the outline name and its own source line.
+2. Choose **Gherkin → Code** to start with the first step. Select any step in the inspector or on the diagram to highlight its path and dim unrelated diagram and inspector items. The inspector lists background and scenario steps in order and labels missing or ambiguous definitions. Select the scenario card to clear the trace.
+3. Open a hook or fixture under **Hooks and fixtures**, or follow a handler, method or API request. Select a file and line in the inspector to open the source beside the map. Open the source to read Gherkin or inspect code when the scan includes Examples with protected columns such as `api_key`. Use **Find a node** to search across the graph.
+4. Select **Scan folder** to include every scenario in that folder, starting from the test you were inspecting. Select **Used by** on a definition, hook, handler, fixture, method or request to see the paths leading to it. The preview includes up to three scenarios. **Browse all usages** opens the complete paged list. Choose a scenario to follow its flow.
+5. Save edits in the editor and select **Refresh** to scan the current scope again. If the focused feature changed, refresh Testing and choose the test again. Select **Cancel scan** while a scan is running to keep the previous view. Source navigation and writes are disabled while the map is out of date.
+
+Open **Filters** to hide steps, step definitions, hooks or fixtures independently. Dashed lines show connections through hidden nodes and keep the step trace visible. Search, source navigation, counts and exports use the original graph. Select **Reset filters** to show every node type again.
+
+In **Scenario flow**, read the numbered steps from top to bottom in Gherkin order. A matching definition sits beside its step when only that step uses the definition. Hooks and fixtures appear in a separate setup area, where their position carries no execution order. Scroll to keep the labels readable or select **Fit** for an overview. SVG exports use the same layout.
 
 ## Search and collect evidence
 
@@ -31,11 +43,15 @@ The file uses `schemaVersion` 1 and `scope` of `evidence`. Each result includes 
 | **Export** | A passive SVG or JSON of the visible diagram, or full JSON for the selected folder. Choose a new file outside `.specwright`. A preview contains only the displayed nodes and edges. |
 | **Storage > Save graph** | The full graph at `.specwright/graph.json`. Review it in source control and commit it if your team wants a shared snapshot. Specwright leaves `capabilities.json` alone. |
 | **Storage > Browse saved graph** | A read-only view of a compatible repository snapshot. **Return to live graph** restores navigation to current source. |
-| **Storage > Local cache** | An optional copy and last scenario in VS Code workspace storage. It updates on refresh and can open read-only after a failed scan. Turn it off to clear the copy. |
+| **Storage > Local cache** | An optional copy of the full graph and the last scenario in VS Code workspace storage. It opens read-only before scanning. Select **Refresh** to scan the folder and update the copy. Turn it off to clear the copy. |
+
+Scan the folder to enable graph storage and exports. A focused map supports source navigation and search within the selected test.
+
+Specwright saves large graphs and updates their local caches using compact JSON. **Storage** shows the compact snapshot size and the equivalent full JSON size. The map can browse either saved format. Use **Export > Full workspace folder graph (JSON)** to share the portable format with tools that read Framework Map exports.
 
 Graph files are plain text. They include labels, example values, relative paths, one-based line numbers and API paths. Source previews stay in the live view. The map masks common credential patterns and omits request query strings. **Review the contents before sharing.** Arbitrary test data, paths and business names can still be sensitive.
 
-Full JSON uses `schemaVersion` 2 and `scope` of `full`. Version 2 includes hooks, fixtures and call-gap counts. An open version 1 file shows calls as unrecorded. Each node has an ID, type, title, file and line. Edges link node IDs using `from` and `to`. Line changes can change IDs. View exports use `scenario-flow` or `usage-preview` and cannot replace a full snapshot.
+Full JSON uses `schemaVersion` 2 and `scope` of `full`. Version 2 includes hooks, fixtures and call-gap counts. An open version 1 file shows calls as unrecorded. Each node has an ID, type, title, file and line. Edges link node IDs using `from` and `to`. Line changes can change IDs. Compact snapshots use `schemaVersion` 3, with shared file and title tables and edge indexes into the node list. They retain the original graph version and every node, edge and source location. View exports use `scenario-flow` or `usage-preview` and cannot replace a full snapshot.
 
 Nodes with a valid direct `@SW_CASE_` tag include a `caseIdentity.id`. Example nodes with that tag also include the one-based `caseIdentity.outlineLine` and, when declared in a single `sw_example_id` column with a valid value, `caseIdentity.example`. The [offline example move review](../src/impact-analysis/README.md#review-moved-examples) uses this metadata to reconnect a reviewed outline row across two exports.
 
@@ -45,7 +61,7 @@ Use **Check again** before replacing a different graph. Replacement requires con
 
 ## What the map can show
 
-The map applies the workspace's [feature pattern](settings.md#execution) and the selected folder's [step paths and exclusions](settings.md#authoring). Feature, step and setup discovery skip `.vscode-test` and `.claude/worktrees` subtrees inside the selected folder.
+The map applies the selected folder's [feature patterns](settings.md#execution) and [step paths and exclusions](settings.md#authoring). Feature, step and setup discovery skip `.vscode-test` and `.claude/worktrees` subtrees inside the selected folder.
 
 The map checks JavaScript and TypeScript registrations against source syntax. A top-level registration can link to a verified file-local function or function-valued `const`, or to one from a static relative import. The original declaration is shown as a **Handler** between the step definition and its calls. Inline and named handlers can link to methods on directly constructed classes and to API requests. A method can also link to its own API requests. A request whose URL is a template with a fixed start shows each variable path segment as `[...]`, as in `GET /orders/[...]`. A URL that starts with a variable or has a variable host has no link. A property read that could run a getter counts under `unclassifiedCalls`. The graph describes possible source relationships. Use [test results](test-insights.md) to check what actually ran.
 
@@ -55,6 +71,10 @@ Unsupported or unreadable setup can add a **Hooks not read** or **Fixtures not r
 
 Step matching runs in a local worker using Cucumber expressions and tag expressions. Literal tags on a step definition or its local `createBdd` factory can restrict matching to scenarios with the relevant feature, rule, scenario, Examples or path tags. Testing and the Framework Map both include Rule tags on child scenarios and Examples rows. The map reads a literal `matchKeywords: true` in a directly imported or destructured CommonJS `defineBddConfig` call in the root Playwright config. In that mode, `And` and `But` inherit the preceding keyword. An unreadable root config stops the scan. Dynamic settings, multiple configurations, custom parameter types and stateful regular expressions can give incomplete results. Check the runner before excluding a test from a regression run.
 
-A diagram shows up to 100 nodes and reports the visible count. Use the inspector's paged lists or search to reach omitted nodes. A scan allows up to 30,000 files, 2 MiB per file, 32 MiB of source, 50,000 nodes, 100,000 edges and 16 MiB of JSON. Matching has a 10-second limit and a budget of five million matching checks for steps and hooks. Large expansions can reach a memory limit sooner. Code inspection can check up to 12,000 source paths, including candidate imports. The scan stops if the limits prevent inspection of required step definitions, shared factories that can change step tags or keywords, or the root Playwright config. The map reports gaps when optional call or hook imports cannot be inspected.
+If a required file exceeds 2 MiB, the notice gives its relative path and byte count. Split the file or leave its path out of the scan. If the combined source exceeds 32 MiB, the notice identifies the next file and the total it would bring the scan to. Choose fewer feature or step paths. Both limits apply to source before the graph is built. Compact storage applies to the generated graph.
 
-If the scan exceeds the file limit, narrow `playwrightBddRunner.testFilePattern` in Workspace settings, for example to `features/**/*.feature`. If step discovery spans unrelated source directories or the panel reports **Framework Map exceeds the code inspection limit**, narrow `playwrightBddRunner.stepDefinitionPaths` for the selected workspace folder. Keep `playwrightBddRunner.stepDefinitionPaths` and `playwrightBddRunner.stepDefinitionExcludePaths` to 64 globs per setting and 2,048 characters per glob. Select **Refresh** to scan again.
+A diagram shows up to 100 nodes and reports the visible count. Use the inspector's paged lists or search to reach omitted nodes. A scan allows up to 30,000 files, 2 MiB per file, 32 MiB of source, 50,000 nodes and 100,000 edges. Matching has a 10-second limit and a budget of five million matching checks for steps and hooks. Large expansions can reach a memory limit sooner. Code inspection can check up to 12,000 source paths, including candidate imports. The scan stops if the limits prevent inspection of required step definitions, shared factories that can change step tags or keywords, or the root Playwright config. The map reports gaps when optional call or hook imports cannot be inspected.
+
+Select **Show logs** to open the Specwright output channel. Framework Map entries report cache use, scan outcomes, duration, graph size, and file, scenario, node and edge counts. For source size failures the log includes the measured bytes and limit. The file name appears only in the map.
+
+If the scan exceeds a file or graph limit, focus on one test, choose fewer paths in **Scan paths** or narrow `playwrightBddRunner.testFilePattern` in Workspace settings, for example to `features/**/*.feature`. If step discovery spans unrelated source directories or the panel reports **Framework Map exceeds the code inspection limit**, narrow `playwrightBddRunner.stepDefinitionPaths` for the selected workspace folder. Keep `playwrightBddRunner.stepDefinitionPaths` and `playwrightBddRunner.stepDefinitionExcludePaths` to 64 globs per setting and 2,048 characters per glob. Select **Refresh** to scan again.

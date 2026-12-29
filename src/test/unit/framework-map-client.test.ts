@@ -43,17 +43,21 @@ it("renders real checkout rows in the built client, scopes the reverse preview a
   const { document } = dom.window;
   expect(document.querySelector("script")?.getAttribute("src")).toBe(vscode.Uri.joinPath(root, "dist", "framework-map.js").toString());
   const actions: MapAction[] = [];
+  let hidden: Extract<MapAction, { type: "diagram-filters" }>["hidden"] = [];
   const send = (data: MapMessage) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data }));
   const show = () => {
-    const slice = browser.slice()!;
+    const slice = browser.slice(hidden)!;
+    const { traceStepId, ...diagram } = slice;
     send({ type: "view", roots: ["checkout"], index: 0, notice: "", cached: false, saved: false, stale: false,
+      scope: "full", canFocus: false, hidden, canStore: true,
       snapshot: "different", nodes: browser.graph.nodes.length, edges: browser.graph.edges.length, total: 5000,
-      diagram: { ...slice, svg: diagramSvg(slice, true), snippet: "handler" } });
+      diagram: { ...diagram, ...(traceStepId && { traceStepId }), svg: diagramSvg(slice, true), snippet: "handler" } });
   };
   const postMessage = (action: MapAction) => {
     expect(mapAction(action)).toBe(true);
     actions.push(action);
-    if (action.type === "select") {browser.select(action.id); show();}
+    if (action.type === "select") {browser.select(action.id, action.stepId); show();}
+    if (action.type === "diagram-filters") {hidden = action.hidden; show();}
     if (action.type === "usage") {browser.mode(true); show();}
     if (action.type === "search") {send(browser.search(action));}
     if (action.type === "ready") {show();}
@@ -69,6 +73,7 @@ it("renders real checkout rows in the built client, scopes the reverse preview a
   const control = (id: string) => document.getElementById(id) as HTMLButtonElement;
   expect(control("heading").textContent).toBe("Pay with Visa");
   control("gherkin").click();
+  expect(actions.at(-1)).toMatchObject({ type: "select", stepId: "step:pay.feature:6:3" });
   expect(control("source").textContent).toBe("pay.steps.ts:1");
   expect(control("related").textContent).toContain("POST /payments");
   control("usage").click();
@@ -129,6 +134,31 @@ it("renders real checkout rows in the built client, scopes the reverse preview a
   dom.window.close();
 });
 
+it("only admits bounded path lists and literal relative feature folders", () => {
+  const paths = { features: ["**/*.feature"], steps: [], folders: ["apps/shop"] };
+  const request = { type: "scan-paths", index: 0, paths };
+  expect(mapAction(request)).toBe(true);
+  for (const folder of ["/outside", "../folder", "a/../b", "a//b", ".", "*", "x?", "foo[0]", "{a,b}", "a\\b", "C:/x", "a\nb", "a".repeat(2048)]) {
+    expect(mapAction({ ...request, paths: { ...paths, folders: [folder] } }), folder).toBe(false);
+  }
+  for (const change of [{ features: [] }, { steps: ["a", "a"] }, { steps: Array(1) }, { steps: [false] },
+    { features: Array.from({ length: 65 }, (_, i) => String(i)) }, { extra: true }]) {
+    expect(mapAction({ ...request, paths: { ...paths, ...change } })).toBe(false);
+  }
+});
+
+it("admits only the editable diagram filters and exact optional step IDs", () => {
+  expect(mapAction({ type: "diagram-filters", hidden: ["Step", "Step definition", "Hook", "Fixture"] })).toBe(true);
+  expect(mapAction({ type: "diagram-filters", hidden: [] })).toBe(true);
+  expect(mapAction({ type: "diagram-filters", hidden: ["Scenario"] })).toBe(false);
+  expect(mapAction({ type: "diagram-filters", hidden: ["Step", "Step"] })).toBe(false);
+  expect(mapAction({ type: "diagram-filters", hidden: Array(1) })).toBe(false);
+  expect(mapAction({ type: "select", id: "definition", stepId: "step" })).toBe(true);
+  expect(mapAction({ type: "select", id: "definition", stepId: "" })).toBe(false);
+  expect(mapAction({ type: "select", id: "definition", stepId: "s".repeat(4097) })).toBe(false);
+  expect(mapAction({ type: "focus", id: "definition", stepId: "step" })).toBe(false);
+});
+
 it.each([true, false])("routes a direct request clear of the method card when interactive is %s", (interactive) => {
   const nodes: MapNode[] = [
     { id: "scenario", type: "Scenario", title: "Ship a parcel", file: "orders.feature", line: 2 },
@@ -182,11 +212,17 @@ it("keeps ambiguous fan-out paged and the selected path visible beyond both prev
   expect(slice.related).toHaveLength(25);
   expect(slice.relatedCount).toBe(900);
   expect(slice.view.nodes).toContain(steps[100]);
-  expect(diagramSvg(slice, false).match(/Step · Ambiguous/g)).toHaveLength(99);
+  expect(diagramSvg(slice, false).match(/Step · Ambiguous/g)).toHaveLength(1);
+  expect(slice.view.nodes.slice(2)).toEqual(defs.slice(0, 98));
+  expect(slice.highlighted.size).toBe(99);
+  const hidden = browser.slice(["Step"])!;
+  expect(hidden.view.nodes.slice(1)).toEqual(defs.slice(0, 99));
+  expect(hidden.bridged.size).toBe(99);
   expect(browser.search({ type: "search", filter: "steps", page: 4, query: "" }).rows).toEqual([steps[100]]);
   expect(browser.search({ type: "search", filter: "related", page: 35, query: "" }).rows.at(-1)).toBe(defs[899]);
   browser.select(defs[899]!.id);
   expect(browser.slice()?.scenario).toBe(scenarios[1]);
+  expect(browser.slice()?.view.nodes.slice(0, 3)).toEqual([scenarios[1], steps[100], defs[899]]);
   browser.mode(true);
   const usage = browser.slice()!;
   expect(usage.view.nodes).toContain(defs[899]);

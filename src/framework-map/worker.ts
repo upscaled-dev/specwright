@@ -4,12 +4,20 @@ import { serializeGraph } from "./storage";
 import type { GraphJob, GraphResult } from "./worker-client";
 
 if (parentPort) {
-  const { root, scenarios, definitions, matchKeywords, hooks } = workerData as GraphJob;
+  const { root, scenarios, definitions, matchKeywords, hooks, live } = workerData as GraphJob;
   let result: GraphResult;
   try {
     const graph = buildFrameworkGraph(root, scenarios, definitions, { matchKeywords, ...(hooks && { hooks }) });
-    serializeGraph(graph);
-    result = { graph };
+    if (!live) {serializeGraph(graph);}
+    const { edges, ...body } = graph;
+    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+    const endpoint = (id: string) => {
+      const node = nodes.get(id);
+      if (!node) {throw new Error("Invalid framework map.");}
+      return node;
+    };
+    const links = edges.map(({ from, to }) => ({ from: endpoint(from), to: endpoint(to) }));
+    result = { graph: body, links };
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     result = { error: message.startsWith("Framework Map exceeds") ? message : "Could not build the framework map." };

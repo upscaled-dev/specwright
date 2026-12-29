@@ -5,16 +5,21 @@ import * as path from "node:path";
 import type { ExtensionConfig } from "../core/extension-config";
 import type { WorkspaceTrust } from "../core/workspace-trust";
 import { excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
+import type { Logger } from "../utils/logger";
 import { usableDefectFile } from "../defects/defect-evidence";
 import type { FeatureParser } from "../parsers/feature-parser";
-import { mapAction, type MapAction, type MapMessage, type MapNode } from "../webview/framework-map-protocol";
+import { mapAction, type MapAction, type MapMessage, type MapNode, type MapPaths } from "../webview/framework-map-protocol";
 import { MapBrowser, diagramSvg } from "./browser";
 import { sharedFactoryReadFailure } from "./calls";
 import { mapDocument } from "./document";
-import { scanFramework, sourceSnippet, type FrameworkScan } from "./scan";
-import { clearCachedGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
+import { FeatureIndex } from "./feature-index";
+import { focusUnavailable, type FocusTarget } from "./focus";
+import { redactFrameworkMapText } from "./presentation";
+import { changedPaths, invalidPaths, mapPaths, SourceSizeError, scanPanel, sourceSnippet, type FrameworkScan } from "./scan";
+import { clearCachedGraph, exportFullGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
 
 const unavailable: Snapshot = { status: "unavailable" };
+const trustNotice = "Open a trusted local workspace folder to build a framework map.";
 const folders = () => vscode.workspace.workspaceFolders?.filter((folder) => folder.uri.scheme === "file") ?? [];
 // The workspace folder may be opened through a link. Storage refuses links from there down.
 const realRoot = (root: string) => fs.realpath(root).catch(() => root);
@@ -22,32 +27,68 @@ const realRoot = (root: string) => fs.realpath(root).catch(() => root);
 const sourceMissing = (node: MapNode) => (node.type === "Hook" || node.type === "Fixture")
   && node.id.endsWith(":unread");
 
+function safeSnippet(node: MapNode, text: string, scan: FrameworkScan): string {
+  if (node.file.endsWith(".feature") || scan.graph.nodes.some((definition) =>
+    definition.file === node.file && definition.type === "Step definition"
+    && /^(?:(?:Given|When|Then|Step) )?step definition$/i.test(definition.title))) {return "";}
+  const count = node.type === "Step definition" || node.type === "Handler" || node.type === "Method"
+    || node.type === "Hook" || node.type === "Fixture" ? 5 : 1;
+  const snippet = sourceSnippet(text, node.line, count);
+  return redactFrameworkMapText(snippet) === snippet.replace(/[\s\x00-\x1f\x7f]+/g, " ").trim() ? snippet : "";
+}
+
 function scanFailureReason(error: unknown): string | undefined {
+  if (error instanceof Error && error.message.startsWith("Invalid playwrightBddRunner.testFilePattern")) {return invalidPaths;}
   if (error instanceof Error && (error.message.startsWith("Framework Map exceeds")
+    || error instanceof SourceSizeError || error.message === changedPaths || error.message === invalidPaths
+    || error.message === focusUnavailable
     || error.message === "Framework Map could not read the root Playwright config."
     || error.message === "Framework Map could not parse a step definition file."
     || error.message === sharedFactoryReadFailure)) {return error.message;}
   return undefined;
 }
 
+function loggedScanFailure(error: unknown): string {
+  if (error instanceof SourceSizeError) {
+    return `Source size limit exceeded. ${error.bytes} bytes, limit ${error.limit} bytes.`;
+  }
+  const detail = scanFailureReason(error) ?? "Scan failed.";
+  if (!detail.startsWith("Framework Map exceeds")) {return detail;}
+  if (/^Framework Map exceeds the limit of [\d,]+ source files\./.test(detail)) {return "Source file count limit exceeded.";}
+  const limit = [
+    "code inspection", "feature expansion", "matching input", "matching time", "node", "node or connection",
+    "scenario", "snapshot size", "source file or step glob", "step definition", "step matching", "step text",
+  ].find((kind) => detail.startsWith(`Framework Map exceeds the ${kind} limit.`));
+  return limit ? `Scan exceeded the ${limit} limit.` : "Scan limit exceeded.";
+}
+
 export class FrameworkMapPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel | undefined;
   private folder: vscode.WorkspaceFolder | undefined;
-  private scan: FrameworkScan | undefined;
+  private scan: Awaited<ReturnType<typeof scanPanel>> | undefined;
   private root = "";
   private browser: MapBrowser | undefined;
+  private hidden: Extract<MapAction, { type: "diagram-filters" }>["hidden"] = [];
+  private paths: MapPaths | undefined;
+  private focus: FocusTarget | undefined;
+  private candidates: { targets: Map<string, FocusTarget>; browser: MapBrowser } | undefined;
+  private readonly features = new FeatureIndex();
   private snapshot = unavailable;
   private saved = false;
   private stale = false;
-  private busy = false;
   private revision = 0;
-  private lifetime = new AbortController();
+  private testingPatternChanged = false;
+  private operation: { controller: AbortController; scan: Extract<MapMessage, { type: "busy" }>["scan"] } | undefined;
+  private testLoad: AbortController | undefined;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly config: ExtensionConfig,
     private readonly parser: FeatureParser,
     private readonly trust: WorkspaceTrust,
+    private readonly discover?: (folder: vscode.WorkspaceFolder) => readonly FocusTarget[] | undefined,
+    private readonly loadTests?: () => Promise<unknown>,
+    private readonly logger?: Pick<Logger, "info" | "warn" | "showOutput">,
   ) {}
 
   public open(): void {
@@ -57,8 +98,9 @@ export class FrameworkMapPanel implements vscode.Disposable {
     });
     this.panel = panel;
     this.folder = folders()[0];
+    this.hidden = [];
+    this.logger?.info("Framework Map opened.");
     this.revision = 0;
-    this.lifetime = new AbortController();
     const changed = (uri: vscode.Uri) => {
       if (vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath !== this.folder?.uri.fsPath) {return;}
       if (this.folder && !isUnderExcludedDir(uri.fsPath, excludedDirFragments(this.folder.uri))) {this.invalidate();}
@@ -67,7 +109,10 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const subscriptions = [
       watcher, watcher.onDidChange(changed), watcher.onDidCreate(changed), watcher.onDidDelete(changed),
       vscode.workspace.onDidChangeConfiguration((event) => {
-        if (["testFilePattern", "stepDefinitionPaths", "stepDefinitionExcludePaths", "featuresGenDir"]
+        if (event.affectsConfiguration("playwrightBddRunner.testFilePattern")) {
+          this.testingPatternChanged = true;
+          this.invalidate();
+        } else if (["stepDefinitionPaths", "stepDefinitionExcludePaths", "featuresGenDir"]
           .some((key) => event.affectsConfiguration(`playwrightBddRunner.${key}`))) {this.invalidate();}
       }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.dispose()),
@@ -78,11 +123,10 @@ export class FrameworkMapPanel implements vscode.Disposable {
     ];
     panel.onDidDispose(() => {
       for (const item of subscriptions) {item.dispose();}
-      this.lifetime.abort();
+      this.operation?.controller.abort();
+      this.operation = undefined;
       this.panel = undefined;
-      this.scan = this.browser = undefined;
-      this.snapshot = unavailable;
-      this.busy = this.saved = this.stale = false;
+      this.reset();
     });
     panel.webview.html = mapDocument(panel.webview, this.context.extensionUri);
   }
@@ -93,6 +137,26 @@ export class FrameworkMapPanel implements vscode.Disposable {
     this.panel?.webview.postMessage(message).then(undefined, () => undefined);
   }
 
+  private sendBusy(): void {
+    const scan = this.operation?.scan;
+    this.send({ type: "busy", busy: !!this.operation, ...(scan && { scan }) });
+  }
+
+  private reset(): void {
+    this.root = "";
+    this.scan = this.browser = this.focus = this.paths = this.candidates = undefined;
+    this.snapshot = unavailable;
+    this.saved = this.stale = false;
+    this.features.clear();
+    this.testLoad?.abort();
+    this.testLoad = undefined;
+  }
+
+  private get scope(): Extract<MapMessage, { type: "view" }>["scope"] {
+    if (!this.scan) {return this.browser ? "cache" : "empty";}
+    return this.focus ? "focus" : this.paths ? "paths" : "full";
+  }
+
   private invalidate(): void {
     this.revision++;
     if (this.stale || !this.scan) {return;}
@@ -100,34 +164,121 @@ export class FrameworkMapPanel implements vscode.Disposable {
     this.render("Project files changed. Refresh before opening source or saving.");
   }
 
+  private indexCandidates(folder: vscode.WorkspaceFolder): boolean {
+    // Empty means no candidates. Undefined means Testing has changed since its last complete discovery.
+    const discovered = this.discover ? this.discover(folder) : [];
+    const targets = new Map(discovered?.map((target) => [target.node.id, target]));
+    const browser = new MapBrowser({ schemaVersion: 2, scope: "full",
+      nodes: [...targets.values()].map((target) => target.node), edges: [] });
+    this.candidates = { targets, browser };
+    return discovered !== undefined;
+  }
+
+  private searchCandidates(search: Extract<MapAction, { type: "search" }>): void {
+    const browser = this.candidates?.browser;
+    if (browser) {this.send({ ...browser.search(search), canLoad: !!this.loadTests && !browser.scenarios.length });}
+  }
+
+  private async showCandidates(folder: vscode.WorkspaceFolder): Promise<void> {
+    const search = { type: "search", query: "", page: 0, filter: "candidates" } as const;
+    try {
+      const current = this.indexCandidates(folder);
+      this.searchCandidates(search);
+      if (this.testLoad) {this.send({ type: "test-discovery", state: "loading" });}
+      else if (!current) {await this.loadCandidates(folder);}
+    } catch (error) {
+      this.candidates = undefined;
+      this.send({ ...search, type: "results", rows: [], total: 0, pages: 1,
+        summary: scanFailureReason(error) ?? "Could not read the scenarios from Testing. Try again or scan the folder." });
+    }
+  }
+
+  private async loadCandidates(folder: vscode.WorkspaceFolder): Promise<void> {
+    const loadTests = this.loadTests;
+    if (!loadTests || this.testLoad || this.candidates?.targets.size !== 0) {return;}
+    const controller = new AbortController();
+    this.testLoad = controller;
+    this.send({ type: "test-discovery", state: "loading" });
+    try {
+      await this.trust.run(async (signal) => {
+        await loadTests();
+        signal.throwIfAborted();
+      }, controller.signal);
+      if (this.testLoad !== controller) {return;}
+      if (!this.trust.available) {this.reset(); this.render(trustNotice); return;}
+      this.indexCandidates(folder);
+      this.send({ type: "test-discovery", state: "ready" });
+    } catch {
+      if (this.testLoad !== controller) {return;}
+      if (!this.trust.available) {this.reset(); this.render(trustNotice); return;}
+      this.send({ type: "test-discovery", state: "failed" });
+    } finally {
+      if (this.testLoad === controller) {this.testLoad = undefined;}
+    }
+  }
+
   private async receive(action: MapAction): Promise<void> {
-    if (this.busy) {
-      if (action.type === "ready") {this.render(); this.send({ type: "busy", busy: true });}
+    if (action.type === "show-logs") {this.logger?.showOutput(); return;}
+    if (action.type === "cancel") {
+      if (this.operation?.scan) {this.operation.controller.abort();}
+      return;
+    }
+    if (this.operation) {
+      if (action.type === "ready") {
+        if (this.trust.available) {this.render();}
+        else {this.operation.controller.abort(); this.reset(); this.render(trustNotice);}
+        this.sendBusy();
+      }
       return;
     }
     if (action.type === "root") {
       const folder = folders()[action.index];
       if (!folder) {return;}
-      this.saved = false;
       this.folder = folder;
-      this.browser = this.scan = undefined;
-      this.snapshot = unavailable;
+      this.reset();
     }
     const folder = this.folder;
     if (!folder || !this.trust.available) {
-      this.render("Open a trusted local workspace folder to build a framework map.");
+      this.reset();
+      this.render(trustNotice);
       return;
     }
+    if (action.type === "paths" || action.type === "scan-paths") {
+      const index = folders().findIndex(root => root.uri.fsPath === folder.uri.fsPath);
+      if (action.type === "paths") {
+        try {
+          const available = mapPaths(folder, this.config);
+          this.send({ type: "paths", index, available, selected: this.paths ?? available });
+        } catch {this.render(invalidPaths);}
+        return;
+      }
+      if (action.index !== index) {return;}
+    }
+    if (action.type === "discover") {
+      await this.showCandidates(folder);
+      return;
+    }
+    if (action.type === "load-tests") {await this.loadCandidates(folder); return;}
+    if (action.type === "diagram-filters") {
+      this.hidden = action.hidden;
+      this.render();
+      return;
+    }
+    const full = this.scope === "full";
+    const canStore = full && !!this.scan?.snapshot;
     if (action.type === "search") {
-      if (this.browser) {this.send(this.browser.search(action));}
+      if (this.focus && (action.filter === "usage" || action.filter === "evidence")) {return;}
+      if (action.filter === "candidates") {this.searchCandidates(action);}
+      else if (this.browser) {this.send(this.browser.search(action));}
       return;
     }
     if (action.type === "select" || action.type === "usage" || action.type === "flow") {
+      if (action.type === "usage" && this.focus) {return;}
       if (action.type === "select") {
         const previous = this.browser?.scenario?.id;
-        this.browser?.select(action.id);
+        this.browser?.select(action.id, action.stepId);
         const next = this.browser?.scenario?.id;
-        if (this.cached && !this.saved && !this.stale && next && previous !== next) {
+        if (canStore && this.cached && !this.saved && !this.stale && next && previous !== next) {
           this.context.workspaceState.update(this.cacheKey, next).then(undefined, () => undefined);
         }
       }
@@ -136,6 +287,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
       return;
     }
     if (action.type === "live" || action.type === "saved") {
+      if (!full) {return;}
       const graph = action.type === "live" || this.snapshot.status === "current" ? this.scan?.graph : this.snapshot.graph;
       if (!graph) {return;}
       this.saved = action.type === "saved";
@@ -144,16 +296,42 @@ export class FrameworkMapPanel implements vscode.Disposable {
       return;
     }
     // A hidden webview reloads when shown. The watcher already marks the held scan stale.
-    if (action.type === "ready" && this.scan) {this.render(); return;}
+    if (action.type === "ready" && this.browser) {this.render(); return;}
+    const focus = action.type === "focus" ? this.candidates?.targets.get(action.id)
+      : action.type === "refresh" ? this.focus : undefined;
+    if (action.type === "focus" && !focus) {
+      this.render(focusUnavailable);
+      return;
+    }
+    if ((this.paths && action.type === "cache") || (!full && (action.type === "check" || action.type === "export"))
+      || (!canStore && (action.type === "save" || (action.type === "cache" && action.enabled)))) {return;}
     const panel = this.panel;
-    this.busy = true;
-    this.send({ type: "busy", busy: true });
+    const controller = new AbortController();
+    const paths = action.type === "scan-paths" ? action.paths : action.type === "refresh" ? this.paths : undefined;
+    const scan = focus ? "focus" : paths ? "paths" : action.type === "scan" || action.type === "refresh" ? "folder" : undefined;
+    this.operation = { controller, scan };
+    this.sendBusy();
+    const startedAt = performance.now();
+    if (scan) {this.logger?.info("Framework Map scan started.", { scope: scan });}
     try {
-      await this.trust.run((signal) => this.perform(action, folder, signal), this.lifetime.signal);
+      if (action.type === "root") {this.render();}
+      await this.trust.run((signal) => (scan ? this.build(folder, signal, focus, paths, startedAt) : this.perform(action, signal)), controller.signal);
     } catch (error) {
+      if (scan) {
+        const durationMs = Math.round(performance.now() - startedAt);
+        if (controller.signal.aborted || !this.trust.available) {this.logger?.info("Framework Map scan canceled.", { scope: scan, durationMs });}
+        else {this.logger?.warn("Framework Map scan failed.", { scope: scan, durationMs, reason: loggedScanFailure(error) });}
+      } else if (action.type === "cache") {
+        this.logger?.warn("Framework Map local cache could not be updated.");
+      }
       if (this.panel !== panel) {return;}
-      if (action.type === "save" && this.scan) {
-        const snapshot = await inspectSnapshot(this.root, this.scan.json);
+      if (!this.trust.available) {
+        this.reset();
+        this.render(trustNotice);
+      } else if (controller.signal.aborted) {
+        this.render("Scan canceled.");
+      } else if (action.type === "save" && this.scan?.snapshot) {
+        const snapshot = await inspectSnapshot(this.root, this.scan.snapshot);
         if (this.panel !== panel) {return;}
         this.snapshot = snapshot;
         this.render(error instanceof GraphLockError ? error.message
@@ -161,54 +339,79 @@ export class FrameworkMapPanel implements vscode.Disposable {
       } else if (action.type === "export") {
         this.render("Could not export. Choose a new file in a writable folder. Existing files are preserved.");
       } else {
+        if ((action.type === "refresh" || (action.type === "scan" && full)) && this.scan) {this.stale = true;}
         const reason = error instanceof GraphLockError ? error.message : action.type === "cache" ? "Could not update the local cache. Check workspace storage for a .graph.lock file and retry after other writers finish."
-          : scanFailureReason(error) ?? "Could not finish this action. Check workspace access, file sizes and feature syntax, then refresh.";
-        this.render(reason);
+          : scanFailureReason(error) ?? (scan && this.scope === "cache" ? "Scan failed."
+            : "Could not finish this action. Check workspace access, file sizes and feature syntax, then try again.");
+        this.render(scan && this.scope === "cache" ? `${reason} Showing the last local cache read-only. Refresh to retry.` : reason);
       }
     } finally {
       if (this.panel === panel) {
-        this.busy = false;
-        this.send({ type: "busy", busy: false });
+        this.operation = undefined;
+        this.sendBusy();
       }
     }
   }
 
-  private async perform(action: MapAction, folder: vscode.WorkspaceFolder, signal: AbortSignal): Promise<void> {
-    if (action.type === "ready" || action.type === "refresh" || action.type === "root") {
-      const revision = this.revision;
-      this.stale = true;
-      const resolving = realRoot(folder.uri.fsPath);
-      const scan = await scanFramework(folder, this.config, this.parser, signal).catch(async (error: unknown) => {
+  private async build(folder: vscode.WorkspaceFolder, signal: AbortSignal, focus: FocusTarget | undefined,
+    paths: MapPaths | undefined, startedAt: number): Promise<void> {
+    const revision = this.revision;
+    if (focus) {
+      let targets = this.testingPatternChanged ? undefined : this.discover?.(folder);
+      if (!targets) {
+        if (!this.loadTests) {throw new Error(focusUnavailable);}
+        await this.loadTests();
         signal.throwIfAborted();
-        if (!this.scan && this.cached && this.cacheRoot) {
-          const cached = await inspectSnapshot(this.cacheRoot, "");
-          signal.throwIfAborted();
-          if (cached.graph) {
-            this.browser = new MapBrowser(cached.graph, this.context.workspaceState.get<string>(this.cacheKey));
-            const reason = scanFailureReason(error) ?? "Scan failed.";
-            this.render(`${reason} Showing the last local cache read-only. Refresh to retry.`);
-            return undefined;
-          }
+        if (revision !== this.revision) {throw new Error(focusUnavailable);}
+        this.testingPatternChanged = false;
+        targets = this.discover?.(folder);
+      }
+      if (!targets?.some(({ node, version }) => node.id === focus.node.id && version === focus.version)) {
+        throw new Error(focusUnavailable);
+      }
+    }
+    const scan = await scanPanel(folder, this.config, this.parser, signal, { features: this.features, ...(focus && { focus }), ...(paths && { paths }) });
+    const root = focus || paths ? "" : await realRoot(folder.uri.fsPath);
+    const snapshot = focus || paths ? unavailable : await inspectSnapshot(root, scan.snapshot ?? "", signal);
+    signal.throwIfAborted();
+    this.snapshot = snapshot;
+    this.saved = false;
+    this.stale = revision !== this.revision;
+    this.browser = new MapBrowser(scan.graph, this.browser?.scenario?.id ?? this.context.workspaceState.get<string>(this.cacheKey));
+    this.scan = scan;
+    this.focus = focus;
+    this.paths = paths;
+    this.root = root;
+    this.logger?.info("Framework Map scan completed.", {
+      scope: this.operation?.scan, durationMs: Math.round(performance.now() - startedAt),
+      snapshotBytes: scan.snapshot?.snapshotBytes, storedBytes: scan.snapshot?.storedBytes, sourceFiles: scan.sources.size,
+      featureFiles: [...scan.sources.keys()].filter((file) => file.endsWith(".feature")).length,
+      scenarios: this.browser.scenarios.length, nodes: scan.graph.nodes.length, edges: scan.graph.edges.length,
+    });
+    if (!focus && scan.snapshot && this.cached && !this.stale && this.operation) {
+      this.operation.scan = undefined;
+      this.sendBusy();
+      try {await this.cache(true, signal);}
+      catch {
+        signal.throwIfAborted();
+        this.logger?.warn("Framework Map local cache could not be updated.");
+        this.render("Map refreshed. Could not update the local cache.");
+        return;
+      }
+    }
+    this.render();
+  }
+
+  private async perform(action: MapAction, signal: AbortSignal): Promise<void> {
+    if (action.type === "ready" || action.type === "root") {
+      const root = this.cacheRoot;
+      if (this.cached && root) {
+        const cached = await inspectSnapshot(root, "", signal);
+        signal.throwIfAborted();
+        if (cached.graph) {
+          this.browser = new MapBrowser(cached.graph, this.context.workspaceState.get<string>(this.cacheKey));
         }
-        throw error;
-      });
-      if (!scan) {return;}
-      const root = await resolving;
-      const snapshot = await inspectSnapshot(root, scan.json);
-      signal.throwIfAborted();
-      this.snapshot = snapshot;
-      this.saved = false;
-      this.stale = revision !== this.revision;
-      this.browser = new MapBrowser(scan.graph, this.browser?.scenario?.id ?? this.context.workspaceState.get<string>(this.cacheKey));
-      this.scan = scan;
-      this.root = root;
-      if (this.cached && !this.stale) {
-        try {await this.cache(true, signal);}
-        catch {
-          signal.throwIfAborted();
-          this.render("Map refreshed. Could not update the local cache.");
-          return;
-        }
+        this.logger?.info(cached.graph ? "Framework Map opened the local cache." : "Framework Map local cache unavailable.");
       }
       this.render();
       return;
@@ -220,22 +423,29 @@ export class FrameworkMapPanel implements vscode.Disposable {
       return;
     }
     const { scan, browser } = this;
-    if (!scan || !browser) {return;}
+    const folder = this.folder;
+    if (!scan || !browser || !folder) {return;}
     if (action.type === "check") {
-      const snapshot = await inspectSnapshot(this.root, scan.json);
+      const snapshot = await inspectSnapshot(this.root, scan.snapshot ?? "", signal);
       signal.throwIfAborted();
       this.snapshot = snapshot;
       this.render();
       return;
     }
     if (this.saved || this.stale) {this.render("Return to the live graph and refresh first."); return;}
+    const assertCurrent = () => {
+      if (this.stale) {throw new Error("Refresh to review the latest graph before saving.");}
+    };
     switch (action.type) {
       case "save": {
-        if (!browser.scenarios.length) {return;}
-        const fresh = await scanFramework(folder, this.config, this.parser, signal);
-        if (fresh.json !== scan.json || this.stale || await realRoot(scan.root) !== this.root) {this.invalidate(); this.render("Refresh to review the latest graph before saving."); return;}
+        const plan = scan.snapshot;
+        if (!plan || !browser.scenarios.length) {return;}
+        const fresh = await scanPanel(folder, this.config, this.parser, signal);
+        if (fresh.snapshot?.fingerprint !== plan.fingerprint || this.stale || await realRoot(scan.root) !== this.root) {
+          this.invalidate(); this.render("Refresh to review the latest graph before saving."); return;
+        }
         signal.throwIfAborted();
-        const snapshot = await saveSnapshot(this.root, scan.json, this.snapshot, action.replace, signal);
+        const snapshot = await saveSnapshot(this.root, plan, this.snapshot, action.replace, signal, assertCurrent);
         signal.throwIfAborted();
         this.snapshot = snapshot;
         this.render(`Saved and verified ${graphPath}.`);
@@ -261,6 +471,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
         break;
       }
       case "export": {
+        if (action.format === "full" && !scan.snapshot) {return;}
         const evidence = action.format === "evidence" ? browser.evidence : undefined;
         if (action.format === "evidence" && !evidence?.results.length) {return;}
         const slice = browser.slice();
@@ -277,8 +488,11 @@ export class FrameworkMapPanel implements vscode.Disposable {
           this.render("Refresh if needed and choose a new export file outside .specwright.");
           return;
         }
-        const data = svg ? diagramSvg(slice, false) : action.format === "full" ? scan.json : graphJson(evidence ?? slice.view);
-        await fs.writeFile(uri.fsPath, data, { flag: "wx", mode: 0o600 });
+        if (action.format === "full") {await exportFullGraph(uri.fsPath, scan.graph, signal, assertCurrent);}
+        else {
+          const data = svg ? diagramSvg(slice, false) : graphJson(evidence ?? slice.view);
+          await fs.writeFile(uri.fsPath, data, { flag: "wx", mode: 0o600 });
+        }
         this.render(`Exported ${path.basename(uri.fsPath)}.`);
         break;
       }
@@ -302,37 +516,51 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const root = this.cacheRoot;
     if (!root) {throw new Error("Local storage unavailable.");}
     const key = this.cacheKey;
-    if (enabled && this.scan) {
-      const json = this.scan.json;
-      // Persist consent before writing any graph data, including on a cancelled first scan.
-      if (!this.cached) {await this.context.workspaceState.update(key, this.browser?.scenario?.id ?? "");}
-      signal.throwIfAborted();
-      await fs.mkdir(root, { recursive: true });
-      const previous = await inspectSnapshot(root, json);
-      if (previous.status !== "current") {await saveSnapshot(root, json, previous, true, signal);}
-    } else {
+    if (!enabled) {
       await clearCachedGraph(root, signal);
       await this.context.workspaceState.update(key, undefined);
+      this.logger?.info("Framework Map local cache cleared.");
+      return;
     }
+    const plan = this.scan?.snapshot;
+    if (!plan || this.focus) {return;}
+    // Persist consent before writing any graph data.
+    const selection = this.browser?.scenario?.id ?? "";
+    if (this.context.workspaceState.get<string>(key) !== selection) {
+      await this.context.workspaceState.update(key, selection);
+    }
+    signal.throwIfAborted();
+    await fs.mkdir(root, { recursive: true });
+    const previous = await inspectSnapshot(root, plan, signal);
+    if (previous.status !== "current") {
+      await saveSnapshot(root, plan, previous, true, signal, () => {
+        if (this.stale) {throw new Error("Refresh before updating the local cache.");}
+      });
+    }
+    this.logger?.info("Framework Map local cache is current.");
   }
 
   private render(notice = ""): void {
     const { browser, snapshot, scan, folder } = this;
-    const slice = browser?.slice();
+    const slice = browser?.slice(this.hidden);
     const selected = slice?.selected;
     const source = selected && !this.saved && !this.stale ? scan?.sources.get(selected.file) : undefined;
-    const snippet = source && selected ? sourceSnippet(source.text, selected.line,
-      selected.type === "Step definition" || selected.type === "Handler" || selected.type === "Method"
-        || selected.type === "Hook" || selected.type === "Fixture" ? 5 : 1) : "";
+    const snippet = source && selected && scan && !scan.hasProtectedExamples
+      ? safeSnippet(selected, source.text, scan) : "";
     const roots = folders();
     this.send({
       type: "view", roots: roots.map((root) => root.name), index: roots.findIndex((root) => root.uri.fsPath === folder?.uri.fsPath),
       notice, snapshot: snapshot.status, saved: this.saved, cached: this.cached, stale: this.stale,
+      scope: this.scope, canFocus: !!this.discover && !!folder && this.trust.available, hidden: this.hidden,
+      canStore: !!scan?.snapshot,
+      ...(scan?.snapshot?.compact && { compactStorage: { bytes: scan.snapshot.snapshotBytes, storedBytes: scan.snapshot.storedBytes } }),
       total: browser?.scenarios.length ?? 0, nodes: browser?.graph.nodes.length ?? 0, edges: browser?.graph.edges.length ?? 0,
       ...(slice ? { diagram: { ...(selected && !this.saved && !this.stale && !source && sourceMissing(selected)
           && { sourceUnavailable: "Source was unavailable during the scan." }),
         svg: diagramSvg(slice, true), heading: slice.heading, summary: slice.summary,
         usage: slice.usage, selected: slice.selected, scenario: slice.scenario, snippet, steps: slice.steps, stepCount: slice.stepCount,
+        ...(slice.traceStepId && { traceStepId: slice.traceStepId,
+          tracedRows: [...slice.setup, ...slice.related].filter(({ id }) => slice.traced.has(id)).map(({ id }) => id) }),
         setup: slice.setup, setupCount: slice.setupCount, related: slice.related, relatedCount: slice.relatedCount } } : {}),
     });
   }

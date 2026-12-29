@@ -5,46 +5,87 @@ import type { ExtensionConfig } from "../core/extension-config";
 import { captureDefectFile, readDefectFile, type DefectFile } from "../defects/defect-evidence";
 import type { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
-import { dropStructuralCopies, findStepFilesInFolder, isStepSourceFile } from "../providers/step-resolver";
-import type { Scenario } from "../types";
+import { dropStructuralCopies, findStepFilesInFolder, isStepSourceFile, stepPatterns } from "../providers/step-resolver";
 import { buildExcludeGlob, DISCOVERY_SCRATCH_DIRS, excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-excludes";
+import { DEFAULT_FEATURE_PATTERN, featurePatterns, findFeatureFilesInFolder } from "../utils/feature-paths";
+import type { MapPaths } from "../webview/framework-map-protocol";
 import { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../utils/path-keys";
 import { PLAYWRIGHT_CONFIG_NAMES } from "../utils/working-dir";
 import { frameworkSourceInspector, narrowStepPaths } from "./calls";
+import { parseFeatures, type FeatureIndex } from "./feature-index";
+import { focusUnavailable, type FocusTarget } from "./focus";
+import { scenarioNodeId } from "./presentation";
 import { pathTags } from "./matching";
-import { portablePath, serializeGraph } from "./storage";
+import { portablePath, prepareSnapshot, serializeGraph } from "./storage";
 import { graphInWorker, matchingDefinitionSize } from "./worker-client";
 
 const maxFiles = 30_000;
 const maxFileBytes = 2 * 1024 * 1024;
 const maxTotalBytes = 32 * 1024 * 1024;
-const maxFeatureExpansion = 16 * 1024 * 1024;
 const fileLimit = `${maxFiles.toLocaleString("en-US")} source files`;
 const fileLimitExceeded = `Framework Map exceeds the limit of ${fileLimit}.`;
 const narrowFeatures = "Narrow playwrightBddRunner.testFilePattern in Workspace settings.";
 const narrowSources = `${narrowFeatures} ${narrowStepPaths}`;
 const setupExclude = buildExcludeGlob(["node_modules", ...DISCOVERY_SCRATCH_DIRS]);
 
-async function missingSource(root: string, file: string): Promise<boolean> {
+export const invalidPaths = "Check playwrightBddRunner.testFilePattern and stepDefinitionPaths in Settings, then reopen Scan paths.";
+export const changedPaths = "Scan paths changed. Open Scan paths and choose again.";
+
+export function mapPaths(folder: vscode.WorkspaceFolder, config: ExtensionConfig): MapPaths {
+  const steps = stepPatterns(folder, config.stepDefinitionPaths);
+  if (!Array.isArray(steps) || steps.length > MAX_ONE_SHOT_GLOBS
+    || steps.some(value => typeof value !== "string" || !value.trim() || value.length > MAX_ONE_SHOT_GLOB_LENGTH)) {
+    throw new Error(invalidPaths);
+  }
+  return { features: featurePatterns(folder, config.testFilePattern), steps: [...new Set(steps)], folders: [] };
+}
+
+function selectedFeatures(folder: vscode.WorkspaceFolder, config: ExtensionConfig, paths: MapPaths) {
+  const available = mapPaths(folder, config);
+  if (!paths.features.every(glob => available.features.includes(glob))
+    || (available.steps.length && !paths.steps.length) || !paths.steps.every(glob => available.steps.includes(glob))) {
+    throw new Error(changedPaths);
+  }
+  if (!paths.folders.length) {return paths.features;}
+  if (paths.features.length !== 1 || paths.features[0] !== DEFAULT_FEATURE_PATTERN) {throw new Error(changedPaths);}
+  return paths.folders.map(dir => `${dir}/${DEFAULT_FEATURE_PATTERN}`);
+}
+
+export class SourceSizeError extends Error {
+  constructor(file: string, readonly bytes: number, readonly limit: number) {
+    const size = `${bytes.toLocaleString("en-US")} bytes`;
+    const maximum = `${limit / (1024 * 1024)} MiB`;
+    super(limit === maxFileBytes
+      ? `${file} is ${size}, above the ${maximum} per-file limit. Split the file or exclude it with Scan paths.`
+      : `Adding ${file} would bring the scan to ${size}, above the ${maximum} combined source limit. Choose fewer paths in Scan paths.`);
+  }
+}
+
+async function missingSource(root: string, file: string, required: boolean): Promise<boolean> {
   const parent = path.dirname(file);
   try {
     const resolvedRoot = await realpath(root);
     const resolvedParent = await realpath(parent);
     if (path.relative(path.join(resolvedRoot, path.relative(root, parent)), resolvedParent) !== "") {return false;}
-    await lstat(file);
+    const stat = await lstat(file);
+    if (required && stat.isFile() && stat.size > maxFileBytes) {
+      throw new SourceSizeError(path.relative(root, file), stat.size, maxFileBytes);
+    }
     return false;
   } catch (error) {
+    if (error instanceof SourceSizeError) {throw error;}
     const { code } = error as NodeJS.ErrnoException;
     return code === "ENOENT" || code === "ENOTDIR";
   }
 }
 
-export async function scanFramework(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser, signal: AbortSignal,
-  options: { includeScenarios?: boolean; captureUnavailable?: boolean } = {}) {
+type ScanOptions = { includeScenarios?: boolean; captureUnavailable?: boolean; features?: FeatureIndex; focus?: FocusTarget };
+
+async function scanGraph(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser, signal: AbortSignal,
+  options: ScanOptions & { paths?: MapPaths }, live: boolean) {
   signal.throwIfAborted();
   const root = folder.uri.fsPath;
   const excluded = excludedDirFragments(folder.uri);
-  const settings = vscode.workspace.getConfiguration("playwrightBddRunner", folder.uri);
   const sources = new Map<string, { ref: DefectFile; text: string }>();
   const unavailable = new Set<string>();
   const unavailableSource = (file: string) => {if (options.captureUnavailable) {unavailable.add(file);}};
@@ -60,22 +101,30 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
     const ref = await captureDefectFile(absolute, root);
     if (!ref) {
       unavailableSource(file);
-      const missing = await missingSource(root, absolute);
+      const missing = await missingSource(root, absolute, !!required);
       signal.throwIfAborted();
       return missing ? undefined : null;
     }
     const tooManyFiles = sources.size >= maxFiles;
     if (required && tooManyFiles) {throw new Error(`${fileLimitExceeded} ${narrowSources}`);}
     if (tooManyFiles || bytes + ref.size > maxTotalBytes || ref.size > maxFileBytes) {
-      if (required === "source") {throw new Error("Framework Map exceeds the source file or size limit.");}
+      if (required) {
+        throw ref.size > maxFileBytes ? new SourceSizeError(file, ref.size, maxFileBytes)
+          : new SourceSizeError(file, bytes + ref.size, maxTotalBytes);
+      }
       unavailableSource(file);
       return null;
     }
-    const data = await readDefectFile(ref, maxFileBytes, signal).catch(() => undefined);
-    signal.throwIfAborted();
-    if (!data) {unavailableSource(file); return null;}
+    // Reserve before awaiting the read so a batch cannot overspend the shared budget.
     bytes += ref.size;
-    const text = data.toString("utf8");
+    let text = options.features?.lookup(ref)?.text;
+    if (text === undefined) {
+      const data = await readDefectFile(ref, maxFileBytes, signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (!data) {bytes -= ref.size; unavailableSource(file); return null;}
+      text = data.toString("utf8");
+    }
+    unavailable.delete(file);
     sources.set(file, { ref, text });
     return text;
   };
@@ -83,14 +132,22 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
   const abort = () => cancellation.cancel();
   signal.addEventListener("abort", abort, { once: true });
   try {
-    const pattern = settings.get<string>("testFilePattern", config.testFilePattern);
-    const features = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, pattern),
-      buildExcludeGlob(excluded), maxFiles + 1, cancellation.token);
+    const patterns = options.paths ? selectedFeatures(folder, config, options.paths) : featurePatterns(folder, config.testFilePattern);
+    const focus = options.focus?.node;
+    if (focus && ((focus.type !== "Scenario" && focus.type !== "Example") || !portablePath(focus.file) || !focus.file.endsWith(".feature")
+      || focus.id !== scenarioNodeId(focus.file, focus.line))) {throw new Error(focusUnavailable);}
+    // The live panel rechecks the selection against current folder discovery before entering the scan.
+    const target = focus && path.join(root, focus.file);
+    const features = target && live
+      ? [vscode.Uri.file(target)]
+      : await findFeatureFilesInFolder(folder, patterns, maxFiles, cancellation.token);
     signal.throwIfAborted();
-    if (features.length > maxFiles) {throw new Error(`${fileLimitExceeded} ${narrowFeatures}`);}
+    if (!features) {throw new Error(`${fileLimitExceeded} ${narrowFeatures}`);}
     const own = (file: string) => vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))?.uri.fsPath === root;
-    const files = features.filter((uri) => uri.scheme === "file" && own(uri.fsPath) && uri.fsPath.endsWith(".feature"));
-    const steps = await findStepFilesInFolder(folder, config.stepDefinitionPaths, maxFiles, cancellation.token);
+    const files = features.filter((uri) => uri.scheme === "file" && (!target || target === uri.fsPath)
+      && own(uri.fsPath) && uri.fsPath.endsWith(".feature"));
+    if (target && files.length !== 1) {throw new Error(focusUnavailable);}
+    const steps = await findStepFilesInFolder(folder, config.stepDefinitionPaths, maxFiles, cancellation.token, options.paths?.steps);
     signal.throwIfAborted();
     if (!steps) {
       throw new Error(`Framework Map exceeds the source file or step glob limit. The scan allows up to ${fileLimit}. `
@@ -100,29 +157,18 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
     if (files.length + steps.length > maxFiles) {throw new Error(`${fileLimitExceeded} ${narrowSources}`);}
     const relative = (file: string) => path.relative(root, file).split(path.sep).join("/");
     const required = async (file: string) => {
-      const text = await read(file, "source");
-      if (typeof text !== "string") {throw new Error("Cannot read a source file safely.");}
-      return text;
+      await read(file, "source");
+      const source = sources.get(file);
+      if (!source) {throw new Error(focus?.file === file ? focusUnavailable : "Cannot read a source file safely.");}
+      return source;
     };
-    const scenarios: Scenario[] = [];
-    const expansionBudget = { remaining: maxFeatureExpansion };
-    for (const { fsPath } of files) {
-      const parsed = parser.parseFeatureContent(await required(relative(fsPath)), {
-        captureStepLocations: true, deferExampleSubstitution: true, playwrightBddTags: true, expansionBudget,
-      });
-      if (expansionBudget.remaining < 0) {throw new Error("Framework Map exceeds the feature expansion limit.");}
-      if (!parsed) {throw new Error("A feature file could not be parsed.");}
-      for (const scenario of parsed.scenarios) {
-        scenario.filePath = fsPath;
-        scenarios.push(scenario);
-        if (scenarios.length > 50000) {throw new Error("Framework Map exceeds the scenario limit.");}
-      }
-    }
+    const { scenarios, entries, hasProtectedExamples } = await parseFeatures(files.map(uri => relative(uri.fsPath)),
+      required, parser, signal, options.features, options.focus);
     const code = frameworkSourceInspector(async (file, requirement) => (isStepSourceFile(file) ? read(file, requirement) : undefined));
     const perFile = [];
     for (const file of steps) {
       const local = relative(file);
-      const defs = extractStepDefsFromSource(await required(local));
+      const defs = extractStepDefsFromSource((await required(local)).text);
       const registrations = await code.registrations(local, defs);
       perFile.push({ file, defs: registrations.map((def) => ({ ...def, filePath: file })) });
     }
@@ -148,17 +194,36 @@ export async function scanFramework(folder: vscode.WorkspaceFolder, config: Exte
         return undefined;
       }
     });
-    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords, hooks }, signal);
+    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords, hooks, live }, signal);
     await code.addCalls(graph);
     signal.throwIfAborted();
-    return { root, graph, sources, unavailable, ...(options.includeScenarios && { scenarios }), json: serializeGraph(graph) };
+    options.features?.replace(entries);
+    return { root, graph, sources, unavailable, hasProtectedExamples, ...(options.includeScenarios && { scenarios }) };
   } finally {
     signal.removeEventListener("abort", abort);
     cancellation.dispose();
   }
 }
 
-export type FrameworkScan = Awaited<ReturnType<typeof scanFramework>>;
+export type FrameworkScan = Awaited<ReturnType<typeof scanGraph>>;
+
+export async function scanPanel(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser,
+  signal: AbortSignal, options: ScanOptions & { paths?: MapPaths } = {}) {
+  const scan = await scanGraph(folder, config, parser, signal, options, true);
+  if (options.paths) {return { ...scan, snapshot: undefined };}
+  try {return { ...scan, snapshot: prepareSnapshot(scan.graph, signal) };}
+  catch {
+    signal.throwIfAborted();
+    return { ...scan, snapshot: undefined };
+  }
+}
+
+// Impact Analysis retains its strict portable snapshot budget.
+export async function scanFramework(folder: vscode.WorkspaceFolder, config: ExtensionConfig, parser: FeatureParser,
+  signal: AbortSignal, options: ScanOptions = {}) {
+  const scan = await scanGraph(folder, config, parser, signal, options, false);
+  return { ...scan, json: serializeGraph(scan.graph) };
+}
 
 export function sourceSnippet(text: string, line: number, lineCount: number): string {
   if (!Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(lineCount) || lineCount < 1) {return "";}

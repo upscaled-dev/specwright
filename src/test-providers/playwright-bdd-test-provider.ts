@@ -46,7 +46,7 @@ import {
 } from "./test-explorer-run-plan";
 import { TestRunProjection } from "./test-run-projection";
 import { runGatewayTestRequest } from "./gateway-test-run";
-import { isUnderExcludedDir, workspaceExcludeFragments } from "../utils/discovery-excludes";
+import { featureDiscovery } from "../utils/feature-paths";
 import { changedSource, unreadableSource } from "../core/legacy-discovery";
 import { DiscoveryWarnings } from "../ui/discovery-warnings";
 import { TestDiscoveryLifecycle } from "./test-discovery-lifecycle";
@@ -120,12 +120,7 @@ export class PlaywrightBddTestProvider {
   private readonly discoveredTests: Map<string, vscode.TestItem>;
   private readonly context: PlaywrightBddExtensionContext;
   private readonly workspaceState: vscode.Memento | undefined;
-  private readonly testStatusCache = new Map<string, RunStatus>();
-  private readonly runProjection = new TestRunProjection(
-    this.testStatusCache,
-    (item, result, filePath) => this.evidenceForItem(item, result, filePath),
-    (run, items) => this.appendSkipReasons(run, items)
-  );
+  private statusScope = this.createStatusScope();
   private readonly discoveryWarnings = new DiscoveryWarnings();
   private overviewCounts: ReturnType<typeof countScenarios> | undefined;
   private readonly discoveryChanged = new vscode.EventEmitter<void>();
@@ -137,10 +132,11 @@ export class PlaywrightBddTestProvider {
   private readonly stableCaseFiles = new Set<string>();
   /** Feature file path → its `Feature:` title, used to grep runs precisely in any org strategy. */
   private readonly runProfiles: vscode.TestRunProfile[] = [];
-  private fileWatcher: vscode.FileSystemWatcher | undefined;
-  private watchedPattern: string | undefined;
+  private fileWatcher: vscode.Disposable | undefined;
+  private watchedDiscoveryKey: string | undefined;
   private watcherGeneration = 0;
   private configChangeSubscription: vscode.Disposable | undefined;
+  private foldersChangeSubscription: vscode.Disposable | undefined;
   private readonly discoveryLifecycle: TestDiscoveryLifecycle;
 
   public static create(
@@ -230,30 +226,41 @@ export class PlaywrightBddTestProvider {
   }
 
   private setupFileWatcher(): void {
-    this.createFileWatcher();
-    this.configChangeSubscription = this.context.config.addChangeListener(() => {
+    this.createFileWatcher(featureDiscovery(this.context.config.testFilePattern));
+    const rebind = (): void => {
       this.handleConfigurationChange().catch((error) => {
         this.context.logger.error(`Failed to update feature watcher: ${errMsg(error)}`);
       });
-    });
+    };
+    this.configChangeSubscription = this.context.config.addChangeListener(rebind);
+    this.foldersChangeSubscription = vscode.workspace.onDidChangeWorkspaceFolders(rebind);
   }
 
   private handleConfigurationChange(): Promise<void> {
-    if (this.context.config.testFilePattern === this.watchedPattern) {return Promise.resolve();}
+    const discovery = featureDiscovery(this.context.config.testFilePattern);
+    if (discovery.key === this.watchedDiscoveryKey) {return Promise.resolve();}
     this.discoveryLifecycle.retireExact();
-    this.createFileWatcher();
+    // In-flight runs keep their own verdicts. A new scope may include sources that changed unobserved.
+    this.statusScope = this.createStatusScope();
+    const previous: vscode.TestItem[] = [];
+    this.testController.items.forEach(item => previous.push(item));
+    if (previous.length) {this.testController.invalidateTestResults(previous);}
+    this.context.discoveryManager.clearCache();
+    this.createFileWatcher(discovery);
     return this.discoveryLifecycle.invalidate().then(() => undefined);
   }
 
-  private createFileWatcher(): void {
+  private createFileWatcher(discovery: ReturnType<typeof featureDiscovery>): void {
     this.fileWatcher?.dispose();
-    this.watchedPattern = this.context.config.testFilePattern;
+    this.watchedDiscoveryKey = discovery.key;
     const generation = ++this.watcherGeneration;
-    const watcher = vscode.workspace.createFileSystemWatcher(this.watchedPattern);
-    watcher.onDidCreate((uri) => this.onFeatureFileTouched(generation, uri).catch(() => { /* logged */ }));
-    watcher.onDidChange((uri) => this.onFeatureFileTouched(generation, uri).catch(() => { /* logged */ }));
-    watcher.onDidDelete((uri) => this.onFeatureFileRemoved(generation, uri).catch(() => { /* logged */ }));
-    this.fileWatcher = watcher;
+    this.fileWatcher = discovery.watch((kind, uri) => {
+      if (kind !== "change") {this.context.discoveryManager.clearCache();}
+      const update = kind === "delete"
+        ? this.onFeatureFileRemoved(generation, uri)
+        : this.onFeatureFileTouched(generation, uri);
+      return update.catch(() => { /* logged */ });
+    });
   }
 
   /** Patch the feature-file presentation only when no grouped project state is involved. */
@@ -266,7 +273,7 @@ export class PlaywrightBddTestProvider {
     let retry = false;
     await this.discoveryLifecycle.runExact(
       normalizePathKey(uri.fsPath),
-      () => this.supportsLocalFeaturePresentation(uri),
+      () => this.supportsLocalFeaturePresentation(),
       () => this.prepareFeaturePresentation(uri),
       (presentation) => {
         if (presentation === "canonical") {retry = true; return;}
@@ -284,7 +291,7 @@ export class PlaywrightBddTestProvider {
     }
     return this.discoveryLifecycle.runExact(
       normalizePathKey(uri.fsPath),
-      () => this.supportsLocalFeaturePresentation(uri),
+      () => this.supportsLocalFeaturePresentation(),
       () => Promise.resolve(undefined),
       () => {
         this.removeFeatureFileFromTestController(uri.fsPath);
@@ -295,18 +302,17 @@ export class PlaywrightBddTestProvider {
 
   /**
    * Feature-based rows are one file per root, so a local parse can update only that presentation.
-   * Grouped strategies and excluded paths continue through the execution gateway, which remains the
+   * Grouped strategies continue through the execution gateway, which remains the
    * authority for cross-file and future Core discovery state.
    */
   private canUpdateFeaturePresentationLocally(uri: vscode.Uri): boolean {
     return !this.discoveryWarnings.message && !this.stableCaseFiles.has(uri.fsPath)
-      && this.discoveryLifecycle.hasCanonicalPresentation && this.supportsLocalFeaturePresentation(uri);
+      && this.discoveryLifecycle.hasCanonicalPresentation && this.supportsLocalFeaturePresentation();
   }
 
-  private supportsLocalFeaturePresentation(uri: vscode.Uri): boolean {
+  private supportsLocalFeaturePresentation(): boolean {
     return this.context.organizationManager.getStrategy().strategyType === "FeatureBasedOrganization"
-      && this.canUseLocalFeaturePresentation()
-      && !isUnderExcludedDir(uri.fsPath, workspaceExcludeFragments());
+      && this.canUseLocalFeaturePresentation();
   }
 
   /**
@@ -318,10 +324,10 @@ export class PlaywrightBddTestProvider {
   private dropCachedStatusesFor(fileFsPath: string): void {
     const file = normalizePathKey(fileFsPath);
     // `${file}:` covers scenario ids (`file:line`) and outline ids (`file:outline:...`) alike.
-    for (const id of this.testStatusCache.keys()) {
+    for (const id of this.statusScope.statuses.keys()) {
       const key = normalizePathKey(id);
       if (key === file || key.startsWith(`${file}:`)) {
-        this.testStatusCache.delete(id);
+        this.statusScope.statuses.delete(id);
       }
     }
   }
@@ -410,14 +416,15 @@ export class PlaywrightBddTestProvider {
    * the Explorer derives their aggregate from descendants.
    */
   private restoreCachedStatuses(): void {
-    if (this.testStatusCache.size === 0 || this.context.executionGateway.running) {return;}
+    const { statuses } = this.statusScope;
+    if (statuses.size === 0 || this.context.executionGateway.running) {return;}
     const restorable: Array<{ item: vscode.TestItem; status: "passed" | "failed" }> = [];
     const visit = (item: vscode.TestItem): void => {
       if (item.children.size > 0) {
         item.children.forEach(visit);
         return;
       }
-      const status = this.testStatusCache.get(item.id);
+      const status = statuses.get(item.id);
       if (status === "passed" || status === "failed") {restorable.push({ item, status });}
     };
     this.testController.items.forEach(visit);
@@ -724,6 +731,7 @@ export class PlaywrightBddTestProvider {
   ): Promise<void> {
     return runGatewayTestRequest(this.context.executionGateway, async () => {
       if (!await this.ensureDiscovered()) {return undefined;}
+      const statusScope = this.statusScope;
       const roots = requestedTestItems(request, this.testController);
       const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? process.cwd();
       const intent = testExplorerRunIntent({
@@ -746,7 +754,7 @@ export class PlaywrightBddTestProvider {
         parser: this.context.playwrightJsonParser,
         workingDir: workspaceRoot,
         logger: this.context.logger,
-        createLive: (run) => this.createLiveProgress(run, roots),
+        createLive: (run) => this.createLiveProgress(run, roots, statusScope.statuses),
         start: (root, run) => {
           run.started(root);
           this.markDescendantsStarted(root, run);
@@ -757,9 +765,9 @@ export class PlaywrightBddTestProvider {
         },
         apply: (root, run, live, result) => {
           if (root.children.size > 0) {
-            this.applyResultsToChildren(root, run, result, singleTarget, root.uri?.fsPath, live);
+            this.applyResultsToChildren(root, run, result, singleTarget, root.uri?.fsPath, live, statusScope);
           } else if (root.uri) {
-            this.applyStatusToItem(root, run, result, singleTarget, root.uri.fsPath, live);
+            this.applyStatusToItem(root, run, result, singleTarget, root.uri.fsPath, live, statusScope);
           }
         },
         cancel: (root, run, live) =>
@@ -780,6 +788,7 @@ export class PlaywrightBddTestProvider {
   private createLiveProgress(
     run: vscode.TestRun,
     roots: readonly vscode.TestItem[],
+    statuses: Map<string, RunStatus>,
     fallbackTarget?: vscode.TestItem
   ): LiveTestRunProgress {
     return LiveTestRunProgress.create({
@@ -798,10 +807,20 @@ export class PlaywrightBddTestProvider {
       ...(fallbackTarget ? { fallbackTarget } : {}),
       onStatus: (item, status) => {
         if (status === "passed" || status === "failed") {
-          this.testStatusCache.set(item.id, status);
-        } else {this.testStatusCache.delete(item.id);}
+          statuses.set(item.id, status);
+        } else {statuses.delete(item.id);}
       },
     });
+  }
+
+  private createStatusScope() {
+    const statuses = new Map<string, RunStatus>();
+    const projection = new TestRunProjection(
+      statuses,
+      (item, result, filePath) => this.evidenceForItem(item, result, filePath),
+      (run, items) => this.appendSkipReasons(run, items)
+    );
+    return { statuses, projection };
   }
 
   /**
@@ -923,14 +942,15 @@ export class PlaywrightBddTestProvider {
     result: RunOutputResult,
     singleTarget: boolean,
     fallbackFeaturePath?: string,
-    live?: LiveTestRunProgress
+    live?: LiveTestRunProgress,
+    { statuses, projection } = this.statusScope
   ): void {
     if (this.sourceChangedDuringRun(result)) {
-      if (result.sourceInvalidated) {this.markSourceChanged(parent, run, result.error);}
-      else {this.markChangedItems(parent, run, result.error);}
+      if (result.sourceInvalidated) {this.markSourceChanged(parent, run, result.error, statuses);}
+      else {this.markChangedItems(parent, run, result.error, statuses);}
       return;
     }
-    this.runProjection.applyResultsToChildren(parent, run, result, singleTarget, fallbackFeaturePath, live);
+    projection.applyResultsToChildren(parent, run, result, singleTarget, fallbackFeaturePath, live);
   }
 
   private applyStatusToItem(
@@ -939,14 +959,15 @@ export class PlaywrightBddTestProvider {
     result: RunOutputResult,
     singleTarget: boolean,
     featurePath: string,
-    live?: LiveTestRunProgress
+    live?: LiveTestRunProgress,
+    { statuses, projection } = this.statusScope
   ): void {
     if (this.sourceChangedDuringRun(result)) {
-      if (result.sourceInvalidated) {this.markSourceChanged(item, run, result.error);}
-      else {this.markChangedItems(item, run, result.error);}
+      if (result.sourceInvalidated) {this.markSourceChanged(item, run, result.error, statuses);}
+      else {this.markChangedItems(item, run, result.error, statuses);}
       return;
     }
-    this.runProjection.applyStatusToItem(item, run, result, singleTarget, featurePath, live);
+    projection.applyStatusToItem(item, run, result, singleTarget, featurePath, live);
   }
 
   private sourceChangedDuringRun(result: RunOutputResult): boolean {
@@ -954,22 +975,32 @@ export class PlaywrightBddTestProvider {
   }
 
   /** A streamed pass belongs to the old source when the final snapshot check rejects it. */
-  private markSourceChanged(item: vscode.TestItem, run: vscode.TestRun, message: string | undefined): void {
+  private markSourceChanged(
+    item: vscode.TestItem,
+    run: vscode.TestRun,
+    message: string | undefined,
+    statuses: Map<string, RunStatus>
+  ): void {
     if (item.children.size > 0) {
-      item.children.forEach((child) => this.markSourceChanged(child, run, message));
+      item.children.forEach((child) => this.markSourceChanged(child, run, message, statuses));
     }
     run.failed(item, new vscode.TestMessage(message ??
       "The selected source changed while the test was running. Refresh Testing and run it again."));
-    this.testStatusCache.delete(item.id);
+    statuses.delete(item.id);
   }
 
-  private markChangedItems(item: vscode.TestItem, run: vscode.TestRun, message: string | undefined): void {
+  private markChangedItems(
+    item: vscode.TestItem,
+    run: vscode.TestRun,
+    message: string | undefined,
+    statuses: Map<string, RunStatus>
+  ): void {
     const version = this.sourceVersionFor(item);
     if (version !== undefined && item.uri && this.readSourceVersion(item.uri.fsPath) !== version) {
-      this.markSourceChanged(item, run, message);
+      this.markSourceChanged(item, run, message, statuses);
       return;
     }
-    item.children.forEach((child) => this.markChangedItems(child, run, message));
+    item.children.forEach((child) => this.markChangedItems(child, run, message, statuses));
   }
 
   /**
@@ -1044,15 +1075,16 @@ export class PlaywrightBddTestProvider {
     target?: { lineNumber?: number },
     sourceSnapshots?: readonly SourceSnapshot[]
   ): RunProgressSession {
+    const statusScope = this.statusScope;
     return beginExternalTestRun({
       controller: this.testController,
       filePath,
       lineNumber: target?.lineNumber,
       lineFor: (item) => this.scenarioByTestId.get(item.id)?.lineNumber,
-      createProgress: (run, roots, fallback) => this.createLiveProgress(run, roots, fallback),
+      createProgress: (run, roots, fallback) => this.createLiveProgress(run, roots, statusScope.statuses, fallback),
       ...(sourceSnapshots ? { isSourceCurrent: () => sourceSnapshotsCurrent(sourceSnapshots) } : {}),
       applyFinal: (run, result, live, roots) =>
-        this.applyExternalRunResultTo(run, filePath, result, target, live, roots),
+        this.applyExternalRunResultTo(run, filePath, result, target, live, roots, statusScope),
     });
   }
 
@@ -1060,7 +1092,7 @@ export class PlaywrightBddTestProvider {
   public async refreshExternalRunSource(filePath: string): Promise<void> {
     const uri = vscode.Uri.file(filePath);
     if (this.discoveredSources.get(filePath)?.version === this.readSourceVersion(filePath)) {return;}
-    if (this.canUpdateFeaturePresentationLocally(uri)) {
+    if (this.discoveredSources.has(filePath) && this.canUpdateFeaturePresentationLocally(uri)) {
       await this.onFeatureFileTouched(this.watcherGeneration, uri);
     } else if (this.discoveryLifecycle.hasCanonicalPresentation) {
       await this.discoverTests();
@@ -1086,14 +1118,17 @@ export class PlaywrightBddTestProvider {
     result: RunOutputResult,
     target?: { lineNumber?: number },
     live?: LiveTestRunProgress,
-    originalRoots?: readonly vscode.TestItem[]
+    originalRoots?: readonly vscode.TestItem[],
+    statusScope = this.statusScope
   ): void {
     this.appendRunOutput(run, result, undefined, filePath);
     if (this.sourceChangedDuringRun(result)) {
-      this.markExternalSourceChanged(originalRoots, filePath, target?.lineNumber, run, result.error);
+      this.markExternalSourceChanged(originalRoots, filePath, target?.lineNumber, run, result.error, statusScope.statuses);
       return;
     }
-    this.runProjection.applyExternalResult(this.testController.items, run, filePath, result, target, live);
+    if (statusScope === this.statusScope) {
+      statusScope.projection.applyExternalResult(this.testController.items, run, filePath, result, target, live);
+    }
   }
 
   /** Fail only the external exact target, never unrelated leaves that happened to retain a live pass. */
@@ -1102,17 +1137,18 @@ export class PlaywrightBddTestProvider {
     filePath: string,
     lineNumber: number | undefined,
     run: vscode.TestRun,
-    message: string | undefined
+    message: string | undefined,
+    statuses: Map<string, RunStatus>
   ): void {
     if (originalRoots !== undefined) {
-      for (const item of originalRoots) {this.markSourceChanged(item, run, message);}
+      for (const item of originalRoots) {this.markSourceChanged(item, run, message, statuses);}
       return;
     }
     const visit = (item: vscode.TestItem): boolean => {
       if (item.uri?.fsPath === filePath &&
         (lineNumber === undefined || this.lineFromId(item.id) === lineNumber ||
           item.range?.start.line === lineNumber - 1)) {
-        this.markSourceChanged(item, run, message);
+        this.markSourceChanged(item, run, message, statuses);
         return true;
       }
       let matched = false;
@@ -1165,6 +1201,16 @@ export class PlaywrightBddTestProvider {
     return this.scenarioByTestId;
   }
 
+  /** A local Testing tree patch leaves execution discovery dirty until the next consumer requests it. */
+  public get needsDiscoveryRefresh(): boolean {
+    return this.discoveryLifecycle.hasCanonicalPresentation && !this.discoveryLifecycle.discoveryFailed && !this.hasCurrentDiscovery;
+  }
+
+  public get hasCurrentDiscovery(): boolean {
+    return this.discoveryLifecycle.hasCanonicalSnapshot
+      && this.watchedDiscoveryKey === featureDiscovery(this.context.config.testFilePattern).key;
+  }
+
   public sourceVersionFor(item: vscode.TestItem): string | undefined {
     return this.itemSources.get(item)?.version;
   }
@@ -1179,7 +1225,7 @@ export class PlaywrightBddTestProvider {
 
   /** Last applied status for a test item id. Exposed for integration tests. */
   public getItemStatus(id: string): RunStatus | undefined {
-    return this.testStatusCache.get(id);
+    return this.statusScope.statuses.get(id);
   }
 
   /**
@@ -1247,6 +1293,8 @@ export class PlaywrightBddTestProvider {
       this.fileWatcher = undefined;
       this.configChangeSubscription?.dispose();
       this.configChangeSubscription = undefined;
+      this.foldersChangeSubscription?.dispose();
+      this.foldersChangeSubscription = undefined;
       this.discoveredTests.clear();
       this.testController.dispose();
     } catch (error) {

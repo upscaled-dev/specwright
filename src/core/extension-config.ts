@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { ConfigurationChangeListener } from "../types";
+import { DEFAULT_FEATURE_PATTERN, featurePatterns, type FeaturePatternSetting } from "../utils/feature-paths";
 
 const CONFIG_NAMESPACE = "playwrightBddRunner";
 const TRACEABILITY_PANEL_SETTING = "traceability.enablePanel";
@@ -107,8 +108,8 @@ export class ExtensionConfig {
     return this.config.get<boolean>("enableCodeLens", true);
   }
 
-  public get testFilePattern(): string {
-    return this.config.get<string>("testFilePattern", "**/*.feature");
+  public get testFilePattern(): FeaturePatternSetting {
+    return this.config.get<FeaturePatternSetting>("testFilePattern", DEFAULT_FEATURE_PATTERN);
   }
 
   public get parallelExecution(): boolean {
@@ -302,9 +303,8 @@ export class ExtensionConfig {
 
   public validate(): void {
     const errors: string[] = [];
-    if (!this.testFilePattern || this.testFilePattern.trim() === "") {
-      errors.push("testFilePattern cannot be empty");
-    }
+    try {featurePatterns(undefined, this.testFilePattern);}
+    catch (error) {errors.push(String(error));}
     if (!this.playwrightCommand || this.playwrightCommand.trim() === "") {
       errors.push("playwrightCommand cannot be empty");
     }

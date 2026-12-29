@@ -3,10 +3,11 @@ import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { ExtensionConfig } from "./extension-config";
 import { CacheEntry, DiscoveryOptions } from "../types";
-import { buildExcludeGlob, excludedDirFragments } from "../utils/discovery-excludes";
+import { featureDiscovery } from "../utils/feature-paths";
 
 export class TestDiscoveryManager {
   private cache = new Map<string, CacheEntry<string[]>>();
+  private readonly inFlight = new Map<string, symbol>();
   private readonly DEFAULT_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
   private readonly MAX_CACHE_SIZE = 100; // Maximum number of cache entries
   private logger: Logger;
@@ -29,12 +30,13 @@ export class TestDiscoveryManager {
   ): Promise<string[]> {
     const discoveryStartedAt = Date.now();
     const {
-      pattern = this.config.testFilePattern,
       maxCacheAge = this.DEFAULT_CACHE_TTL,
       forceRefresh = false,
     } = options;
 
-    const cacheKey = `discovery:${pattern}`;
+    const discovery = featureDiscovery(this.config.testFilePattern, options.pattern);
+    const cacheKey = discovery.key;
+    const ticket = Symbol();
 
     try {
       // Check cache first (unless force refresh is requested)
@@ -42,7 +44,6 @@ export class TestDiscoveryManager {
         const cached = this.cache.get(cacheKey);
         if (cached && Date.now() - cached.timestamp < maxCacheAge) {
           this.logger.debug("Using cached test discovery results", {
-            pattern,
             fileCount: cached.data.length,
             cacheAge: Date.now() - cached.timestamp,
             durationMs: Date.now() - discoveryStartedAt,
@@ -51,22 +52,27 @@ export class TestDiscoveryManager {
         }
       }
 
-      this.logger.info("Discovering test files", { pattern, forceRefresh });
+      this.logger.info("Discovering test files", { forceRefresh });
 
       // Perform file discovery
-      const files = await this.discoverFiles(pattern);
+      this.inFlight.set(cacheKey, ticket);
+      const uris = vscode.workspace.workspaceFolders?.length
+        ? await discovery.find((message) => this.logger.warn(message))
+        : [];
+      const files = uris.map((file) => file.fsPath);
 
       // Cache the results
-      this.cache.set(cacheKey, {
-        timestamp: Date.now(),
-        data: files,
-      });
+      if (this.inFlight.get(cacheKey) === ticket) {
+        this.cache.set(cacheKey, {
+          timestamp: Date.now(),
+          data: files,
+        });
+      }
 
       // Cleanup old cache entries if we exceed max size
       this.cleanupCache();
 
       this.logger.info("Test discovery completed", {
-        pattern,
         fileCount: files.length,
         durationMs: Date.now() - discoveryStartedAt,
       });
@@ -74,46 +80,12 @@ export class TestDiscoveryManager {
       return files;
     } catch (error) {
       this.logger.error("Failed to discover test files", {
-        pattern,
         error: errMsg(error),
         durationMs: Date.now() - discoveryStartedAt,
       });
       throw error;
-    }
-  }
-
-  /**
-   * Discover files using VS Code workspace API
-   */
-  private async discoverFiles(pattern: string): Promise<string[]> {
-    try {
-      const workspaceFolders = vscode.workspace.workspaceFolders;
-      if (!workspaceFolders || workspaceFolders.length === 0) {
-        this.logger.warn("No workspace folders found for test discovery");
-        return [];
-      }
-
-      const files: string[] = [];
-
-      for (const folder of workspaceFolders) {
-        const relativePattern = new vscode.RelativePattern(folder, pattern);
-        const foundFiles = await vscode.workspace.findFiles(
-          relativePattern,
-          // Generated specs and report/results dirs can contain copies of executed
-          // feature content; those must never surface as tests in the Explorer.
-          buildExcludeGlob(excludedDirFragments(folder.uri))
-        );
-
-        files.push(...foundFiles.map((file) => file.fsPath));
-      }
-
-      return files;
-    } catch (error) {
-      this.logger.error("Failed to discover files", {
-        pattern,
-        error: errMsg(error),
-      });
-      throw error;
+    } finally {
+      if (this.inFlight.get(cacheKey) === ticket) {this.inFlight.delete(cacheKey);}
     }
   }
 
@@ -165,6 +137,7 @@ export class TestDiscoveryManager {
   public clearCache(): void {
     const cacheSize = this.cache.size;
     this.cache.clear();
+    this.inFlight.clear();
     this.logger.info("Cache cleared", { previousSize: cacheSize });
   }
 

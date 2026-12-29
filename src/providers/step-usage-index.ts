@@ -4,13 +4,9 @@ import { Logger } from "../utils/logger";
 import { errMsg } from "../utils/text";
 import { ParsedStepDefWithFile, StepResolver, UnmatchedStep } from "./step-resolver";
 import { computeSkipRanges } from "./feature-skip-ranges";
-import {
-  isUnderExcludedDir,
-  workspaceExcludeFragments,
-  workspaceExcludeGlob,
-} from "../utils/discovery-excludes";
+import { featureDiscovery } from "../utils/feature-paths";
 
-const DEFAULT_FEATURE_PATTERN = "**/*.feature";
+const FEATURE_READ_BATCH = 32;
 
 export interface StepUsage {
   featurePath: string;
@@ -64,7 +60,7 @@ export class StepUsageIndex implements vscode.Disposable {
   }
 
   private currentDiscoveryKey(): string {
-    return JSON.stringify([this.resolveFeaturePattern(), this.stepResolver.discoveryKey(this.config.stepDefinitionPaths)]);
+    return JSON.stringify([featureDiscovery(this.config.testFilePattern).key, this.stepResolver.discoveryKey(this.config.stepDefinitionPaths)]);
   }
 
   public reconcileDiscovery(): void {
@@ -183,14 +179,17 @@ export class StepUsageIndex implements vscode.Disposable {
   }
 
   private async scanWorkspace(generation: number): Promise<void> {
-    const featurePattern = this.resolveFeaturePattern();
+    const discovery = featureDiscovery(this.config.testFilePattern);
     // Apply changes during enumeration before reading any feature against the new definitions.
     const changes = new Map<string, vscode.Uri | undefined>();
+    const pending = new Map<string, vscode.Uri>();
     let listing = true;
-    this.installFeatureWatcher(featurePattern, (path, uri) => {
+    this.watchers.push(discovery.watch((kind, uri) => {
       if (generation !== this.generation) {return;}
-      if (listing) {changes.set(path, uri); return;}
-      if (uri) {
+      const path = uri.fsPath;
+      if (listing) {changes.set(path, kind === "delete" ? undefined : uri); return;}
+      pending.delete(path);
+      if (kind !== "delete") {
         this.indexFeatureFile(uri, true).catch((error: unknown) => this.logger.warn(errMsg(error)));
       } else {
         this.finishRead(path);
@@ -199,7 +198,7 @@ export class StepUsageIndex implements vscode.Disposable {
         this.unmatchedByFeature.delete(path);
         this._onDidChangeUsages.fire();
       }
-    });
+    }));
     this.watchers.push(this.stepResolver.watchStepFiles(this.config.stepDefinitionPaths, () => {
       if (generation === this.generation) {this.invalidateAll();}
     }));
@@ -218,7 +217,10 @@ export class StepUsageIndex implements vscode.Disposable {
 
     let uris: vscode.Uri[] = [];
     try {
-      uris = await vscode.workspace.findFiles(featurePattern, workspaceExcludeGlob());
+      uris = await discovery.find((message) => {
+        this.scanFailed = true;
+        this.logger.warn(message);
+      });
     } catch (error) {
       if (generation !== this.generation) {return;}
       this.scanFailed = true;
@@ -226,13 +228,22 @@ export class StepUsageIndex implements vscode.Disposable {
     }
     if (generation !== this.generation) {return;}
     listing = false;
-    const files = new Map(uris.map((uri) => [uri.fsPath, uri]));
+    for (const uri of uris) {pending.set(uri.fsPath, uri);}
     for (const [path, uri] of changes) {
-      if (uri) {files.set(path, uri);}
-      else {files.delete(path);}
+      if (uri) {pending.set(path, uri);}
+      else {pending.delete(path);}
     }
     changes.clear();
-    await Promise.all(Array.from(files.values(), (uri) => this.indexFeatureFile(uri, false)));
+    let batch: Promise<void>[] = [];
+    for (const [path, uri] of pending) {
+      pending.delete(path);
+      batch.push(this.indexFeatureFile(uri, false));
+      if (batch.length < FEATURE_READ_BATCH) {continue;}
+      await Promise.all(batch);
+      if (generation !== this.generation) {pending.clear(); return;}
+      batch = [];
+    }
+    await Promise.all(batch);
     if (generation === this.generation) {this._onDidChangeUsages.fire();}
   }
 
@@ -295,25 +306,6 @@ export class StepUsageIndex implements vscode.Disposable {
     return { entries, unmatched: unmatchedSteps };
   }
 
-  private installFeatureWatcher(pattern: string, update: (path: string, uri?: vscode.Uri) => void): void {
-    if (this.disposed) {return;}
-    const excluded = workspaceExcludeFragments();
-    const isIgnored = (uri: vscode.Uri): boolean =>
-      isUnderExcludedDir(uri.fsPath, excluded);
-    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
-    const refresh = (uri: vscode.Uri): void => {
-      if (isIgnored(uri)) {return;}
-      update(uri.fsPath, uri);
-    };
-    watcher.onDidChange(refresh);
-    watcher.onDidCreate(refresh);
-    watcher.onDidDelete((uri) => {
-      if (isIgnored(uri)) {return;}
-      update(uri.fsPath);
-    });
-    this.watchers.push(watcher);
-  }
-
   private invalidateAll(): void {
     if (this.disposed) {return;}
     this.stepResolver.invalidateFileList();
@@ -335,8 +327,4 @@ export class StepUsageIndex implements vscode.Disposable {
     this.scanFailed = false;
   }
 
-  private resolveFeaturePattern(): string {
-    const raw = this.config.testFilePattern;
-    return raw && raw.trim() !== "" ? raw : DEFAULT_FEATURE_PATTERN;
-  }
 }

@@ -171,9 +171,9 @@ function makeConfig(initial?: Partial<TraceabilityConfigState>): {
 }
 
 interface FakeWatcher {
-  onDidCreate: (listener: () => void) => { dispose: () => void };
-  onDidChange: (listener: () => void) => { dispose: () => void };
-  onDidDelete: (listener: () => void) => { dispose: () => void };
+  onDidCreate: (listener: (uri: vscode.Uri) => void) => { dispose: () => void };
+  onDidChange: (listener: (uri: vscode.Uri) => void) => { dispose: () => void };
+  onDidDelete: (listener: (uri: vscode.Uri) => void) => { dispose: () => void };
   dispose: ReturnType<typeof vi.fn>;
   fireCreate: () => void;
   fireChange: () => void;
@@ -256,10 +256,11 @@ function build(
   subsystem.rebuildDebounceMs = 0;
   const created: FakeWatcher[] = [];
   vi.spyOn(vscode.workspace, "createFileSystemWatcher").mockImplementation(() => {
-    let create: (() => void) | undefined;
-    let change: (() => void) | undefined;
-    let recordedChange: (() => void) | undefined;
-    let deleted: (() => void) | undefined;
+    const file = vscode.Uri.file("/workspace/checkout.feature");
+    let create: ((uri: vscode.Uri) => void) | undefined;
+    let change: ((uri: vscode.Uri) => void) | undefined;
+    let recordedChange: ((uri: vscode.Uri) => void) | undefined;
+    let deleted: ((uri: vscode.Uri) => void) | undefined;
     const watcher: FakeWatcher = {
       onDidCreate: (listener) => {create = listener; return { dispose: () => {create = undefined;} };},
       onDidChange: (listener) => {
@@ -269,10 +270,10 @@ function build(
       },
       onDidDelete: (listener) => {deleted = listener; return { dispose: () => {deleted = undefined;} };},
       dispose: vi.fn(),
-      fireCreate: () => create?.(),
-      fireChange: () => change?.(),
-      replayChange: () => recordedChange?.(),
-      fireDelete: () => deleted?.(),
+      fireCreate: () => create?.(file),
+      fireChange: () => change?.(file),
+      replayChange: () => recordedChange?.(file),
+      fireDelete: () => deleted?.(file),
     };
     created.push(watcher);
     return watcher as unknown as vscode.FileSystemWatcher;

@@ -394,7 +394,7 @@ export class FeatureParser {
       const allRows = outline.examplesBlocks.reduce((sum, b) => sum + b.data.length, 0);
       if (allRows === 0) {
         this.logger.warn(
-          `Scenario Outline '${outline.scenario.name}' has no Examples rows; it will appear in the Test Explorer but cannot be run.`
+          `Scenario Outline at line ${outline.scenario.lineNumber} needs an Examples row to run from the Test Explorer.`
         );
         const stubScenario: OutlineStub = {
           name: outline.scenario.name,

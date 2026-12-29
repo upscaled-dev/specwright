@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Use a list of feature globs per workspace folder. Testing watches the same paths it discovers, including overlapping globs. In Framework Map, choose **Scan paths** to inspect part of a folder without replacing the full map. Size errors identify the file and distinguish individual files from combined source.
+- Framework Map opens on demand. Focus on one discovered scenario or example, or scan the selected workspace folder. Cancel a scan without losing the previous map. Refresh reuses unchanged feature files in the open panel. An optional local cache opens read-only until you refresh.
+- Save and cache large Framework Maps using compact JSON. Full exports use portable JSON. Hide steps, step definitions, hooks or fixtures and select a step to highlight its path. Select **Show logs** to inspect scan timing, file counts and snapshot sizes.
+
+### Fixed
+
+- Refresh the focused scenario after a different feature file changes. If the selected scenario changes, choose it again before opening its source.
+- Mark previous Testing results as outdated when feature paths or workspace folders change. A replacement scenario at the same line no longer inherits a current pass from an earlier run.
+
 ## [0.14.1] - 2026-12-30
 
 ### Changed
