@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-30
+
 ### Changed
 
 - Use a list of feature globs per workspace folder. Testing watches the same paths it discovers, including overlapping globs. In Framework Map, choose **Scan paths** to inspect part of a folder without replacing the full map. Size errors identify the file and distinguish individual files from combined source.
