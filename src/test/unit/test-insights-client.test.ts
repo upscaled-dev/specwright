@@ -72,6 +72,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
   const originalFolders = folders.workspaceFolders;
   folders.workspaceFolders = [{ uri: vscode.Uri.file(directory), index: 0, name: "checkout" }];
   const configuration = vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+    get: (_key: string, fallback: unknown) => fallback,
     inspect: () => ({ globalValue: 0, workspaceValue: 1 }),
   } as unknown as vscode.WorkspaceConfiguration);
   const posted: unknown[] = [];
@@ -308,8 +309,18 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     const today = utcDay(Date.now());
     const period = { from: today, through: today };
     receive?.({ type: "ready" });
+    const exportDialogs = saveDialog.mock.calls.length;
+    receive?.({ type: "csv", period });
     receive?.({ type: "report", period: { from: "", through: today } });
     await vi.waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: "error", message: "Choose both dates." })));
+    posted.length = 0;
+    receive?.({ type: "report", period });
+    await vi.waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ type: "report", period })));
+    for (const other of [{ ...period, from: "1900-01-01" }, { ...period, through: "2099-01-01" }, { ...period, runId: "different-run" }]) {
+      receive?.({ type: "csv", period: other });
+      expect(saveDialog).toHaveBeenCalledTimes(exportDialogs);
+      await Promise.resolve();
+    }
     external.mockResolvedValueOnce(false);
     saveDialog.mockResolvedValueOnce(vscode.Uri.file(path.join(directory, "print-fallback.html")));
     receive?.({ type: "pdf", period });

@@ -8,7 +8,7 @@ Open **Specwright > Automation > Framework Map** in a trusted local workspace. I
 2. Keep the app's step definition paths and any shared steps it uses. Select **Scan selected paths**. The map still follows imports and reads the root Playwright setup. Leaving out a step path can make a definition appear missing.
 3. Select a step and open its file and line. Search, usage counts and **Refresh** apply to the selected paths. Reopen **Scan paths** to change them. Choose **Scan folder** to restore the full map and enable storage and exports.
 
-This selection lasts only in the open map. It leaves Testing, workspace settings, the saved graph and the local cache unchanged. To configure several feature paths for the whole workspace, set [testFilePattern](settings.md#execution) to a JSON list of globs, one per entry.
+This selection lasts only in the open map. It leaves Testing, workspace settings, the saved graph and the local cache unchanged. To configure several feature paths for the whole workspace, use **Add Item** under **Test File Pattern** in Specwright Settings. See [Select feature directories in a monorepo](settings.md#select-feature-directories-in-a-monorepo).
 
 ## Follow a scenario
 

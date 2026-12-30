@@ -123,6 +123,19 @@ Choose **Workspace > Story Explorer** or **Workspace > Coverage** in the Specwri
 
 The form adds missing tags and keeps existing mappings. It never creates Jira issues, changes Xray coverage or publishes a run. Run selection checkboxes control execution separately.
 
+### Match your Jira title format
+
+1. Open a story in **Story Explorer** and choose **Load Jira details**.
+2. In **Jira title pattern**, choose **Scan & suggest** to infer a regular expression from the loaded field, or type your own. The expression matches a whole line and needs a named `title` capture. For lines such as `[AC07] Confirm the seat`, try `^\[AC(?<id>[0-9]+)\] (?<title>.+)$`.
+3. Choose **Preview pattern** to check the actual Jira lines, captured titles, normalized IDs and skipped matches. For a title-only expression such as `^Scenario: (?<title>.+)$`, enter a unique stable ID in each match you want to link. Repeated titles need explicit unique IDs in Jira. Lookaround and backreferences are unsupported.
+4. Choose **Apply pattern** to save the expression in this VS Code workspace for the displayed Jira site, project and field. Built-in criteria remain available. Open **Link to acceptance criterion** to use the new IDs. Title-only assignments are specific to the story and exact captured title. If the title changes, assign its stable ID again.
+
+Suggestions for plain-text numbered lists leave the list number out of the ID. Assign a stable ID in the preview so renumbering the list keeps the same links.
+
+Applying a different expression removes title-only assignments from the previous expression for that scope. Choose **Reset pattern** to remove the saved expression and its assignments and restore built-in parsing.
+
+If the field and expression exceed the matching limit, narrow the expression or field and try again. After saving a pattern, another previously loaded story may prompt you to choose **Load Jira details** to apply it there.
+
 ### How the tags work
 
 A requirement tag links a test to a story. Add a stable criterion ID when the test also verifies a specific acceptance criterion.
@@ -146,7 +159,7 @@ And the order is confirmed
 ```
 ````
 
-For story `SHOP-142`, `AC1-`, `AC1 -`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Criteria without an explicit ID are skipped. An ID with no text on its line is also skipped unless a Given, When or Then step follows `AC1:` or `AC1-`. The Jira notice lists the skipped IDs. Criteria in Jira task and decision lists can be linked, but their review status stays **Baseline unknown**.
+For story `SHOP-142`, `AC1-`, `AC1 -`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Built-in parsing skips criteria without an explicit ID. An ID with no text on its line is also skipped unless a Given, When or Then step follows `AC1:` or `AC1-`. The Jira notice lists the skipped IDs. Criteria in Jira task and decision lists can be linked, but their review status stays **Baseline unknown**.
 
 If the loaded Jira text has no unique match for a criterion you already tagged, Specwright keeps listing its tests under **Local mapping, no unique match found in Jira** and counts these mappings in the Jira notice. They do not count as Jira criteria and cannot be chosen for new links.
 
@@ -155,6 +168,10 @@ If the loaded Jira text has no unique match for a criterion you already tagged, 
 - **Xray Cloud** also uses [synced test links](traceability.md#tag-scenarios-in-your-feature-files) when a test such as `@TEST_SHOP-6` resolves uniquely and the same site's metadata is current and complete. A test linked only to the parent story supplies no evidence about individual criteria. Text IDs such as `AC-CARD` exist only in Specwright. For criterion coverage inside Xray, use Jira subtasks configured as requirements and link the Xray tests to them. Story Explorer does not import arbitrary Jira issue links.
 
 Opening the views uses local data. Loading Jira details is read-only and keeps up to 50 stories in the open panel, with up to 200 criteria per story. Close the panel to clear these details. If Jira is unavailable, local tags remain usable.
+
+If **Load Jira details** reports missing credentials or HTTP 401, open the Jira Cloud card under **Settings > Connections** in Specwright. Choose **Connect or update** to save credentials or **Test connection** to check the saved account. For HTTP 403, check whether that account can view the issue. For HTTP 404, check the site and issue key as well as account access.
+
+**Jira story loaded. No explicit criteria matched.** means the story read succeeded. Check the field selected by `playwrightBddRunner.stories.criteriaField` for stable IDs such as `AC1: Title` or `AC-CARD: Title`. If you use subtasks, check the exact issue type name against `playwrightBddRunner.stories.criterionType`.
 
 **Coverage** distinguishes a mapping gap from a mapped test with incomplete evidence. Open a criterion to see its tests. Choose individual examples and select **Run selected**. Selections persist across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
 

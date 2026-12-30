@@ -1,5 +1,6 @@
 import { canReviewCriterion, criterionLabel, type StoryAction, type StoryCriterion, type StoryRow, type StorySummary, type StoryView } from "./story-protocol";
 import { installStoryLinkForm } from "./story-link-form";
+import { installStoryTitlePattern } from "./story-title-pattern";
 
 const vscode = acquireVsCodeApi();
 
@@ -21,6 +22,7 @@ function post(action: StoryAction): void {
 }
 
 const renderLinkForm = installStoryLinkForm(post);
+const renderTitlePattern = installStoryTitlePattern(post);
 
 function cell(row: HTMLTableRowElement, value = ""): HTMLTableCellElement {
   const node = row.insertCell();
@@ -86,7 +88,7 @@ function renderStory(row: HTMLTableRowElement, story: StorySummary): void {
   if (story.title) {appendText(summary, "strong", story.title);}
   appendText(summary, story.title ? "small" : "span", story.criteria > 0
     ? `${story.criteria - story.unmapped} of ${count(story.criteria, "criterion", "criteria")} mapped`
-    : "No explicit criteria");
+    : "No known criteria");
   showStaleDetails(summary, story.key);
   cell(row, count(story.total, "test"));
   evidenceSummary(cell(row), story.total, story.passed, story.failed, "No linked tests");
@@ -221,8 +223,7 @@ function renderDetail(view: DetailView): void {
   element("criterion-field").hidden = criteria.length === 0;
   const selectedCriterion = view.criteria.find((item) => item.id === view.criterion);
   const jiraCriterion = !!selectedCriterion?.evidence;
-  const criterionNote = criteria.length === 0 ? "No explicit acceptance criteria for this story."
-    : selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion."
+  const criterionNote = selectedCriterion?.total === 0 ? "Mapping gap. No test is explicitly linked to this criterion."
     : selectedCriterion?.unlisted ? "Jira does not define this ID or defines it more than once, and the linked tests keep their tags."
     : jiraCriterion && view.staleStories?.includes(view.story.key) ? "Reload Jira details before reviewing this criterion."
     : jiraCriterion ? "Review each linked test against the loaded Jira criterion, then rerun it to update coverage." : "";
@@ -244,6 +245,7 @@ function render(view: StoryView): void {
   element("story-browser").hidden = view.form !== undefined;
   button("refresh").hidden = view.form !== undefined;
   renderLinkForm(view);
+  renderTitlePattern(view);
   if (view.form) {
     if (!previous?.form) {
       linkReturnFocus = focusKey ?? (active instanceof HTMLElement ? active : undefined);

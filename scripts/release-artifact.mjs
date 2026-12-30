@@ -14,7 +14,7 @@ const CONTENTS_PATH = resolve(SCRIPT_DIR, "package-contents.json");
 const VSCE_PATH = resolve(REPO_ROOT, "node_modules", "@vscode", "vsce", "vsce");
 const DIST_DIR = resolve(REPO_ROOT, "dist");
 const REQUIRED_SBOM_COMPONENTS = [
-  "@babel/parser", "@cucumber/cucumber-expressions", "@cucumber/tag-expressions", "@vscode/codicons", "marked", "minisearch",
+  "@babel/parser", "@cucumber/cucumber-expressions", "@cucumber/tag-expressions", "@vscode/codicons", "marked", "minisearch", "re2js",
 ];
 
 // git resolves to git.exe and spawns directly on every platform. npm is a .cmd shim

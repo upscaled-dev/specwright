@@ -8,7 +8,7 @@ import { DAY_MS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
   type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
 } from "../webview/test-insights-protocol";
 
-type HistoryOperation = "capture" | "import" | "prune" | "temporary";
+type HistoryOperation = "capture" | "import" | "scan" | "prune" | "temporary";
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_RUNS = 2_000;
@@ -100,9 +100,9 @@ export class TestInsightsHistory {
     });
   }
 
-  private noteFailure(operation: HistoryOperation, message: string, error?: unknown): void {
+  private noteFailure(operation: HistoryOperation, message: string, error?: unknown, quiet = operation === "scan"): void {
     this.failures.set(operation, message);
-    this.reportFailure(message, error);
+    if (!quiet) {this.reportFailure(message, error);}
   }
 
   public async dispose(): Promise<void> {
@@ -125,14 +125,16 @@ export class TestInsightsHistory {
     return days > 0 && run.startedAt + run.elapsedMs < this.now() - days * DAY_MS;
   }
 
-  public async record(run: InsightReportRun): Promise<"recorded" | "duplicate" | "rejected"> {
-    const operation = run.origin === "imported" ? "import" : "capture";
+  public async record(run: InsightReportRun, scanSignal?: AbortSignal): Promise<"recorded" | "duplicate" | "rejected"> {
+    const operation = scanSignal ? "scan" : run.origin === "imported" ? "import" : "capture";
     let outcome: "recorded" | "duplicate" | "rejected" = "rejected";
     try {
       outcome = await this.serial(async () => {
+        scanSignal?.throwIfAborted();
         if (!this.directory) {throw new Error("Workspace storage is unavailable.");}
         const payload = JSON.stringify(run);
         const { bytes, files, entries } = await this.scan();
+        scanSignal?.throwIfAborted();
         if (run.importFingerprint && entries.some(({ summary }) => summary.importFingerprint === run.importFingerprint)) {
           return "duplicate";
         }
@@ -142,7 +144,7 @@ export class TestInsightsHistory {
           throw new Error("An imported report ID conflicts with existing history.");
         }
         if (files >= MAX_RUNS || bytes + Buffer.byteLength(payload) > MAX_BYTES) {
-          if (operation === "import") {this.noteFailure(operation, `Import failed. ${CAPACITY}`);}
+          if (operation !== "capture") {this.noteFailure(operation, `Import failed. ${CAPACITY}`);}
           else if (this.capacityReported) {this.failures.set(operation, CAPACITY);}
           else {
             this.capacityReported = true;
@@ -154,7 +156,9 @@ export class TestInsightsHistory {
         const temporary = path.join(this.directory, `.${randomUUID()}.tmp`);
         let committed = false;
         try {
+          scanSignal?.throwIfAborted();
           await fs.writeFile(temporary, payload, { flag: "wx", mode: 0o600 });
+          scanSignal?.throwIfAborted();
           if (run.importFingerprint) {
             try {
               await fs.link(temporary, path.join(this.directory, `${run.id}.json`));
@@ -175,13 +179,14 @@ export class TestInsightsHistory {
             await fs.rm(temporary, { force: true });
           } catch (error) {
             if (!committed) {throw error;}
-            this.noteFailure("temporary", "Test Insights saved a run but could not remove a temporary file.", error);
+            this.noteFailure("temporary", "Test Insights saved a run but could not remove a temporary file.", error, !!scanSignal);
           }
         }
         return "recorded";
       });
     } catch (error) {
-      this.noteFailure(operation, operation === "import" ? "Test Insights could not save the imported report."
+      if (scanSignal?.aborted) {return "rejected";}
+      this.noteFailure(operation, operation !== "capture" ? "Test Insights could not save the imported report."
         : "Test Insights could not save this run.", error);
     }
     if (outcome !== "rejected") {this.failures.delete(operation);}
@@ -228,6 +233,7 @@ export class TestInsightsHistory {
           runs.push(run);
         } catch {
           this.scanFailure = "Some Test Insights history could not be read.";
+          throw new Error(this.scanFailure);
         }
       }
       return runs;

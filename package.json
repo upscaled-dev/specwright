@@ -30,6 +30,7 @@
         "playwrightBddRunner.featuresGenDir",
         "playwrightBddRunner.workingDirectory",
         "playwrightBddRunner.testFilePattern",
+        "playwrightBddRunner.testInsights.reportPaths",
         "playwrightBddRunner.parallelExecution",
         "playwrightBddRunner.maxParallelProcesses",
         "playwrightBddRunner.reporter",
@@ -183,12 +184,8 @@
           },
           "playwrightBddRunner.testFilePattern": {
             "order": 60,
-            "type": [
-              "string",
-              "array"
-            ],
+            "type": "array",
             "scope": "resource",
-            "maxLength": 2048,
             "minItems": 1,
             "maxItems": 64,
             "items": {
@@ -196,8 +193,10 @@
               "minLength": 1,
               "maxLength": 2048
             },
-            "default": "**/*.feature",
-            "description": "Glob or list of globs for feature files, relative to each workspace folder. Enter separate globs as a JSON array."
+            "default": [
+              "**/*.feature"
+            ],
+            "description": "Glob patterns for feature files, relative to each workspace folder. Add one item per glob."
           },
           "playwrightBddRunner.parallelExecution": {
             "order": 70,
@@ -493,6 +492,19 @@
             "maximum": 3650,
             "default": 30,
             "description": "Days to keep local Test Insights history. Set to 0 to keep it until you delete it yourself. Workspace settings cannot change this value."
+          },
+          "playwrightBddRunner.testInsights.reportPaths": {
+            "order": 20,
+            "type": "array",
+            "scope": "resource",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            },
+            "default": [],
+            "description": "Workspace-relative Playwright JSON report paths or globs to scan in trusted local folders. Add one item per path or glob, such as reports/**/*.json. An empty list disables automatic scanning."
           }
         }
       },
@@ -1636,7 +1648,8 @@
     "@cucumber/tag-expressions": "9.1.0",
     "@vscode/codicons": "^0.0.46-24",
     "marked": "^18.1.0",
-    "minisearch": "7.3.0"
+    "minisearch": "7.3.0",
+    "re2js": "2.13.1"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.2.3",

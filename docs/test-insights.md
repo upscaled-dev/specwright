@@ -20,7 +20,19 @@ Test Insights opens to the latest seven calendar days ending on the most recent 
 
 ## Custom reporters and runners
 
-Test Insights records the Playwright results received through Specwright's Run and Debug commands. By default, Specwright overrides configured Playwright reporters with its JSON reporter for result mapping. To keep configured reporters, enable `playwrightBddRunner.useConfigReporters` and include a bare `['json']` entry without `outputFile` so Specwright can read its JSON result file alongside custom reporters. A custom `playwrightBddRunner.playwrightCommand` wrapper must forward command-line arguments and environment variables to Playwright. When neither the JSON output file nor parseable Playwright JSON on stdout is available, live reporting may still recover partial results but marks the run incomplete and reports a mapping failure. Results run outside Specwright's Run or Debug commands are not recorded automatically.
+Test Insights records the Playwright results received through Specwright's Run and Debug commands. By default, Specwright overrides configured Playwright reporters with its JSON reporter for result mapping. To keep configured reporters, enable `playwrightBddRunner.useConfigReporters` and include a bare `['json']` entry without `outputFile` so Specwright can read its JSON result file alongside custom reporters. A custom `playwrightBddRunner.playwrightCommand` wrapper must forward command-line arguments and environment variables to Playwright. When neither the JSON output file nor parseable Playwright JSON on stdout is available, live reporting may still recover partial results but marks the run incomplete and reports a mapping failure.
+
+### Scan report locations
+
+1. Open **Specwright > Quality > Test Insights** and select **Report locations**.
+2. In Settings, choose **Workspace** or a folder in a multi-root workspace. Under **Report Paths**, select **Add Item**, enter a workspace-relative path such as `reports/playwright.json` or a glob such as `test-results/reports/**/*.json`, and select **OK**.
+3. Return to Test Insights. Specwright scans the selected paths when it starts or when you change them, then watches for new and updated reports in trusted local folders. Select **Scan reports** to check the configured paths again and see how many reports were imported, skipped or rejected.
+
+The list starts empty. Use separate entries for separate paths with `/` between directories. Each scan checks up to 100 files across up to 64 configured paths and globs. Scan folders can include `test-results` and `playwright-report` when they contain Playwright JSON. Use a narrow glob to avoid matching unrelated files. An incomplete file can be read after the next write or when you select **Scan reports** again. Clear the list to stop monitoring the paths. The saved runs remain in history.
+
+Automatic scans keep your selected run in view. If a date preset would move past that run, Test Insights keeps the current dates as a custom period. Exports become available after the refreshed report loads. If the refresh fails, select **Scan reports** or change the report period to retry.
+
+Scanned reports use the **Imported** label and share duplicate detection with manual imports. A run captured by Specwright and a separately imported export of the same run can both appear in the history. If you delete an imported run from Test Insights, a later scan can import its report again while the file remains at a configured location.
 
 ## Import a Playwright report
 

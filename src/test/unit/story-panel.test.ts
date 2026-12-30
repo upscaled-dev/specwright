@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
+import { RE2JS } from "re2js";
 import type { DefectRun } from "../../defects/defect-history";
 import { retainImpactAnalysis, type ImpactRunReview, type ImpactStoryScope } from "../../impact-analysis/run-review";
 import { storyCatalog } from "../../stories/story-catalog";
@@ -215,14 +216,19 @@ async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
   const show = (): void => {
     dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: h.view() }));
   };
-  const act = async (input: () => void): Promise<void> => {
+  const queue = (input: () => void) => {
     const before = posted.length;
     input();
     expect(posted).toHaveLength(before + 1);
-    await h.host.__receive(posted.at(-1));
-    show();
+    const message = posted.at(-1);
+    return async (): Promise<void> => {
+      await h.host.__receive(message);
+      show();
+    };
   };
+  const act = (input: () => void): Promise<void> => queue(input)();
   const click = (selector: string) => act(() => find(selector).click());
+  const queueClick = (selector: string) => queue(() => find(selector).click());
   const select = (selector: string, value: string) => act(() => {
     const dropdown = find<HTMLSelectElement>(selector);
     dropdown.value = value;
@@ -233,6 +239,22 @@ async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
     query.value = value;
     query.dispatchEvent(new dom.window.Event("input"));
   });
+  const fill = (selector: string, value: string): void => {
+    const field = find<HTMLInputElement>(selector);
+    field.value = value;
+    field.dispatchEvent(new dom.window.Event("input"));
+  };
+  const editIds = async (fields: readonly [selector: string, value: string][]): Promise<void> => {
+    const before = posted.length;
+    for (const [selector, value] of fields) {
+      fill(selector, value);
+    }
+    expect(posted).toHaveLength(before + fields.length);
+    for (const message of posted.slice(before)) {
+      await h.host.__receive(message);
+      show();
+    }
+  };
   const ready = async (): Promise<void> => {
     expect(posted[0]).toEqual({ type: "ready" });
     const before = h.host.webview.__posted.length;
@@ -240,10 +262,52 @@ async function mountStoryPanel(h: Awaited<ReturnType<typeof open>>) {
     expect(h.host.webview.__posted).toHaveLength(before + 1);
     show();
   };
-  return { click, select, search, ready, find, show, document, close: () => dom.window.close() };
+  const submitPattern = () => act(() => {
+    const input = find("#title-pattern");
+    for (const key of ["Tab", "Enter"]) {input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key }));}
+  });
+  return { click, queueClick, select, search, fill, editIds, ready, find, show, document, submitPattern, close: () => dom.window.close() };
 }
 
 describe("Story Explorer", () => {
+  it("drops stale related stories and leaves a reloaded title unassigned after it changes", async () => {
+    const h = await open();
+    const transport = vi.fn(async (url: string) => Response.json({
+      key: /SHOP-\d+/u.exec(url)?.[0], fields: { summary: "Receipts", description: "Scenario: Deliver receipt" },
+    }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-143"]');
+      await page.click("#jira");
+      transport.mockResolvedValueOnce(Response.json({ key: "SHOP-143", fields: {} }));
+      await page.click("#jira");
+      expect(page.find("#jira-notice").textContent).toContain("stale");
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      page.fill("#title-pattern", "^Scenario: (?<title>.+)$");
+      await page.submitPattern();
+      await page.editIds([["#pattern-preview input", "SEND"]]);
+      await page.click("#apply-pattern");
+      expect(page.find("#criterion").textContent).toContain("Deliver receipt");
+      await page.click("#preview-pattern");
+      await page.editIds([["#pattern-preview input", "MAIL"]]);
+      await page.click("#apply-pattern");
+      expect(page.find("#criterion option[value='AC-MAIL']").textContent).toContain("Deliver receipt");
+      transport.mockResolvedValueOnce(Response.json({ key: "SHOP-142", fields: { summary: "Receipts", description: "Scenario: Revoke receipt" } }));
+      await page.click("#jira");
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("Needs a stable ID");
+      expect(page.find("#criterion").textContent).not.toContain("Revoke receipt");
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      expect(page.find("#title-pattern-editor").hidden).toBe(true);
+      expect(page.find("#jira-notice").textContent).not.toContain("stale");
+    } finally {page.close();}
+  });
+
   it("opens saved impact runs from the matching story and prevents unrelated story access", async () => {
     const file = writeTempFeature(feature);
     const root = path.dirname(file);
@@ -298,6 +362,7 @@ describe("Story Explorer", () => {
       await page.click("#jira");
       await page.select("#criterion", "AC-CARD");
       expect(page.find("#heading").textContent).toContain("Card authorization");
+      expect(page.find<HTMLSelectElement>("#criterion").selectedOptions[0]?.textContent).toContain("Authorize a funded card");
       await page.click('[aria-label^="Review criterion link for Authorize Visa"]');
       await page.click("#review-save");
       recordPassedScenarios(h);
@@ -332,17 +397,454 @@ describe("Story Explorer", () => {
     }
   });
 
-  it.each(["criterion limit", "invalid field", "Jira refusal"])("shows safe guidance after an initial %s failure in detail and the link form", async failure => {
+  it("explains a successful Jira load with no matched criteria in detail and the link form", async () => {
+    const h = await open();
+    vi.spyOn(h.shared.config, "storyCriteriaField", "get").mockReturnValue("customfield_17420");
+    vi.spyOn(h.shared.config, "storyCriterionType", "get").mockReturnValue("Acceptance Check");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+      summary: "Card authorization",
+      description: "AC-CARD: A criterion in the unconfigured field",
+      customfield_17420: "1. Authorize a funded card",
+      subtasks: [{ key: "SHOP-221", fields: { issuetype: { name: "Task" }, summary: "Verify card funds" } }],
+    } })));
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      expect(page.find("#heading").textContent).toBe("SHOP-142 · Card authorization");
+      const guidance = /Jira story loaded.*No explicit criteria matched.*customfield_17420.*AC1: Title.*subtask type.*Story Explorer settings/;
+      expect(page.find("#jira-notice").textContent).toMatch(guidance);
+      expect(page.find("#jira-notice").textContent).toContain("Kept 1 local mapping with no unique match in Jira.");
+      expect(Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value)).toEqual(["", "AC-CARD"]);
+      expect(page.find("#rows").textContent).toContain("Authorize Visa");
+
+      await page.click("#linkCriterion");
+      await page.click("#link-load");
+      expect(page.find("#link-hint").textContent).toMatch(guidance);
+      expect(page.find("#link-error").hidden).toBe(true);
+      expect(page.find("#link-criteria").childElementCount).toBe(0);
+    } finally {
+      page.close();
+    }
+  });
+
+  it("suggests and applies Jira regex matches, then refreshes the project cache when the pattern changes or resets", async () => {
+    const h = await open();
+    const paragraph = (...text: string[]) => ({ type: "paragraph", content: text.map(value => ({ type: "text", text: value })) });
+    const transport = vi.fn(async (url: string) => {
+      const key = new URL(url).pathname.split("/").at(-1);
+      const content = key === "SHOP-142" ? [
+        paragraph("Our checkout team prepared this story."), paragraph("[A", "C07] Confirm the seat"),
+        paragraph("Given an available seat"), paragraph("[AC08] Send the invoice"), paragraph("AC-CARD: Keep the built-in card check"),
+      ] : [paragraph("[AC10] Collect the receipt"), paragraph("Check (MAIL) | Email the receipt")];
+      return Response.json({ id: key === "SHOP-142" ? "200" : "201", key, fields: {
+        summary: "Authorize purchase", description: { version: 1, type: "doc", content },
+      } });
+    });
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    const available = () => Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      expect(page.find("#title-pattern-editor").hidden).toBe(true);
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      const learned = page.find<HTMLInputElement>("#title-pattern").value;
+      expect(learned).toContain("(?<id>");
+      expect(learned).toContain("(?<title>");
+      expect(page.find("#pattern-preview").textContent).toContain("[AC07] Confirm the seat");
+      expect(page.find("#pattern-preview").textContent).toContain("AC-7 · Confirm the seat");
+      expect(page.find("#pattern-preview").textContent).not.toContain("Our checkout team");
+      expect(available()).toEqual(["", "AC-CARD"]);
+      await page.click("#apply-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("Title pattern saved");
+      expect(page.find("#pattern-scope").textContent).toContain("fixture.atlassian.net · SHOP · description · This workspace");
+      expect(available()).toEqual(expect.arrayContaining(["AC-7", "AC-8", "AC-CARD"]));
+      expect(transport).toHaveBeenCalledOnce();
+      await page.click("#linkCriterion");
+      await page.select("#link-scope", "0");
+      await page.click('#link-criteria input[value="AC-7"]');
+      expect(page.find("#link-preview").textContent).toContain("@AC_SHOP-142_7");
+      await page.click("#link-cancel");
+      await page.click("#back");
+
+      await page.click('[aria-label="Open story SHOP-143"]');
+      await page.click("#jira");
+      expect(page.find<HTMLInputElement>("#title-pattern").value).toBe(learned);
+      expect(available()).toContain("AC-10");
+      const edited = String.raw`^Check \((?<id>[A-Z]+)\) \| (?<title>.+)$`;
+      page.fill("#title-pattern", edited);
+      expect(page.find<HTMLButtonElement>("#apply-pattern").disabled).toBe(true);
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("AC-MAIL · Email the receipt");
+      expect(available()).toContain("AC-10");
+      await page.click("#apply-pattern");
+      expect(available()).toContain("AC-MAIL");
+      expect(available()).not.toContain("AC-10");
+
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-142"]');
+      expect(page.find<HTMLInputElement>("#title-pattern").value).toBe(edited);
+      expect(available()).toEqual(["", "AC-CARD"]);
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("No lines matched");
+      expect(page.find<HTMLButtonElement>("#reset-pattern").disabled).toBe(false);
+      await page.click("#reset-pattern");
+      expect(page.find<HTMLInputElement>("#title-pattern").value).toBe("");
+      expect(page.find("#pattern-notice").textContent).toContain("reset for this scope");
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      expect(available()).toEqual([""]);
+      expect(transport).toHaveBeenCalledTimes(2);
+    } finally {page.close();}
+  });
+
+  it("keeps title-only matches in preview until unique stable IDs are assigned and saves hashes only", async () => {
+    const h = await open();
+    const details = { id: "200", key: "SHOP-142", fields: { summary: "Invoice story", description: [
+      "Scenario: Confirm the seat", "Scenario: Send the invoice", "Scenario: Repeated title", "Scenario: Repeated title",
+    ].join("\n") } };
+    const transport = vi.fn(async () => Response.json(details));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      const preview = page.find("#pattern-preview");
+      expect(preview.textContent).toContain("Needs a stable ID");
+      expect(preview.textContent).toContain("This title repeats");
+      expect(preview.querySelectorAll("input")).toHaveLength(2);
+      expect(page.find<HTMLButtonElement>("#apply-pattern").disabled).toBe(true);
+      const compile = vi.spyOn(RE2JS, "compile");
+      await page.editIds([
+        ['[aria-label="Stable ID for Confirm the seat"]', "AC-SEAT"],
+        ['[aria-label="Stable ID for Send the invoice"]', "AC-INVOICE"],
+      ]);
+      expect(preview.textContent).toContain("AC-SEAT · Confirm the seat");
+      expect(preview.textContent).toContain("AC-INVOICE · Send the invoice");
+      expect(compile).not.toHaveBeenCalled();
+      await page.click("#apply-pattern");
+      const saved = JSON.stringify(h.state.get("storyExplorer.titlePatterns.v1"));
+      expect(saved).toMatch(/[a-f\d]{64}/u);
+      expect(saved).not.toContain("Confirm the seat");
+      expect(saved).not.toContain("Send the invoice");
+      await page.click("#jira");
+      expect(Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value)).toEqual(
+        expect.arrayContaining(["AC-SEAT", "AC-INVOICE"]));
+      expect(page.find("#criterion").textContent).not.toContain("Repeated title");
+      expect(page.find("#pattern-notice").textContent).toContain("removes its previous title-only assignments");
+    } finally {page.close();}
+  });
+
+  it.each([
+    ["missing title capture", "^(?<id>[0-9]+): .+$", "named title capture"],
+    ["unsupported backreference", String.raw`^(?<title>.+) \1$`, "Backreferences and lookaround are unsupported"],
+    ["large counted repetitions", "^(?<title>(a{20}){20})$", "too many counted repetitions"],
+  ])("rejects a pattern with %s without changing Jira criteria", async (_, regex, guidance) => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Purchase story", description: "AC1: Confirm the seat",
+    } })));
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      page.fill("#title-pattern", regex);
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain(guidance);
+      expect(page.find<HTMLButtonElement>("#apply-pattern").disabled).toBe(true);
+      expect(page.find("#criterion").textContent).toContain("Confirm the seat");
+      expect(h.state.get("storyExplorer.titlePatterns.v1")).toBeUndefined();
+    } finally {page.close();}
+  });
+
+  it("preserves later typing when a Jira pattern response arrives", async () => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Purchase story", description: "[AC07] Confirm the seat\n[AC08] Send the invoice",
+    } })));
+    const page = await mountStoryPanel(h);
+    const field = page.find<HTMLInputElement>("#title-pattern");
+    const apply = page.find<HTMLButtonElement>("#apply-pattern");
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      const suggested = field.value;
+      expect(suggested).toContain("(?<title>");
+      page.fill("#title-pattern", "(?<title>[");
+      const invalidPreview = page.queueClick("#preview-pattern");
+      const validPattern = String.raw`^\[AC(?<id>0[78])\] (?<title>.+)$`;
+      page.fill("#title-pattern", validPattern);
+      await invalidPreview();
+      expect(field.value).toBe(validPattern);
+      expect(apply.disabled).toBe(true);
+
+      const delayedSuggestion = page.queueClick("#suggest-pattern");
+      page.fill("#title-pattern", validPattern.replace("[78]", "8"));
+      await delayedSuggestion();
+      expect(field.value).toBe(validPattern.replace("[78]", "8"));
+      expect(apply.disabled).toBe(true);
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("AC-8 · Send the invoice");
+      expect(page.find("#pattern-preview").textContent).not.toContain("Confirm the seat");
+      expect(apply.disabled).toBe(false);
+      await page.click("#suggest-pattern");
+      expect(field.value).toBe(suggested);
+      expect(page.find("#pattern-preview").textContent).toContain("AC-7 · Confirm the seat");
+    } finally {page.close();}
+  });
+
+  it("reports a regex collision with a built-in ID and hides the pattern source after Jira access is denied", async () => {
+    const h = await open();
+    const transport = vi.fn(async () => Response.json({ key: "SHOP-142", fields: { summary: "Collision example",
+      description: "AC1: Keep the original check\n[AC01] Conflicting check\n[AC02] Unique check" } }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("This ID conflicts with another criterion");
+      await page.click("#apply-pattern");
+      expect(page.find("#criterion").textContent).toContain("Keep the original check");
+      expect(page.find("#criterion").textContent).not.toContain("Conflicting check");
+      expect(page.find("#criterion").textContent).toContain("Unique check");
+      transport.mockResolvedValueOnce(Response.json({}, { status: 403 }));
+      await page.click("#jira");
+      expect(page.find("#title-pattern-editor").hidden).toBe(true);
+      expect(page.find("#pattern-preview").textContent).toBe("");
+      expect(page.find("#criterion").textContent).not.toContain("Unique check");
+    } finally {page.close();}
+  });
+
+  it("keeps assigned IDs when Jira renumbers and reorders a numbered list", async () => {
+    const h = await open();
+    const response = (description: string) => Response.json({ key: "SHOP-142", fields: { summary: "Deposits", description } });
+    const transport = vi.fn(async () => response("1. Process deposit\n2) Collect proof"));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    const ids = () => Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      expect(page.find<HTMLInputElement>("#title-pattern").value).not.toContain("(?<id>");
+      expect(page.find("#pattern-preview").textContent).toContain("Needs a stable ID");
+      await page.editIds([
+        ['[aria-label="Stable ID for Process deposit"]', "AC-DEPOSIT"],
+        ['[aria-label="Stable ID for Collect proof"]', "AC-PROOF"],
+      ]);
+      await page.click("#apply-pattern");
+      expect(ids()).toEqual(["", "AC-DEPOSIT", "AC-PROOF", "AC-CARD"]);
+      transport.mockResolvedValueOnce(response("1. Collect proof\n2) Process deposit\n3. Review payment"));
+      await page.click("#jira");
+      expect(ids()).toEqual(["", "AC-PROOF", "AC-DEPOSIT", "AC-CARD"]);
+      expect(page.find('#criterion option[value="AC-DEPOSIT"]').textContent).toContain("Process deposit");
+      expect(page.find('#criterion option[value="AC-PROOF"]').textContent).toContain("Collect proof");
+      expect(page.find("#criterion").textContent).not.toContain("Review payment");
+      await page.click("#linkCriterion");
+      await page.select("#link-scope", "0");
+      await page.click('#link-criteria input[value="AC-DEPOSIT"]');
+      expect(page.find("#link-preview").textContent).toContain("@AC_SHOP-142_DEPOSIT");
+      expect(page.find("#link-criteria").textContent).toContain("Process deposit");
+    } finally {page.close();}
+  });
+
+  it("abstains from a bracketed word and preserves a delimited named ID", async () => {
+    const h = await open();
+    const response = (description: string) => Response.json({ key: "SHOP-142", fields: { summary: "Deposits", description } });
+    const transport = vi.fn(async () => response("[ACCEPTED] Updated help text"));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("No supported format was found");
+      expect(page.find("#pattern-preview").textContent).toBe("");
+      transport.mockResolvedValueOnce(response("[AC-AC1] Process deposit"));
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("AC-AC1 · Process deposit");
+      await page.click("#apply-pattern");
+      expect(page.find<HTMLSelectElement>("#criterion").options[1]?.value).toBe("AC-AC1");
+      transport.mockResolvedValueOnce(response("AC-AC1: Process deposit"));
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("AC-AC1 · Process deposit");
+      expect(page.find("#pattern-preview").textContent).toContain("Already recognized as a built-in criterion");
+    } finally {page.close();}
+  });
+
+  it.each([
+    ["oversized", "X".repeat(501)], ["empty", ""],
+  ])("rejects a duplicate captured ID even when one matching title is %s", async (_, invalidTitle) => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: { summary: "Deposits",
+      description: `[AC31] Process deposit\n[AC031] ${invalidTitle}\n[AC3] Collect proof`,
+    } })));
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      page.fill("#title-pattern", String.raw`^\[AC(?<id>[0-9]+)\] ?(?<title>.*)$`);
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-preview").textContent).toContain("This ID conflicts with another criterion");
+      await page.click("#apply-pattern");
+      expect(Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value)).toEqual(["", "AC-3", "AC-CARD"]);
+      await page.click("#linkCriterion");
+      await page.select("#link-scope", "0");
+      expect(page.find("#link-criteria").querySelector('input[value="AC-31"]')).toBeNull();
+      await page.click('#link-criteria input[value="AC-3"]');
+      expect(page.find("#link-preview").textContent).toContain("@AC_SHOP-142_3");
+    } finally {page.close();}
+  });
+
+  it("resets custom criteria after cancelling a pending link-form reload", async () => {
+    const h = await open();
+    const details = () => Response.json({ key: "SHOP-142", fields: { summary: "Deposits",
+      description: "[AC31] Process deposit\nAC-PROOF: Collect proof",
+    } });
+    const transport = vi.fn(async () => details());
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      await page.click("#apply-pattern");
+      expect(page.find("#criterion").textContent).toContain("Process deposit");
+      await page.click("#linkCriterion");
+      const started = deferred<void>();
+      const response = deferred<Response>();
+      transport.mockImplementationOnce(() => {started.resolve(); return response.promise;});
+      const loading = page.click("#link-load");
+      await started.promise;
+      await page.click("#link-cancel");
+      response.resolve(details());
+      await loading;
+      await page.click("#reset-pattern");
+      expect(h.state.get("storyExplorer.titlePatterns.v1")).toEqual({});
+      expect(page.find("#criterion").textContent).toContain("Collect proof");
+      expect(page.find("#criterion").textContent).not.toContain("Process deposit");
+      await page.click("#linkCriterion");
+      await page.select("#link-scope", "0");
+      expect(page.find("#link-criteria").querySelector('input[value="AC-31"]')).toBeNull();
+      expect(page.find('#link-criteria input[value="AC-PROOF"]')).not.toBeNull();
+    } finally {page.close();}
+  });
+
+  it("keeps the current criteria when a workspace pattern write fails", async () => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ key: "SHOP-142", fields: {
+      summary: "Deposits", description: "[AC31] Process deposit",
+    } })));
+    const page = await mountStoryPanel(h);
+    const key = "storyExplorer.titlePatterns.v1";
+    const update = vi.spyOn(h.state, "update");
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      await page.click("#suggest-pattern");
+      update.mockRejectedValueOnce(new Error("Read-only storage"));
+      await page.click("#apply-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("Could not save the title pattern");
+      expect(page.find("#criterion").textContent).not.toContain("Process deposit");
+      expect(h.state.get(key)).toBeUndefined();
+      await page.click("#apply-pattern");
+      expect(page.find("#criterion").textContent).toContain("Process deposit");
+      const saved = h.state.get(key);
+      update.mockRejectedValueOnce(new Error("Read-only storage"));
+      await page.click("#reset-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("Could not reset the saved title pattern");
+      expect(page.find("#criterion").textContent).toContain("Process deposit");
+      expect(h.state.get(key)).toEqual(saved);
+    } finally {page.close();}
+  });
+
+  it("bounds regex work for a loaded field and across the related story cache", async () => {
+    const h = await open();
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json({
+      key: /SHOP-\d+/u.exec(url)?.[0], fields: { summary: "Deposits",
+        description: ["[AC07] Process deposit", "[AC08] Collect proof", "Scenario: Review payment", "a".repeat(15_000)].join("\n"),
+      },
+    })));
+    const page = await mountStoryPanel(h);
+    const ids = () => Array.from(page.find<HTMLSelectElement>("#criterion").options, option => option.value);
+    try {
+      await page.ready();
+      await page.click('[aria-label="Open story SHOP-142"]');
+      await page.click("#jira");
+      page.fill("#title-pattern", "^(?:Scenario: )?(?<title>.*?)(?:a?){255}$");
+      await page.click("#preview-pattern");
+      expect(page.find("#pattern-notice").textContent).toContain("exceed the matching limit");
+      expect(page.find<HTMLButtonElement>("#apply-pattern").disabled).toBe(true);
+      await page.click("#suggest-pattern");
+      await page.click("#apply-pattern");
+      await page.click("#back");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      await page.click("#jira");
+      expect(ids()).toEqual(["", "AC-7", "AC-8"]);
+      await page.click("#back");
+      await page.search("SHOP-145");
+      await page.click('[aria-label="Open story SHOP-145"]');
+      await page.click("#jira");
+      expect(ids()).toEqual(["", "AC-7", "AC-8"]);
+      await page.click("#back");
+      await page.search("SHOP-144");
+      await page.click('[aria-label="Open story SHOP-144"]');
+      await page.click("#jira");
+      expect(ids()).toEqual(["", "AC-7", "AC-8"]);
+      page.fill("#title-pattern", String.raw`^\[AC(?<id>07)\] (?<title>.*?)(?:a?){20}$`);
+      await page.click("#preview-pattern");
+      await page.click("#apply-pattern");
+      expect(ids()).toEqual(["", "AC-7"]);
+      await page.click("#back");
+      await page.search("SHOP-143");
+      await page.click('[aria-label="Open story SHOP-143"]');
+      expect(ids()).toEqual([""]);
+      expect(page.find("#jira-notice").textContent).toContain("Load Jira details to apply the saved title pattern");
+      await page.click("#jira");
+      expect(ids()).toEqual(["", "AC-7"]);
+      await page.click("#reset-pattern");
+      await page.click("#back");
+      await page.search("SHOP-145");
+      await page.click('[aria-label="Open story SHOP-145"]');
+      expect(ids()).toEqual([""]);
+      expect(page.find("#jira-notice").textContent).not.toContain("apply the saved title pattern");
+    } finally {page.close();}
+  });
+
+  it.each([
+    ["criterion limit", /200.*criteria.*Jira/],
+    ["invalid field", /stories\.criteriaField.*description.*customfield_12345/],
+    ["missing credentials", /No Jira credentials are saved.*Settings > Connections/],
+    [401, /Jira rejected the saved credentials \(HTTP 401\).*Settings > Connections/],
+    [403, /Jira denied access to this issue \(HTTP 403\).*account can view it/],
+    [404, /Jira could not find this issue or the account cannot view it \(HTTP 404\).*Check the issue key/],
+  ] as const)("shows safe guidance after an initial %s failure in detail and the link form", async (failure, guidance) => {
     const h = await open();
     const field = vi.spyOn(h.shared.config, "storyCriteriaField", "get");
     const sensitive = "private #field=token";
     if (failure === "invalid field") {field.mockReturnValue(sensitive);}
-    const fetchStory = vi.fn(async () => failure === "Jira refusal" ? Response.json({ message: sensitive }, { status: 403 }) :
+    if (failure === "missing credentials") {h.getJiraCredentials.mockResolvedValue(undefined);}
+    const fetchStory = vi.fn(async () => typeof failure === "number" ? Response.json({ message: sensitive }, { status: failure }) :
       Response.json({ key: "SHOP-142", fields: { summary: "Card authorization", description: Array.from({ length: 201 }, (_, i) =>
         `AC-ITEM_${i}: Check item ${i}`).join("\n") } }));
     vi.stubGlobal("fetch", fetchStory);
-    const guidance = failure === "invalid field" ? /stories\.criteriaField.*description.*customfield_12345/
-      : failure === "criterion limit" ? /200.*criteria.*Jira/ : /Check Connections and your issue access/;
     const page = await mountStoryPanel(h);
     try {
       await page.ready();
@@ -359,18 +861,24 @@ describe("Story Explorer", () => {
       expect(page.find("#link-error").textContent).not.toContain(sensitive);
       expect(page.find<HTMLButtonElement>("#link-load").disabled).toBe(false);
       expect(page.find<HTMLInputElement>("#link-local-id").disabled).toBe(false);
-      expect(fetchStory).toHaveBeenCalledTimes(failure === "invalid field" ? 0 : 2);
+      expect(fetchStory).toHaveBeenCalledTimes(failure === "invalid field" || failure === "missing credentials" ? 0 : 2);
     } finally {
       page.close();
     }
   });
 
-  it.each([401, 403, 404, "credentials", "site", "trust"] as const)("clears stale Jira details when access is lost through %s", async lost => {
+  it.each([401, 403, 404, "missing credentials", "credentials", "site", "trust"] as const)("clears stale Jira details when access is lost through %s", async lost => {
     const h = await open();
-    const transport = vi.fn(async () => Response.json({ id: "100", key: "SHOP-142", fields: {
+    const transport = vi.fn(async (url: string) => Response.json(url.includes("/SHOP-143?") ? {
+      id: "101", key: "SHOP-143", fields: { summary: "Payment receipt", description: "AC-RECEIPT: Record a payment" },
+    } : { id: "100", key: "SHOP-142", fields: {
       summary: "Restricted card story", description: "AC-CARD: Approve a restricted card",
     } }));
     vi.stubGlobal("fetch", transport);
+    await h.story("SHOP-143");
+    await h.send({ type: "jira" });
+    expect(h.detail().story.title).toBe("Payment receipt");
+    await h.send({ type: "back" });
     await h.story();
     await h.send({ type: "jira" });
     await h.send({ type: "filter", criterion: "AC-CARD" });
@@ -386,7 +894,8 @@ describe("Story Explorer", () => {
       await h.host.__receive({ type: "ready" });
     }
     else {
-      transport.mockResolvedValueOnce(Response.json({ message: "restricted diagnostic" }, { status: lost }));
+      if (lost === "missing credentials") {h.getJiraCredentials.mockResolvedValueOnce(undefined);}
+      else {transport.mockResolvedValueOnce(Response.json({ message: "restricted diagnostic" }, { status: lost }));}
       await h.send({ type: "jira" });
       expect(h.detail().notice).not.toContain("restricted diagnostic");
     }
@@ -394,6 +903,9 @@ describe("Story Explorer", () => {
     expect(h.detail().jiraNotice).not.toContain("stale");
     expect(h.detail().criteria).toMatchObject([{ id: "AC-CARD", label: "Local mapping" }]);
     expect(h.detail().rows.map(row => row.name)).toEqual(["Authorize Visa", "Authorize Amex"]);
+    await h.send({ type: "back" });
+    await h.story("SHOP-143");
+    expect(h.detail().story.title).toBe(lost === 403 || lost === 404 ? "Payment receipt" : undefined);
   });
 
   it("keeps a rejected load scoped to its story when another story opens before it finishes", async () => {
@@ -472,7 +984,7 @@ describe("Story Explorer", () => {
       if (handling === "read") {await page.click("#link-cancel");}
       await loading;
       expect(handling).toBe("cancelled");
-      expect(page.find("#link-error").textContent).toContain("Check Connections and your issue access");
+      expect(page.find("#link-error").textContent).toContain("HTTP 404");
       expect(page.document.body.textContent).not.toContain("Confidential story title");
       expect(page.document.body.textContent).not.toContain("Confidential card criterion");
       await page.click("#link-cancel");
@@ -1607,6 +2119,37 @@ ${cases}
     await h.send({ type: "search", query: "unrelated" });
     expect(h.view().total).toBe(0);
     expect(new StoryBrowser().visibleRow(0)).toBeUndefined();
+  });
+
+  it("shows a Jira refusal without claiming that an unmapped story has no criteria", async () => {
+    const h = await open();
+    const transport = vi.fn(async () => Response.json({ key: "SHOP-999", id: "100", fields: {
+      summary: "Payment receipts", description: "AC-RECEIPT: Email a receipt",
+    } }));
+    vi.stubGlobal("fetch", transport);
+    const page = await mountStoryPanel(h);
+    try {
+      await page.ready();
+      await page.search("shop-999");
+      await page.click('[aria-label="Open story SHOP-999"]');
+      expect(page.find("#jira-notice").textContent).toContain("Load Jira details");
+      await page.click("#jira");
+      expect(page.find("#heading").textContent).toBe("SHOP-999 · Payment receipts");
+      await page.select("#criterion", "AC-RECEIPT");
+      expect(page.find<HTMLSelectElement>("#criterion").selectedOptions[0]?.textContent).toContain("Email a receipt");
+      expect(page.find("#criterion-note").textContent).toContain("Mapping gap");
+
+      transport.mockResolvedValueOnce(Response.json({ message: "private diagnostic" }, { status: 403 }));
+      await page.click("#jira");
+      expect(page.find("#notice").textContent).toContain("HTTP 403");
+      expect(page.find("#heading").textContent).toBe("SHOP-999");
+      expect(page.find("#criterion-field").hidden).toBe(true);
+      expect(page.find("#criterion-note").hidden).toBe(true);
+      await page.click("#back");
+      expect(page.find("#rows").textContent).toMatch(/SHOP-999.*No known criteria/);
+    } finally {
+      page.close();
+    }
   });
 
   it("limits messages to the rendered revision and rejects commands, paths and non-integer IDs", () => {

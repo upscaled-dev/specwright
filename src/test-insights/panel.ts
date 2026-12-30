@@ -1,41 +1,38 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { TEST_INSIGHTS_RETENTION_SETTING, type ExtensionConfig } from "../core/extension-config";
+import { TEST_INSIGHTS_REPORT_PATHS_SETTING, TEST_INSIGHTS_RETENTION_SETTING, type ExtensionConfig } from "../core/extension-config";
+import { WorkspaceTrust } from "../core/workspace-trust";
 import type { DefectHistory } from "../defects/defect-history";
 import type { Logger } from "../utils/logger";
-import { isPlaywrightReportLimitError } from "../utils/playwright-report-reader";
 import { createNonce } from "../utils/webview";
 import { insightsCsv } from "../webview/test-insights-csv";
 import { parseInsightsRequest, periodError, PLAYWRIGHT_IMPORT_COMMAND, utcDay,
-  type InsightPeriod, type InsightsRequest, type InsightsUpdate,
+  type InsightPeriod, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "../webview/test-insights-protocol";
 import { attachKnownBugs, captureTestInsights } from "./capture";
 import { TestInsightsHistory } from "./history";
-import { readImportedPlaywrightReport } from "./playwright-report-import";
+import { ReportDiscovery } from "./report-discovery";
+import { importReportFiles } from "./report-import";
 import { renderTestInsightsDocument } from "./report-document";
 
 const VIEW_TYPE = "playwrightBddRunner.testInsights";
-function importError(error: unknown): string {
-  if (isPlaywrightReportLimitError(error)) {return "exceeds the 16 MiB import limit";}
-  const message = error instanceof Error ? error.message : "";
-  return ( /^(is |contains |has |exceeds )/u.test(message) ? message : "could not be read as a Playwright JSON report")
-    .replace(/\.+$/u, "");
-}
-
-function importMessage(name: string, detail: string): string {
-  return `${name.slice(0, 160)}: ${detail.charAt(0).toUpperCase()}${detail.slice(1)}`;
-}
+const REFRESH_NOTICE = "Test Insights could not refresh workspace history. Change the report period or select Scan reports to retry.";
 
 export class TestInsights implements vscode.Disposable {
   public readonly capture;
   private readonly history: TestInsightsHistory;
+  private readonly discovery: ReportDiscovery;
   private readonly disposables: vscode.Disposable[];
   private readonly script: vscode.Uri;
   private panel: vscode.WebviewPanel | undefined;
   private busy = false;
   private ready = false;
   private importing = false;
+  private historyRevision = 0;
+  private catalogRevision = 0;
+  private reportRequest = 0;
+  private reportSnapshot: InsightSnapshot | undefined;
   private closing: Promise<void> | undefined;
   private readonly pruneTimer: ReturnType<typeof setInterval>;
 
@@ -45,14 +42,19 @@ export class TestInsights implements vscode.Disposable {
     private readonly defects: DefectHistory,
     private readonly logger: Logger,
     environment: (root: string | undefined) => string,
+    trust = new WorkspaceTrust(() => vscode.workspace.isTrusted),
   ) {
     const storage = context.storageUri?.fsPath;
     this.history = new TestInsightsHistory(storage ? path.join(storage, "test-insights", "v1") : undefined,
       () => config.testInsightsRetentionDays, (message, error) => {this.warn(message, error);});
     this.capture = captureTestInsights(this.history, environment);
     this.script = vscode.Uri.joinPath(context.extensionUri, "dist", "test-insights.js");
+    this.discovery = new ReportDiscovery(this.history, trust, (status, completed) => {
+      this.post(status).catch(() => undefined);
+      if (completed && !this.importing) {this.sendCatalog(completed.selected, !completed.selected).catch(() => undefined);}
+    }, () => this.beginHistoryUpdate());
     this.disposables = [
-      this.history.onDidChange(() => {if (!this.importing) {this.sendCatalog().catch(() => undefined);}}),
+      this.history.onDidChange(() => {if (!this.importing && !this.discovery.active) {this.sendCatalog().catch(() => undefined);}}),
       this.defects.onDidChangeRunEvidence(() => {this.sendCatalog().catch(() => undefined);}),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration(`playwrightBddRunner.${TEST_INSIGHTS_RETENTION_SETTING}`)) {this.history.prune().catch(() => undefined);}
@@ -68,7 +70,7 @@ export class TestInsights implements vscode.Disposable {
     clearInterval(this.pruneTimer);
     this.panel?.dispose();
     for (const disposable of this.disposables) {disposable.dispose();}
-    this.closing = this.history.dispose();
+    this.closing = this.discovery.dispose().finally(() => this.history.dispose());
     return this.closing;
   }
 
@@ -89,6 +91,7 @@ export class TestInsights implements vscode.Disposable {
       if (this.panel === panel) {
         this.panel = undefined;
         this.ready = false;
+        this.reportSnapshot = undefined;
       }
     });
     const nonce = createNonce();
@@ -108,26 +111,74 @@ export class TestInsights implements vscode.Disposable {
     }
   }
 
-  private async sendCatalog(selected?: string): Promise<void> {
+  private beginHistoryUpdate(): void {
+    this.historyRevision += 1;
+    this.reportSnapshot = undefined;
+    this.post({ type: "blockExports" }).catch(() => undefined);
+  }
+
+  private async sendCatalog(selected?: string, passive = false): Promise<void> {
     const panel = this.panel;
     if (!panel || !this.ready) {return;}
+    const revision = this.historyRevision;
     try {
       const runs = await this.history.catalog();
-      await this.post({ type: "catalog", runs, notice: this.history.notice, ...(selected ? { selected } : {}) }, panel);
+      if (revision === this.historyRevision && !this.discovery.active && !this.importing) {this.catalogRevision = revision;}
+      else if (!selected) {return;}
+      if (panel !== this.panel) {return;}
+      this.reportRequest += 1;
+      this.reportSnapshot = undefined;
+      await this.post({ type: "catalog", runs, notice: this.history.notice,
+        ...(selected ? { selected } : {}), ...(passive ? { passive: true } : {}) }, panel);
     } catch (error) {
+      if (revision !== this.historyRevision || this.discovery.active || this.importing) {return;}
+      if (passive) {
+        await this.post({ type: "storageNotice", notice: REFRESH_NOTICE }, panel);
+        return;
+      }
       this.warn("Test Insights could not read workspace history.", error);
+      this.reportRequest += 1;
+      this.reportSnapshot = undefined;
       await this.post({ type: "catalog", runs: [], notice: "Test Insights could not read workspace history." }, panel);
     }
   }
 
   private async receive(panel: vscode.WebviewPanel, message: InsightsRequest): Promise<void> {
     if (this.panel !== panel) {return;}
-    if (message.type === "ready") {this.ready = true; await this.sendCatalog(); return;}
+    if (message.type === "ready") {
+      this.ready = true;
+      await this.post(this.discovery.current, panel);
+      await this.sendCatalog();
+      return;
+    }
+    if (message.type === "reportLocations") {
+      await vscode.commands.executeCommand("workbench.action.openSettings", `@id:playwrightBddRunner.${TEST_INSIGHTS_REPORT_PATHS_SETTING}`);
+      return;
+    }
+    if (message.type === "scanReports") {this.discovery.scan(); return;}
     if (message.type === "report") {
+      const request = ++this.reportRequest;
+      this.reportSnapshot = undefined;
+      const revision = this.catalogRevision;
+      if (revision !== this.historyRevision) {
+        if (this.discovery.active || this.importing) {
+          await this.post({ type: "error", period: message.period, message: "Wait for the report scan or import to finish." }, panel);
+          return;
+        }
+        await this.sendCatalog(undefined, true);
+        if (this.catalogRevision !== this.historyRevision) {
+          await this.post({ type: "error", period: message.period, message: REFRESH_NOTICE }, panel);
+        }
+        return;
+      }
       try {
         const runs = await this.report(message.period);
-        await this.post({ type: "report", period: message.period, runs, notice: this.history.notice }, panel);
+        if (revision !== this.historyRevision || request !== this.reportRequest || panel !== this.panel) {return;}
+        const snapshot = { period: message.period, runs, notice: this.history.notice };
+        this.reportSnapshot = snapshot;
+        await this.post({ type: "report", ...snapshot }, panel);
       } catch (error) {
+        if (revision !== this.historyRevision || request !== this.reportRequest) {return;}
         await this.post({ type: "error", period: message.period, message: error instanceof Error
           ? error.message : "Test Insights could not prepare this report." }, panel);
       }
@@ -148,7 +199,7 @@ export class TestInsights implements vscode.Disposable {
     try {
       if (message.type === "cleanup") {await this.cleanup(message.id);}
       else if (message.type === "import") {await this.importReports();}
-      else {await this.export(message.type, message.period, message.selected);}
+      else if (this.catalogRevision === this.historyRevision) {await this.export(message.type, message.period, message.selected);}
     } catch (error) {
       this.warn(message.type === "cleanup" ? "Test Insights could not clean up history."
         : message.type === "import" ? "Test Insights could not import Playwright reports." : "Test Insights could not save the report.", error);
@@ -209,64 +260,25 @@ export class TestInsights implements vscode.Disposable {
       canSelectFolders: false, canSelectMany: true, filters: { JSON: ["json"] } });
     if (!files?.length) {return;}
     this.importing = true;
+    this.beginHistoryUpdate();
     let selected: string | undefined;
     try {
-      selected = await this.importFiles(files);
+      const result = await importReportFiles(this.history, files.map(uri => ({ uri })));
+      selected = result.selected;
+      const notice = result.summary + result.detail;
+      if (result.rejected || result.expired) {Promise.resolve(vscode.window.showWarningMessage(notice)).catch(() => undefined);}
+      else {Promise.resolve(vscode.window.showInformationMessage(notice)).catch(() => undefined);}
     } finally {
       this.importing = false;
       await this.sendCatalog(selected);
     }
   }
 
-  private async importFiles(files: readonly vscode.Uri[]): Promise<string | undefined> {
-    const messages: string[] = [];
-    let imported = 0, duplicates = 0, expired = 0, rejected = 0, results = 0;
-    let selected: string | undefined;
-    for (const file of files.slice(0, 100)) {
-      const name = path.basename(file.fsPath) || "selected file";
-      try {
-        if (file.scheme !== "file" || !file.fsPath.toLowerCase().endsWith(".json")) {throw new Error("is not a local JSON file");}
-        const run = await readImportedPlaywrightReport(file.fsPath);
-        if (this.history.expired(run)) {
-          expired += 1;
-          messages.push(importMessage(name, "outside your retention period"));
-          continue;
-        }
-        const outcome = await this.history.record(run);
-        if (outcome === "recorded") {
-          imported += 1;
-          results += run.count;
-          selected = run.id;
-        } else if (outcome === "duplicate") {
-          duplicates += 1;
-          messages.push(importMessage(name, "already imported"));
-        } else {
-          rejected += 1;
-          messages.push(importMessage(name, "could not be saved"));
-        }
-      } catch (error) {
-        rejected += 1;
-        messages.push(importMessage(name, importError(error)));
-      }
-    }
-    if (files.length > 100) {
-      rejected += files.length - 100;
-      messages.unshift(`${files.length - 100} additional files: import is limited to 100 files`);
-    }
-    const summary = [imported && `Imported ${imported} report${imported === 1 ? "" : "s"} with ${results.toLocaleString()} results`,
-      duplicates && `skipped ${duplicates} duplicate${duplicates === 1 ? "" : "s"}`,
-      expired && `skipped ${expired} expired report${expired === 1 ? "" : "s"}`,
-      rejected && `rejected ${rejected} file${rejected === 1 ? "" : "s"}`].filter(Boolean).join(". ") || "No reports were imported";
-    const shown = messages.slice(0, 10);
-    const detail = shown.length ? `. ${[...shown, ...(messages.length > shown.length ? [`${messages.length - shown.length} more file results`] : [])].join(". ")}.` : ".";
-    if (rejected || expired) {Promise.resolve(vscode.window.showWarningMessage(summary + detail)).catch(() => undefined);}
-    else {Promise.resolve(vscode.window.showInformationMessage(summary + detail)).catch(() => undefined);}
-    return selected;
-  }
-
   private async export(type: "html" | "csv" | "pdf", period: InsightPeriod, selected: string | undefined): Promise<void> {
-    const runs = await this.report(period);
-    if (!runs.some((run) => run.count > 0)) {return;}
+    const snapshot = this.reportSnapshot;
+    if (snapshot?.period.from !== period.from || period.through !== snapshot.period.through ||
+      period.runId !== snapshot.period.runId || !snapshot.runs.some(run => run.count > 0)) {return;}
+    const { runs, notice } = snapshot;
     const kind = type === "csv" ? "csv" : "html";
     const filename = `test-insights-${period.from}-to-${period.through}.${kind}`;
     const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
@@ -277,7 +289,7 @@ export class TestInsights implements vscode.Disposable {
     });
     if (!target) {return;}
     const payload = kind === "csv" ? insightsCsv(runs) : renderTestInsightsDocument(createNonce(), {
-      bundle: (await fs.readFile(this.script.fsPath, "utf8")).replace(/^\/\/# sourceMappingURL=.*$/gm, ""), period, runs, notice: this.history.notice,
+      bundle: (await fs.readFile(this.script.fsPath, "utf8")).replace(/^\/\/# sourceMappingURL=.*$/gm, ""), period, runs, notice,
       ...(selected ? { selected } : {}),
     });
     await vscode.workspace.fs.writeFile(target, Buffer.from(payload));

@@ -67,13 +67,18 @@ export type InsightsRequest =
   | { readonly type: "ready" }
   | { readonly type: "report" | "html" | "csv" | "pdf"; readonly period: InsightPeriod; readonly selected?: string }
   | { readonly type: "import" }
+  | { readonly type: "reportLocations" }
+  | { readonly type: "scanReports" }
   | { readonly type: "copyImportCommand" }
   | { readonly type: "cleanup"; readonly id?: string };
 
 export type InsightsUpdate =
-  | { readonly type: "catalog"; readonly runs: readonly InsightRun[]; readonly notice: string; readonly selected?: string }
+  | { readonly type: "catalog"; readonly runs: readonly InsightRun[]; readonly notice: string; readonly selected?: string; readonly passive?: true }
   | { readonly type: "report"; readonly period: InsightPeriod; readonly runs: readonly InsightReportRun[]; readonly notice: string }
+  | { readonly type: "blockExports" }
   | { readonly type: "copyImportCommand"; readonly copied: boolean }
+  | { readonly type: "reportScan"; readonly notice: string; readonly canScan: boolean }
+  | { readonly type: "storageNotice"; readonly notice: string }
   | { readonly type: "error"; readonly period: InsightPeriod; readonly message: string };
 
 export function utcDay(value: number): string {
@@ -98,6 +103,8 @@ export function parseInsightsRequest(input: unknown): InsightsRequest | undefine
     case "cleanup": return "id" in input && typeof input.id === "string"
       ? { type: "cleanup", id: input.id } : { type: "cleanup" };
     case "import": return { type: "import" };
+    case "reportLocations": return { type: "reportLocations" };
+    case "scanReports": return { type: "scanReports" };
     case "copyImportCommand": return { type: "copyImportCommand" };
     case "report":
     case "html":

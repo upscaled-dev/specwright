@@ -1,5 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { fetchStory, MAX_REVIEW_TEXT } from "../../stories/jira-story";
+import { StoryTitlePatterns } from "../../stories/story-title-patterns";
+import { matchTitlePattern, suggestTitlePattern } from "../../stories/jira-title-pattern";
+import { memento } from "./helpers/command-manager-harness";
 import { CriterionReviews } from "../../stories/criterion-evidence";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { Logger } from "../../utils/logger";
@@ -41,9 +44,13 @@ it("does not guess between duplicate IDs, unavailable fields and an empty list",
   expect([...duplicate.criteria]).toEqual([["AC-2", { label: "Unique" }]]);
   expect(duplicate.notice).toContain("Duplicate");
   for (const fields of [{}, { description: false }, { description: { type: "doc" } }]) {
-    expect((await read(fields)).readable).toBe(false);
+    const story = await read(fields);
+    expect(story.readable).toBe(false);
+    expect(story.notice).toBe("Criteria text unavailable. Local mappings and visible subtasks are shown.");
   }
-  expect((await read({ description: null })).notice).toContain("no explicit criteria");
+  const empty = await read({ description: null });
+  expect(empty.criteria.size).toBe(0);
+  expect(empty.notice).toContain("Jira story loaded. No explicit criteria matched.");
   await expect(read({ description: Array.from({ length: 201 }, (_, i) => `AC-${i}: Test`).join("\n") }))
     .rejects.toThrow("Too many");
 });
@@ -86,7 +93,7 @@ it("warns when a numbered text ID collides with a Jira subtask key", async () =>
   expect([...story.children]).toEqual(["AC-1"]);
   expect(story.criteria.has("AC-1")).toBe(false);
   expect(story.revision?.criteria.has("AC-1")).toBe(false);
-  expect(story.notice).toContain("Duplicate criterion IDs");
+  expect(story.notice).toBe("Duplicate criterion IDs were ignored. Review Jira.");
 });
 
 it("retains complete numbered step blocks in ADF, including empty paragraphs and hard breaks", async () => {
@@ -280,7 +287,7 @@ it("keeps Jira requests on the trusted site and rejects incomplete or mismatched
   await expect(read({ summary: "" })).rejects.toThrow("summary");
   await expect(read({ summary: null })).rejects.toThrow("summary");
   await expect(fetchStory({ ...connection, fetchImpl: async () => new Response(null, { status: 404 }) }, key, "description", "Criterion"))
-    .rejects.toThrow("Check Connections and your issue access.");
+    .rejects.toThrow("Jira could not find this issue or the account cannot view it (HTTP 404).");
   for (const response of [Response.json(null), Response.json({ key })]) {
     await expect(fetchStory({ ...connection, fetchImpl: async () => response }, key, "description", "Criterion"))
       .rejects.toThrow("confirm");
@@ -311,4 +318,149 @@ it("reports criterion IDs that have no text on their line", async () => {
   expect([...story.criteria.keys()]).toEqual(["AC-REFUND"]);
   expect(story.notice).toContain("Skipped 2 criterion IDs without text on the same line: AC2, AC-CARD.");
   expect((await read({ description: "AC1:\nGiven a card" })).notice).toBe("Showing identified criteria from Jira.");
+});
+
+const scope = { site, key, field: "description" };
+const savedScope = JSON.stringify([site, "SHOP", scope.field]);
+const patternKey = "storyExplorer.titlePatterns.v1";
+
+it.each([
+  ["AC 5 - Verify identity", "Verify identity", "AC-5"],
+  ["Check (MAIL) | Notify customer\nCheck (FAX) | Send receipt", "Notify customer", "AC-MAIL"],
+  ["Condition: Verify identity\nCondition: Take payment", "Verify identity", undefined],
+])("suggests a pattern for %s and shows the extracted title", async (description, title, normalizedId) => {
+  const source = (await read({ description })).patternSource!;
+  const match = matchTitlePattern(source, suggestTitlePattern(source)!);
+  const first = match.preview!({}, new Map()).rows[0]!;
+  expect(first.title).toBe(title);
+  expect(first.normalizedId).toBe(normalizedId);
+});
+
+it("keeps the built-in criterion and subtask when preview storage is full", async () => {
+  const task = { key: "SHOP-9", fields: { issuetype: { name: "Criterion" }, summary: "Verify identity" } };
+  for (const fields of [
+    { description: "AC7: Pay\n" + "\n".repeat(1000), subtasks: [task] },
+    { description: "AC7: Pay\n" + "x".repeat(65536), subtasks: [task] },
+    { description: "AC7: Pay", subtasks: Array(201).fill(task) },
+  ]) {
+    const story = await read(fields);
+    const patterns = new StoryTitlePatterns(memento());
+    expect(patterns.loaded(scope, story).criteria.get("AC-7")?.label).toBe("Pay");
+    expect(story.children.has("SHOP-9")).toBe(true);
+    expect(patterns.view(scope, story)).toMatchObject({ canPreview: false, notice: expect.stringContaining("preview limit") });
+  }
+});
+
+it("rejects invalid captures and overly broad or complex expressions without replacing built-in IDs", async () => {
+  const source = (await read({ description: "AC1: Pay\nX-Y: Unusable ID\nScenario: Refund" })).patternSource!;
+  for (const pattern of ["", "x".repeat(201), "a\nb"]) {
+    expect(matchTitlePattern(source, pattern).notice).toContain("one-line");
+  }
+  expect(matchTitlePattern(source, "(?<title>(abcdef){220})").notice).toContain("too complex");
+  expect(matchTitlePattern(source, "(?<title>.{300,})").notice).toContain("repetitions");
+  expect(matchTitlePattern(source, "(?<title>.+)", { remaining: 0 }).notice).toContain("matching limit");
+  const result = matchTitlePattern(source, "(?<id>[^:]+): (?<title>.+)").preview!({}, new Map());
+  expect(result.rows[0]?.notice).toContain("built-in");
+  expect(result.rows[1]?.notice).toContain("captured ID is invalid");
+  expect(result.matches.size).toBe(1);
+  const manual = matchTitlePattern(source, "Scenario: (?<title>.+)").preview!({}, new Map([[2, "bad id"]]));
+  expect(manual.rows[0]?.notice).toContain("valid stable ID");
+  expect(manual.canApply).toBe(false);
+});
+
+it("reports both matching and combined limits and falls back to the original Jira criteria on reload", async () => {
+  const titles = Array.from({ length: 201 }, (_, i) => "[" + i + "] Buy item " + i);
+  const pattern = String.raw`^\[(?<id>\d+)\] (?<title>.+)$`;
+  const state = memento();
+  const patterns = new StoryTitlePatterns(state);
+  const tooMany = await read({ description: titles.join("\n") });
+  expect(matchTitlePattern(tooMany.patternSource!, pattern).notice).toContain("More than 200");
+  const mixed = await read({ description: ["AC-CARD: Use card", ...titles.slice(0, 200)].join("\n") });
+  await state.update(patternKey, { [savedScope]: { pattern, ids: {} } });
+  const loaded = patterns.loaded(scope, mixed);
+  expect([...loaded.criteria.keys()]).toEqual(["AC-CARD"]);
+  expect(loaded.notice).toContain("criterion limit");
+  const match = matchTitlePattern(mixed.patternSource!, pattern).preview!({}, new Map());
+  expect(match.canApply).toBe(false);
+  expect(match.notice).toContain("200-criterion");
+  await state.update(patternKey, { [savedScope]: { pattern: "(", ids: {} } });
+  expect(patterns.loaded(scope, mixed).notice).toContain("valid regular expression");
+});
+
+it("does not apply a stale preview, an unassigned title or an ID for a different source line", async () => {
+  const state = memento();
+  const patterns = new StoryTitlePatterns(state);
+  const story = await read({ description: "Scenario: Deliver receipt\nScenario: Cancel receipt" });
+  const current = () => patterns.view(scope, story);
+  const request = { key, sourceRevision: current().sourceRevision };
+  await patterns.change(scope, story, { ...request, type: "patternReset" });
+  await patterns.change(scope, story, { ...request, type: "patternSuggest", pattern: "", request: 1 });
+  const preview = current().preview!.revision;
+  const apply = { ...request, preview, type: "patternApply" } as const;
+  const assign = { ...request, preview, type: "patternAssign", line: 0, id: "SEND" } as const;
+  await patterns.change(scope, story, { ...assign, line: 42 });
+  await patterns.change(scope, story, { ...assign, key: "SHOP-143" });
+  await patterns.change(scope, story, { ...assign, sourceRevision: 0 });
+  await patterns.change(scope, story, apply);
+  expect(state.get(patternKey)).toBeUndefined();
+  expect(current().preview?.canApply).toBe(false);
+  await patterns.change(scope, story, assign);
+  expect(current().preview?.canApply).toBe(true);
+  await patterns.change(scope, story, { ...request, type: "patternPreview", pattern: "Scenario: (?<title>Cancel .+)", request: 2 });
+  await patterns.change(scope, story, apply);
+  expect(state.get(patternKey)).toBeUndefined();
+  expect(current().preview?.rows.map(row => row.title)).toEqual(["Cancel receipt"]);
+  const unreadable = await read({});
+  const missing = patterns.view(scope, unreadable);
+  await patterns.change(scope, unreadable, { ...apply, sourceRevision: missing.sourceRevision });
+  expect(patterns.view(scope, unreadable).preview).toBeUndefined();
+});
+
+it("recovers from invalid stored assignments and refuses an extra scope without evicting another project", async () => {
+  const state = memento();
+  const patterns = new StoryTitlePatterns(state);
+  const story = await read({ description: "Scenario: Deliver receipt" });
+  const pattern = "^Scenario: (?<title>.+)$";
+  const assignments = Object.fromEntries(Array.from({ length: 401 }, (_, index) =>
+    [index.toString(16).padStart(64, "0"), "AC-SEND"]));
+  for (const ids of [null, { bad: {}, [key]: { badHash: "AC-BAD", ["a".repeat(64)]: "?" } }, { [key]: assignments }]) {
+    await state.update(patternKey, { [savedScope]: { pattern, ids } });
+    expect(patterns.loaded(scope, story).criteria.size).toBe(0);
+  }
+  const otherProjects = Object.fromEntries(Array.from({ length: 50 }, (_, index) =>
+    [JSON.stringify([site, "TEAM" + index, scope.field]), { pattern, ids: {} }]));
+  await state.update(patternKey, otherProjects);
+  const sourceRevision = patterns.view(scope, story).sourceRevision;
+  await patterns.change(scope, story, { type: "patternSuggest", key, sourceRevision, request: 1, pattern: "" });
+  const preview = patterns.view(scope, story).preview!.revision;
+  await patterns.change(scope, story, { type: "patternAssign", key, sourceRevision, preview, line: 0, id: "SEND" });
+  await patterns.change(scope, story, { type: "patternApply", key, sourceRevision, preview });
+  expect(patterns.view(scope, story).notice).toContain("workspace limit");
+  expect(state.get(patternKey)).toEqual(otherProjects);
+});
+
+it("updates the stable ID for a saved expression and permits reset if a field becomes unreadable", async () => {
+  const state = memento();
+  const patterns = new StoryTitlePatterns(state);
+  const story = await read({ description: "Scenario: Deliver receipt" });
+  const pattern = "^Scenario: (?<title>.+)$";
+  await state.update(patternKey, { [savedScope]: { pattern, ids: { "SHOP-1": { ["a".repeat(64)]: "AC-OTHER" } } } });
+  const sourceRevision = patterns.view(scope, story).sourceRevision;
+  await patterns.change(scope, story, { type: "patternPreview", key, sourceRevision, request: 1, pattern });
+  const preview = patterns.view(scope, story).preview!.revision;
+  await patterns.change(scope, story, { type: "patternAssign", key, sourceRevision, preview, line: 0, id: "SEND" });
+  const applied = await patterns.change(scope, story, { type: "patternApply", key, sourceRevision, preview });
+  expect(applied?.criteria.get("AC-SEND")?.label).toBe("Deliver receipt");
+  const missing = await read({});
+  await patterns.change(scope, missing, { type: "patternReset", key, sourceRevision: patterns.view(scope, missing).sourceRevision });
+  expect(state.get(patternKey)).toEqual({});
+  expect(patterns.loaded(scope, story).criteria.size).toBe(0);
+});
+
+it("skips an unmatched optional title and keeps text outside the capture in the review", async () => {
+  const story = await read({ description: "Skipped\nRule: Pay [must be audited]" });
+  const source = story.patternSource!;
+  const match = matchTitlePattern(source, "Skipped|Rule: (?<title>Pay) .+").preview!({}, new Map([[1, "PAY"]]));
+  expect(match.rows[0]?.notice).toContain("title must contain");
+  expect(source.build(match.matches).revision?.criteria.get("AC-PAY")?.text).toBe("Rule: Pay [must be audited]");
 });

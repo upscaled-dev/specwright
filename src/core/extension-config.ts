@@ -3,6 +3,7 @@ import { ConfigurationChangeListener } from "../types";
 import { DEFAULT_FEATURE_PATTERN, featurePatterns, type FeaturePatternSetting } from "../utils/feature-paths";
 
 const CONFIG_NAMESPACE = "playwrightBddRunner";
+const TEST_FILE_PATTERN = "testFilePattern";
 const TRACEABILITY_PANEL_SETTING = "traceability.enablePanel";
 const XRAY_CONFIGURATION_SETTINGS = [
   "traceability.provider",
@@ -19,6 +20,7 @@ const XRAY_CONFIGURATION_SETTINGS = [
 ] as const;
 
 export const TEST_INSIGHTS_RETENTION_SETTING = "testInsights.retentionDays";
+export const TEST_INSIGHTS_REPORT_PATHS_SETTING = "testInsights.reportPaths";
 
 export const MAX_PARALLEL_PROCESSES_MIN = 1;
 export const MAX_PARALLEL_PROCESSES_MAX = 16;
@@ -30,6 +32,48 @@ export function configurationTarget(
   return config.inspect(setting)?.workspaceValue !== undefined
     ? vscode.ConfigurationTarget.Workspace
     : vscode.ConfigurationTarget.Global;
+}
+
+export function migrateFeaturePatternSettings(subscriptions: vscode.Disposable[]): Promise<void> {
+  let pending = Promise.resolve();
+  const migrate = (): Promise<void> => {
+    pending = pending.then(async () => {
+      if (!vscode.workspace.isTrusted) {return;}
+      const scopes: {
+        label: string;
+        target: vscode.ConfigurationTarget;
+        value: "globalValue" | "workspaceValue" | "workspaceFolderValue";
+        resource?: vscode.Uri;
+      }[] = [
+        { label: "User settings", target: vscode.ConfigurationTarget.Global, value: "globalValue" },
+        { label: "Workspace settings", target: vscode.ConfigurationTarget.Workspace, value: "workspaceValue" },
+      ];
+      if (vscode.workspace.workspaceFile) {
+        for (const { name, uri } of vscode.workspace.workspaceFolders ?? []) {
+          scopes.push({ label: `folder settings for ${name}`, target: vscode.ConfigurationTarget.WorkspaceFolder,
+            value: "workspaceFolderValue", resource: uri });
+        }
+      }
+      const failed: string[] = [];
+      for (const { label, target, value, resource } of scopes) {
+        const config = vscode.workspace.getConfiguration(CONFIG_NAMESPACE, resource);
+        const pattern = config.inspect<unknown>(TEST_FILE_PATTERN)?.[value];
+        if (typeof pattern !== "string") {continue;}
+        try {featurePatterns(undefined, pattern);}
+        catch {continue;}
+        try {await config.update(TEST_FILE_PATTERN, [pattern], target);}
+        catch {failed.push(label);}
+      }
+      if (failed.length) {
+        vscode.window.showWarningMessage(`Could not convert Test File Pattern to a list in ${failed.join(", ")}. ` +
+          "Resolve the settings write error and reload the window before using Add Item.");
+      }
+    });
+    return pending;
+  };
+  subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(migrate),
+    vscode.workspace.onDidChangeWorkspaceFolders(({ added }) => (added.length ? migrate() : undefined)));
+  return migrate();
 }
 
 export class ExtensionConfig {
@@ -109,7 +153,7 @@ export class ExtensionConfig {
   }
 
   public get testFilePattern(): FeaturePatternSetting {
-    return this.config.get<FeaturePatternSetting>("testFilePattern", DEFAULT_FEATURE_PATTERN);
+    return this.config.get<FeaturePatternSetting>(TEST_FILE_PATTERN, [DEFAULT_FEATURE_PATTERN]);
   }
 
   public get parallelExecution(): boolean {
@@ -257,6 +301,10 @@ export class ExtensionConfig {
   public get testInsightsRetentionDays(): number {
     const value = this.config.inspect?.<number>(TEST_INSIGHTS_RETENTION_SETTING)?.globalValue ?? 30;
     return Number.isSafeInteger(value) && value >= 0 && value <= 3650 ? value : 0;
+  }
+
+  public get testInsightsReportPaths(): readonly string[] {
+    return this.config.get<readonly string[]>(TEST_INSIGHTS_REPORT_PATHS_SETTING, []);
   }
 
   public get xrayApiRegion(): string {

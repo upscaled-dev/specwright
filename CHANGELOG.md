@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In Story Explorer, use **Load Jira details** and **Scan & suggest** to preview a regular expression against the loaded Jira field. Edit the pattern and assign stable IDs to titles before linking them. Saved patterns apply to the same Jira site, project and field in this workspace.
+- In Test Insights, choose **Report locations** to watch workspace-relative paths for Playwright JSON reports. Use **Scan reports** to import existing runs or retry after a report finishes writing. Scanning is opt-in for trusted local workspaces.
+
+### Changed
+
+- Use **Add Item** in **Test File Pattern** to manage feature globs. Specwright converts existing single-glob settings to lists in trusted workspaces.
+
+### Fixed
+
+- Story Explorer distinguishes Jira access errors from successful reads with no recognized criteria and keeps local mappings available.
+- Test Insights keeps the selected run during background imports and waits for the displayed report to refresh before enabling exports.
+
 ## [0.15.0] - 2026-12-30
 
 ### Changed

@@ -35,7 +35,8 @@ export function renderTestInsightsDocument(nonce: string, script: ReportScript):
     <pre id="import-sample-json" hidden>${importSample}</pre>
   </section>
 </div>`;
-  const actions = `${importActions}<button class="workspace-action workspace-action--quiet" id="cleanup" ${offline ? "hidden" : ""}>Clean up history…</button><button class="workspace-action workspace-action--quiet" id="html" ${offline ? "hidden" : ""} disabled>Save HTML…</button><button class="workspace-action workspace-action--quiet" id="pdf" disabled>Print / PDF</button><button class="workspace-action workspace-action--primary" id="csv" disabled>Download CSV</button>`;
+  const scanActions = offline ? "" : '<button id="report-locations">Report locations</button><button id="scan-reports" disabled>Scan reports</button>';
+  const actions = `${scanActions}${importActions}<button class="workspace-action workspace-action--quiet" id="cleanup" ${offline ? "hidden" : ""}>Clean up history…</button><button class="workspace-action workspace-action--quiet" id="html" ${offline ? "hidden" : ""} disabled>Save HTML…</button><button class="workspace-action workspace-action--quiet" id="pdf" disabled>Print / PDF</button><button class="workspace-action workspace-action--primary" id="csv" disabled>Download CSV</button>`;
   return `<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${escapeHtml(contentSecurityPolicy(nonce))}">
@@ -156,6 +157,7 @@ ${renderWorkspaceHeader("Specwright", "Quality / Test Insights", actions)}
 <div class="workspace-wrap">
 <div class="row intro"><h1>Test Insights</h1>${offline ? '<span class="chip">Saved report</span>' : ""}</div>
 <p id="storage-notice" class="workspace-status" role="status" hidden></p>
+${offline ? "" : '<p id="scan-notice" class="workspace-status" role="status" hidden></p>'}
 <div id="window" role="group" aria-label="Report period">
 <label>Report period <select id="period">
 <option value="1">Latest day</option><option value="3">Last 3 days</option><option value="7" selected>Last 7 days</option><option value="custom">Custom dates</option>

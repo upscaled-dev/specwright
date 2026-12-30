@@ -80,7 +80,7 @@ it("opens a paged search result and restores the named story and its focus on Ba
     change("#query", "shop-144", "input");
     expect(posted.at(-1)).toEqual({ type: "search", query: "shop-144", revision: 9 });
     send({ ...stories, query: "shop-144", stories: [pending] });
-    expect(find("#rows").textContent).toMatch(/SHOP-144.*No explicit criteria.*No linked tests/);
+    expect(find("#rows").textContent).toMatch(/SHOP-144.*No known criteria.*No linked tests/);
 
     change("#query", "decline", "input");
     expect(posted.at(-1)).toEqual({ type: "search", query: "decline", revision: 9 });
@@ -229,7 +229,7 @@ it("distinguishes mapped coverage, unmapped criteria, and unavailable Jira detai
     send({ ...detail, story: pending, criteria: [], rows: [], total: 0 });
     expect(find("#heading").textContent).toBe("SHOP-144");
     expect(find("#criterion-field").hidden).toBe(true);
-    expect(find("#criterion-note").textContent).toBe("No explicit acceptance criteria for this story.");
+    expect(find("#criterion-note").hidden).toBe(true);
   } finally {
     close();
   }

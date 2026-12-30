@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { renderWorkspaceHeader, workspaceWebviewStyles } from "../ui/workspace-webview";
 import { contentSecurityPolicy, createNonce, escapeHtml } from "../utils/webview";
+import { TITLE_PATTERN_LIMIT } from "../webview/story-protocol";
 
 export function renderStoryDocument(webview: vscode.Webview, extensionUri: vscode.Uri): string {
   const nonce = createNonce();
@@ -23,6 +24,8 @@ h1,p{margin:0}h1{font-size:25px;line-height:1.2;letter-spacing:-.5px;overflow-wr
 #back{margin-bottom:8px}
 .reading-note{margin-top:6px;color:var(--muted);font-size:13px}
 #notice,#jira-notice{margin-top:8px}
+#title-pattern-editor{margin-top:8px;padding:10px 14px}#title-pattern-editor label{display:flex;align-items:center;gap:8px}#title-pattern{width:min(360px,55vw)}
+#pattern-preview{margin:8px 0 0;padding-left:24px;max-height:240px;overflow:auto}#pattern-preview li{margin:6px 0}#pattern-preview code{display:block;white-space:pre-wrap;overflow-wrap:anywhere}
 .tool-row label{display:flex;align-items:center;gap:7px}
 .tool-row label:first-child{flex:1 1 15rem}
 #query{flex:1;width:100%;min-width:0;max-width:26rem}
@@ -83,6 +86,18 @@ ${renderWorkspaceHeader("Specwright", "Workspace / Story Explorer", '<button typ
     </div>
     <p id="notice" class="workspace-status" role="status">Loading workspace stories…</p>
     <p id="jira-notice" class="workspace-status" role="status" hidden></p>
+    <section id="title-pattern-editor" class="workspace-panel" aria-label="Jira title pattern" hidden>
+      <div class="tool-row">
+        <label>Title pattern <input id="title-pattern" type="text" maxlength="${TITLE_PATTERN_LIMIT}" spellcheck="false" placeholder="(?&lt;title&gt;.+)"></label>
+        <button type="button" id="suggest-pattern" class="workspace-action">Scan &amp; suggest</button>
+        <button type="button" id="preview-pattern" class="workspace-action">Preview pattern</button>
+        <button type="button" id="apply-pattern" class="workspace-action">Apply pattern</button>
+        <button type="button" id="reset-pattern" class="workspace-action">Reset pattern</button>
+      </div>
+      <small id="pattern-scope"></small>
+      <p id="pattern-notice" class="workspace-status" role="status"></p>
+      <ol id="pattern-preview" aria-label="Criterion pattern matches" hidden></ol>
+    </section>
     <nav id="view-switch" class="view-switch" aria-label="Story Explorer views" hidden>
       <button type="button" id="stories">Story Explorer</button>
       <button type="button" id="coverage">Coverage</button>

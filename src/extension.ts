@@ -3,7 +3,7 @@ import { Logger } from "./utils/logger";
 import { SupportDiagnostics } from "./core/support-diagnostics";
 import { PlaywrightBddTestProvider } from "./test-providers/playwright-bdd-test-provider";
 import { CommandManager } from "./commands/command-manager";
-import { ExtensionConfig } from "./core/extension-config";
+import { ExtensionConfig, migrateFeaturePatternSettings } from "./core/extension-config";
 import { FeatureParser } from "./parsers/feature-parser";
 import { PlaywrightBddExtensionContext, Scenario } from "./types";
 import { TestExecutor, ShellRunner } from "./core/test-executor";
@@ -244,6 +244,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   context.subscriptions.push(diagnostics);
   const logger = Logger.create(undefined, undefined, diagnostics);
   activationLogger = logger;
+  await migrateFeaturePatternSettings(context.subscriptions);
   const config = ExtensionConfig.create();
   context.subscriptions.push(config);
   const featureParser = FeatureParser.create(logger);
@@ -295,7 +296,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
       cases: (abort) => workspaceTrust?.run((signal) => readDefectCases(featureParser, signal), abort) ?? Promise.resolve(undefined),
     },
   );
-  activeTestInsights = new TestInsights(context, config, defectHistory, logger, defectsEnvironment);
+  activeTestInsights = new TestInsights(context, config, defectHistory, logger, defectsEnvironment, workspaceTrust);
   context.subscriptions.push(activeTestInsights);
   // The publishable sibling of the badge store, fed at the same seams and persisted within the
   // selected engine and schema profile so preview engines cannot consume legacy artifacts.

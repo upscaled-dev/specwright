@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { ExtensionConfig } from "../../core/extension-config";
+import { ExtensionConfig, migrateFeaturePatternSettings } from "../../core/extension-config";
 
 // A config stub that answers every get() with the getter's own fallback default, so each
 // getter returns exactly the default hardcoded in ExtensionConfig, ready to compare against
@@ -66,6 +66,7 @@ const GETTER_FOR_SETTING: Record<string, (c: ExtensionConfig) => unknown> = {
   "defects.suiteId": (c) => c.defectsSuiteId,
   "defects.projects": (c) => c.defectsProjects,
   "testInsights.retentionDays": (c) => c.testInsightsRetentionDays,
+  "testInsights.reportPaths": (c) => c.testInsightsReportPaths,
   "traceability.enablePanel": (c) => c.enableTraceabilityPanel,
   "traceability.provider": (c) => c.traceabilityProvider,
   "traceability.testTagPrefix": (c) => c.traceabilityTestTagPrefix,
@@ -136,6 +137,104 @@ describe("ExtensionConfig defaults vs package.json", () => {
       expect(getter(config)).toEqual(declared[setting]);
     });
   }
+});
+
+describe("Test File Pattern settings migration", () => {
+  it("waits for trust and ignores removal-only changes in an empty workspace", async () => {
+    const grant = vi.spyOn(vscode.workspace, "onDidGrantWorkspaceTrust");
+    const changes = vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders");
+    const update = vi.fn(async () => {});
+    const config = vi.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
+      ...defaultsOnlyConfig(), update, inspect: () => ({ key: "testFilePattern", globalValue: "checks/*.feature" }),
+    } as vscode.WorkspaceConfiguration);
+    const previous = Object.getOwnPropertyDescriptors(vscode.workspace);
+    const subscriptions: vscode.Disposable[] = [];
+    try {
+      Object.assign(vscode.workspace, { isTrusted: false, workspaceFile: vscode.Uri.file("/tests.code-workspace"), workspaceFolders: undefined });
+      await migrateFeaturePatternSettings(subscriptions);
+      expect(config).not.toHaveBeenCalled();
+      Object.assign(vscode.workspace, { isTrusted: true });
+      await changes.mock.calls[0]![0]({ added: [], removed: [{ name: "tests", index: 0, uri: vscode.Uri.file("/tests") }] });
+      expect(config).not.toHaveBeenCalled();
+      await grant.mock.calls[0]![0]();
+      expect(update).toHaveBeenCalledExactlyOnceWith("testFilePattern", ["checks/*.feature"], vscode.ConfigurationTarget.Global);
+    } finally {
+      subscriptions.forEach(subscription => subscription.dispose());
+      if (!previous.workspaceFile) {Reflect.deleteProperty(vscode.workspace, "workspaceFile");}
+      Object.defineProperties(vscode.workspace, previous);
+      config.mockRestore();
+      changes.mockRestore();
+      grant.mockRestore();
+    }
+  });
+
+  it("keeps failed globs at their saved scopes and retries on the next migration pass", async () => {
+    const app = { name: "app", uri: vscode.Uri.file("/app"), index: 0 };
+    const api = { name: "api", uri: vscode.Uri.file("/api"), index: 1 };
+    const docs = { name: "docs", uri: vscode.Uri.file("/docs"), index: 2 };
+    const workspaceGlob = "{ui,api}/**/*.feature";
+    const appGlob = "features,more/**/*.feature";
+    const globalGlob = "specs/*.feature";
+    const docsGlob = "acceptance/**/*.feature";
+    const values: { globalValue: unknown; workspaceValue: unknown } = { globalValue: globalGlob, workspaceValue: workspaceGlob };
+    const folderValues = new Map<vscode.ConfigurationScope | null | undefined, unknown>([[app.uri, appGlob], [api.uri, " "], [docs.uri, docsGlob]]);
+    let workspaceBlocked = true;
+    const write = vi.fn(async (resource: vscode.ConfigurationScope | null | undefined, _key: string, value: unknown, target: vscode.ConfigurationTarget) => {
+      if (target === vscode.ConfigurationTarget.Global) {values.globalValue = value;}
+      else if (target === vscode.ConfigurationTarget.Workspace) {
+        if (workspaceBlocked) {throw new Error("Unsaved workspace settings");}
+        values.workspaceValue = value;
+      } else {
+        if (resource === docs.uri) {throw new Error("Read-only folder settings");}
+        folderValues.set(resource, value);
+      }
+    });
+    const warning = vi.spyOn(vscode.window, "showWarningMessage");
+    const folderChanges = vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders");
+    const getConfiguration = vi.spyOn(vscode.workspace, "getConfiguration").mockImplementation((_section, resource) => ({
+      ...defaultsOnlyConfig(),
+      inspect: () => ({ key: "testFilePattern", ...values, workspaceFolderValue: folderValues.get(resource) }),
+      update: (key: string, value: unknown, target: vscode.ConfigurationTarget) => write(resource, key, value, target),
+    }) as vscode.WorkspaceConfiguration);
+    const priorFile = Object.getOwnPropertyDescriptor(vscode.workspace, "workspaceFile");
+    const priorFolders = Object.getOwnPropertyDescriptor(vscode.workspace, "workspaceFolders")!;
+    Object.defineProperty(vscode.workspace, "workspaceFile", { configurable: true, value: vscode.Uri.file("/Products.code-workspace") });
+    const folders = [app, api];
+    Object.defineProperty(vscode.workspace, "workspaceFolders", { configurable: true, value: folders });
+    const subscriptions: vscode.Disposable[] = [];
+    try {
+      await migrateFeaturePatternSettings(subscriptions);
+      expect(write.mock.calls).toEqual([
+        [undefined, "testFilePattern", [globalGlob], vscode.ConfigurationTarget.Global],
+        [undefined, "testFilePattern", [workspaceGlob], vscode.ConfigurationTarget.Workspace],
+        [app.uri, "testFilePattern", [appGlob], vscode.ConfigurationTarget.WorkspaceFolder],
+      ]);
+      expect(values).toEqual({ globalValue: [globalGlob], workspaceValue: workspaceGlob });
+      expect(folderValues.get(app.uri)).toEqual([appGlob]);
+      expect(folderValues.get(api.uri)).toBe(" ");
+      expect(warning).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Workspace settings.*reload.*before using Add Item/));
+
+      workspaceBlocked = false;
+      folders.push(docs);
+      await folderChanges.mock.calls[0]![0]({ added: [docs], removed: [] });
+      expect(write.mock.calls.slice(3)).toEqual([
+        [undefined, "testFilePattern", [workspaceGlob], vscode.ConfigurationTarget.Workspace],
+        [docs.uri, "testFilePattern", [docsGlob], vscode.ConfigurationTarget.WorkspaceFolder],
+      ]);
+      expect(values.workspaceValue).toEqual([workspaceGlob]);
+      expect(folderValues.get(docs.uri)).toBe(docsGlob);
+      expect(warning).toHaveBeenCalledTimes(2);
+      expect(warning).toHaveBeenLastCalledWith(expect.stringContaining("folder settings for docs"));
+    } finally {
+      subscriptions.forEach(subscription => subscription.dispose());
+      warning.mockRestore();
+      folderChanges.mockRestore();
+      getConfiguration.mockRestore();
+      if (priorFile) {Object.defineProperty(vscode.workspace, "workspaceFile", priorFile);}
+      else {Reflect.deleteProperty(vscode.workspace, "workspaceFile");}
+      Object.defineProperty(vscode.workspace, "workspaceFolders", priorFolders);
+    }
+  });
 });
 
 describe("package.json setting organization", () => {

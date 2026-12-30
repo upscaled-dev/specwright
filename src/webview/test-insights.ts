@@ -156,7 +156,11 @@ class ReportView {
       this.request?.(run ? { type: "cleanup", id: run.id } : { type: "cleanup" });
     };
     button("import").onclick = () => {this.request?.({ type: "import" });};
-    if (this.request) {this.bindImportHelp(this.request);}
+    if (this.request) {
+      this.bindImportHelp(this.request);
+      button("report-locations").onclick = () => {this.request?.({ type: "reportLocations" });};
+      button("scan-reports").onclick = () => {this.request?.({ type: "scanReports" });};
+    }
     for (const type of ["csv", "html", "pdf"] as const) {
       button(type).onclick = () => {this.export(type);};
     }
@@ -213,6 +217,15 @@ class ReportView {
       element("copy-import-feedback").textContent = message.copied
         ? "Command copied to the clipboard."
         : "Could not copy the command. Select it and copy manually.";
+    } else if (message.type === "reportScan") {
+      const notice = element("scan-notice");
+      notice.textContent = message.notice;
+      notice.hidden = !message.notice;
+      button("scan-reports").disabled = !message.canScan;
+    } else if (message.type === "blockExports") {
+      this.disableExports(true);
+    } else if (message.type === "storageNotice") {
+      this.storageNotice(message.notice);
     } else if (message.type === "catalog") {
       this.catalog = message.runs;
       this.storageNotice(message.notice);
@@ -228,14 +241,15 @@ class ReportView {
         this.period.value = "custom";
         this.from.value = this.through.value = utcDay(selected.startedAt);
       }
-      this.preset();
+      this.preset(message.passive);
     } else if (message.period.from === this.from.value && message.period.through === this.through.value
       && message.period.runId === this.dates.runId) {
       if (message.type === "report") {
         this.storageNotice(message.notice);
         this.populate(message.runs);
       }
-      else {this.empty(message.message);}
+      else if (element("content").hidden) {this.empty(message.message);}
+      else {this.storageNotice("Test Insights could not refresh the selected report.");}
     }
   }
 
@@ -318,7 +332,7 @@ class ReportView {
     });
   }
 
-  private preset(): void {
+  private preset(passive = false): void {
     this.period.disabled = this.from.disabled = this.through.disabled = !this.latest;
     if (!this.latest) {
       this.singleRun.replaceChildren();
@@ -326,11 +340,16 @@ class ReportView {
       this.empty("No reports yet. Run tests in Specwright or import a report from Playwright’s JSON reporter.");
       return;
     }
+    const displayed = passive && !element("content").hidden ? this.model.runs[this.selected] : undefined;
+    const keep = displayed && this.catalog.find(run => run.id === displayed.id);
     if (this.period.value !== "custom") {
-      this.through.value = utcDay(this.latest.startedAt);
-      this.from.valueAsNumber = this.through.valueAsNumber - (Number(this.period.value) - 1) * DAY_MS;
+      const through = utcDay(this.latest.startedAt);
+      const from = utcDay(Date.parse(through) - (Number(this.period.value) - 1) * DAY_MS);
+      const selectedDay = keep && utcDay(keep.startedAt);
+      if (selectedDay && (selectedDay < from || selectedDay > through)) {this.period.value = "custom";}
+      else {this.from.value = from; this.through.value = through;}
     }
-    this.refresh();
+    this.refresh(keep?.id);
   }
 
   private reset(): void {
@@ -360,9 +379,9 @@ class ReportView {
     }
   }
 
-  private refresh(): void {
+  private refresh(keep?: string): void {
     this.save();
-    const previous = this.offlineSelection ?? this.singleRun.value;
+    const previous = this.offlineSelection ?? keep ?? this.singleRun.value;
     this.singleRun.replaceChildren();
     element("single-run-picker").hidden = true;
     const error = periodError(this.dates);
@@ -383,7 +402,8 @@ class ReportView {
       }
     }
     if (this.request) {
-      this.empty("Loading the selected report…", true);
+      if (keep) {this.disableExports(true);}
+      else {this.empty("Loading the selected report…", true);}
       this.request({ type: "report", period: this.dates });
     } else {
       this.populate(this.inPeriod(this.data));
@@ -392,6 +412,7 @@ class ReportView {
 
   private populate(runs: readonly InsightReportRun[]): void {
     if (!runs.length) {this.empty("No runs in this period."); return;}
+    const page = this.pendingPage ?? (this.request && !element("content").hidden ? this.page : undefined);
     const selectedId = this.offlineSelection ?? this.model.runs[this.selected]?.id;
     this.offlineSelection = undefined;
     this.model = buildInsightsReport(runs);
@@ -430,7 +451,6 @@ class ReportView {
     this.drawRanking();
     const previous = report.findIndex((run) => run.id === selectedId);
     this.select(previous < 0 ? runs.length - 1 : previous);
-    const page = this.pendingPage;
     this.pendingPage = undefined;
     if (page) {this.showPage(page);}
     if (this.focusSelection) {

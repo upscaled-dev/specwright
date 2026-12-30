@@ -32,6 +32,7 @@ describe("workspace trust manifest", () => {
       "playwrightBddRunner.featuresGenDir",
       "playwrightBddRunner.workingDirectory",
       "playwrightBddRunner.testFilePattern",
+      "playwrightBddRunner.testInsights.reportPaths",
       "playwrightBddRunner.parallelExecution",
       "playwrightBddRunner.maxParallelProcesses",
       "playwrightBddRunner.reporter",
