@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-30
+
 ### Added
 
 - In Story Explorer, use **Load Jira details** and **Scan & suggest** to preview a regular expression against the loaded Jira field. Edit the pattern and assign stable IDs to titles before linking them. Saved patterns apply to the same Jira site, project and field in this workspace.
