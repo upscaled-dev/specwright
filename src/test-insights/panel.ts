@@ -7,7 +7,7 @@ import type { DefectHistory } from "../defects/defect-history";
 import type { Logger } from "../utils/logger";
 import { createNonce } from "../utils/webview";
 import { insightsCsv } from "../webview/test-insights-csv";
-import { parseInsightsRequest, periodError, PLAYWRIGHT_IMPORT_COMMAND, utcDay,
+import { LEGACY_IMPORT_MATCH, parseInsightsRequest, periodError, PLAYWRIGHT_IMPORT_COMMAND, utcDay,
   type InsightPeriod, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "../webview/test-insights-protocol";
 import { attachKnownBugs, captureTestInsights } from "./capture";
@@ -263,7 +263,11 @@ export class TestInsights implements vscode.Disposable {
     this.beginHistoryUpdate();
     let selected: string | undefined;
     try {
-      const result = await importReportFiles(this.history, files.map(uri => ({ uri })));
+      const keep = "Keep separate report";
+      const result = await importReportFiles(this.history, files.map(uri => ({ uri })), undefined, async (name) =>
+        await vscode.window.showWarningMessage(`${name}\n\n${LEGACY_IMPORT_MATCH}`, {
+          modal: true, detail: "Keep it separately only if it came from a distinct run.",
+        }, keep) === keep);
       selected = result.selected;
       const notice = result.summary + result.detail;
       if (result.rejected || result.expired) {Promise.resolve(vscode.window.showWarningMessage(notice)).catch(() => undefined);}

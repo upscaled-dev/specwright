@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { renderWorkspaceHeader, workspaceWebviewStyles } from "../ui/workspace-webview";
 import { serverText } from "../utils/text";
 import { contentSecurityPolicy, createNonce, escapeHtml } from "../utils/webview";
 import { XRAY_SETUP_MASK } from "../webview/setup-protocol";
@@ -35,14 +36,9 @@ export function renderXraySetupDocument(
 <meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy(nonce)}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Set up Xray</title>
-<style>
-  body {
-    font-family: var(--vscode-font-family);
-    font-size: var(--vscode-font-size);
-    color: var(--vscode-foreground);
-    padding: 1.25rem;
-    max-width: 34rem;
-  }
+<style>${workspaceWebviewStyles}
+  main { padding-block: 20px 28px; overflow-wrap: anywhere; }
+  #setup-description, #cred-hint, #setup-form, #project-view { max-width: 34rem; }
   h1 { font-size: 1.3rem; font-weight: 600; margin: 0 0 0.75rem; }
   p { line-height: 1.4; }
   .hint { color: var(--vscode-descriptionForeground); }
@@ -78,7 +74,7 @@ export function renderXraySetupDocument(
     min-height: 1.1em;
     margin-top: 0.25rem;
   }
-  .actions { display: flex; gap: 0.6rem; margin-top: 1.5rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1.5rem; }
   button {
     padding: 0.45rem 0.9rem;
     border: none;
@@ -108,6 +104,8 @@ export function renderXraySetupDocument(
 </style>
 </head>
 <body data-session="${escapeHtml(session)}">
+${renderWorkspaceHeader("Specwright", "Settings / Connections", "")}
+<main class="workspace-wrap">
   <h1>Set up Xray</h1>
   <p id="setup-description">Connect Specwright to your Jira/Xray Cloud site to map scenarios, view coverage, and publish run results.</p>
   <div class="conn" role="status" aria-live="polite" aria-atomic="true">
@@ -156,6 +154,7 @@ export function renderXraySetupDocument(
   </form>
   <div id="status" role="status" aria-live="polite" aria-atomic="true"></div>
   <div id="project-view" aria-label="Connection project results" aria-live="polite"></div>
+</main>
 
 <script nonce="${nonce}" src="${escapeHtml(scriptUri.toString())}"></script>
 </body>

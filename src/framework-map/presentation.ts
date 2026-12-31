@@ -82,9 +82,16 @@ export function scenarioNodeId(file: string, line: number): string {
   return `scenario:${file}:${line}`;
 }
 
-export function frameworkMapLabel(text: string): string {
+export function frameworkMapLabel(text: string, redact?: (text: string) => string): string {
   if (text.length > MAX_STEP_TEXT) {return "[long label]";}
-  return truncate(redactFrameworkMapText(text), MAX_TITLE);
+  const safe = redactFrameworkMapText(text);
+  if (!redact) {return truncate(safe, MAX_TITLE);}
+  const masked = redact(safe);
+  if (safe !== text) {
+    const before = redact(text);
+    if (before !== text && before !== masked) {return REDACTED;}
+  }
+  return truncate(masked, MAX_TITLE);
 }
 
 // Keep references to existing IDs. Concatenating them duplicates long paths for every edge.
@@ -96,8 +103,10 @@ export function addEdgeOnce(links: Map<string, Set<string>>, from: string, to: s
   return true;
 }
 
-export function ensureFrameworkGraphRoom(graph: MapGraph, nodes: number, edges: number): void {
+export function ensureFrameworkGraphRoom(graph: Pick<MapGraph, "nodes" | "edges">, nodes: number, edges: number): void {
   if (graph.nodes.length + nodes > MAX_NODES || graph.edges.length + edges > MAX_EDGES) {
-    throw new Error("Framework Map exceeds the node or connection limit.");
+    throw new Error(frameworkGraphLimit);
   }
 }
+
+export const frameworkGraphLimit = "Framework Map exceeds the node or connection limit.";

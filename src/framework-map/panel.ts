@@ -8,14 +8,14 @@ import { excludedDirFragments, isUnderExcludedDir } from "../utils/discovery-exc
 import type { Logger } from "../utils/logger";
 import { usableDefectFile } from "../defects/defect-evidence";
 import type { FeatureParser } from "../parsers/feature-parser";
-import { mapAction, type MapAction, type MapMessage, type MapNode, type MapPaths } from "../webview/framework-map-protocol";
+import { mapAction, type MapAction, type MapMessage, type MapNode, type ScanPaths } from "../webview/framework-map-protocol";
 import { MapBrowser, diagramSvg } from "./browser";
 import { sharedFactoryReadFailure } from "./calls";
 import { mapDocument } from "./document";
 import { FeatureIndex } from "./feature-index";
 import { focusUnavailable, type FocusTarget } from "./focus";
 import { redactFrameworkMapText } from "./presentation";
-import { changedPaths, invalidPaths, mapPaths, SourceSizeError, scanPanel, sourceSnippet, type FrameworkScan } from "./scan";
+import { changedPaths, invalidPaths, invalidPlaywrightPath, mapPaths, playwrightSourceText, SourceSizeError, scanPanel, sourceSnippet } from "./scan";
 import { clearCachedGraph, exportFullGraph, GraphLockError, graphJson, graphPath, inspectSnapshot, saveSnapshot, type Snapshot } from "./storage";
 
 const unavailable: Snapshot = { status: "unavailable" };
@@ -27,7 +27,7 @@ const realRoot = (root: string) => fs.realpath(root).catch(() => root);
 const sourceMissing = (node: MapNode) => (node.type === "Hook" || node.type === "Fixture")
   && node.id.endsWith(":unread");
 
-function safeSnippet(node: MapNode, text: string, scan: FrameworkScan): string {
+function safeSnippet(node: MapNode, text: string, scan: Pick<Awaited<ReturnType<typeof scanPanel>>, "graph">): string {
   if (node.file.endsWith(".feature") || scan.graph.nodes.some((definition) =>
     definition.file === node.file && definition.type === "Step definition"
     && /^(?:(?:Given|When|Then|Step) )?step definition$/i.test(definition.title))) {return "";}
@@ -40,7 +40,7 @@ function safeSnippet(node: MapNode, text: string, scan: FrameworkScan): string {
 function scanFailureReason(error: unknown): string | undefined {
   if (error instanceof Error && error.message.startsWith("Invalid playwrightBddRunner.testFilePattern")) {return invalidPaths;}
   if (error instanceof Error && (error.message.startsWith("Framework Map exceeds")
-    || error instanceof SourceSizeError || error.message === changedPaths || error.message === invalidPaths
+    || error.message === invalidPlaywrightPath || error instanceof SourceSizeError || error.message === changedPaths || error.message === invalidPaths
     || error.message === focusUnavailable
     || error.message === "Framework Map could not read the root Playwright config."
     || error.message === "Framework Map could not parse a step definition file."
@@ -69,7 +69,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
   private root = "";
   private browser: MapBrowser | undefined;
   private hidden: Extract<MapAction, { type: "diagram-filters" }>["hidden"] = [];
-  private paths: MapPaths | undefined;
+  private paths: ScanPaths | undefined;
   private focus: FocusTarget | undefined;
   private candidates: { targets: Map<string, FocusTarget>; browser: MapBrowser } | undefined;
   private readonly features = new FeatureIndex();
@@ -153,6 +153,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
   }
 
   private get scope(): Extract<MapMessage, { type: "view" }>["scope"] {
+    if (this.paths && "playwright" in this.paths) {return "playwright";}
     if (!this.scan) {return this.browser ? "cache" : "empty";}
     return this.focus ? "focus" : this.paths ? "paths" : "full";
   }
@@ -249,10 +250,23 @@ export class FrameworkMapPanel implements vscode.Disposable {
         try {
           const available = mapPaths(folder, this.config);
           this.send({ type: "paths", index, available, selected: this.paths ?? available });
-        } catch {this.render(invalidPaths);}
+        } catch {
+          if (this.scope !== "playwright") {this.render(invalidPaths);}
+          this.send({ type: "paths", index, ...(this.paths && { selected: this.paths }) });
+        }
         return;
       }
       if (action.index !== index) {return;}
+    }
+    const playwright = this.scope === "playwright";
+    if (playwright) {
+      if (action.type === "check" || action.type === "save" || action.type === "cache" || action.type === "export") {
+        this.render("Playwright Test maps are live only. Storage and exports are unavailable.");
+        return;
+      }
+      if (action.type === "discover" || action.type === "load-tests" || action.type === "focus"
+        || action.type === "search" && (action.filter === "candidates" || action.filter === "evidence")) {return;}
+      if (this.stale && (action.type === "select" || action.type === "usage" || action.type === "flow")) {return;}
     }
     if (action.type === "discover") {
       await this.showCandidates(folder);
@@ -296,7 +310,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
       return;
     }
     // A hidden webview reloads when shown. The watcher already marks the held scan stale.
-    if (action.type === "ready" && this.browser) {this.render(); return;}
+    if (action.type === "ready" && (this.browser || playwright)) {this.render(); return;}
     const focus = action.type === "focus" ? this.candidates?.targets.get(action.id)
       : action.type === "refresh" ? this.focus : undefined;
     if (action.type === "focus" && !focus) {
@@ -309,6 +323,12 @@ export class FrameworkMapPanel implements vscode.Disposable {
     const controller = new AbortController();
     const paths = action.type === "scan-paths" ? action.paths : action.type === "refresh" ? this.paths : undefined;
     const scan = focus ? "focus" : paths ? "paths" : action.type === "scan" || action.type === "refresh" ? "folder" : undefined;
+    if (action.type === "scan-paths" && "playwright" in action.paths
+      && (!this.paths || !("playwright" in this.paths) || this.paths.playwright !== action.paths.playwright)) {
+      this.reset();
+      this.paths = action.paths;
+      this.render();
+    }
     this.operation = { controller, scan };
     this.sendBusy();
     const startedAt = performance.now();
@@ -354,7 +374,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
   }
 
   private async build(folder: vscode.WorkspaceFolder, signal: AbortSignal, focus: FocusTarget | undefined,
-    paths: MapPaths | undefined, startedAt: number): Promise<void> {
+    paths: ScanPaths | undefined, startedAt: number): Promise<void> {
     const revision = this.revision;
     if (focus) {
       let targets = this.testingPatternChanged ? undefined : this.discover?.(folder);
@@ -376,8 +396,10 @@ export class FrameworkMapPanel implements vscode.Disposable {
     signal.throwIfAborted();
     this.snapshot = snapshot;
     this.saved = false;
+    const initial = scan.graph.scope === "playwright" ? !this.stale ? this.browser?.scenario?.id : undefined
+      : this.browser?.scenario?.id ?? this.context.workspaceState.get<string>(this.cacheKey);
     this.stale = revision !== this.revision;
-    this.browser = new MapBrowser(scan.graph, this.browser?.scenario?.id ?? this.context.workspaceState.get<string>(this.cacheKey));
+    this.browser = new MapBrowser(scan.graph, initial);
     this.scan = scan;
     this.focus = focus;
     this.paths = paths;
@@ -456,21 +478,34 @@ export class FrameworkMapPanel implements vscode.Disposable {
         this.render("Local cache enabled.");
         break;
       case "source": {
+        const playwright = scan.graph.scope === "playwright";
         const node = browser.selected;
         const source = node && scan.sources.get(node.file);
         if (node && !source && sourceMissing(node)) {return;}
-        if (!node || !source || !await usableDefectFile(source.ref)) {this.invalidate(); return;}
+        if (!node || !source || !await usableDefectFile(source.ref)
+          || playwright && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(source.ref.file))?.uri.fsPath !== scan.root) {
+          this.invalidate();
+          return;
+        }
         const document = await vscode.workspace.openTextDocument(vscode.Uri.file(source.ref.file));
         signal.throwIfAborted();
         if (this.stale || document.isDirty || document.lineCount < node.line) {
           this.render("Source changed. Save any open changes and refresh the map.");
           return;
         }
-        const line = document.lineAt(node.line - 1);
-        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, selection: line.range });
+        if (playwright && (!node.span || document.getText() !== playwrightSourceText(source.text) || !await usableDefectFile(source.ref))) {
+          this.invalidate();
+          return;
+        }
+        signal.throwIfAborted();
+        if (this.stale || document.isDirty) {return;}
+        const selection = node.span ? new vscode.Range(document.positionAt(node.span.start), document.positionAt(node.span.end))
+          : document.lineAt(node.line - 1).range;
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, selection });
         break;
       }
       case "export": {
+        if (scan.graph.scope !== "full") {return;}
         if (action.format === "full" && !scan.snapshot) {return;}
         const evidence = action.format === "evidence" ? browser.evidence : undefined;
         if (action.format === "evidence" && !evidence?.results.length) {return;}
@@ -542,17 +577,20 @@ export class FrameworkMapPanel implements vscode.Disposable {
 
   private render(notice = ""): void {
     const { browser, snapshot, scan, folder } = this;
+    const setupNotice = scan?.incompleteSetup ? "Automatic fixture setup is incomplete. Some setup from other tests in this feature could not be shown." : "";
     const slice = browser?.slice(this.hidden);
     const selected = slice?.selected;
     const source = selected && !this.saved && !this.stale ? scan?.sources.get(selected.file) : undefined;
-    const snippet = source && selected && scan && !scan.hasProtectedExamples
+    const playwright = this.scope === "playwright";
+    const snippet = source && selected && scan && !playwright && !scan.hasProtectedExamples
       ? safeSnippet(selected, source.text, scan) : "";
     const roots = folders();
     this.send({
       type: "view", roots: roots.map((root) => root.name), index: roots.findIndex((root) => root.uri.fsPath === folder?.uri.fsPath),
-      notice, snapshot: snapshot.status, saved: this.saved, cached: this.cached, stale: this.stale,
-      scope: this.scope, canFocus: !!this.discover && !!folder && this.trust.available, hidden: this.hidden,
+      notice: [notice, setupNotice].filter(Boolean).join(" "), snapshot: snapshot.status, saved: this.saved, cached: !playwright && this.cached, stale: this.stale,
+      scope: this.scope, canFocus: !playwright && !!this.discover && !!folder && this.trust.available, hidden: this.hidden,
       canStore: !!scan?.snapshot,
+      ...(scan && "skippedFiles" in scan && { skippedFiles: scan.skippedFiles }),
       ...(scan?.snapshot?.compact && { compactStorage: { bytes: scan.snapshot.snapshotBytes, storedBytes: scan.snapshot.storedBytes } }),
       total: browser?.scenarios.length ?? 0, nodes: browser?.graph.nodes.length ?? 0, edges: browser?.graph.edges.length ?? 0,
       ...(slice ? { diagram: { ...(selected && !this.saved && !this.stale && !source && sourceMissing(selected)

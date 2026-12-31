@@ -12,7 +12,6 @@ export function renderProjectDocument(webview: vscode.Webview, extensionUri: vsc
 <title>Jira Project Search</title>
 <style>${workspaceWebviewStyles}
 [hidden]{display:none!important}
-.workspace-wrap{max-width:1000px;margin:auto;padding-inline:clamp(14px,3vw,32px)}
 main{padding-block:20px 28px}
 h1,h2,h3,p,dl{margin:0}
 h1{font-size:25px}h2{font-size:16px}h3{font-size:14px}

@@ -284,7 +284,6 @@ function renderDocument({ discovery, health, insights, failure, stepsPanelActive
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${escapeHtml(contentSecurityPolicy("overview"))}">
 <title>Workspace Overview</title><style>${workspaceWebviewStyles}
-.workspace-wrap,.overview-main{max-width:1100px;margin-inline:auto;padding-inline:18px}
 .overview-main{padding-block:18px;overflow-wrap:anywhere}
 .overview-main h1{margin:0;font-size:23px}
 .overview-main h1 + p{margin:4px 0 16px}
@@ -306,7 +305,7 @@ function renderDocument({ discovery, health, insights, failure, stepsPanelActive
 @media(max-width:620px){.overview-grid,.overview-grid--two{grid-template-columns:1fr}.overview-list li{display:block}.overview-list span{display:block;text-align:left}}
 </style></head><body>
 ${renderWorkspaceHeader("Specwright", "Workspace / Overview", `${action("Refresh", COMMAND)}${action("Open Testing", "playwrightBddRunner.openTesting", undefined, true)}`)}
-<main class="overview-main">
+<main class="workspace-wrap overview-main">
   <h1>Workspace overview</h1>
   <p class="workspace-status">Local discovery, saved runs and imported reports.</p>
   ${discoveryNotice}

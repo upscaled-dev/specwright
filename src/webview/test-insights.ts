@@ -1,7 +1,7 @@
 import { insightsCsv } from "./test-insights-csv";
-import { buildInsightsReport, recentPattern, resultContext, RESULT_COLOR, STATE_LABEL,
+import { buildInsightsReport, historyLimit, recentPattern, resultContext, RESULT_COLOR, STATE_LABEL,
   type CaseHistory } from "./test-insights-model";
-import { DAY_MS, INSIGHTS_PERIOD_DAYS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
+import { DAY_MS, INSIGHTS_PERIOD_DAYS, INSIGHTS_RESULT_LIMIT, LEGACY_IMPORT_MATCH, RESULT_LABELS, periodError, utcDay,
   type InsightPeriod, type InsightReportRun, type InsightResult, type InsightRun, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "./test-insights-protocol";
 
@@ -68,20 +68,28 @@ function drawTrend(plot: HTMLElement, runs: readonly RenderedRun[], values: read
   plot.replaceChildren();
   const measured = values.filter((value): value is number => value !== null);
   if (!measured.length) {
-    plot.style.removeProperty("--runs");
+    plot.style.removeProperty("--plot-min-width");
+    plot.style.removeProperty("--axis-label-width");
     text(plot, "p", "No tests with a final executed result in this period.", "missing");
     return;
   }
   const max = Math.max(1, ...measured);
   const upper = unit === "%" ? Math.min(100, Math.ceil((max + 1) / 2) * 2) : Math.ceil(max);
   const width = 100 / runs.length;
+  const labels = values.map((value) => (value === null ? "N/A" : `${value.toFixed(1)}${unit}`));
+  const axisLabels = [upper, upper / 2, 0].map((value) => `${value}${unit}`);
+  const characterWidth = 8;
+  const labelWidth = characterWidth * Math.max(7, ...labels.map((label) => label.length));
+  const printCount = Math.min(4, runs.length);
+  const printLabels = new Set(Array.from({ length: printCount }, (_, index) => Math.floor((index + .5) * runs.length / printCount)));
   plot.style.setProperty("--width", `${width}%`);
-  plot.style.setProperty("--runs", String(runs.length));
-  for (const y of [0, 50, 100]) {
+  plot.style.setProperty("--plot-min-width", `${runs.length * labelWidth}px`);
+  plot.style.setProperty("--axis-label-width", `${characterWidth * Math.max(...axisLabels.map((label) => label.length))}px`);
+  axisLabels.forEach((label, index) => {
     const rule = text(plot, "div", "", "rule");
-    rule.style.top = `${y}%`;
-    text(rule, "span", `${upper * (1 - y / 100)}${unit}`);
-  }
+    rule.style.top = `${index * 50}%`;
+    text(rule, "span", label);
+  });
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 100 100");
   svg.setAttribute("preserveAspectRatio", "none");
@@ -103,12 +111,13 @@ function drawTrend(plot: HTMLElement, runs: readonly RenderedRun[], values: read
   runs.forEach((run, index) => {
     const value = values[index] ?? null;
     const x = width * (index + .5);
-    const label = value === null ? "No final executed results" : `${value.toFixed(1)}${unit}`;
-    const node = historyButton(plot, run, index, label);
+    const label = labels[index] ?? "N/A";
+    const node = historyButton(plot, run, index, value === null ? "No final executed results" : label);
+    if (printLabels.has(index)) {node.classList.add("print-label");}
     node.style.left = `${x}%`;
     if (value === null) {
       flush();
-      node.textContent = "N/A";
+      text(node, "span", label, "missing-value");
     } else {
       const y = Math.max(0, 100 * (1 - value / upper));
       points.push(`${x},${y}`);
@@ -474,7 +483,7 @@ class ReportView {
     const recurring = model.frequent.filter((test) => test.failed > 1).length;
     element("frequent").textContent = model.frequent.length
       ? `${counted(model.frequent.length, "test")} failed at least once. ${number(recurring)} failed in multiple runs. Rates use final executed results.`
-      : "No failures recorded in this period.";
+      : model.runs.some((run) => run.failures > 0) ? "No failed cases with comparable history in this period." : "No failures recorded in this period.";
     for (const test of model.frequent.slice(0, 5)) {
       const row = table.insertRow();
       const label = text(row.insertCell(), "button", test.name, "ranking-case") as HTMLButtonElement;
@@ -519,7 +528,9 @@ class ReportView {
   private drawRows(body: HTMLTableSectionElement, rows: readonly InsightResult[], print: boolean): void {
     body.replaceChildren();
     for (const result of rows) {
-      const test = this.model.cases.get(result.id) as CaseHistory;
+      const run = this.model.runs[this.selected] as RenderedRun;
+      const limit = historyLimit(run, result);
+      const test = limit ? undefined : this.model.cases.get(result.id);
       const row = body.insertRow();
       row.dataset["case"] = result.id;
       const title = row.insertCell();
@@ -528,8 +539,9 @@ class ReportView {
       row.insertCell().textContent = resultContext(result) || "N/A";
       row.insertCell().textContent = RESULT_LABELS[result.status];
       row.insertCell().textContent = result.durationMs === null ? "N/A" : duration(result.durationMs);
-      this.drawHistory(row.insertCell(), test, this.selected, !print);
-      row.insertCell().textContent = recentPattern(test, this.selected, result.status);
+      const history = row.insertCell();
+      if (test) {this.drawHistory(history, test, this.selected, !print);}
+      row.insertCell().textContent = test ? recentPattern(test, this.selected, result.status) : limit ?? "";
       row.insertCell().textContent = result.bug ?? "";
     }
   }
@@ -543,7 +555,7 @@ class ReportView {
     const summary = element("summary");
     summary.replaceChildren();
     const cards = [
-      ["Selected run", `${originLabel(run)} ${runLabel(run.id)}`, `${run.title} · ${dateLabel.format(run.startedAt)} · ${counted(run.count, "case")}`],
+      ["Selected run", `${originLabel(run)} ${runLabel(run.id)}`, `${run.title} · ${dateLabel.format(run.startedAt)} · ${counted(run.count, "case")}${run.possibleEarlierImport ? ` · ${LEGACY_IMPORT_MATCH}` : ""}`],
       ["Passed", number(run.total.P + run.total.R), `${number(run.total.R)} passed on retry`],
       ["Failed", number(run.failures), `${number(run.total.S)} skipped · ${number(run.total.I)} interrupted`],
       ["Elapsed time", duration(run.elapsedMs), previous ? this.timeDelta(run, previous) : "First run shown"],
@@ -573,7 +585,7 @@ class ReportView {
     });
     const note = `${STATE_LABEL[run.state]} · ${number(run.failures)} failed · ${number(run.total.S)} skipped · ${duration(run.combinedMs)} recorded test time`;
     const result = this.matches.length === 1 ? this.matches[0] : undefined;
-    const test = result ? this.model.cases.get(result.id) : undefined;
+    const test = result && !historyLimit(run, result) ? this.model.cases.get(result.id) : undefined;
     const details = element("details");
     details.replaceChildren();
     if (test) {

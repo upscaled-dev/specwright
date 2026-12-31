@@ -18,7 +18,6 @@ export function renderImpactDocument(webview: vscode.Webview, extensionUri: vsco
 <title>Impact Analysis (Experimental)</title>
 <style>${workspaceWebviewStyles}
 [hidden]{display:none!important}
-.workspace-wrap{max-width:940px;margin:auto;padding-inline:clamp(14px,4vw,36px)}
 main{padding-block:22px 36px;overflow-wrap:anywhere}
 h1,h2,p,fieldset{margin:0}
 h1{font-size:24px;letter-spacing:-.4px}

@@ -48,9 +48,9 @@ export function destructuredCalls(program: t.Program) {
   return constantCalls(program).flatMap(({ id, call }) => (id.type === "ObjectPattern" ? [{ pattern: id, call }] : []));
 }
 
-function requireSource(node: t.Node | null | undefined, bindings: Bindings): string | undefined {
+export function requireSource(node: t.Node | null | undefined, bindings?: Bindings): string | undefined {
   if (node?.type !== "CallExpression" || node.callee.type !== "Identifier" || node.callee.name !== "require"
-    || bindings.has("require") || node.arguments.length !== 1) {return undefined;}
+    || bindings?.has("require") || node.arguments.length !== 1) {return undefined;}
   return literalString(node.arguments[0]);
 }
 
@@ -245,7 +245,7 @@ export function setupRegistrations(
   return { hooks, origins, declarations, results, escapes: [...new Set<t.Node>([...invalid, ...escapes])] };
 }
 
-function memberName(node: t.MemberExpression | t.OptionalMemberExpression): string | undefined {
+export function memberName(node: t.MemberExpression | t.OptionalMemberExpression): string | undefined {
   return !node.computed && node.property.type === "Identifier" ? node.property.name
     : node.computed && node.property.type === "StringLiteral" ? node.property.value : undefined;
 }

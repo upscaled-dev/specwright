@@ -20,6 +20,17 @@ export type InsightStatus = keyof typeof RESULT_LABELS;
 export type InsightState = "complete" | "partial" | "cancelled" | "missing";
 export type InsightOrigin = "specwright" | "imported";
 
+export const IMPORT_HISTORY_LIMITS = {
+  config: "History unavailable (missing or ambiguous Playwright config)",
+  source: "History unavailable (missing or ambiguous test source)",
+  project: "History unavailable (incomplete project provenance)",
+  duplicateProject: "History unavailable (use distinct, non-empty project names)",
+  repeats: "History unavailable (repeated results have no stable identity)",
+  legacy: "History unavailable (earlier import lacks config and case provenance)",
+} as const;
+export type ImportHistoryLimit = keyof typeof IMPORT_HISTORY_LIMITS;
+export const LEGACY_IMPORT_MATCH = "This report may match an earlier import. The earlier summary lacks the provenance needed to confirm a duplicate.";
+
 export interface InsightResult {
   readonly id: string;
   readonly name: string;
@@ -27,10 +38,12 @@ export interface InsightResult {
   readonly context: string;
   readonly project: string;
   readonly environment: string;
+  readonly configuration?: string;
   readonly status: InsightStatus;
   readonly durationMs: number | null;
   readonly attempts: number | null;
   readonly bug?: string;
+  readonly historyLimit?: ImportHistoryLimit;
 }
 
 export interface InsightRun {
@@ -44,6 +57,8 @@ export interface InsightRun {
   readonly origin?: InsightOrigin;
   /** Content identity of a manually imported report. Never sent to external services. */
   readonly importFingerprint?: string;
+  readonly importIdentityVersion?: 2;
+  readonly possibleEarlierImport?: true;
 }
 
 export interface InsightReportRun extends InsightRun {

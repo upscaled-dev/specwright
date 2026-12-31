@@ -23,6 +23,7 @@ const sortWork = (count: number) => count * Math.ceil(Math.log2(count + 1));
 export const bm25fLimitWarning = "BM25F comparison limit reached. Narrow the map or requirements and retry.";
 
 function fieldOf(node: MapNode): Field {
+  if (node.type === "Playwright test") {throw new Error("Impact Analysis requires a full Gherkin graph.");}
   return node.type === "Scenario" || node.type === "Example" ? "title" : node.type;
 }
 

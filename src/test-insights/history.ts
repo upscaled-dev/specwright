@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { EventEmitter } from "vscode";
 import { summarizeInsightRun, type InsightRunTotals } from "../webview/test-insights-model";
-import { DAY_MS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
+import { DAY_MS, IMPORT_HISTORY_LIMITS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
   type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
 } from "../webview/test-insights-protocol";
 
@@ -58,10 +58,14 @@ function storedRun(value: unknown): value is InsightReportRun {
     && Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0 && STATES.has(run.state)
     && (run.origin === undefined || run.origin === "specwright" || run.origin === "imported")
     && (run.importFingerprint === undefined || FINGERPRINT.test(run.importFingerprint))
+    && (run.importIdentityVersion === undefined || run.importIdentityVersion === 2)
+    && (run.possibleEarlierImport === undefined || run.possibleEarlierImport === true)
     && Array.isArray(run.results) && run.results.length <= INSIGHTS_RESULT_LIMIT && run.count === run.results.length
     && run.results.every((row) => row && typeof row.id === "string" && typeof row.name === "string"
       && typeof row.source === "string" && typeof row.context === "string" && typeof row.project === "string"
       && typeof row.environment === "string" && Object.hasOwn(RESULT_LABELS, row.status)
+      && (row.configuration === undefined || typeof row.configuration === "string")
+      && (row.historyLimit === undefined || Object.hasOwn(IMPORT_HISTORY_LIMITS, row.historyLimit))
       && (row.durationMs === null || (Number.isFinite(row.durationMs) && row.durationMs >= 0))
       && (row.attempts === null || (Number.isSafeInteger(row.attempts) && row.attempts >= 0)));
 }
@@ -125,14 +129,16 @@ export class TestInsightsHistory {
     return days > 0 && run.startedAt + run.elapsedMs < this.now() - days * DAY_MS;
   }
 
-  public async record(run: InsightReportRun, scanSignal?: AbortSignal): Promise<"recorded" | "duplicate" | "rejected"> {
+  public async record(run: InsightReportRun, scanSignal?: AbortSignal, legacy?: {
+    readonly fingerprint: () => string | undefined;
+    readonly keepSeparate?: boolean;
+  }) {
     const operation = scanSignal ? "scan" : run.origin === "imported" ? "import" : "capture";
-    let outcome: "recorded" | "duplicate" | "rejected" = "rejected";
+    let outcome: "recorded" | "legacy-match" | "duplicate" | "rejected" = "rejected";
     try {
       outcome = await this.serial(async () => {
         scanSignal?.throwIfAborted();
         if (!this.directory) {throw new Error("Workspace storage is unavailable.");}
-        const payload = JSON.stringify(run);
         const { bytes, files, entries } = await this.scan();
         scanSignal?.throwIfAborted();
         if (run.importFingerprint && entries.some(({ summary }) => summary.importFingerprint === run.importFingerprint)) {
@@ -143,6 +149,13 @@ export class TestInsightsHistory {
           if (matchingId.summary.importFingerprint === run.importFingerprint) {return "duplicate";}
           throw new Error("An imported report ID conflicts with existing history.");
         }
+        const earlier = legacy && entries.filter(({ summary }) => summary.origin === "imported"
+          && summary.importIdentityVersion === undefined && summary.startedAt === run.startedAt
+          && summary.elapsedMs === run.elapsedMs && summary.count === run.count);
+        const legacyIdentity = earlier?.length ? legacy?.fingerprint() : undefined;
+        const possibleEarlierImport = legacyIdentity && earlier?.some(({ summary }) => summary.importFingerprint === legacyIdentity);
+        if (possibleEarlierImport && !legacy?.keepSeparate) {return "legacy-match";}
+        const payload = JSON.stringify(possibleEarlierImport ? { ...run, possibleEarlierImport: true } : run);
         if (files >= MAX_RUNS || bytes + Buffer.byteLength(payload) > MAX_BYTES) {
           if (operation !== "capture") {this.noteFailure(operation, `Import failed. ${CAPACITY}`);}
           else if (this.capacityReported) {this.failures.set(operation, CAPACITY);}

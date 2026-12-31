@@ -2,9 +2,22 @@
 
 Open **Specwright > Automation > Framework Map** in a trusted local workspace. If VS Code has several folders open, choose the one to inspect. The map uses saved files in that folder. It runs offline without executing project code, generating tests, or connecting to a model or service.
 
+## Follow a Playwright test
+
+1. Open **Scan paths**, choose **Playwright Test**, and enter a workspace-relative test folder or glob. For example, `tests` scans its `.spec` and `.test` files recursively. Use `.` for the workspace root or a glob such as `tests/**/*.spec.ts` to narrow the scan. Supported source files use `.js`, `.ts`, `.mjs`, `.mts`, `.cjs` or `.cts`.
+2. Select **Scan selected paths**. Open the test picker beside **Test flow** and search by test title, suite or source location. The picker shows nested suite names and locations such as `tests/checkout.spec.ts:7:5`. Select a test and click its source location in the inspector to open its declaration.
+3. Select a direct page method or request in the test flow. Follow a method to its request, or click its location to open the code. **Used by** lists the tests that call a method or have a verified path to a request. **Browse all usages** opens the full list.
+4. Save changes in the editor and select **Refresh** to scan the same paths. Source navigation pauses when the map detects changes. Reopen **Scan paths** to change the scope.
+
+This scan needs only source files. It reads literal `test` and nested `test.describe` declarations using the direct `test` import from `@playwright/test`. It follows direct request fixture calls and methods on directly constructed classes whose constructors can be inspected statically. A page method can link to a request when the test passes its request fixture into the class's `request` property through the constructor. The map uses static source and leaves project code and configuration unevaluated.
+
+Check **Incomplete analysis** for files containing unsupported declarations or unreadable source, including when the scan finds no supported tests. The inspector reports unresolved calls and skipped callback bodies, such as those inside `test.step`. Wrappers, dynamic titles, hooks, fixture overrides and shadowed bindings can leave gaps. The map shows source declarations and verified links, with runtime test counts and setup outside this scan.
+
+Playwright Test maps are live only. Use the source button to inspect code in the editor. Storage, exports and Impact Analysis are unavailable for these maps. Choose **Gherkin** in **Scan paths** to scan feature paths, or **Scan folder** to return to the full Gherkin map.
+
 ## Scan part of a monorepo
 
-1. Open **Scan paths**. Check the feature paths for the app you want to inspect. With the default `**/*.feature` pattern, you can enter folders such as `apps/shop/ui` and `apps/shop/api`, one per line, relative to the selected workspace folder.
+1. Open **Scan paths** and choose **Gherkin**. Check the feature paths for the app you want to inspect. With the default `**/*.feature` pattern, you can enter folders such as `apps/shop/ui` and `apps/shop/api`, one per line, relative to the selected workspace folder.
 2. Keep the app's step definition paths and any shared steps it uses. Select **Scan selected paths**. The map still follows imports and reads the root Playwright setup. Leaving out a step path can make a definition appear missing.
 3. Select a step and open its file and line. Search, usage counts and **Refresh** apply to the selected paths. Reopen **Scan paths** to change them. Choose **Scan folder** to restore the full map and enable storage and exports.
 
@@ -17,6 +30,8 @@ This selection lasts only in the open map. It leaves Testing, workspace settings
 3. Open a hook or fixture under **Hooks and fixtures**, or follow a handler, method or API request. Select a file and line in the inspector to open the source beside the map. Open the source to read Gherkin or inspect code when the scan includes Examples with protected columns such as `api_key`. Use **Find a node** to search across the graph.
 4. Select **Scan folder** to include every scenario in that folder, starting from the test you were inspecting. Select **Used by** on a definition, hook, handler, fixture, method or request to see the paths leading to it. The preview includes up to three scenarios. **Browse all usages** opens the complete paged list. Choose a scenario to follow its flow.
 5. Save edits in the editor and select **Refresh** to scan the current scope again. If the focused feature changed, refresh Testing and choose the test again. Select **Cancel scan** while a scan is running to keep the previous view. Source navigation and writes are disabled while the map is out of date.
+
+When another test in the same feature uses a test instance with an automatic fixture, **Hooks and fixtures** includes that fixture in the focused map. You can follow its calls and open its source. The diagram and search stay scoped to the selected test and its dependencies. If finding or displaying sibling setup reaches a limit, the map shows the selected test with an incomplete setup notice.
 
 Open **Filters** to hide steps, step definitions, hooks or fixtures independently. Dashed lines show connections through hidden nodes and keep the step trace visible. Search, source navigation, counts and exports use the original graph. Select **Reset filters** to show every node type again.
 
@@ -49,7 +64,7 @@ Scan the folder to enable graph storage and exports. A focused map supports sour
 
 Specwright saves large graphs and updates their local caches using compact JSON. **Storage** shows the compact snapshot size and the equivalent full JSON size. The map can browse either saved format. Use **Export > Full workspace folder graph (JSON)** to share the portable format with tools that read Framework Map exports.
 
-Graph files are plain text. They include labels, example values, relative paths, one-based line numbers and API paths. Source previews stay in the live view. The map masks common credential patterns and omits request query strings. **Review the contents before sharing.** Arbitrary test data, paths and business names can still be sensitive.
+Graph files are plain text. They include labels, example values, relative paths, one-based line numbers and API paths. Source previews stay in the live view. The map masks common credential patterns and protected Examples values copied into API request labels before shortening the labels, and omits request query strings. It masks the whole request label if removing part of a URL could leave a fragment of a protected value. Focused views also mask those values in other code labels. If a shortened code label could contain part of a protected value, or the check reaches its limit, the affected labels are masked. **Review the contents before sharing.** Arbitrary test data, paths and business names can still be sensitive.
 
 Full JSON uses `schemaVersion` 2 and `scope` of `full`. Version 2 includes hooks, fixtures and call-gap counts. An open version 1 file shows calls as unrecorded. Each node has an ID, type, title, file and line. Edges link node IDs using `from` and `to`. Line changes can change IDs. Compact snapshots use `schemaVersion` 3, with shared file and title tables and edge indexes into the node list. They retain the original graph version and every node, edge and source location. View exports use `scenario-flow` or `usage-preview` and cannot replace a full snapshot.
 

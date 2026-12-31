@@ -1,23 +1,31 @@
-import { MAP_TYPES, type MapAction, type MapGraph, type MapMessage, type MapNode } from "../webview/framework-map-protocol";
+import { MAP_TYPES, mapNodeLocation, type LivePlaywrightGraph, type MapAction, type MapGraph, type MapMessage, type MapNode } from "../webview/framework-map-protocol";
 import { FrameworkRetrieval } from "./retrieval";
 import { escapeHtml } from "../utils/webview";
 import { textIndexLimits } from "./search";
 
 type Search = Extract<MapAction, { type: "search" }>;
 export const isScenario = (node: MapNode) => node.type === "Example" || node.type === "Scenario";
+const isRoot = (node: MapNode) => isScenario(node) || node.type === "Playwright test";
 const pageSize = 25;
 const previewLimit = 3;
 const diagramLimit = 100;
-const location = (node: MapNode) => `${node.file}:${node.line}`;
 
-function walk(start: MapNode[], adjacency: Map<string, MapNode[]>, within?: Set<MapNode>): Set<MapNode> {
+function walk(start: MapNode[], adjacency: Map<string, MapNode[]>, within?: Set<MapNode>,
+  follows?: (from: MapNode, to: MapNode) => boolean): Set<MapNode> {
   const seen = new Set(start);
   for (const node of seen) {
     for (const target of adjacency.get(node.id) ?? []) {
-      if (!within || within.has(target)) {seen.add(target);}
+      if ((!within || within.has(target)) && (!follows || follows(node, target))) {seen.add(target);}
     }
   }
   return seen;
+}
+
+function resolvedRequests(node: MapNode, count: number): MapNode {
+  const { callGaps, ...site } = node;
+  if (!callGaps || !count) {return node;}
+  const gaps = { ...callGaps, unclassifiedCalls: callGaps.unclassifiedCalls - count };
+  return Object.values(gaps).some(Boolean) ? { ...site, callGaps: gaps } : site;
 }
 
 function stepOrder(steps: MapNode[], visible: Set<MapNode>, forward: Map<string, MapNode[]>, through?: readonly MapNode["type"][]): Map<string, number> {
@@ -46,25 +54,42 @@ export class MapBrowser {
   private previousSearch: { key: string; rows: MapNode[]; summary: string;
     evidence?: ReturnType<FrameworkRetrieval["retrieve"]> } | undefined;
 
-  constructor(public readonly graph: MapGraph, initial?: string) {
-    this.scenarios = graph.nodes.filter(isScenario);
+  constructor(public readonly graph: MapGraph | LivePlaywrightGraph, initial?: string) {
+    this.scenarios = graph.nodes.filter(isRoot);
     this.retrieval = new FrameworkRetrieval(graph, textIndexLimits.work);
     this.scenario = this.scenarios.find((item) => item.id === initial) ?? this.scenarios[0];
     this.selected = this.scenario;
   }
 
   private ancestors(node: MapNode): MapNode[] {
-    return [...walk([node], this.retrieval.back)].filter(isScenario);
+    return [...this.usageOf(node)].filter(isRoot);
+  }
+
+  private requestsVisible(method: MapNode, test: MapNode): boolean {
+    return this.graph.scope !== "playwright" || method.type !== "Method" || this.graph.requestCallers.get(method.id)?.has(test.id) === true;
+  }
+
+  private flowFrom(test: MapNode): Set<MapNode> {
+    return walk([test], this.retrieval.forward, undefined, from => this.requestsVisible(from, test));
+  }
+
+  private usageOf(node: MapNode): Set<MapNode> {
+    return walk([node], this.retrieval.back, undefined, (child, parent) =>
+      node.type !== "API request" || !isRoot(parent) || this.requestsVisible(child, parent));
+  }
+
+  private connections(node: MapNode): MapNode[] {
+    return this.scenario && this.requestsVisible(node, this.scenario) ? this.retrieval.forward.get(node.id) ?? [] : [];
   }
 
   public select(id: string, stepId?: string): void {
     const node = this.retrieval.nodes.get(id);
     if (!node) {return;}
     this.previousSearch = undefined;
-    if (isScenario(node)) {
+    if (isRoot(node)) {
       this.scenario = node;
       this.anchor = undefined;
-    } else if (!this.scenario || !walk([this.scenario], this.retrieval.forward).has(node)) {
+    } else if (!this.scenario || !this.flowFrom(this.scenario).has(node)) {
       this.scenario = this.ancestors(node)[0];
       this.anchor = undefined;
     } else if (this.anchor && !this.usagePath?.has(node)) {
@@ -83,14 +108,14 @@ export class MapBrowser {
 
   public mode(usage: boolean): void {
     if (!this.selected) {return;}
-    if (usage && !isScenario(this.selected)) {
+    if (usage && !isRoot(this.selected)) {
       this.anchor = this.selected;
-      this.usagePath = walk([this.selected], this.retrieval.back);
-      this.callers = [...this.usagePath].filter(isScenario);
+      this.usagePath = this.usageOf(this.selected);
+      this.callers = [...this.usagePath].filter(isRoot);
       this.previousSearch = undefined;
     } else {
       this.anchor = undefined;
-      if (this.scenario && !walk([this.scenario], this.retrieval.forward).has(this.selected)) {this.selected = this.scenario;}
+      if (this.scenario && !this.flowFrom(this.scenario).has(this.selected)) {this.selected = this.scenario;}
     }
   }
 
@@ -127,7 +152,7 @@ export class MapBrowser {
     }
     const candidates = filter === "nodes" ? this.graph.nodes : filter === "usage" ? this.callers
       : filter === "steps" || filter === "setup" ? this.scenarioItems(filter)
-      : filter === "related" ? retrieval.forward.get(this.selected?.id ?? "") ?? [] : this.scenarios;
+      : filter === "related" ? this.selected ? this.connections(this.selected) : [] : this.scenarios;
     if (!query.trim()) {return { key, rows: candidates, summary: "" };}
     const rows = retrieval.titles.rank(query, candidates).map((hit) => hit.node);
     return { key, rows, summary: retrieval.titles.limited ? "Index limit reached. Using literal search." : "" };
@@ -148,7 +173,7 @@ export class MapBrowser {
     if (!scenario || !selected) {return undefined;}
     const roots = anchor ? this.callers.slice(0, previewLimit) : [scenario];
     if (anchor && this.callers.includes(scenario) && !roots.includes(scenario)) {roots[roots.length - 1] = scenario;}
-    const visible = walk(roots, this.retrieval.forward, anchor ? this.usagePath : undefined);
+    const visible = anchor ? walk(roots, this.retrieval.forward, this.usagePath) : this.flowFrom(scenario);
     const display = [...visible].filter(node => !hidden.includes(node.type));
     const step = this.trace && visible.has(this.trace) ? this.trace : undefined;
     const trace = step && walk([step], this.retrieval.forward, visible);
@@ -177,7 +202,8 @@ export class MapBrowser {
       ...(partial ? { truncated: true } : {}), nodes, edges,
     };
     const heading = anchor ? `Used by · ${anchor.title}` : scenario.title;
-    const usage = anchor ? `Showing ${roots.length} of ${this.callers.length.toLocaleString("en-US")} scenarios · ` : "";
+    const playwright = scenario.type === "Playwright test";
+    const usage = anchor ? `Showing ${roots.length} of ${this.callers.length.toLocaleString("en-US")} ${playwright ? "tests" : "scenarios"} · ` : "";
     const summary = `${usage}${nodes.length}${partial ? ` of ${display.length}` : ""} nodes · ${edges.length} edges`;
     const scenarioSteps = this.scenarioItems("steps");
     const scenarioSetup = this.scenarioItems("setup");
@@ -185,14 +211,16 @@ export class MapBrowser {
       const [target] = this.retrieval.dependencies(step);
       return { step, count: this.retrieval.unresolvedStep(step) ?? 1, ...(target && { target }) };
     });
-    const related = isScenario(selected) ? [] : this.retrieval.forward.get(selected.id) ?? [];
+    const related = isScenario(selected) ? [] : this.connections(selected);
+    const inspection = playwright && selected.type === "Method" ? resolvedRequests(selected, related.length) : selected;
     const matchCounts = new Map(nodes.filter((node) => node.type === "Step")
       .map((node) => [node, this.retrieval.forward.get(node.id)?.length ?? 0]));
-    const order = anchor ? new Map<string, number>() : stepOrder(scenarioSteps, visible, this.retrieval.forward);
+    const flow = playwright ? this.retrieval.forward.get(scenario.id) ?? [] : scenarioSteps;
+    const order = anchor ? new Map<string, number>() : stepOrder(flow, visible, this.retrieval.forward);
     const bridgeOrder = !anchor && hidden.includes("Step")
       ? stepOrder(scenarioSteps, visible, this.retrieval.forward, hidden) : new Map<string, number>();
     return { view, matchCounts, traced, highlighted, bridged, traceStepId: step?.id, order, bridgeOrder,
-      heading, summary, scenario, selected, steps, stepCount: scenarioSteps.length,
+      heading, summary, scenario, selected: inspection, steps, stepCount: scenarioSteps.length,
       setup: scenarioSetup.slice(0, pageSize), setupCount: scenarioSetup.length,
       related: related.slice(0, pageSize), relatedCount: related.length, usage: !!anchor };
   }
@@ -224,10 +252,10 @@ function diagramEdges(nodes: MapNode[], visible: Set<MapNode>, hidden: readonly 
     for (const child of targets(direct)) {
       const edge = { from: node.id, to: child.id };
       edges.push(edge);
-      const onPath = traced.has(node.id) && (isScenario(node) ? first?.has(child) : traced.has(child.id));
+      const onPath = traced.has(node.id) && (isRoot(node) ? first?.has(child) : traced.has(child.id));
       if (onPath) {highlighted.add(edge);}
       // An automatic fixture can also be reached through the hidden step.
-      if (onPath && isScenario(node) ? child !== step : !immediate.has(child)) {bridged.add(edge);}
+      if (onPath && isRoot(node) ? child !== step : !immediate.has(child)) {bridged.add(edge);}
     }
   }
   return { edges, highlighted, bridged };
@@ -235,7 +263,7 @@ function diagramEdges(nodes: MapNode[], visible: Set<MapNode>, hidden: readonly 
 
 type Slice = NonNullable<ReturnType<MapBrowser["slice"]>>;
 const colors: Record<MapNode["type"], string> = {
-  Scenario: "#63dfbd", Example: "#63dfbd", Step: "#c3a1ff", "Step definition": "#86bcff",
+  "Playwright test": "#63dfbd", Scenario: "#63dfbd", Example: "#63dfbd", Step: "#c3a1ff", "Step definition": "#86bcff",
   Hook: "#f5acbf", Handler: "#d1a9f2", Fixture: "#b4de8a", Method: "#82dbea", "API request": "#f8c473",
 };
 
@@ -255,7 +283,7 @@ interface DiagramLayout { cards: Card[]; width: number; height: number; sequence
 
 function usageLayout(nodes: MapNode[]): DiagramLayout {
   const columns = MAP_TYPES.slice(1).map((type) => nodes.filter((node) => node.type === type
-    || (type === "Example" && node.type === "Scenario"))).filter((column) => column.length);
+    || (type === "Example" && isRoot(node)))).filter((column) => column.length);
   const height = Math.max(1, ...columns.map((column) => column.length)) * rowPitch + 24;
   const cards = columns.flatMap((column, i) => column.map((node, j) => ({
     node, x: 18 + columnWidth * i, y: (height - column.length * rowPitch) / 2 + j * rowPitch + 12,
@@ -310,16 +338,17 @@ function flowLayout({ view, order, bridgeOrder, bridged, highlighted, scenario, 
   return { cards, width, height, sequence: { rows, setupBridge, ...(setupTop !== undefined && { setupTop }) } };
 }
 
-function sequenceRail(sequence: Sequence, width: number, height: number, active: number | undefined): string {
+function sequenceRail(sequence: Sequence, width: number, height: number, active: number | undefined, playwright: boolean): string {
   const { rows, setupTop, setupBridge } = sequence;
   const entries = [...rows];
   const first = entries[0];
   const last = entries.at(-1);
-  const rail = first && last ? `<g aria-label="Gherkin step order">
-    <text x="${flowX}" y="${flowTop - 14}" font-size="13" fill="#bfcbdc">Gherkin steps</text>
+  const rail = first && last ? `<g aria-label="${playwright ? "Direct calls" : "Gherkin step order"}">
+    <text x="${flowX}" y="${flowTop - 14}" font-size="13" fill="#bfcbdc">${playwright ? "Direct calls" : "Gherkin steps"}</text>
     <path d="M${railX} ${first[1]}V${last[1]}" stroke="#53647c"/>
     ${entries.map(([number, y]) => {
       const color = number === active ? "#63dfbd" : "#92a5bf";
+      if (playwright) {return `<circle cx="${railX}" cy="${y}" r="3" fill="${color}"/>`;}
       return `<circle cx="${railX}" cy="${y}" r="13" fill="#202632" stroke="${color}"/>
         <text data-step-number="${number}"${number === active ? ' data-trace-origin="true"' : ""} x="${railX}" y="${y + 4}" text-anchor="middle" font-size="12" fill="${color}">${number}</text>`;
     }).join("")}</g>` : "";
@@ -347,7 +376,7 @@ export function diagramSvg(slice: Slice, interactive: boolean): string {
     const action = interactive ? ` role="button" tabindex="0" data-node="${escapeHtml(node.id)}" aria-pressed="${focus}"` : "";
     const status = node.type === "Step" ? slice.matchCounts.get(node) : undefined;
     const kind = status === 0 ? "Step · Missing" : status && status > 1 ? "Step · Ambiguous" : node.type;
-    const source = location(node);
+    const source = mapNodeLocation(node);
     return `<g transform="translate(${x} ${y})"${action}${emphasis(active)}><title>${escapeHtml(node.title)} · ${escapeHtml(source)}</title>
       <rect width="${cardWidth}" height="${cardHeight}" rx="10" fill="${focus ? "#213652" : "#202632"}" stroke="${active ? "#63dfbd" : focus ? "#87bdff" : "#404a59"}" stroke-width="${active ? 3 : focus ? 2 : 1}"/>
       <text x="14" y="23" font-size="12" fill="${color}">${kind}</text>
@@ -374,7 +403,7 @@ export function diagramSvg(slice: Slice, interactive: boolean): string {
   <defs><clipPath id="label"><rect x="14" y="29" width="211" height="32"/></clipPath><marker id="arrow" orient="auto" markerWidth="7" markerHeight="7" refX="6" refY="3"><path d="M0 0L6 3L0 6Z" fill="#87a9cc"/></marker></defs>
   <rect width="100%" height="100%" fill="#131923"/>
   ${interactive ? "" : `<text x="18" y="30" fill="#fff" font-size="18">${text(heading, Math.floor(width / 12))}</text><text x="18" y="56" fill="#bfcbdc" font-size="12">${escapeHtml(summary)}</text>`}
-  <g transform="translate(0 ${top})">${sequence ? sequenceRail(sequence, width, height, tracing ? traceRow : undefined) : ""}<g fill="none" stroke-width="1.6" marker-end="url(#arrow)">${paths.join("")}</g>${cards.join("")}</g></svg>`;
+  <g transform="translate(0 ${top})">${sequence ? sequenceRail(sequence, width, height, tracing ? traceRow : undefined, slice.scenario.type === "Playwright test") : ""}<g fill="none" stroke-width="1.6" marker-end="url(#arrow)">${paths.join("")}</g>${cards.join("")}</g></svg>`;
 }
 
 function railRoute(sequence: Sequence, target: { x: number; y: number }, row: number | undefined, bridge: boolean): string {

@@ -12,6 +12,10 @@ type Binding =
   | null;
 export type Bindings = Map<string, Binding>;
 export type SourceBindings = { bindings: Bindings; writes: BodyWrites };
+type ReceiverScope = {
+  bindings: Pick<Bindings, "has" | "get">;
+  writes: Pick<BodyWrites, "hasMember" | "hasConstructorWrite">;
+};
 
 export function inCurrentBody(node: t.Node): boolean {
   switch (node.type) {
@@ -230,7 +234,7 @@ export function handlerBindings(handler: SourceCallable, fixture = false) {
 }
 
 export function newReceiver(
-  object: t.Expression, method: string, local: SourceBindings, module: SourceBindings, call: t.CallExpression,
+  object: t.Expression, method: string, local: SourceBindings, module: ReceiverScope, call: t.CallExpression,
 ) {
   if (object.type === "NewExpression" && object.callee.type === "Identifier") {
     return { initializer: object, binding: constructorBinding(object.callee.name, method, local, module) };
@@ -244,14 +248,14 @@ export function newReceiver(
   return { initializer: binding.initializer, binding: constructorBinding(binding.initializer.callee.name, method, local, module, fromLocal) };
 }
 
-function constructorBinding(name: string, method: string, local: SourceBindings, module: SourceBindings, useLocal = true): Binding {
+function constructorBinding(name: string, method: string, local: SourceBindings, module: ReceiverScope, useLocal = true): Binding {
   const localName = local.bindings.has(name);
   const fromLocal = useLocal && localName;
   if ((!localName || fromLocal) && local.writes.hasConstructorWrite(name, method)) {return null;}
   return fromLocal ? local.bindings.get(name) ?? null : importedClassBinding(module, name, method);
 }
 
-export function importedClassBinding(module: SourceBindings, name: string, method: string): Binding {
+export function importedClassBinding(module: ReceiverScope, name: string, method: string): Binding {
   return module.writes.hasConstructorWrite(name, method) ? null : module.bindings.get(name) ?? null;
 }
 
@@ -280,7 +284,7 @@ class BodyWrites {
     if (object.type === "MemberExpression") {
       root = receiverName(object.object);
       const key = propertyName(object);
-      const relevant = root === "this" ? "request" : "prototype";
+      const relevant = root === "this" || key === "request" ? "request" : "prototype";
       if (key !== undefined && key !== relevant) {return;}
       path = relevant;
     }
@@ -292,6 +296,8 @@ class BodyWrites {
   }
 
   public hasName(name: string): boolean {return this.names.has(name);}
+
+  public hasWrites(name: string): boolean {return this.hasName(name) || this.members.has(name);}
 
   public hasMember(object: string, member: string): boolean {
     const names = this.members.get(object);
@@ -323,6 +329,24 @@ function requestInjection(constructor: t.ClassMethod): RequestInjection | undefi
     }
   }
   return undefined;
+}
+
+export function playwrightRequestParameter(declaration: t.ClassDeclaration): number {
+  // Accessors and competing declarations can redirect this.request.
+  const fields = declaration.body.body;
+  if (fields.some(item => "key" in item && !item.static && ("computed" in item && item.computed
+    || !(item.type === "ClassProperty" && !item.value) && (item.key.type === "Identifier" && item.key.name === "request"
+      || item.key.type === "StringLiteral" && item.key.value === "request")))) {return -1;}
+  const constructor = fields.find(item => item.type === "ClassMethod" && item.kind === "constructor");
+  if (constructor?.type !== "ClassMethod") {return -1;}
+  const injection = requestInjection(constructor);
+  const property = constructor.params.findIndex(param => {
+    if (param.type !== "TSParameterProperty") {return false;}
+    const name = param.parameter.type === "AssignmentPattern" ? param.parameter.left : param.parameter;
+    return name.type === "Identifier" && name.name === "request";
+  });
+  if (property >= 0) {return injection ? -1 : property;}
+  return constructor.params.findIndex(param => param.type === "Identifier" && param.name === injection?.parameter);
 }
 
 export function classWrites(declaration: t.ClassDeclaration): BodyWrites {

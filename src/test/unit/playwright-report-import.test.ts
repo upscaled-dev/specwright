@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { Hash } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -7,7 +8,7 @@ import { ExtensionConfig } from "../../core/extension-config";
 import { DefectHistory } from "../../defects/defect-history";
 import { TestInsightsHistory } from "../../test-insights/history";
 import { TestInsights } from "../../test-insights/panel";
-import { parseImportedPlaywrightReport, readImportedPlaywrightReport } from "../../test-insights/playwright-report-import";
+import { legacyReportFingerprint, parseImportedPlaywrightReport, readImportedPlaywrightReport } from "../../test-insights/playwright-report-import";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { PlaywrightJsonParser } from "../../utils/playwright-json-parser";
 import { Logger } from "../../utils/logger";
@@ -16,7 +17,8 @@ import { PLAYWRIGHT_IMPORT_COMMAND } from "../../webview/test-insights-protocol"
 
 function report(root = "/agent-one/work") {
   return {
-    config: { rootDir: root, projects: [{ id: "webkit", metadata: { environment: "CI" } }] },
+    config: { rootDir: root, configFile: `${root === "/" ? "" : root}/playwright.config.ts`,
+      projects: [{ id: "webkit", name: "WebKit", repeatEach: 1, metadata: { environment: "CI" } }] },
     errors: [],
     stats: { startTime: "2026-12-23T01:57:38.450Z", duration: 1244.383, expected: 1, unexpected: 1, flaky: 1, skipped: 1 },
     suites: [{ title: "checkout.spec.ts", specs: [{ title: "Approve", file: `${root}/checkout.spec.ts`, line: 4, tests: [{
@@ -38,6 +40,7 @@ it("imports standard Playwright JSON without resolving report paths and keeps CI
   expect(one.results.map(({ status, attempts, durationMs }) => [status, attempts, durationMs]))
     .toEqual([["R", 2, 8], ["F", 1, 3], ["S", 0, null], ["P", 1, 1]]);
   expect(one.results.map(({ id, source }) => [id, source])).toEqual(two.results.map(({ id, source }) => [id, source]));
+  expect(one.results.every(row => !row.historyLimit)).toBe(true);
   expect(JSON.stringify(one)).not.toContain("agent-one");
   const unixRoot = report("/");
   unixRoot.suites[0]!.specs[0]!.file = "/tests/checkout.spec.ts";
@@ -65,12 +68,141 @@ it("keeps project and expected-failure identities stable when Playwright reorder
     { projectId: "chromium", projectName: "Chromium", expectedStatus: "passed", results: [{ status: "passed", duration: 2 }] },
     { projectId: "firefox", projectName: "Firefox", expectedStatus: "failed", results: [{ status: "failed", duration: 2 }] },
   ] as unknown as typeof spec.tests;
+  base.config.projects = spec.tests.map(({ projectId, projectName }) => ({ id: projectId, name: projectName,
+    repeatEach: 1, metadata: { environment: "CI" } }));
   base.stats = { ...base.stats, expected: 2, unexpected: 1, flaky: 0, skipped: 0 };
   const reordered = structuredClone(base);
   reordered.suites[0]!.specs[0]!.tests.reverse();
   const first = parseImportedPlaywrightReport(base), second = parseImportedPlaywrightReport(reordered);
   expect(new Set(first.results.map(({ id }) => id))).toEqual(new Set(second.results.map(({ id }) => id)));
+  expect(new Set(first.results.map(({ id }) => id)).size).toBe(3);
   expect(first.results.map(({ status }) => status).sort()).toEqual(["F", "P", "P"]);
+});
+
+it("uses test-dir-relative sources and distinguishes full config, project, and environment provenance", () => {
+  const original = report("/agent-one/work/tests");
+  original.config.configFile = "/agent-one/work/playwright.config.ts";
+  const clone = report("C:\\another\\checkout\\tests");
+  clone.config.configFile = "C:\\another\\checkout\\playwright.config.ts";
+  const first = parseImportedPlaywrightReport(original);
+  expect(first.results[0]).toMatchObject({ configuration: "../playwright.config.ts · tests", source: "checkout.spec.ts:4" });
+  expect(parseImportedPlaywrightReport(clone).results[0]?.id).toBe(first.results[0]?.id);
+  const sibling = report("/agent-one/work/other-tests");
+  sibling.config.configFile = original.config.configFile;
+  const siblingRow = parseImportedPlaywrightReport(sibling).results[0];
+  expect(siblingRow?.source).toBe("checkout.spec.ts:4");
+  expect(siblingRow?.id).not.toBe(first.results[0]?.id);
+
+  const mutations = [
+    (next: typeof original) => {next.config.configFile = "/agent-one/work/new.config.ts";},
+    (next: typeof original) => {next.config.projects[0]!.metadata.environment = "CI ";},
+    (next: typeof original) => {next.config.projects[0]!.name = "WebKit "; next.suites[0]!.specs[0]!.tests[0]!.projectName = "WebKit ";},
+    (next: typeof original) => {next.suites[0]!.specs[0]!.file = `paths/${"X".repeat(4096)}B/checkout.spec.ts`;},
+  ];
+  for (const mutate of mutations) {
+    const next = structuredClone(original);
+    mutate(next);
+    const row = parseImportedPlaywrightReport(next).results[0];
+    expect(row?.id).not.toBe(first.results[0]?.id);
+    expect(row?.historyLimit).toBeUndefined();
+  }
+});
+
+it("normalizes verified Windows file suites while keeping literal describe titles exact", () => {
+  const run = (root: string, windows: boolean, title: string) => {
+    const input = report(root);
+    const file = "payments/checkout.spec.ts";
+    const specs = input.suites[0]!.specs.map(spec => ({ ...spec, file }));
+    const suite = { title: windows ? "payments\\checkout.spec.ts" : file, file, line: 0, column: 0, specs: [],
+      suites: [{ title, specs }] };
+    input.suites = [suite];
+    return parseImportedPlaywrightReport(input).results[0];
+  };
+  const linux = run("/ci/shop", false, "bank\\account");
+  const windows = run("C:\\ci\\shop", true, "bank\\account");
+  const mac = run("/Users/ci/shop", false, "bank\\account");
+  expect(linux).toMatchObject({ source: "payments/checkout.spec.ts:4", context: "payments/checkout.spec.ts / bank\\account" });
+  expect(windows).toEqual(linux);
+  expect(mac).toEqual(linux);
+  expect(run("C:\\ci\\shop", true, "bank/account")?.id).not.toBe(windows?.id);
+});
+
+it("does bounded path work for short absolute sources outside an oversized report root", () => {
+  const root = `/job/${"x".repeat(512 * 1024)}`;
+  const input = report(root);
+  const spec = input.suites[0]!.specs[3]!;
+  input.suites[0]!.specs = Array.from({ length: 250 }, (_, i) => ({ ...spec, file: `/outside/${i}.spec.ts` }));
+  input.stats = { ...input.stats, expected: 250, unexpected: 0, flaky: 0, skipped: 0 };
+  const relative = path.posix.relative;
+  let pathWork = 0;
+  const paths = vi.spyOn(path.posix, "relative").mockImplementation((from, to) => {
+    pathWork += from.length + to.length;
+    return relative(from, to);
+  });
+  try {
+    const parsed = parseImportedPlaywrightReport(input);
+    expect(parsed.count).toBe(250);
+    expect(parsed.results.every(result => result.historyLimit === "source")).toBe(true);
+    expect(pathWork).toBeLessThan(6 * root.length);
+    const modernPathWork = pathWork;
+    expect(legacyReportFingerprint(input, parsed)).toMatch(/^[a-f\d]{64}$/u);
+    expect(pathWork).toBe(modernPathWork);
+  } finally {paths.mockRestore();}
+});
+
+it("preserves all rows and withholds identity when report paths, projects, or repeats are ambiguous", () => {
+  const unsupported = [
+    ["config", (next: ReturnType<typeof report>) => {next.config.configFile = "/outside/config.ts";}],
+    ["source", (next: ReturnType<typeof report>) => {next.suites[0]!.specs[0]!.file = "../outside/checkout.spec.ts";}],
+    ["source", (next: ReturnType<typeof report>) => {delete (next.suites[0]!.specs[0] as {file?: string}).file;}],
+    ["duplicateProject", (next: ReturnType<typeof report>) => {
+      next.config.projects.push({ ...next.config.projects[0]!, id: "webkit1" });
+    }],
+    ["repeats", (next: ReturnType<typeof report>) => {next.config.projects[0]!.repeatEach = 2;}],
+  ] as const;
+  for (const [reason, mutate] of unsupported) {
+    const next = report();
+    mutate(next);
+    const parsed = parseImportedPlaywrightReport(next);
+    expect(parsed).toMatchObject({ state: "complete", count: 4 });
+    expect(parsed.results[0]?.historyLimit).toBe(reason);
+    expect(parsed.results.map(({ status }) => status)).toEqual(["R", "F", "S", "P"]);
+  }
+  const repeated = report();
+  const spec = repeated.suites[0]!.specs[0]!;
+  spec.tests.push(structuredClone(spec.tests[0]!));
+  repeated.stats.flaky++;
+  const observations = parseImportedPlaywrightReport(repeated).results;
+  expect(observations.filter(row => row.historyLimit === "repeats")).toHaveLength(2);
+  expect(observations).toHaveLength(5);
+});
+
+it("hashes a 6 MiB shared spec title once per owner and bounds the saved report for 10,000 results", () => {
+  const input = report();
+  const spec = input.suites[0]!.specs[0]!;
+  const count = 10_000;
+  const titleBytes = 6 * 1024 * 1024;
+  spec.title = "x".repeat(titleBytes) + "-bank";
+  input.suites[0]!.specs = [spec];
+  spec.tests = Array.from({ length: count }, () => structuredClone(spec.tests[0]!));
+  input.stats = { ...input.stats, expected: 0, unexpected: 0, flaky: count, skipped: 0 };
+  let hashedBytes = 0, largeInputs = 0;
+  const update = Hash.prototype.update;
+  const instrumentation = vi.spyOn(Hash.prototype, "update").mockImplementation(function (this: Hash, value, encoding) {
+    const bytes = typeof value === "string" ? Buffer.byteLength(value) : value.byteLength;
+    hashedBytes += bytes;
+    if (bytes >= titleBytes) {largeInputs++;}
+    return typeof value === "string" ? update.call(this, value, encoding ?? "utf8") : update.call(this, value);
+  });
+  try {
+    const parsed = parseImportedPlaywrightReport(input);
+    expect(parsed.count).toBe(count);
+    expect(parsed.results[0]?.name.endsWith("-bank")).toBe(true);
+    expect(parsed.results[0]?.historyLimit).toBe("repeats");
+    expect(largeInputs).toBe(2);
+    expect(hashedBytes).toBeLessThan(20 * 1024 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(parsed))).toBeLessThan(32 * 1024 * 1024);
+  } finally {instrumentation.mockRestore();}
 });
 
 it("keeps a case identity when its expected status changes", () => {

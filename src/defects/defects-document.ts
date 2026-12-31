@@ -25,13 +25,12 @@ export function renderDefectsDocument(script: string, nonce: string): string {
 <title>Defects</title>
 <style>${workspaceWebviewStyles}
   [hidden] { display: none !important }
-  body { min-width: 310px; height: 100vh; overflow: hidden; display: flex; flex-direction: column }
-  .workspace-header .workspace-wrap { padding-inline: 16px }
+  body { height: 100vh; overflow: hidden; display: flex; flex-direction: column }
   .workspace-header, .defects-toolbar, footer { flex: 0 0 auto }
   .workspace-header .workspace-actions { min-width: 0 }
   #connection { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; text-align: left }
   .defects-toolbar { background: var(--surface); border-bottom: 1px solid var(--line) }
-  .defects-toolbar-wrap { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; max-width: 1500px; margin: auto; padding: 12px 16px }
+  .defects-toolbar-wrap { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-block: 12px }
   .defects-title, .defects-filters, #defects-tabs, nav { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
   .defects-title { flex: 1 1 19rem }
   .defects-filters { flex: 2 1 34rem }
@@ -40,9 +39,9 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   h2 { margin: 0 0 2px; font-size: 17px; letter-spacing: -.3px }
   h3 { margin: 12px 0 4px; font-size: 14px }
   p { margin: 8px 0 }
-  #tracking-config { max-width: 1500px; margin: 10px auto 0; padding-inline: 16px }
+  #tracking-config { margin-top: 10px }
   #defects-content { flex: 1 1 auto; min-height: 0; overflow: auto }
-  #failed-view, #tracked-view { display: grid; gap: 14px; max-width: 1500px; min-height: 100%; margin: auto; padding: 14px 16px }
+  #failed-view, #tracked-view { display: grid; gap: 14px; min-height: 100%; padding-block: 14px }
   #failed-view { grid-template-columns: minmax(205px, 26%) minmax(280px, 40%) minmax(230px, 1fr) }
   #tracked-view { grid-template-columns: minmax(270px, 59%) minmax(250px, 1fr) }
   #failed-view > .workspace-panel, #tracked-view > .workspace-panel { margin-top: 0 }
@@ -105,7 +104,7 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   #evidence-list span { flex-shrink: 0; margin-inline-start: auto; color: var(--muted) }
   #error { max-height: 12em; overflow: auto; color: var(--failure-text); white-space: pre-wrap; overflow-wrap: anywhere }
   hr { margin: 16px 0; border: 0; border-top: 1px solid var(--line) }
-  footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; background: var(--panel); border-top: 1px solid var(--line) }
+  footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-block: 10px; background: var(--panel); border-top: 1px solid var(--line) }
   #status { flex: 1; min-width: 12rem; color: var(--muted) }
   dialog { width: min(580px,90vw); padding: 16px; color: var(--ink); background: var(--panel); border: 1px solid var(--line) }
   dialog::backdrop { background: #0007 }
@@ -114,7 +113,7 @@ export function renderDefectsDocument(script: string, nonce: string): string {
   #image-dialog img { display: block; max-width: 88vw; max-height: 76vh; margin-bottom: 12px; object-fit: contain }
   @media (max-width: 850px) { #failed-view { grid-template-columns: minmax(200px,32%) 1fr } #evidence { grid-column: 2 } #failed-view > aside { grid-row: span 2 } }
   @media (max-width: 700px) { #tracked-view { grid-template-columns: 1fr } #tracked-filters > * { flex-basis: 100% } }
-  @media (max-width: 570px) { .workspace-header .workspace-wrap,.defects-toolbar-wrap,#failed-view,#tracked-view { padding-inline: 12px } .workspace-header .workspace-actions { width: 100% } .defects-title,.defects-filters { flex-basis: 100% } .defects-filters input { min-width: 100% } #failed-view,#tracked-view { display: block; min-height: auto } #failed-view > *,#tracked-view > * { margin-bottom: 12px } .fields { grid-template-columns: 1fr } }
+  @media (max-width: 570px) { .workspace-header .workspace-actions { width: 100% } .defects-title,.defects-filters { flex-basis: 100% } .defects-filters input { min-width: 100% } #failed-view,#tracked-view { display: block; min-height: auto } #failed-view > *,#tracked-view > * { margin-bottom: 12px } .fields { grid-template-columns: 1fr } }
   @media (max-width: 570px), (max-height: 600px) { body { display: block; height: auto; min-height: 100vh; overflow: visible } #defects-content { min-height: 0; overflow: visible } }
   @media print { body { height: auto; overflow: visible } #defects-content { overflow: visible } .defects-toolbar,.workspace-header .workspace-actions,footer,dialog { display: none!important } #failed-view,#tracked-view { display:grid; padding:0 } aside,section { border:0 } }
   @media(forced-colors:active) { button.row.selected { border-inline-start-color:CanvasText } button[aria-pressed="true"] { font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px } button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible { outline-color: Highlight!important } }
@@ -123,7 +122,7 @@ export function renderDefectsDocument(script: string, nonce: string): string {
 <body>
 ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connection" class="workspace-action workspace-action--quiet">Connect Jira Cloud</button><button id="disconnect" class="workspace-action workspace-action--quiet" hidden>Disconnect Jira</button>`)}
 <header class="defects-toolbar">
-  <div class="defects-toolbar-wrap">
+  <div class="workspace-wrap defects-toolbar-wrap">
     <div class="defects-title"><h1>Defects</h1>
       <nav id="defects-tabs" aria-label="Defects views" hidden>
         <button id="failed-tab" aria-pressed="true">Failed runs</button>
@@ -143,8 +142,8 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
   </div>
 </header>
 <div id="defects-content">
-<p id="tracking-config" class="muted" hidden>Set a valid Defects suite ID and Jira project list in workspace settings to enable tracking.</p>
-<main id="failed-view">
+<p id="tracking-config" class="workspace-wrap muted" hidden>Set a valid Defects suite ID and Jira project list in workspace settings to enable tracking.</p>
+<main id="failed-view" class="workspace-wrap">
   <aside class="workspace-panel">
     <div class="bar"><h2>Run history</h2><button id="manage-runs" class="text" aria-pressed="false">Manage runs</button></div>
     <p id="history-full" class="muted" hidden>History is full. Clean up a saved run to record another.</p>
@@ -217,7 +216,7 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
     </div>
   </section>
 </main>
-<main id="tracked-view" hidden>
+<main id="tracked-view" class="workspace-wrap" hidden>
   <section class="workspace-panel" aria-label="Tracked defect list">
     <div id="tracked-filters" class="bar">
       <input id="tracked-search" type="search" aria-label="Search tracked defects" placeholder="Search by key, summary or case">
@@ -252,7 +251,7 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
   </aside>
 </main>
 </div>
-<footer>
+<footer class="workspace-wrap">
   <button id="copy" class="workspace-action" disabled>Copy</button><button id="export" class="workspace-action" disabled>Export…</button>
   <span id="status" role="status"></span>
   <button id="submit" class="workspace-action workspace-action--primary" disabled>Create bug</button>

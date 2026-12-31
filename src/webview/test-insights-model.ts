@@ -1,4 +1,4 @@
-import { RESULT_LABELS, utcDay, type InsightReportRun, type InsightResult, type InsightStatus } from "./test-insights-protocol";
+import { IMPORT_HISTORY_LIMITS, RESULT_LABELS, utcDay, type InsightReportRun, type InsightResult, type InsightStatus } from "./test-insights-protocol";
 
 const counts = (): Record<InsightStatus, number> => ({ P: 0, R: 0, F: 0, T: 0, S: 0, I: 0, U: 0 });
 
@@ -41,7 +41,12 @@ export interface CaseHistory {
 }
 
 export function resultContext(row: InsightResult): string {
-  return [row.context, row.project, row.environment].filter(Boolean).join(" · ");
+  return [row.context, row.project, row.environment, row.configuration].filter(Boolean).join(" · ");
+}
+
+export function historyLimit(run: InsightReportRun, row: InsightResult): string | undefined {
+  const reason = row.historyLimit ?? (run.origin === "imported" && !run.importIdentityVersion ? "legacy" : undefined);
+  return reason && IMPORT_HISTORY_LIMITS[reason];
 }
 
 export function buildInsightsReport(input: readonly InsightReportRun[]) {
@@ -49,6 +54,8 @@ export function buildInsightsReport(input: readonly InsightReportRun[]) {
   const runs = input.map((run, index) => {
     let combinedMs = 0;
     const { total, failures, rate } = summarizeInsightRun(run, (row) => {
+      if (row.durationMs !== null) {combinedMs += row.durationMs;}
+      if (historyLimit(run, row)) {return;}
       let test = cases.get(row.id);
       if (!test) {
         test = { name: row.name, id: row.id, context: resultContext(row), results: new Map(), bugs: new Set(),
@@ -57,7 +64,6 @@ export function buildInsightsReport(input: readonly InsightReportRun[]) {
       }
       test.results.set(index, row);
       if (row.bug) {test.bugs.add(row.bug);}
-      if (row.durationMs !== null) {combinedMs += row.durationMs;}
       if (failed(row.status)) {
         test.failed += 1;
         test.lastFailed = index;

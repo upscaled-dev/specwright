@@ -13,7 +13,8 @@ import type { HookSite } from "./setup";
 import { portablePath } from "./storage";
 
 const MAX_MATCH_CHECKS = 5_000_000;
-const MAX_SECRET_PATTERNS = 32;
+const exampleSecretLimit = { patterns: 32, characters: MAX_STEP_TEXT };
+const codeSecretLimit = { patterns: 1024, characters: 64 * 1024 };
 
 const parameters = new ParameterTypeRegistry();
 
@@ -78,34 +79,46 @@ interface HeaderIndex {
   secrets: ReadonlySet<number>;
 }
 
-function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly string[], HeaderIndex>) {
-  let index = indexes.get(values.headers);
+function exampleIndex(headers: readonly string[], indexes: WeakMap<readonly string[], HeaderIndex>) {
+  let index = indexes.get(headers);
   if (!index) {
     const columns = new Map<string, number>();
     const secrets = new Set<number>();
-    for (const [column, header] of values.headers.entries()) {
+    for (const [column, header] of headers.entries()) {
       if (!columns.has(header)) {columns.set(header, column);}
       if (SECRET_HEADER.test(header)) {secrets.add(column);}
     }
     index = { columns, secrets };
-    indexes.set(values.headers, index);
+    indexes.set(headers, index);
   }
+  return index;
+}
 
+function redactLiterals(values: Iterable<string | undefined>, limit: typeof exampleSecretLimit) {
   const secrets = new Set<string>();
   let patternLength = 0;
-  for (const column of index.secrets) {
-    const value = values.values[column];
-    if (!value || value.length > MAX_STEP_TEXT || secrets.has(value)) {continue;}
+  for (const value of values) {
+    if (!value || secrets.has(value)) {continue;}
     secrets.add(value);
     patternLength += value.length;
-    if (secrets.size > MAX_SECRET_PATTERNS || patternLength > MAX_STEP_TEXT) {break;}
+    if (secrets.size > limit.patterns || patternLength > limit.characters) {return () => REDACTED;}
   }
-  const tooManySecrets = secrets.size > MAX_SECRET_PATTERNS || patternLength > MAX_STEP_TEXT;
-  const literal = !tooManySecrets && secrets.size
-    ? new RegExp(String.raw`\[redacted\]|` + [...secrets].sort((a, b) => b.length - a.length)
-      .map(escapeRegex).join("|"), "g")
-    : undefined;
+  if (!secrets.size) {return undefined;}
+  const literal = new RegExp(String.raw`\[redacted\]|` + [...secrets].sort((a, b) => b.length - a.length)
+    .map(escapeRegex).join("|"), "g");
+  return (text: string) => (text.length > MAX_STEP_TEXT ? text : replaceBounded(text, literal, MAX_STEP_TEXT + 1, () => REDACTED));
+}
 
+function* protectedValues(values: ExampleValues, index: HeaderIndex, maxLength = Infinity) {
+  for (const column of index.secrets) {
+    const value = values.values[column];
+    if (value && value.length <= maxLength) {yield value;}
+  }
+}
+
+function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly string[], HeaderIndex>) {
+  const index = exampleIndex(values.headers, indexes);
+  const redact = redactLiterals(protectedValues(values, index, MAX_STEP_TEXT), exampleSecretLimit);
   return {
     substitute: (text: string, display = false) => replaceBounded(text, OUTLINE_PLACEHOLDER_RE, MAX_STEP_TEXT + 1, (token) => {
       const column = index.columns.get(token[1] ?? "");
@@ -113,21 +126,61 @@ function exampleProjection(values: ExampleValues, indexes: WeakMap<readonly stri
       if (display && index.secrets.has(column)) {return REDACTED;}
       return values.values[column] ?? token[0];
     }),
-    redact: (text: string) => {
-      if (tooManySecrets) {return REDACTED;}
-      if (!literal || text.length > MAX_STEP_TEXT) {return text;}
-      return replaceBounded(text, literal, MAX_STEP_TEXT + 1, () => REDACTED);
-    },
+    redact: redact ?? ((text: string) => text),
   };
 }
+
+export function protectedLabelRedactor(scenarios: readonly Scenario[]) {
+  function* values() {
+    const indexes = new WeakMap<readonly string[], HeaderIndex>();
+    for (const row of scenarios) {
+      if (!isOutlineExampleRow(row) || !row.exampleValues) {continue;}
+      yield* protectedValues(row.exampleValues, exampleIndex(row.exampleValues.headers, indexes));
+    }
+  }
+  return redactLiterals(values(), codeSecretLimit);
+}
+
+export function redactFocusedCodeLabels(graph: MapGraph, redact: (text: string) => string): void {
+  for (const node of graph.nodes) {
+    if (node.type === "Scenario" || node.type === "Example" || node.type === "Step" || node.type === "API request"
+      || node.id.endsWith(":unread")) {continue;}
+    // A shortened declaration title may end with a partial protected value.
+    const title = node.title.endsWith("…") ? REDACTED : redact(node.title);
+    if (title !== node.title) {node.title = frameworkMapLabel(title);}
+  }
+}
+
+type MatchOptions = { matchKeywords?: boolean | undefined; hooks?: readonly HookSite[] };
 
 export function buildFrameworkGraph(
   root: string,
   scenarios: readonly Scenario[],
   definitions: readonly FrameworkStepDefinition[],
-  { matchKeywords = false, hooks = [] }: { matchKeywords?: boolean | undefined; hooks?: readonly HookSite[] } = {},
+  options: MatchOptions = {},
 ): MapGraph {
   const graph: MapGraph = { schemaVersion: 2, scope: "full", nodes: [], edges: [] };
+  matchScenarios(root, scenarios, definitions, options, graph);
+  return graph;
+}
+
+export function matchSetupSources(
+  root: string,
+  scenarios: readonly Scenario[],
+  definitions: readonly FrameworkStepDefinition[],
+  options: MatchOptions,
+): Set<string> {
+  return matchScenarios(root, scenarios, definitions, options);
+}
+
+function matchScenarios(
+  root: string,
+  scenarios: readonly Scenario[],
+  definitions: readonly FrameworkStepDefinition[],
+  { matchKeywords = false, hooks = [] }: MatchOptions,
+  graph?: MapGraph,
+): Set<string> {
+  const sourceIds = new Set<string>();
   type Candidate = FrameworkStepDefinition & { id: string; file: string; matcher: NonNullable<ReturnType<typeof compileRegistration>> };
   const byLocation = new Map<string, Candidate>();
   for (const definition of definitions) {
@@ -163,23 +216,25 @@ export function buildFrameworkGraph(
 
   for (const { scenario, file, line } of leaves) {
     const example = isOutlineExampleRow(scenario) ? scenario : undefined;
-    const type = example ? "Example" : "Scenario";
     const id = scenarioNodeId(file, line);
     if (seenScenarios.has(id)) {continue;}
     seenScenarios.add(id);
 
     const projection = example?.exampleValues && exampleProjection(example.exampleValues, headerIndexes);
-    const name = example ? projection?.substitute(example.outlineName, true) ?? example.outlineName : scenario.name;
-    const title = frameworkMapLabel(projection?.redact(name) ?? name) || type;
-    const caseId = scenarioCaseId(scenario);
-    const exampleId = caseId && scenarioExampleId(example?.exampleValues);
-    const caseIdentity = caseId && {
-      id: caseId,
-      ...(example && { outlineLine: example.outlineLineNumber }),
-      ...(exampleId && { example: exampleId }),
-    };
-    ensureFrameworkGraphRoom(graph, 1, 0);
-    graph.nodes.push({ id, type, title, file, line, ...(caseIdentity && { caseIdentity }) });
+    if (graph) {
+      const type = example ? "Example" : "Scenario";
+      const name = example ? projection?.substitute(example.outlineName, true) ?? example.outlineName : scenario.name;
+      const title = frameworkMapLabel(projection?.redact(name) ?? name) || type;
+      const caseId = scenarioCaseId(scenario);
+      const exampleId = caseId && scenarioExampleId(example?.exampleValues);
+      const caseIdentity = caseId && {
+        id: caseId,
+        ...(example && { outlineLine: example.outlineLineNumber }),
+        ...(exampleId && { example: exampleId }),
+      };
+      ensureFrameworkGraphRoom(graph, 1, 0);
+      graph.nodes.push({ id, type, title, file, line, ...(caseIdentity && { caseIdentity }) });
+    }
 
     const tags = requiresTags ? [...new Set([...pathTags(file), ...(scenario.tags ?? [])])].sort() : [];
     const tagKey = JSON.stringify(tags);
@@ -191,12 +246,15 @@ export function buildFrameworkGraph(
         return expression.every(tag => tag.evaluate(tags));
       }).map(({ node }) => node);
       matchedHooks.set(tagKey, attached);
+      if (!graph) {for (const hook of attached) {sourceIds.add(hook.id);}}
     }
-    for (const hook of attached ?? []) {
-      const fresh = !emittedHooks.has(hook.id);
-      ensureFrameworkGraphRoom(graph, fresh ? 1 : 0, 1);
-      if (fresh) {graph.nodes.push(hook); emittedHooks.add(hook.id);}
-      graph.edges.push({ from: id, to: hook.id });
+    if (graph) {
+      for (const hook of attached ?? []) {
+        const fresh = !emittedHooks.has(hook.id);
+        ensureFrameworkGraphRoom(graph, fresh ? 1 : 0, 1);
+        if (fresh) {graph.nodes.push(hook); emittedHooks.add(hook.id);}
+        graph.edges.push({ from: id, to: hook.id });
+      }
     }
     const cached = matchedByTags.get(tagKey);
     const cache = cached ?? new Map<string, Candidate[]>();
@@ -224,6 +282,7 @@ export function buildFrameworkGraph(
       }) : [];
       const selected = tags.length ? (tagged.length ? tagged : matches.filter(({ matcher }) => !matcher.tags)) : matches;
       cache.set(key, selected);
+      if (!graph) {for (const { id } of selected) {sourceIds.add(id);}}
       return selected;
     };
     let effectiveKeyword = "";
@@ -241,6 +300,11 @@ export function buildFrameworkGraph(
         if (template.length > MAX_STEP_TEXT) {throw new Error("Framework Map exceeds the step text limit.");}
         const text = substitute && projection ? projection.substitute(template) : template;
         if (text.length > MAX_STEP_TEXT) {throw new Error("Framework Map exceeds the step text limit.");}
+        if (!graph) {
+          chargeChecks(1);
+          findMatches(text, effectiveKeyword);
+          continue;
+        }
         const stepId = `step:${file}:${line}:${stepLine}`;
         ensureFrameworkGraphRoom(graph, 1, 1);
         const label = projection?.redact(text) ?? text;
@@ -265,5 +329,5 @@ export function buildFrameworkGraph(
     appendSteps(scenario.backgroundSteps ?? [], scenario.backgroundStepLines, false);
     appendSteps(scenario.steps, scenario.stepLines, true);
   }
-  return graph;
+  return sourceIds;
 }

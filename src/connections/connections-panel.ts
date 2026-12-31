@@ -68,8 +68,7 @@ function connectionStatus(
 
 const CONNECTION_STYLES = `
 .workspace-header { margin-bottom: 14px; }
-.workspace-header .workspace-wrap { padding-inline: 16px; }
-.connections { max-width: 860px; margin: auto; padding: 0 16px 28px; }
+.connections { padding-bottom: 28px; }
 .connections h1 { margin: 0 0 5px; }
 .intro, .connection-card p, .connection-note { color: var(--muted); }
 .connection-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
@@ -85,7 +84,6 @@ const CONNECTION_STYLES = `
 .pref-value { overflow-wrap: anywhere; }
 @media (max-width: 620px) {
   .connection-grid { grid-template-columns: 1fr; }
-  .connections { padding-inline: 10px; }
   .workspace-actions button { flex: 1 1 auto; }
 }`;
 
@@ -397,9 +395,9 @@ export class ConnectionsPanel implements vscode.Disposable {
 
   private document(): string {
     const nonce = createNonce();
-    return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy(nonce)}"><style>${workspaceWebviewStyles}${CONNECTION_STYLES}</style></head><body>
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy(nonce)}"><style>${workspaceWebviewStyles}${CONNECTION_STYLES}</style></head><body>
 ${renderWorkspaceHeader("Specwright", "Settings / Connections", "")}
-<main class="connections"><h1>Connections</h1><p class="intro">Test a connection or update the credentials saved in VS Code. Opening this editor does not contact either service.</p><p id="notice" class="notice" role="status"></p><div class="connection-grid">
+<main class="workspace-wrap connections"><h1>Connections</h1><p class="intro">Test a connection or update the credentials saved in VS Code. Opening this editor does not contact either service.</p><p id="notice" class="notice" role="status"></p><div class="connection-grid">
 ${this.card("jira", "Jira Cloud", "Defects use Jira Cloud to create and track bugs. Jira does not run metadata sync.")}
 ${this.card("xray", "Xray", "Xray uses its existing secure setup form. Connecting can enable the Traceability panel. It does not start a sync.")}
 </div><section class="workspace-panel"><h2>Traceability preferences</h2><p>These values affect a later explicit Xray Sync.</p><div class="prefs"><span>Default project: <strong id="default-project" class="pref-value">Loading</strong></span><span>Projects to sync: <strong id="sync-scope" class="pref-value">Loading</strong></span><div class="workspace-actions"><button data-target="xray" data-action="defaultProject">Change default project</button><button data-target="xray" data-action="syncProjects">Choose projects to sync</button><button data-target="xray" data-action="settings">Open Xray settings</button></div></div></section></main>

@@ -5,7 +5,7 @@ import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { stepDefinitionId } from "./graph";
 import { bareTarget, constantValue, fixtureNames, moduleInitializers, type SourceBindings, type SourceCallable } from "./bindings";
 import type { importedHandlerResolver, namedStepHandlers } from "./handlers";
-import { frameworkMapLabel } from "./presentation";
+import { frameworkGraphLimit, frameworkMapLabel } from "./presentation";
 import { BDD_PACKAGE, HOOKS, literalString, member, setupImports, setupImportUses, setupRegistrations, staticProperty, type BddOrigin, type HookRegistration, type Registrar } from "./registrations";
 
 export const PLAYWRIGHT_PACKAGE = "@playwright/test";
@@ -356,6 +356,7 @@ export function frameworkSetup(
     named: (sites: ReadonlyMap<t.Identifier, t.Node>, module: SetupModule) => Names,
     inspect: (node: MapNode, file: string, body?: SourceCallable, module?: SetupModule) => Promise<void>,
     importedBody: (binding: { source: string; name: string }, file: string) => Promise<{ owner: SetupModule; body: SourceCallable; file: string } | undefined>,
+    matchSiblingSources?: () => Promise<readonly string[]>,
   ) {
     const definitions = graph.nodes.filter(node => node.type === "Step definition");
     const attachedHooks = graph.nodes.filter(node => node.type === "Hook");
@@ -371,30 +372,31 @@ export function frameworkSetup(
     const sources = [...definitions, ...attachedHooks];
     const nodesById = new Map(sources.map(node => [node.id, node]));
     const allInstances = new Set<TestInstance>();
-    const demand = async (node: MapNode | undefined, origin: NonNullable<ReturnType<Registrations["origins"]["get"]>>) => {
+    const demand = async (id: string | undefined, origin: BddOrigin) => {
       const arg = origin.call.arguments[0];
       const resolved = arg ? await instance(origin.file, arg) : baseTest;
       allInstances.add(resolved);
-      if (!node) {return;}
+      if (!id) {return;}
+      const node = nodesById.get(id);
+      if (!node && !matchSiblingSources) {return;}
       const world = await worldFixture(origin);
-      if (typeof world === "string" && world) {request(node, [world]);}
+      if (node && typeof world === "string" && world) {request(node, [world]);}
       const selected = world && typeof world !== "string"
         ? { ...unread(origin.file, world), bases: [resolved] }
         : resolved;
       allInstances.add(selected);
-      setupBySource.set(node.id, selected);
+      setupBySource.set(id, selected);
     };
     for (const [file, setup] of reads) {
       for (const [call, origin] of setup.origins) {
         if (setup.hooks.has(call)) {continue;}
         const line = call.callee.loc?.start.line;
-        const node = line === undefined ? undefined : nodesById.get(stepDefinitionId(file, line));
-        await demand(node, origin);
+        await demand(line === undefined ? undefined : stepDefinitionId(file, line), origin);
       }
       for (const registration of setup.hooks.values()) {
         if (!registration.origin) {continue;}
         const site = hookSite(file, registration);
-        await demand(site && nodesById.get(site.node.id), registration.origin);
+        await demand(site?.node.id, registration.origin);
       }
       const owner = await load(file);
       if (!owner) {continue;}
@@ -404,8 +406,10 @@ export function frameworkSetup(
         const line = call.callee.loc?.start.line;
         if (line === undefined) {continue;}
         const id = stepDefinitionId(file, line);
-        if (binding?.kind === "import" && binding.source !== "@cucumber/cucumber" && nodesById.has(id)) {
-          setupBySource.set(id, unread(file, call.callee));
+        if (binding?.kind === "import" && binding.source !== "@cucumber/cucumber" && (nodesById.has(id) || matchSiblingSources)) {
+          const selected = unread(file, call.callee);
+          setupBySource.set(id, selected);
+          if (matchSiblingSources) {allInstances.add(selected);}
         }
       }
       for (const initializer of moduleConstants(file, owner).names.values()) {
@@ -478,15 +482,35 @@ export function frameworkSetup(
       else {byName.set(name, [fixture]);}
     }
     inheritAutoFixtures(allInstances);
+    const inspectFixtures = async (nodes: readonly MapNode[]) => {
+      for (const node of nodes) {
+        const handler = bodies.get(node);
+        const owner = handler && await load(node.file);
+        if (handler && owner) {await inspect(node, node.file, handler, owner);}
+      }
+    };
     return {
       request,
-      async finish() {
-        attachFixtures(graph, setupBySource, everyFile, requested, byName, append);
+      async finish(): Promise<boolean> {
+        const attachSiblingSources = attachFixtures(graph, setupBySource, everyFile, requested, byName, append);
         // Compute bodies only for fixtures attached to a scenario or to an inspected consumer.
-        for (const node of graph.nodes.filter(node => node.type === "Fixture")) {
-          const handler = bodies.get(node);
-          const owner = handler && await load(node.file);
-          if (handler && owner) {await inspect(node, node.file, handler, owner);}
+        await inspectFixtures(graph.nodes.filter(node => node.type === "Fixture"));
+        if (!attachSiblingSources || !matchSiblingSources || ![...setupBySource.keys()].some(id => !nodesById.has(id))
+          || ![...fixtures.values()].some(fixture => fixture.auto)) {return false;}
+        const siblings = await matchSiblingSources();
+        if (!siblings.length) {return false;}
+        const nodeCount = graph.nodes.length;
+        const edgeCount = graph.edges.length;
+        try {
+          attachSiblingSources(siblings);
+          await inspectFixtures(graph.nodes.slice(nodeCount));
+          return false;
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== frameworkGraphLimit) {throw error;}
+          // This is the last enrichment pass. Its new nodes and edges can be dropped together.
+          graph.nodes.length = nodeCount;
+          graph.edges.length = edgeCount;
+          return true;
         }
       },
     };
@@ -579,7 +603,7 @@ function attachFixtures(
       }
     }
   }
-  for (const { scenarios, instances } of byFile.values()) {
+  const addAutomatic = (scenarios: readonly MapNode[], instances: Set<TestInstance>) => {
     const auto = new Set<Fixture>();
     for (const test of instances) {
       for (const base of test.bases) {instances.add(base);}
@@ -588,5 +612,17 @@ function attachFixtures(
     for (const fixture of closure([], auto)) {
       for (const node of scenarios) {append(node, fixture.node);}
     }
-  }
+  };
+  for (const { scenarios, instances } of byFile.values()) {addAutomatic(scenarios, instances);}
+  return (siblingSources: readonly string[]) => {
+    // Sibling sources belong to the focused graph's only feature.
+    for (const { scenarios, instances } of byFile.values()) {
+      const additional = new Set<TestInstance>();
+      for (const id of siblingSources) {
+        const test = setup.get(id);
+        if (test && !instances.has(test)) {additional.add(test);}
+      }
+      addAutomatic(scenarios, additional);
+    }
+  };
 }

@@ -320,6 +320,38 @@ Scenario: Mapped ${long}
       expect(pushText).toHaveBeenCalledExactlyOnceWith(unlinkId, "CALC-1");
       await press("#mapped-cards", "Unlink");
       expect(applyUnlink).toHaveBeenCalledExactlyOnceWith(unlinkId, "CALC-1");
+      if (process.env["SPECWRIGHT_BROWSER_LAYOUT_ACCEPTANCE"] === "1") {
+        const { expectWorkspaceGutters, withLayoutPage } = await import("./helpers/workspace-layout.mjs");
+        await withLayoutPage(async (page) => {
+          let delivered = panel.webview.__posted.length;
+          await page.exposeFunction("postToBoard", async (message: unknown) => {
+            await panel.__receive(message);
+            const messages = panel.webview.__posted.slice(delivered);
+            delivered = panel.webview.__posted.length;
+            await page.evaluate((events) => {
+              for (const data of events) {window.dispatchEvent(new MessageEvent("message", { data }));}
+            }, messages);
+          });
+          await page.setContent(panel.webview.html);
+          await page.addStyleTag({ content: ":root{--vscode-font-family:system-ui;--vscode-font-size:13px}" });
+          await page.evaluate(() => {
+            Object.assign(window, { acquireVsCodeApi: () => ({ postMessage: Reflect.get(window, "postToBoard"), getState: () => ({}), setState: () => undefined }) });
+          });
+          await page.evaluate(await browserClientCode("coverage-board"));
+          await page.locator("#scenario-cards .title").filter({ hasText: /^Pay by saved card/u }).waitFor();
+          await expectWorkspaceGutters(page, "body > header", "main");
+          await page.setViewportSize({ width: 327, height: 758 });
+          await page.getByRole("tab", { name: "Matrix" }).click();
+          await page.locator("#matrix-rows .group-toggle").first().click();
+          const table = page.locator("#pane-matrix .matrix-scroll");
+          expect(await table.locator(".wrap").first().textContent()).toMatch(/^CALC-100, CALC-101/u);
+          expect(await table.evaluate((element) => {
+            const { clientWidth, scrollWidth } = element;
+            element.scrollLeft = scrollWidth;
+            return scrollWidth > clientWidth && element.scrollLeft > 0;
+          })).toBe(true);
+        });
+      }
     } finally {
       panel.dispose();
       dom.window.close();

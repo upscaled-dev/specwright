@@ -58,7 +58,7 @@ describe("BoardPanel", () => {
 
     expect(html).toContain('id="sync-strip"');
     expect(html).toContain('id="sync-strip-text"');
-    expect(html.indexOf('id="sync-strip"')).toBeLessThan(html.indexOf("<main>"));
+    expect(html.indexOf('id="sync-strip"')).toBeLessThan(html.indexOf("<main "));
   });
 
   // The app frame: the document is a flex column whose only scrollers are the panes, and one global
@@ -73,8 +73,6 @@ describe("BoardPanel", () => {
     expect(html).toContain("main { flex: 1; min-height: 0;");
     expect(html).toContain(".pane { height: 100%; box-sizing: border-box; overflow-y: auto; }");
     expect(html).toContain(".board-pane { display: flex; flex-direction: column; }");
-    // One left edge for the toolbar, the strip, and the panes.
-    expect(html.split("1.1rem").length - 1).toBe(3);
     // The per-surface duplicates are gone, including the two the publish and link fragments carried.
     expect(html.split("[hidden] { display: none").length - 1).toBe(1);
   });
@@ -94,13 +92,12 @@ describe("BoardPanel", () => {
     expect(html).not.toContain("100vh");
   });
 
-  it("carries no Mapped tree markup, no drag-to-unlink drop zone, and no decorative gutter", () => {
+  it("carries no Mapped tree markup or drag-to-unlink drop zone", () => {
     BoardPanel.open(deps());
     const html = win.__webviewPanels[0]!.webview.html;
     expect(html).not.toContain("mapped-groups");
     expect(html).not.toContain("unlink-ready");
     // The gutter spent 88px on the word "drag to link"; the hint bar already says it.
-    expect(html).not.toContain("gutter");
     expect(html).not.toContain("drag to link");
   });
 

@@ -3,10 +3,11 @@ import type { Uri } from "vscode";
 import { EXECUTION_LIMITS } from "../core/execution-limits";
 import { nodeEvidenceFs } from "../traceability/evidence-resolution";
 import { readFileVersion } from "../traceability/file-version";
-import { isPlaywrightReportLimitError, parsePlaywrightReportText } from "../utils/playwright-report-reader";
+import { isPlaywrightReportLimitError, parsePlaywrightReportText, readPlaywrightReport } from "../utils/playwright-report-reader";
 import { fileInFolder } from "../utils/working-dir";
+import { LEGACY_IMPORT_MATCH } from "../webview/test-insights-protocol";
 import type { TestInsightsHistory } from "./history";
-import { parseImportedPlaywrightReport, readImportedPlaywrightReport } from "./playwright-report-import";
+import { legacyReportFingerprint, parseImportedPlaywrightReport } from "./playwright-report-import";
 
 export const REPORT_IMPORT_LIMIT = 100;
 const REPORT_SIZE_NOTICE = `exceeds the ${EXECUTION_LIMITS.reportBytesPerRun / (1024 * 1024)} MiB import limit`;
@@ -29,7 +30,7 @@ export function isLocalJsonReport(uri: Uri): boolean {
 
 async function readReport({ uri, root }: ReportImportFile, signal?: AbortSignal) {
   if (!isLocalJsonReport(uri)) {throw new Error("is not a local JSON file");}
-  if (!root) {return readImportedPlaywrightReport(uri.fsPath);}
+  if (!root) {return readPlaywrightReport(uri.fsPath);}
   const version = await readFileVersion(uri.fsPath);
   signal?.throwIfAborted();
   const resolved = version && await fileInFolder(uri.fsPath, root);
@@ -38,30 +39,43 @@ async function readReport({ uri, root }: ReportImportFile, signal?: AbortSignal)
   const bytes = await nodeEvidenceFs.read(resolved, EXECUTION_LIMITS.reportBytesPerRun, version, signal);
   signal?.throwIfAborted();
   if (!bytes) {throw new Error(REPORT_SIZE_NOTICE);}
-  return parseImportedPlaywrightReport(parsePlaywrightReportText(new TextDecoder().decode(bytes)));
+  return parsePlaywrightReportText(new TextDecoder().decode(bytes));
 }
 
-export async function importReportFiles(history: TestInsightsHistory, files: readonly ReportImportFile[], signal?: AbortSignal) {
+export async function importReportFiles(history: TestInsightsHistory, files: readonly ReportImportFile[], signal?: AbortSignal,
+  keepSeparate?: (name: string) => Promise<boolean>) {
   const messages: string[] = [];
-  let imported = 0, duplicates = 0, expired = 0, rejected = 0, results = 0;
+  let imported = 0, duplicates = 0, earlier = 0, expired = 0, rejected = 0, results = 0;
   let selected: string | undefined;
   for (const file of files.slice(0, REPORT_IMPORT_LIMIT)) {
     if (signal?.aborted) {break;}
     const name = (path.basename(file.uri.fsPath) || "selected file").slice(0, 160);
     const note = (detail: string): void => {messages.push(`${name}: ${detail.charAt(0).toUpperCase()}${detail.slice(1)}`);};
     try {
-      const run = await readReport(file, signal);
+      const raw = await readReport(file, signal);
+      const run = parseImportedPlaywrightReport(raw);
       signal?.throwIfAborted();
       if (history.expired(run)) {
         expired += 1;
         note("outside your retention period");
         continue;
       }
-      const outcome = await history.record(run, signal);
+      let legacyIdentity: string | null | undefined;
+      const fingerprint = () => {
+        if (legacyIdentity === undefined) {legacyIdentity = legacyReportFingerprint(raw, run) ?? null;}
+        return legacyIdentity ?? undefined;
+      };
+      let outcome = await history.record(run, signal, { fingerprint });
+      if (outcome === "legacy-match" && keepSeparate && await keepSeparate(name)) {
+        outcome = await history.record(run, signal, { fingerprint, keepSeparate: true });
+      }
       if (outcome === "recorded") {
         imported += 1;
         results += run.count;
         selected = run.id;
+      } else if (outcome === "legacy-match") {
+        earlier += 1;
+        note(LEGACY_IMPORT_MATCH.replace(/\.$/u, ""));
       } else if (outcome === "duplicate") {
         duplicates += 1;
         note("already imported");
@@ -82,6 +96,7 @@ export async function importReportFiles(history: TestInsightsHistory, files: rea
   }
   const summary = [imported && `Imported ${imported} report${imported === 1 ? "" : "s"} with ${results.toLocaleString()} results`,
     duplicates && `skipped ${duplicates} duplicate${duplicates === 1 ? "" : "s"}`,
+    earlier && `skipped ${earlier} possible earlier import${earlier === 1 ? "" : "s"}. Use Import Playwright Report to keep a distinct report`,
     expired && `skipped ${expired} expired report${expired === 1 ? "" : "s"}`,
     rejected && `rejected ${rejected} file${rejected === 1 ? "" : "s"}`].filter(Boolean).join(". ") || "No reports were imported";
   const shown = messages.slice(0, 10);

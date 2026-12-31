@@ -1,5 +1,5 @@
 import { DEFAULT_FEATURE_PATTERN, MAX_ONE_SHOT_GLOBS } from "./glob-limits";
-import { DIAGRAM_FILTERS, validFeatureFolder, type MapAction, type MapMessage, type MapNode } from "./framework-map-protocol";
+import { DIAGRAM_FILTERS, mapNodeLocation, validFeatureFolder, validPlaywrightPath, type MapAction, type MapMessage, type MapNode } from "./framework-map-protocol";
 
 declare function acquireVsCodeApi(): { postMessage(message: MapAction): void };
 const vscode = acquireVsCodeApi();
@@ -22,7 +22,6 @@ const cache = input("cache");
 const diagramFilters = DIAGRAM_FILTERS.map(({ type, id }) => ({ type, control: input(id) }));
 const number = (count: number) => count.toLocaleString("en-US");
 const mib = (bytes: number) => `${(bytes / (1024 * 1024)).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} MiB`;
-const location = (node: MapNode) => `${node.file}:${node.line}`;
 let view: View | undefined;
 let filter: Filter = "scenarios";
 let page = 0;
@@ -56,11 +55,12 @@ function search(target: number): void {
 function browse(value: Filter): void {
   window.clearTimeout(searchTimer);
   filter = value;
+  const playwright = view?.scope === "playwright";
   element("picker-title").textContent = value === "candidates" ? "Focus a scenario or example"
-    : value === "scenarios" ? "Choose a scenario or example"
-    : value === "usage" ? "Scenarios using this node" : value === "steps" ? "Scenario steps"
+    : value === "scenarios" ? playwright ? "Choose a Playwright test" : "Choose a scenario or example"
+    : value === "usage" ? playwright ? "Tests using this node" : "Scenarios using this node" : value === "steps" ? "Scenario steps"
       : value === "setup" ? "Hooks and fixtures" : value === "related" ? "Connections" : "Find a node";
-  element("evidence-options").hidden = value !== "nodes" || view?.scope === "focus";
+  element("evidence-options").hidden = value !== "nodes" || view?.scope === "focus" || playwright;
   evidence.checked = false;
   element("evidence-info").hidden = exportEvidence.hidden = element("search-summary").hidden = true;
   element("test-discovery-controls").hidden = true;
@@ -230,15 +230,39 @@ function showPaths({ index, available, selected }: Extract<MapMessage, { type: "
     element(id).replaceChildren(...inputs);
     return () => Array.from(element(id).querySelectorAll<HTMLInputElement>("input:checked"), item => item.value);
   }
-  const features = choices("feature-paths", available.features, selected.features);
-  const steps = choices("step-paths", available.steps, selected.steps);
+  const previous = selected && "playwright" in selected ? available : selected ?? available;
+  const features = choices("feature-paths", available?.features ?? [], previous?.features ?? []);
+  const steps = choices("step-paths", available?.steps ?? [], previous?.steps ?? []);
   const foldersInput = element<HTMLTextAreaElement>("feature-folders");
-  const allowFolders = available.features.includes(DEFAULT_FEATURE_PATTERN);
+  const allowFolders = available?.features.includes(DEFAULT_FEATURE_PATTERN);
   element("folder-options").hidden = !allowFolders;
-  foldersInput.value = allowFolders ? selected.folders.join("\n") : "";
+  foldersInput.value = allowFolders ? previous?.folders.join("\n") ?? "" : "";
+  const source = element<HTMLSelectElement>("paths-source");
+  const playwrightInput = input("playwright-path");
+  const isPlaywright = selected && "playwright" in selected;
+  source.value = isPlaywright ? "playwright" : "gherkin";
+  playwrightInput.value = isPlaywright ? selected.playwright : "";
   const error = element("paths-error");
-  error.textContent = "";
+  function renderSource() {
+    const playwright = source.value === "playwright";
+    element("gherkin-paths").hidden = playwright;
+    element("playwright-paths").hidden = !playwright;
+    error.textContent = !playwright && !available ? "Check the feature and step definition paths in Settings." : "";
+  }
+  source.onchange = renderSource;
+  renderSource();
   button("paths-scan").onclick = () => {
+    if (source.value === "playwright") {
+      const playwright = playwrightInput.value.trim();
+      if (!validPlaywrightPath(playwright)) {
+        error.textContent = "Enter a workspace-relative test folder or glob using forward slashes.";
+        return;
+      }
+      pathsDialog.close();
+      send({ type: "scan-paths", index, paths: { playwright } });
+      return;
+    }
+    if (!available) {return;}
     const folders = [...new Set(foldersInput.value.split("\n").map(line => line.trim()).filter(Boolean))];
     const paths = { features: features(), steps: steps(), folders };
     if (!paths.features.length || (available.steps.length && !paths.steps.length)) {
@@ -294,7 +318,8 @@ function availability(): void {
   root.disabled = busy;
   button("focus").disabled = busy || !view?.canFocus;
   button("paths-open").disabled = button("scan").disabled = button("refresh").disabled = busy || !view || view.index < 0;
-  button("storage-open").disabled = button("scan").disabled || view?.scope === "paths";
+  const livePaths = view?.scope === "paths" || view?.scope === "playwright";
+  button("storage-open").disabled = button("scan").disabled || livePaths;
   button("check").disabled = busy || view?.scope !== "full";
   button("save").disabled = busy || storageBlocked || !(view?.snapshot === "absent" || (view?.snapshot === "different" && replace.checked));
   button("source").disabled = blocked || !!view?.diagram?.sourceUnavailable;
@@ -302,7 +327,7 @@ function availability(): void {
   const fullExport = exportsDialog.querySelector<HTMLInputElement>('input[value="full"]');
   if (fullExport) {fullExport.disabled = !view?.canStore;}
   if (fullBlocked) {exportEvidence.disabled = true;}
-  cache.disabled = view?.scope === "paths" || (!view?.cached && storageBlocked);
+  cache.disabled = livePaths || (!view?.cached && storageBlocked);
 }
 
 function revealWithin(item: HTMLElement, container: HTMLElement): void {
@@ -315,6 +340,7 @@ function revealWithin(item: HTMLElement, container: HTMLElement): void {
 
 function render(state: View, previousTrace: string | undefined): void {
   const { diagram, saved, stale, snapshot, compactStorage, canStore, notice, scope, canFocus } = state;
+  const playwright = scope === "playwright";
   root.replaceChildren(...state.roots.map((name) => new Option(name)));
   root.selectedIndex = state.index;
   root.hidden = state.roots.length < 2;
@@ -323,13 +349,14 @@ function render(state: View, previousTrace: string | undefined): void {
     : scope === "cache" ? "Local cache · Read-only. Refresh to scan the folder."
       : scope === "focus" ? `Focused scenario or example · Scan the folder for all scenarios and usages. ${outdated}`.trim()
         : scope === "paths" ? `Selected paths only · Scan folder for all usages, storage and exports. ${outdated}`.trim()
-          : outdated;
+          : playwright ? `Playwright Test · Live only. Storage, exports and Impact Analysis are unavailable. ${outdated}`.trim() : outdated;
   element("notice").textContent = notice;
   const storageNotice = scope === "full" && !canStore ? "The live graph could not be prepared for storage. Refresh to retry." : "";
   const sizeNotice = compactStorage && scope === "full" && !saved
     ? `Compact snapshot ${mib(compactStorage.storedBytes)} · Full JSON ${mib(compactStorage.bytes)}` : "";
   element("snapshot-storage").textContent = storageNotice;
-  const cases = state.total === 1 ? diagram?.scenario.type === "Example" ? "example" : "scenario" : "scenarios and examples";
+  const cases = playwright ? state.total === 1 ? "Playwright test" : "Playwright tests"
+    : state.total === 1 ? diagram?.scenario.type === "Example" ? "example" : "scenario" : "scenarios and examples";
   const counts = `${number(state.total)} ${cases} · ${number(state.nodes)} nodes · ${number(state.edges)} edges`;
   element("counts").textContent = element("storage-counts").textContent = counts;
   element("destination").textContent = `${state.roots[state.index] ?? ""}/.specwright/graph.json`;
@@ -353,10 +380,21 @@ function render(state: View, previousTrace: string | undefined): void {
   button("refresh").hidden = state.index < 0 || scope === "empty";
   element("board").hidden = element("controls").hidden = !diagram;
   element("empty").hidden = !!diagram || state.index < 0;
-  element("empty-title").textContent = scope === "empty" ? "Open a framework map" : "No scenarios to display";
+  const gaps = state.skippedFiles;
+  element("scan-gaps").hidden = !gaps?.total;
+  element("scan-gaps-summary").textContent = gaps?.total
+    ? `Incomplete analysis in ${number(gaps.total)} ${gaps.total === 1 ? "file" : "files"}${gaps.total > gaps.rows.length ? ` (first ${gaps.rows.length} shown)` : ""}` : "";
+  element("scan-gaps-list").replaceChildren(...(gaps?.rows ?? []).map(({ file, reason }) => {
+    const item = document.createElement("li");
+    item.textContent = `${file} · ${reason}`;
+    return item;
+  }));
+  element("empty-title").textContent = scope === "empty" ? "Open a framework map"
+    : playwright ? "No Playwright tests to display" : "No scenarios to display";
   element("empty-help").textContent = scope === "empty" ? canFocus
     ? "Choose a scenario or example from Testing, or scan the folder." : "Scan the folder to see its scenarios."
-    : "Check the selected paths. Use a JSON list for multiple feature globs, then refresh.";
+    : playwright ? gaps?.total ? "Review the files with incomplete analysis." : "Check the test folder or glob in Scan paths."
+      : "Check the selected paths. Use a JSON list for multiple feature globs, then refresh.";
   availability();
   if (!diagram) {
     showFilters(false);
@@ -370,17 +408,19 @@ function render(state: View, previousTrace: string | undefined): void {
   element("heading").textContent = diagram.heading;
   element("summary").textContent = diagram.summary;
   element("scope").textContent = `${diagram.heading} · ${diagram.summary}`;
+  button("flow").textContent = playwright ? "Test flow" : "Scenario flow";
   button("flow").setAttribute("aria-pressed", String(!usage));
   button("usage").setAttribute("aria-pressed", String(usage));
   button("usage").hidden = scope === "focus";
-  button("usage").disabled = usage || selected.type === "Scenario" || selected.type === "Example";
+  button("usage").disabled = usage || selected.type === "Scenario" || selected.type === "Example" || selected.type === "Playwright test";
   button("all-usage").hidden = !usage;
+  button("gherkin").hidden = element("gherkin-steps").hidden = playwright;
   button("gherkin").disabled = !steps.length;
   const example = button("example");
   example.hidden = scope === "focus";
   const label = example.querySelector("span");
   const source = example.querySelector("small");
-  if (label && source) {label.textContent = scenario.title; source.textContent = location(scenario);}
+  if (label && source) {label.textContent = scenario.title; source.textContent = mapNodeLocation(scenario);}
   // The host builds the SVG exclusively from escaped labels and bounded numeric coordinates.
   const hadFocus = canvas.contains(document.activeElement);
   canvas.innerHTML = svg;
@@ -390,10 +430,18 @@ function render(state: View, previousTrace: string | undefined): void {
   revealDiagramSelection(active);
   element("kind").textContent = selected.type;
   element("title").textContent = selected.title;
-  button("source").textContent = location(selected);
+  button("source").textContent = mapNodeLocation(selected);
   const sourceUnavailable = element("source-unavailable");
   sourceUnavailable.textContent = diagram.sourceUnavailable ?? "";
   sourceUnavailable.hidden = !diagram.sourceUnavailable;
+  const callGaps = selected.callGaps;
+  const gapsText = callGaps && [
+    callGaps.unclassifiedCalls && `${number(callGaps.unclassifiedCalls)} unresolved ${callGaps.unclassifiedCalls === 1 ? "call or read" : "calls or reads"}`,
+    callGaps.skippedBodies && `${number(callGaps.skippedBodies)} skipped nested ${callGaps.skippedBodies === 1 ? "body" : "bodies"}`,
+    callGaps.uninspectedBodies && `${number(callGaps.uninspectedBodies)} uninspected ${callGaps.uninspectedBodies === 1 ? "body" : "bodies"}`,
+  ].filter(Boolean).join(" · ");
+  element("call-gaps").textContent = gapsText ? `Incomplete call analysis · ${gapsText}` : "";
+  element("call-gaps").hidden = !gapsText;
   element("snippet").textContent = diagram.snippet;
   element("snippet").hidden = !diagram.snippet;
   const links = element("related");
@@ -405,7 +453,7 @@ function render(state: View, previousTrace: string | undefined): void {
   }
   if (selected.type !== "Example" && selected.type !== "Scenario") {
     for (const node of related) {
-      const item = nodeButton(node, location(node));
+      const item = nodeButton(node, mapNodeLocation(node));
       item.classList.toggle("trace-unrelated", !!traceStepId && !tracedRows.has(node.id));
       links.append(item);
     }
@@ -414,7 +462,7 @@ function render(state: View, previousTrace: string | undefined): void {
   element("scenario-setup").hidden = !setup.length;
   button("all-setup").hidden = diagram.setupCount <= setup.length;
   element("setup").replaceChildren(...setup.map((node) => {
-    const item = nodeButton(node, location(node));
+    const item = nodeButton(node, mapNodeLocation(node));
     item.setAttribute("aria-pressed", String(node.id === selected.id));
     item.classList.toggle("trace-unrelated", !!traceStepId && !tracedRows.has(node.id));
     return item;
@@ -423,7 +471,7 @@ function render(state: View, previousTrace: string | undefined): void {
   const stepList = element("steps");
   const focusedStep = stepList.contains(document.activeElement) ? document.activeElement?.getAttribute("data-step") : undefined;
   const stepButtons = steps.map(({ step, count, target }) => {
-    const item = nodeButton(step, target ? location(target) : count ? `${count} matching definitions` : "Missing definition");
+    const item = nodeButton(step, target ? mapNodeLocation(target) : count ? `${count} matching definitions` : "Missing definition");
     item.dataset["step"] = step.id;
     if (target) {item.dataset["node"] = target.id;}
     item.setAttribute("aria-pressed", String(step.id === traceStepId));
@@ -470,7 +518,7 @@ window.addEventListener("message", (event: MessageEvent<MapMessage>) => {
     element("test-discovery-controls").hidden = !message.canLoad;
     exportEvidence.disabled = !message.total || view?.scope !== "full" || view.stale || view.saved;
     results.replaceChildren(...message.rows.map((node) => nodeButton(node,
-      [node.type, location(node), node.reason].filter(Boolean).join(" · "))));
+      [node.type, mapNodeLocation(node), node.reason].filter(Boolean).join(" · "))));
     if (!message.total) {
       results.textContent = !query.value.trim() && filter === "candidates"
         ? message.summary ? "" : message.canLoad ? "Testing has no discovered scenarios in this folder yet. Select Load tests."

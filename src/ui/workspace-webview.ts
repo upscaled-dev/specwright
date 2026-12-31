@@ -1,6 +1,12 @@
 import { escapeHtml } from "../utils/webview";
 
-export const workspaceWebviewStyles = `
+export const workspaceLayoutStyles = `
+:root{--workspace-gutter:16px}
+@media(max-width:600px){:root{--workspace-gutter:12px}}
+.workspace-wrap{padding-inline:var(--workspace-gutter)}
+`;
+
+export const workspaceWebviewStyles = `${workspaceLayoutStyles}
 *{box-sizing:border-box}
 
 :root{

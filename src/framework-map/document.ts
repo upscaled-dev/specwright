@@ -15,17 +15,16 @@ export function mapDocument(webview: vscode.Webview, extensionUri: vscode.Uri): 
 <style>${workspaceWebviewStyles}
 [hidden]{display:none!important}
 body{display:flex;flex-direction:column;height:100dvh}
-.workspace-wrap{padding-inline:18px}
 #controls,.row,footer,.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-#controls{padding:12px 18px;border-bottom:1px solid var(--line)}
+#controls{padding-block:12px;border-bottom:1px solid var(--line)}
 #controls button{min-height:34px}
 #controls #example{display:grid;text-align:left;min-width:150px;max-width:min(340px,100%)}
-#diagram-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:8px 18px}
+#diagram-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin:8px var(--workspace-gutter)}
 #example span,#example small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 small,.muted{font-size:12px;color:var(--muted)}
 #flow[aria-pressed=true],#usage[aria-pressed=true],#steps button[aria-pressed=true],#setup button[aria-pressed=true]{background:var(--vscode-list-activeSelectionBackground,#214d74);color:var(--vscode-list-activeSelectionForeground,#fff)}
 #steps button[aria-pressed=true]{box-shadow:inset 0 0 0 1px #63dfbd}
-#notice,#banner,#scan-status,#snapshot-storage{margin:0;padding:8px 18px;overflow-wrap:anywhere;background:var(--panel);color:var(--warning-text)}
+#notice,#banner,#scan-status,#snapshot-storage{margin:0;padding-block:8px;overflow-wrap:anywhere;background:var(--panel);color:var(--warning-text)}
 #notice:empty,#banner:empty,#snapshot-storage:empty{display:none}
 #board{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,26%);flex:1;min-height:330px}
 #board.collapsed{grid-template-columns:minmax(0,1fr)}
@@ -54,8 +53,8 @@ small,.muted{font-size:12px;color:var(--muted)}
 #related,#steps,#setup{max-height:42vh;overflow:auto}
 #find{margin-left:auto}
 #root{max-width:min(300px,100%)}
-#empty{margin:25px auto;padding:18px;max-width:600px}
-footer{border-top:1px solid var(--line);padding:8px 18px;justify-content:space-between}
+#empty{margin-block:25px;padding-block:18px}
+footer{border-top:1px solid var(--line);padding-block:8px;justify-content:space-between}
 dialog{color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;width:min(540px,95vw);max-height:92dvh}
 dialog::backdrop{background:#04080fb3}
 dialog h2{margin:0;font-size:18px}
@@ -78,11 +77,11 @@ label{display:flex;align-items:baseline;gap:6px}
  #inspector{height:auto;min-height:0;border-left:0;border-top:1px solid var(--line)}
  #map header{padding:12px}
  #map header>div:first-child{flex-basis:100%;min-width:0}
- #controls,.workspace-wrap{padding-inline:12px}#find{margin-left:0}
+ #find{margin-left:0}
 }
 </style></head><body>
 ${renderWorkspaceHeader("Specwright", "Automation / Framework Map", '<select id="root" aria-label="Workspace folder" hidden></select><button id="focus" class="workspace-action" aria-haspopup="dialog" hidden>Focus scenario or example</button><button id="paths-open" class="workspace-action" aria-haspopup="dialog" hidden>Scan paths</button><button id="scan" class="workspace-action" hidden>Scan folder</button><button id="refresh" class="workspace-action" hidden>Refresh</button><button id="storage-open" class="workspace-action" disabled>Storage</button><button id="show-logs" class="workspace-action">Show logs</button>')}
-<nav id="controls" aria-label="Framework map controls" hidden>
+<nav id="controls" class="workspace-wrap" aria-label="Framework map controls" hidden>
   <button id="flow">Scenario flow</button><button id="usage">Used by</button>
   <button id="example" aria-haspopup="dialog"><span></span><small></small></button>
   <button id="gherkin">Gherkin → Code</button><button id="export" aria-haspopup="dialog">Export</button>
@@ -94,11 +93,12 @@ ${renderWorkspaceHeader("Specwright", "Automation / Framework Map", '<select id=
   <button id="reset-filters" disabled>Reset filters</button>
   <small>Dashed lines connect through hidden nodes.</small>
 </fieldset>
-<p id="banner"></p><p id="notice" role="status">Opening Framework Map…</p>
-<p id="snapshot-storage" role="status"></p>
-<div id="scan-status" class="row" hidden><span id="scan-progress" role="status"></span><button id="cancel">Cancel scan</button></div>
-<div id="empty" hidden><h2 id="empty-title"></h2><p id="empty-help"></p></div>
-<main id="board" hidden>
+<p id="banner" class="workspace-wrap"></p><p id="notice" class="workspace-wrap" role="status">Opening Framework Map…</p>
+<p id="snapshot-storage" class="workspace-wrap" role="status"></p>
+<div id="scan-status" class="workspace-wrap row" hidden><span id="scan-progress" role="status"></span><button id="cancel">Cancel scan</button></div>
+<div id="empty" class="workspace-wrap" hidden><h2 id="empty-title"></h2><p id="empty-help"></p></div>
+<details id="scan-gaps" class="workspace-wrap" hidden><summary id="scan-gaps-summary"></summary><ul id="scan-gaps-list"></ul></details>
+<main id="board" class="workspace-wrap" hidden>
   <section id="map">
     <header><div><h2 id="heading" tabindex="0"></h2><div id="summary"></div></div>
       <div class="row"><button id="all-usage" hidden>Browse all usages</button>
@@ -109,25 +109,36 @@ ${renderWorkspaceHeader("Specwright", "Automation / Framework Map", '<select id=
   <aside id="inspector">
     <div id="kind"></div><h2 id="title"></h2>
     <button id="source"></button><p id="source-unavailable" class="muted" hidden></p><pre id="snippet"></pre>
+    <p id="call-gaps" class="muted" hidden></p>
     <div id="related"></div><button id="all-related" hidden>Browse all connections</button>
-    <h3>Gherkin → Code</h3><div id="steps"></div><button id="all-steps" hidden>Browse all steps</button>
+    <section id="gherkin-steps"><h3>Gherkin → Code</h3><div id="steps"></div><button id="all-steps" hidden>Browse all steps</button></section>
     <section id="scenario-setup" hidden><h3>Hooks and fixtures</h3>
       <div id="setup"></div><button id="all-setup" hidden>Browse all setup</button>
     </section>
     <p class="muted">Static matches in saved files. Dynamic calls may be missing.</p>
   </aside>
 </main>
-<footer class="muted"><span id="counts"></span><span>Offline · Source relationships</span></footer>
+<footer class="workspace-wrap muted"><span id="counts"></span><span>Offline · Source relationships</span></footer>
 <dialog id="paths-dialog" aria-labelledby="paths-title">
   <h2 id="paths-title">Scan paths</h2>
-  <p>Choose feature files and the step definitions they use. Include shared steps. The map still follows imports and reads Playwright setup.</p>
-  <fieldset><legend>Feature paths</legend><div id="feature-paths"></div></fieldset>
-  <div id="folder-options">
-    <label for="feature-folders">Feature folders (optional, one relative path per line)</label>
-    <textarea id="feature-folders" rows="3" placeholder="apps/shop/ui" spellcheck="false"></textarea>
+  <label for="paths-source">Source
+    <select id="paths-source"><option value="gherkin">Gherkin</option><option value="playwright">Playwright Test</option></select>
+  </label>
+  <div id="gherkin-paths">
+    <p>Choose feature files and the step definitions they use. Include shared steps. The map still follows imports and reads Playwright setup.</p>
+    <fieldset><legend>Feature paths</legend><div id="feature-paths"></div></fieldset>
+    <div id="folder-options">
+      <label for="feature-folders">Feature folders (optional, one relative path per line)</label>
+      <textarea id="feature-folders" rows="3" placeholder="apps/shop/ui" spellcheck="false"></textarea>
+    </div>
+    <fieldset><legend>Step definition paths</legend><div id="step-paths"></div></fieldset>
+    <p class="muted">This scan is temporary. Scan the full folder to save or export a map.</p>
   </div>
-  <fieldset><legend>Step definition paths</legend><div id="step-paths"></div></fieldset>
-  <p class="muted">This scan is temporary. Scan the full folder to save or export a map.</p>
+  <div id="playwright-paths" hidden>
+    <label for="playwright-path">Test folder or glob</label>
+    <input id="playwright-path" type="text" placeholder="tests or tests/**/*.spec.ts" spellcheck="false">
+    <p class="muted">Use a path relative to this workspace folder. A folder scans .spec and .test source files. Use . for the workspace root.</p>
+  </div>
   <p id="paths-error" role="alert"></p>
   <div class="row actions"><button id="paths-close">Cancel</button><button id="paths-scan">Scan selected paths</button></div>
 </dialog>

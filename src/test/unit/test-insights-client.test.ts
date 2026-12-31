@@ -1,7 +1,10 @@
 import * as fs from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { JSDOM } from "jsdom";
 import { expect, it, vi } from "vitest";
 import * as vscode from "vscode";
@@ -10,6 +13,7 @@ import { DefectHistory, type CapturedFailure } from "../../defects/defect-histor
 import { FeatureParser } from "../../parsers/feature-parser";
 import { TestInsights } from "../../test-insights/panel";
 import { renderTestInsightsDocument } from "../../test-insights/report-document";
+import { importReportFiles } from "../../test-insights/report-import";
 import { TestInsightsHistory } from "../../test-insights/history";
 import { attachKnownBugs, captureTestInsights } from "../../test-insights/capture";
 import { RunArtifactStore, observeRunCaptures, scopeArtifactDetails } from "../../traceability/run-artifact-store";
@@ -30,6 +34,119 @@ const logger = Logger.create();
 const parser = PlaywrightJsonParser.create(logger);
 const literalTitle = '<template><strong>Literal checkout input</strong></template>';
 const specName = "Pay with Visa";
+const longCaseName = "SubscriptionCancellationRejectedWhenMerchantSettlementIsAlreadyInProgressForCorporateBilling";
+
+it("imports real Playwright reports through the toolbar and separates UK and US history after restart", async () => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "specwright-insights-config-")));
+  const config = ExtensionConfig.create(undefined, false);
+  const context = { storageUri: vscode.Uri.file(directory), extensionUri: vscode.Uri.file(directory) } as vscode.ExtensionContext;
+  const picker = vi.spyOn(vscode.window, "showOpenDialog");
+  const info = vi.spyOn(vscode.window, "showInformationMessage");
+  let dom: JSDOM | undefined;
+  let view: TestInsights | undefined;
+  let receive: ((message: unknown) => void) | undefined;
+  const webview = {
+    html: "", asWebviewUri: (uri: vscode.Uri) => uri,
+    onDidReceiveMessage: (callback: (value: unknown) => void) => {receive = callback; return { dispose() {} };},
+    postMessage: async (data: unknown) => {
+      if (dom) {dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data: structuredClone(data) }));}
+      return true;
+    },
+  };
+  const create = vi.spyOn(vscode.window, "createWebviewPanel").mockReturnValue({
+    webview, dispose() {}, onDidDispose: () => ({ dispose() {} }),
+  } as unknown as vscode.WebviewPanel);
+  try {
+    await fs.mkdir(path.join(directory, "payments"));
+    await fs.writeFile(path.join(directory, "payments", "checkout.spec.cjs"), `const { test, expect } = require(${JSON.stringify(require.resolve("@playwright/test"))});
+test('approve', async ({}, info) => expect(info.project.use.locale).toBe('en-US'));
+if (process.env.SPECWRIGHT_CASE_ORDERS) {
+  const methods = process.env.SPECWRIGHT_CASE_ORDERS === 'reverse' ? ['bank', 'card'] : ['card', 'bank'];
+  for (const method of methods) {
+    test.describe('routing-' + 'x'.repeat(1024) + '-' + method, () => {
+      test.describe('common-' + 'x'.repeat(300), () => {
+        test('authorize route', async () => expect(method).toBe('card'));
+      });
+    });
+    test.describe(method === 'bank' ? 'account ' : 'account', () => {
+      test('authorize space', async () => expect(method).toBe('card'));
+    });
+  }
+}`);
+    for (const [country, locale] of [["uk", "en-GB"], ["us", "en-US"]]) {
+      await fs.writeFile(path.join(directory, `${country}.config.cjs`),
+        `module.exports = { testMatch: 'checkout.spec.cjs', projects: [{name: 'ci', use: {locale: '${locale}'}}] };`);
+    }
+    const runCli = promisify(execFile);
+    const files: vscode.Uri[] = [];
+    for (const country of ["uk", "us", "uk"]) {
+      const report = path.join(directory, `${country}-${files.length}.json`);
+      const outcome = await runCli(process.execPath, [require.resolve("@playwright/test/cli"), "test",
+        "--config", `${country}.config.cjs`, "--reporter=json", "--workers=1"], {
+        cwd: directory, env: { ...process.env, PLAYWRIGHT_JSON_OUTPUT_FILE: report,
+          SPECWRIGHT_CASE_ORDERS: country === "uk" ? files.length ? "reverse" : "first" : "" },
+      }).then(() => 0, (error: { code: unknown }) => error.code);
+      expect(outcome).toBe(country === "uk" ? 1 : 0);
+      files.push(vscode.Uri.file(report));
+    }
+    const code = await browserClientCode("test-insights");
+    const open = () => {
+      view = new TestInsights(context, config, new DefectHistory(state(), FeatureParser.create(logger)), logger, () => "");
+      view.open();
+      const browser = new JSDOM(webview.html, { pretendToBeVisual: true, runScripts: "outside-only" });
+      dom = browser;
+      browser.window.HTMLElement.prototype.scrollIntoView = () => undefined;
+      Object.defineProperty(browser.window, "acquireVsCodeApi", { value: () => ({ postMessage: receive,
+        getState: () => undefined, setState: () => undefined }) });
+      browser.window.eval(code);
+      return <T extends HTMLElement = HTMLElement>(selector: string): T => browser.window.document.querySelector<T>(selector)!;
+    };
+    const initial = open();
+    await vi.waitFor(() => expect(initial("#message").textContent).toContain("No"));
+    picker.mockResolvedValueOnce(files);
+    initial("#import").click();
+    await vi.waitFor(() => expect(initial("#cases").textContent).toContain("Recurring failure"));
+    await view!.dispose();
+    dom!.window.close();
+    const reopened = open();
+    await vi.waitFor(() => expect(reopened("#cases").textContent).toContain("Recurring failure"));
+    const query = reopened<HTMLInputElement>("#query");
+    const search = (value: string) => {
+      query.value = value;
+      query.dispatchEvent(new dom!.window.Event("input"));
+      return [...dom!.window.document.querySelectorAll("#cases tr")].map(row => row.textContent);
+    };
+    expect(search("approve")).toEqual([expect.stringMatching(/approve.*uk\.config\.cjs.*Failed.*Recurring failure/u)]);
+    expect(search("-bank")).toEqual([expect.stringMatching(/authorize route.*-bank.*Failed.*Recurring failure/u)]);
+    expect(search("-card")).toEqual([expect.stringMatching(/authorize route.*-card.*Passed.*Passing/u)]);
+    expect(search("1 trailing space")).toEqual([expect.stringMatching(/authorize space.*account \(1 trailing space\).*Failed.*Recurring failure/u)]);
+    const accountRows = search("account");
+    expect(accountRows).toContainEqual(expect.stringMatching(/authorize space.*account · ci.*Passed.*Passing/u));
+    expect(accountRows).toHaveLength(2);
+    search("approve");
+    const runSelection = reopened<HTMLSelectElement>("#run-selection");
+    runSelection.value = "1";
+    runSelection.dispatchEvent(new dom!.window.Event("change"));
+    expect(reopened("#cases").textContent).toMatch(/approve.*us\.config\.cjs.*Passed.*Limited history/u);
+    expect(reopened("#cases").textContent).not.toContain("Passing again");
+    expect(reopened("#ranking").textContent).toContain("2 of 2");
+    picker.mockResolvedValueOnce([files[0]!]);
+    reopened("#import").click();
+    await vi.waitFor(() => expect(info).toHaveBeenLastCalledWith(expect.stringContaining("skipped 1 duplicate")));
+    expect(reopened("#scope").textContent).toContain("3 runs · 11 results");
+    const storage = path.join(directory, "test-insights", "v1");
+    const saved = await fs.readdir(storage);
+    expect(saved).toHaveLength(3);
+    for (const file of saved) {expect(await fs.readFile(path.join(storage, file), "utf8")).not.toContain(directory);}
+  } finally {
+    await view?.dispose();
+    dom?.window.close();
+    create.mockRestore();
+    picker.mockRestore();
+    info.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}, 20_000);
 
 function playwrightResults(root: string, phase: number) {
   const config = { configFile: path.join(root, "playwright.config.ts"), projects: [
@@ -43,7 +160,7 @@ function playwrightResults(root: string, phase: number) {
       results: statuses.map((status, attempt) => ({ status, duration: i === 0 ? 31_000 - attempt * 1000 : 500,
         error: { message: "not captured by insights" } })),
     });
-    return { file: "checkout.spec.ts", title: i === 0 ? specName : i === 1 ? literalTitle : `Checkout case ${i}`, line: i + 1,
+    return { file: "checkout.spec.ts", title: [specName, literalTitle, longCaseName][i] ?? `Checkout case ${i}`, line: i + 1,
       tests: i === 0 ? [
         test("chromium", phase === 2 ? ["failed", "passed"] : ["failed"]),
         test("firefox", ["skipped"]),
@@ -104,7 +221,7 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     const store = new RunArtifactStore(workspaceState, logger, observeRunCaptures(logger, { Defects: defects, Insights: view.capture }));
     const ids: string[] = [];
     for (const phase of [1, 2, 3]) {
-      const handle = store.beginBatch({ kind: "suite" });
+      const handle = store.beginBatch(phase === 2 ? { kind: "tag-expression", expression: `@${longCaseName}` } : { kind: "suite" });
       await store.contributeShard(handle, {
         workingDir: directory, workspaceRoot: directory, command: "playwright test", success: phase === 2, exitCode: phase === 2 ? 0 : 1,
         details: playwrightResults(directory, phase),
@@ -241,6 +358,53 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     await vi.waitFor(() => expect(info).toHaveBeenCalledWith("Use Print / PDF in the saved report to print or save a PDF."));
     const html = saved.get(path.join(directory, "export-html"))!;
     expect(html).not.toContain(literalTitle);
+    if (process.env["SPECWRIGHT_BROWSER_LAYOUT_ACCEPTANCE"] === "1") {
+      const { expectWorkspaceGutters, withLayoutPage } = await import("./helpers/workspace-layout.mjs");
+      const offlinePath = path.join(directory, "offline-layout.html");
+      const printPath = path.join(directory, "print-layout.html");
+      await Promise.all([
+        fs.writeFile(offlinePath, html),
+        fs.writeFile(printPath, saved.get(path.join(directory, "export-pdf"))!),
+      ]);
+      await withLayoutPage(async (page) => {
+        const checkAxisLabels = async (medium: "screen" | "print"): Promise<void> => {
+          const labels = await page.locator(".rule span").evaluateAll((elements) => elements.map((element) => {
+            const text = document.createRange();
+            text.selectNodeContents(element);
+            return { label: element.textContent, lines: text.getClientRects().length };
+          }));
+          expect(labels).toHaveLength(6);
+          expect(labels.filter(({ lines }) => lines !== 1), `${medium} axis labels`).toEqual([]);
+        };
+        await page.goto(pathToFileURL(offlinePath).href);
+        expect(await page.locator("#cases").textContent()).toContain(specName);
+        await checkAxisLabels("screen");
+        const caption = page.locator("#summary > div:first-child small:last-child");
+        expect(await caption.textContent()).toContain(longCaseName);
+        expect(await caption.evaluate((element) => {
+          const text = document.createRange();
+          text.selectNodeContents(element);
+          const right = element.parentElement!.getBoundingClientRect().right;
+          return [...text.getClientRects()].every((line) => line.right <= right);
+        }), "the run caption fits within its summary card").toBe(true);
+        await page.getByRole("searchbox", { name: "Search cases, contexts or linked bugs" }).fill(longCaseName);
+        expect(await page.locator("#cases tr").count()).toBe(1);
+        expect(await page.locator("#details .screenOnly").textContent()).toContain(longCaseName);
+        await expectWorkspaceGutters(page, ".workspace-header .workspace-wrap", "main");
+        await page.setViewportSize({ width: 794, height: 1123 });
+        await page.goto(pathToFileURL(printPath).href);
+        await page.emulateMedia({ media: "print" });
+        await checkAxisLabels("print");
+        expect(await page.locator("#printCases").textContent()).toContain(specName);
+        for (const selector of ["#summary", "#outcomes", "#times", "#printCases"]) {
+          expect(await page.locator(selector).evaluate((element) => {
+            const { left, right, width, height } = element.getBoundingClientRect();
+            return width > 0 && height > 0 && left >= 0 && right <= innerWidth;
+          }), selector).toBe(true);
+        }
+        expect((await page.pdf({ preferCSSPageSize: true })).subarray(0, 4).toString()).toBe("%PDF");
+      });
+    }
     const offline = new JSDOM(html, { pretendToBeVisual: true, runScripts: "outside-only" });
     try {
       offline.window["TextDecoder"] = TextDecoder;
@@ -372,6 +536,122 @@ it("renders real recorded checkout runs in the bundled report and exports only t
     info.mockRestore();
     configuration.mockRestore();
     create.mockRestore();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.env["SPECWRIGHT_BROWSER_LAYOUT_ACCEPTANCE"] !== "1")("keeps imported run labels apart on screen and in print", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-insights-chart-"));
+  const history = new TestInsightsHistory(directory, () => 0, vi.fn());
+  const first = Date.now() - 26 * DAY_MS;
+  try {
+    const reports = await Promise.all(Array.from({ length: 26 }, async (_, index) => {
+      const file = path.join(directory, `run-${index + 1}.json`);
+      const skipped = index === 14 || index === 22;
+      const varied = index === 16;
+      const elapsed = index === 0 ? 1_484_580_000 : index === 15 ? 360_000 : varied ? 300_000 : 45_000;
+      const specs = Array.from({ length: varied ? 6 : 1 }, (_, caseIndex) => {
+        const status = skipped ? "skipped" : caseIndex === 5 ? "passed" : "failed";
+        return { title: caseIndex === 0 ? `Checkout case ${index + 1}` : `Companion case ${caseIndex}`,
+          file: "checkout.spec.ts", line: caseIndex + 1,
+          tests: [{ expectedStatus: "passed", results: [{ status, duration: skipped ? 0 : 500 }] }],
+        };
+      });
+      const payload = {
+        config: { rootDir: directory, projects: [] }, errors: [],
+        stats: {
+          startTime: new Date(first + index * DAY_MS).toISOString(), duration: elapsed,
+          expected: varied ? 1 : 0, unexpected: skipped ? 0 : varied ? 5 : 1, flaky: 0, skipped: skipped ? 1 : 0,
+        },
+        suites: [{ title: "Checkout", specs }],
+      };
+      await fs.writeFile(file, JSON.stringify(payload));
+      return { uri: vscode.Uri.file(file) };
+    }));
+    expect((await importReportFiles(history, reports)).summary).toBe("Imported 26 reports with 31 results");
+    const bundle = await browserClientCode("test-insights");
+    const { withLayoutPage } = await import("./helpers/workspace-layout.mjs");
+    await withLayoutPage(async (page) => {
+      const checkLabels = async (count: number, printing: boolean): Promise<void> => {
+        for (const id of ["outcomes", "times"]) {
+          const plot = page.locator(`#${id}`);
+          expect(await plot.locator("button").count()).toBe(count);
+          expect(await plot.locator(".point").count()).toBe(id === "outcomes" && count === 25 ? 23 : count);
+          const { labels, bounds, coveredPoints } = await plot.evaluate((element, print) => {
+            const scroller = element.parentElement!;
+            const frame = (print ? scroller.closest(".chart")! : scroller).getBoundingClientRect();
+            const left = frame.left - (print ? 0 : scroller.scrollLeft);
+            const top = frame.top - (print ? 0 : scroller.scrollTop);
+            const bounds = { left, top, right: left + (print ? frame.width : scroller.scrollWidth),
+              bottom: top + (print ? frame.height : scroller.scrollHeight) };
+            const labelNodes = [...element.querySelectorAll("button :is(b,small,.missing-value),.rule span")];
+            const labels = labelNodes.flatMap((node) => {
+              const text = document.createRange();
+              text.selectNodeContents(node);
+              return [...text.getClientRects()].map(({ left, top, right, bottom }) => ({ label: node.textContent, left, top, right, bottom }));
+            });
+            const coveredPoints = [...element.querySelectorAll(".point")].flatMap((point) => {
+              const marker = point.getBoundingClientRect();
+              return labelNodes.filter((node) => {
+                const label = node.getBoundingClientRect();
+                return Math.min(marker.right, label.right) - Math.max(marker.left, label.left) > .5 &&
+                  Math.min(marker.bottom, label.bottom) - Math.max(marker.top, label.top) > .5;
+              }).map((node) => [point.closest("button")?.dataset["index"], node.textContent]);
+            });
+            return { labels, bounds, coveredPoints };
+          }, printing);
+          const overlaps = labels.flatMap((a, index) => labels.slice(index + 1)
+            .filter((b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > .5 &&
+              Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > .5)
+            .map((b) => [a.label, b.label]));
+          const layout = printing ? "print" : `${page.viewportSize()?.width}px`;
+          expect(coveredPoints, `${id} covered points with ${count} runs in ${layout}`).toEqual([]);
+          expect(overlaps, `${id} with ${count} runs in ${layout}`).toEqual([]);
+          expect(labels.filter(({ left, top, right, bottom }) => left < bounds.left - .5 || top < bounds.top - .5 ||
+            right > bounds.right + .5 || bottom > bounds.bottom + .5), `${id} clipped labels with ${count} runs in ${layout}`).toEqual([]);
+          const sampled = printing ? Math.min(count, 4) : count;
+          expect(labels).toHaveLength(3 + 2 * sampled);
+        }
+      };
+      for (const count of [1, 12, 25]) {
+        const period = count === 1 ? { from: utcDay(first), through: utcDay(first) }
+          : { from: utcDay(first + DAY_MS), through: utcDay(first + count * DAY_MS) };
+        const runs = await history.report(period);
+        expect(runs).toHaveLength(count);
+        const saved = path.join(directory, `chart-${count}.html`);
+        await fs.writeFile(saved, renderTestInsightsDocument("chart-layout", { bundle, period, runs, notice: "", selected: runs.at(-1)!.id }));
+        await page.emulateMedia({ media: "screen" });
+        await page.goto(pathToFileURL(saved).href);
+        const selected = count === 1 ? 1 : count + 1;
+        expect(await page.locator("#cases").textContent()).toContain(`Checkout case ${selected}`);
+        for (const width of [571, 915, 327]) {
+          await page.setViewportSize({ width, height: 758 });
+          await checkLabels(count, false);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+        }
+        if (count === 25) {
+          const chart = page.locator("#outcomes");
+          const last = chart.locator("button").last();
+          await last.focus();
+          expect(await chart.evaluate((node) => node.parentElement!.scrollLeft)).toBeGreaterThan(0);
+          await last.press("Shift+Tab");
+          const previous = chart.locator("button").nth(count - 2);
+          expect(await previous.evaluate((node) => node === document.activeElement)).toBe(true);
+          await previous.press("Enter");
+          expect(await previous.getAttribute("aria-pressed")).toBe("true");
+          expect(await page.locator("#cases").textContent()).toContain("Checkout case 25");
+          await checkLabels(count, false);
+        }
+        await page.setViewportSize({ width: 726, height: 1123 });
+        await page.emulateMedia({ media: "print" });
+        await checkLabels(count, true);
+        expect(await page.locator("#print-chart-note").isVisible()).toBe(count > 4);
+        expect(await page.locator("#printCases").textContent()).toContain(`Checkout case ${count === 25 ? 25 : selected}`);
+        if (count === 25) {expect((await page.pdf({ preferCSSPageSize: true })).subarray(0, 4).toString()).toBe("%PDF");}
+      }
+    });
+  } finally {
+    await history.dispose();
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
@@ -730,9 +1010,25 @@ it("handles empty and unavailable reports without inventing chart outcomes or en
     expect(find<HTMLSelectElement>("#period").value).toBe("1");
 
     const other = { ...missing, title: "Checkout second", id: randomUUID(), count: 26_000 };
-    post({ type: "catalog", runs: [{ ...missing, count: 26_000 }, other], notice: "" });
+    const largeCatalog = { type: "catalog", runs: [{ ...missing, count: 26_000 }, other], notice: "" };
+    post(largeCatalog);
     const picker = find<HTMLSelectElement>("#single-run");
     expect(picker.textContent).toContain(other.title);
+    if (process.env["SPECWRIGHT_BROWSER_LAYOUT_ACCEPTANCE"] === "1") {
+      const { expectWorkspaceGutters, withLayoutPage } = await import("./helpers/workspace-layout.mjs");
+      await withLayoutPage(async (page) => {
+        await page.setContent(renderTestInsightsDocument("test-nonce", { uri: "test-insights.js" }));
+        await page.evaluate(() => {
+          Object.assign(window, { acquireVsCodeApi: () => ({ postMessage() {}, getState: () => undefined, setState() {} }) });
+        });
+        await page.evaluate(bundle);
+        await page.evaluate((data) => window.dispatchEvent(new MessageEvent("message", { data })), largeCatalog);
+        const select = page.getByRole("combobox", { name: "View one run" });
+        await select.selectOption(other.id);
+        expect(await select.locator("option:checked").textContent()).toContain(other.title);
+        await expectWorkspaceGutters(page, ".workspace-header .workspace-wrap", "body > div.workspace-wrap");
+      });
+    }
     picker.value = other.id;
     picker.dispatchEvent(new window.Event("change"));
     const scope = { from: period.through, through: period.through, runId: other.id };

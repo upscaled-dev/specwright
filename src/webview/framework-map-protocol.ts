@@ -12,13 +12,17 @@ export const DIAGRAM_FILTERS = [
 type HiddenNode = typeof DIAGRAM_FILTERS[number]["type"];
 export interface MapNode {
   id: string;
-  type: typeof MAP_TYPES[number];
+  type: typeof MAP_TYPES[number] | "Playwright test";
   title: string;
   file: string;
   line: number;
+  span?: { start: number; end: number; column: number };
   caseIdentity?: { id: string; outlineLine?: number; example?: string };
   callGaps?: Record<typeof CALL_GAP_FIELDS[number], number>;
 }
+
+export const mapNodeLocation = (node: MapNode): string =>
+  `${node.file}:${node.line}${node.span ? `:${node.span.column + 1}` : ""}`;
 export interface MapGraph {
   schemaVersion: 1 | 2;
   scope: "full";
@@ -26,10 +30,26 @@ export interface MapGraph {
   edges: { from: string; to: string }[];
 }
 
+export interface LivePlaywrightGraph {
+  scope: "playwright";
+  nodes: MapNode[];
+  edges: MapGraph["edges"];
+  requestCallers: Map<string, Set<string>>;
+}
+
 export interface MapPaths {
   features: readonly string[];
   steps: readonly string[];
   folders: readonly string[];
+}
+
+export type ScanPaths = MapPaths | { playwright: string };
+
+export function validPlaywrightPath(pattern: string): boolean {
+  return nonEmptyText(pattern, MAX_ONE_SHOT_GLOB_LENGTH) && pattern === pattern.trim()
+    && !/[\\:!\x00-\x1f\x7f]/.test(pattern)
+    && !/(^|[/,{])\.\.($|[/,}])/.test(pattern)
+    && (pattern === "." || pattern.split("/").every(part => part && part !== "." && part !== ".."));
 }
 
 function pathList(value: unknown): value is string[] {
@@ -45,7 +65,7 @@ export function validFeatureFolder(folder: string): boolean {
 
 export type MapAction =
   | { type: "paths" }
-  | { type: "scan-paths"; index: number; paths: MapPaths }
+  | { type: "scan-paths"; index: number; paths: ScanPaths }
   | { type: "ready" | "refresh" | "scan" | "cancel" | "discover" | "load-tests" | "show-logs" | "check" | "saved" | "live" | "usage" | "flow" | "source" }
   | { type: "select"; id: string; stepId?: string }
   | { type: "focus"; id: string }
@@ -80,9 +100,10 @@ export function mapAction(input: unknown): input is MapAction {
     case "scan-paths": {
       const paths = input["paths"];
       return exact(input, ["type", "index", "paths"]) && index(input["index"]) && record(paths)
-        && exact(paths, ["features", "steps", "folders"])
+        && (exact(paths, ["playwright"]) && typeof paths["playwright"] === "string" && validPlaywrightPath(paths["playwright"])
+        || exact(paths, ["features", "steps", "folders"])
         && pathList(paths["features"]) && paths["features"].length > 0 && pathList(paths["steps"])
-        && pathList(paths["folders"]) && paths["folders"].every(validFeatureFolder);
+        && pathList(paths["folders"]) && paths["folders"].every(validFeatureFolder));
     }
     case "root": return exact(input, ["type", "index"]) && index(input["index"]);
     case "save": return exact(input, ["type", "replace"]) && typeof input["replace"] === "boolean";
@@ -95,16 +116,17 @@ export function mapAction(input: unknown): input is MapAction {
 
 export type SnapshotStatus = "absent" | "current" | "different" | "protected" | "unavailable";
 export type MapMessage =
-  | { type: "paths"; index: number; available: MapPaths; selected: MapPaths }
+  | { type: "paths"; index: number; available?: MapPaths; selected?: ScanPaths }
   | { type: "busy"; busy: boolean; scan?: "folder" | "focus" | "paths" }
   | { type: "notice"; text: string }
   | { type: "test-discovery"; state: "loading" | "ready" | "failed" }
   | { type: "results"; query: string; filter: Extract<MapAction, { type: "search" }>["filter"];
       rows: (MapNode & { reason?: string })[]; summary: string; page: number; pages: number; total: number; canLoad?: boolean }
   | { type: "view"; roots: string[]; index: number; notice: string; snapshot: SnapshotStatus; cached: boolean;
-      scope: "empty" | "cache" | "focus" | "paths" | "full"; canFocus: boolean;
+      scope: "empty" | "cache" | "focus" | "paths" | "playwright" | "full"; canFocus: boolean;
       saved: boolean; total: number; nodes: number; edges: number; stale: boolean; hidden: readonly HiddenNode[];
       canStore: boolean; compactStorage?: { bytes: number; storedBytes: number };
+      skippedFiles?: { total: number; rows: { file: string; reason: string }[] };
       diagram?: { svg: string; heading: string; summary: string; selected: MapNode; usage: boolean;
         traceStepId?: string; tracedRows?: string[];
         steps: { step: MapNode; count: number; target?: MapNode }[]; stepCount: number;

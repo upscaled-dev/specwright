@@ -28,6 +28,8 @@ Run one row of a Scenario Outline, follow a Gherkin step to the request it sends
 
 To trace a step, open **Specwright BDD → Automation → Framework Map**. Choose **Focus scenario or example** and select **Load tests** if the list is empty. Select **Gherkin → Code**, then a step. Follow the file and line number in the inspector to open its source.
 
+For standard Playwright, choose **Scan paths → Playwright Test**. Enter a test folder or glob to map direct test declarations, page methods and API requests in a live view. [Follow a Playwright test](docs/framework-map.md#follow-a-playwright-test)
+
 **Monorepos** · Open [Scan paths](docs/framework-map.md#scan-part-of-a-monorepo) to inspect one app with its shared step definitions. Configure several feature globs in [settings](docs/settings.md#execution) to keep Testing and the map in sync across workspace folders.
 
 [Getting started](docs/getting-started.md) covers prerequisites, package managers, and monorepos. VS Code declares `1.99.0` as its minimum host. See the [compatibility record](docs/compatibility.md) for tested versions.
@@ -76,7 +78,7 @@ These are proposed directions. The [release notes](CHANGELOG.md) describe what h
 
 - **Test execution** · Group tests for a run, preview tag edits before changing feature files, and optionally create or update Xray Test Sets and Test Plans.
 - **AI integration** · Let approved agents explain coverage, run selected examples, and draft defects from the evidence you review. Require confirmation before writing to Jira.
-- **Standard Playwright** · Explore mapping Playwright Test suites directly, from `test.describe` blocks and fixtures to page objects.
+- **Standard Playwright** · Extend live mapping for Playwright Test to cover custom fixtures and hooks. [Current Playwright Test workflow](docs/framework-map.md#follow-a-playwright-test)
 
 ## Support
 

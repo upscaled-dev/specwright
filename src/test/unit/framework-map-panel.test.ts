@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { build } from "esbuild";
 import { glob } from "glob";
 import { JSDOM } from "jsdom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -10,13 +11,13 @@ import { WorkspaceTrust } from "../../core/workspace-trust";
 import * as evidence from "../../defects/defect-evidence";
 import { FeatureIndex, parseFeatures } from "../../framework-map/feature-index";
 import { discoveredScenarios, focusUnavailable } from "../../framework-map/focus";
-import { buildFrameworkGraph } from "../../framework-map/graph";
+import { buildFrameworkGraph, matchSetupSources } from "../../framework-map/graph";
 import { FrameworkMapPanel } from "../../framework-map/panel";
 import { SECRET_HEADER } from "../../framework-map/presentation";
 import { scanFramework } from "../../framework-map/scan";
 import { graphPath, maxGraphBytes } from "../../framework-map/storage";
 import type { GraphJob } from "../../framework-map/worker-client";
-import { analyzeImpact, bindImpactGraph, reviewCallers } from "../../impact-analysis/index";
+import { analyzeImpact, bindImpactGraph, rankImpact, reviewCallers } from "../../impact-analysis/index";
 import { FeatureParser } from "../../parsers/feature-parser";
 import { sourceFileVersion } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
@@ -25,14 +26,23 @@ import { __fireFileWatcher, __resetFileWatchers, window as hostWindow, workspace
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 import { FakeTestController } from "./helpers/fake-test-controller";
 
-// Test the production scanner and graph in-process. The worker tests cover the same job over IPC.
-vi.mock(import("../../framework-map/worker-client"), async (original) => ({
-  ...await original(),
-  graphInWorker: async (job: GraphJob, signal: AbortSignal) => {
-    signal.throwIfAborted();
-    return buildFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
-  },
-}));
+// Use the bundled worker for the focused setup regression. Other panel tests build the graph in-process.
+vi.mock(import("../../framework-map/worker-client"), async (original) => {
+  const client = await original();
+  return {
+    ...client,
+    graphInWorker: async (job: GraphJob, signal: AbortSignal) => {
+      if (matchingWorker) {return client.graphInWorker(job, signal, matchingWorker);}
+      signal.throwIfAborted();
+      return buildFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
+    },
+    setupSourcesInWorker: async (job: GraphJob, signal: AbortSignal) => {
+      if (matchingWorker) {return client.setupSourcesInWorker(job, signal, matchingWorker);}
+      signal.throwIfAborted();
+      return [...matchSetupSources(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) })];
+    },
+  };
+});
 
 const featurePattern = "**/*.feature";
 const stepPattern = "**/*.steps.ts";
@@ -51,6 +61,7 @@ const page = [
   "}",
 ].join("\n");
 let directory: string;
+let matchingWorker: string | undefined;
 let project: string;
 let sibling: string;
 let storage: string;
@@ -66,6 +77,7 @@ const uri = (file: string) => vscode.Uri.file(path.join(project, file));
 
 beforeEach(async () => {
   directory = await fs.mkdtemp(path.join(os.tmpdir(), "specwright-map-panel-"));
+  matchingWorker = undefined;
   project = path.join(directory, "shop");
   sibling = path.join(directory, "returns");
   storage = path.join(directory, "storage");
@@ -463,6 +475,38 @@ it("attaches inherited auto fixtures only along the feature's active instance an
   expect(result.graph.nodes.filter(({ type }) => type === "Fixture")).toHaveLength(513);
   expect(result.graph.nodes.some(({ title }) => title === "POST /different")).toBe(false);
   expect(reviewAudit(result, result)).toMatchObject({ status: "complete", current: [{ caller: { title: "Card audit" } }] });
+});
+
+it.each([
+  ["its auto suffix", ["auto"], "GET /tower"],
+  ["its name", ["tower"], "GET /[redacted]"],
+  ["too many values to check", Array.from({ length: 1025 }, (_, index) => `protected-${index}`), "[redacted]"],
+])("ranks automatic fixture callers when a separate feature protects %s", async (_kind, values, route) => {
+  await useMatchingWorker();
+  const file = "flight.steps.ts";
+  const after = [
+    "import { createBdd, test as base } from 'playwright-bdd';",
+    "const test = base.extend({",
+    "  tower: [async ({ request }, use) => { await request.get('/tower'); await use(true); }, { auto: true }],",
+    "});",
+    "const { Given } = createBdd(test);",
+    "Given('I board', () => {});",
+    "Given('I depart', () => {});",
+  ].join("\n");
+  await setupFiles({
+    [file]: after,
+    "pay.feature": ["Feature: Flight", "  Scenario: Board", "    Given I board", "  Scenario: Depart", "    Given I depart"].join("\n"),
+    "credentials.feature": ["Feature: Accounts", "  Scenario Outline: Sign in", "    Given I sign in", "    Examples:",
+      "      | password |", ...values.map(value => `      | ${value} |`)].join("\n"),
+  });
+  const bound = await scanRevision("b");
+  const { candidates, changed } = rankImpact(bound, { changes: [{ file, before: after.replace("/tower", "/old"), after }] });
+  expect(candidates.map(({ node, mapped, path }) => [node.title, mapped, path?.map(site => site.id)])).toEqual([
+    ["Board", true, ["scenario:pay.feature:2", `fixture:${file}:3:2`]],
+    ["Depart", true, ["scenario:pay.feature:4", `fixture:${file}:3:2`]],
+  ]);
+  expect(changed).toMatchObject([{ type: "Fixture", title: "tower (auto)", file, line: 3 }]);
+  expect(bound.graph.nodes.find(node => node.type === "API request")).toMatchObject({ title: route, file, line: 3 });
 });
 
 it("links a named step handler to each requested fixture and maps changes to the fixture property", async () => {
@@ -900,6 +944,296 @@ async function mount(host: ReturnType<typeof open>["host"]) {
   return { click, find, settle, window: browser.window };
 }
 
+it("follows a featureless Playwright Test scan from the bundled picker to precise source and back through Used by", async () => {
+  const sameLine = "test('Visa', async ({ request }) => { await request.get('/visa'); await new Checkout(request).pay(); }); "
+    + "test('Amex', async ({ request }) => { await request.get('/amex'); });";
+  const sentinel = path.join(project, "loaded.marker");
+  const testSource = [
+    "import { test } from '@playwright/test';",
+    "import { writeFileSync } from 'node:fs';",
+    "import { Checkout } from './checkout';",
+    `writeFileSync(${JSON.stringify(sentinel)}, 'executed');`,
+    "test.describe('Retail', () => { test.describe('Card', () => {",
+    sameLine,
+    "}); });",
+    "test('Other client', async () => { await new Checkout(otherClient).pay(); });",
+  ].join("\n");
+  const pageSource = [
+    "export class Checkout {",
+    "  constructor(private readonly request: APIRequestContext) {}",
+    "  async pay() { await this.request.post('https://example.test/accepted?secret=confidential'); }",
+    "}",
+  ].join("\n");
+  await setupFiles({
+    "tests/checkout.spec.ts": testSource,
+    "tests/checkout.ts": "\uFEFF" + pageSource,
+    "tests/jest.spec.ts": "import { test } from '@jest/globals'; test('Jest lookalike', () => {});",
+    "tests/dynamic.spec.ts": "import { test } from '@playwright/test'; for (const title of names) { test(title, () => {}); }",
+  });
+  await Promise.all(["pay.feature", "checkout.steps.ts", "checkout.page.ts", "playwright.config.ts"]
+    .map(file => fs.unlink(uri(file).fsPath)));
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "testFilePattern" ? [] : fallback);
+  const discovery = vi.fn();
+  const h = open(undefined, discovery, discovery);
+  const ui = await mount(h.host);
+  const openSource = vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (file) => {
+    const resource = file as vscode.Uri;
+    const text = (await fs.readFile(resource.fsPath, "utf8")).replace(/^\uFEFF/, "");
+    return { uri: resource, isDirty: false, lineCount: text.split("\n").length, getText: () => text,
+      positionAt(offset: number) {
+        const lines = text.slice(0, offset).split("\n");
+        return new vscode.Position(lines.length - 1, lines.at(-1)!.length);
+      },
+    } as vscode.TextDocument;
+  });
+  const opened = vi.spyOn(vscode.window, "showTextDocument");
+  const expectSource = async (file: string, line: number, start: number, end: number) => {
+    await ui.click("#source");
+    const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
+    expect(openSource).toHaveBeenLastCalledWith(expectedUri);
+    expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
+      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(line - 1, start, line - 1, end) });
+  };
+  await ui.click("#paths-open");
+  expect(ui.find("#paths-error").textContent).toContain("Check the feature and step definition paths");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 3, canStore: false });
+  expect(discovery).not.toHaveBeenCalled();
+  await expect(fs.access(sentinel)).rejects.toMatchObject({ code: "ENOENT" });
+  await ui.click("#scan-gaps-summary");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/jest.spec.ts · No direct test import from @playwright/test.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/dynamic.spec.ts");
+
+  const search = async (value: string, title: string) => {
+    await ui.click("#example");
+    const query = ui.find<HTMLInputElement>("#query");
+    query.value = value;
+    query.dispatchEvent(new ui.window.Event("input"));
+    await vi.waitFor(() => expect(ui.find("#results button")?.textContent).toContain(title));
+    await ui.click("#results button");
+    expect(ui.find("#title").textContent).toBe(title);
+  };
+  await search("Amex", "Retail › Card › Amex");
+  const amex = sameLine.indexOf("test('Amex'");
+  await expectSource("tests/checkout.spec.ts", 6, amex, sameLine.length - 1);
+  await search("Visa", "Retail › Card › Visa");
+  await expectSource("tests/checkout.spec.ts", 6, 0, amex - 2);
+  expect(ui.find("#canvas").textContent).toContain("Direct calls");
+  expect(ui.find("#canvas").textContent).not.toContain("Hooks and fixtures");
+  expect(ui.find("#related").textContent).toContain("GET /visa");
+  const method = [...ui.find("#related").querySelectorAll("button")].find(item => item.textContent?.includes("Checkout.pay"))!;
+  await ui.click(`#related [data-node="${method.dataset["node"]}"]`);
+  await expectSource("tests/checkout.ts", 3, 8, 11);
+  expect(ui.find("#related").textContent).toContain("POST /accepted");
+  await ui.click("#related button");
+  const call = pageSource.split("\n")[2]!.indexOf("this.request.post");
+  await expectSource("tests/checkout.ts", 3, call, call + "this.request.post".length);
+  expect(ui.find("#snippet").hidden).toBe(true);
+  expect(JSON.stringify(h.messages)).not.toContain("confidential");
+  await ui.click("#usage");
+  expect(ui.find("#heading").textContent).toBe("Used by · POST /accepted");
+  expect(ui.find("#canvas").textContent).toContain("Retail › Card › Visa");
+  expect(ui.find("#canvas").textContent).not.toContain("Other client");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Retail › Card › Visa");
+  expect(ui.find("#results").textContent).not.toContain("Amex");
+  await ui.click("#results button");
+  expect(ui.find("#title").textContent).toBe("Retail › Card › Visa");
+
+  await search("Other client", "Other client");
+  expect(ui.find("#canvas").textContent).not.toContain("POST /accepted");
+  await ui.click("#find");
+  const methodQuery = ui.find<HTMLInputElement>("#query");
+  methodQuery.value = "Checkout.pay";
+  methodQuery.dispatchEvent(new ui.window.Event("input"));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain("Checkout.pay"));
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  await ui.click("#results button");
+  expect(ui.find("#related").textContent).not.toContain("POST /accepted");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  await ui.click("#usage");
+  expect(ui.find("#heading").textContent).toBe("Used by · Checkout.pay");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Retail › Card › Visa");
+  expect(ui.find("#results").textContent).toContain("Other client");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(2);
+  await ui.click("#results button:first-child");
+
+  const save = vi.spyOn(vscode.window, "showSaveDialog");
+  for (const format of ["full", "svg", "view", "evidence"] as const) {await h.send({ type: "export", format });}
+  for (const action of [{ type: "save", replace: true }, { type: "cache", enabled: true }, { type: "cache", enabled: false },
+    { type: "check" }, { type: "saved" }, { type: "live" }] as const) {await h.send(action);}
+  await h.send({ type: "search", query: "POST /accepted", page: 0, filter: "evidence" });
+  expect(h.view().scope).toBe("playwright");
+  expect(h.messages.some(message => message.type === "results" && message.filter === "evidence")).toBe(false);
+  expect(save).not.toHaveBeenCalled();
+  expect(state.size).toBe(0);
+  await expect(fs.stat(uri(graphPath).fsPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+  await fs.writeFile(uri("tests/checkout.spec.ts").fsPath, testSource.replace("Visa", "Mastercard"));
+  opened.mockClear();
+  await ui.click("#source");
+  expect(opened).not.toHaveBeenCalled();
+  expect(h.view().stale).toBe(true);
+  await ui.click("#refresh");
+  expect(ui.find("#source").disabled).toBe(false);
+  expect(ui.find("#heading").textContent).toContain("Retail › Card › Mastercard");
+});
+
+it("reports shadowing and skipped bodies without inventing an outer caller, and explains a zero-root scan", async () => {
+  await setupFiles({
+    "tests/shadows.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "class Checkout { constructor(private request: unknown) {} pay() { this.request.post('/outer'); } }",
+      "test('Outer', ({ request }) => new Checkout(request).pay());",
+      "test.describe('Suite', () => {",
+      "  class Checkout { pay() { this.request.post('/inner'); } }",
+      "  test('Inner', ({ request }) => { new Checkout(request).pay(); test.step('deferred', () => request.get('/deferred')); });",
+      "});",
+      "test.describe('Shadowed suite', function test() { test('Fake', () => {}); });",
+      "wrap('Unverified', () => test('Wrapped', () => {}));",
+      "test.describe('Overridden', () => {",
+      "  test.use({ request: otherClient });",
+      "  test('Uses override', ({ request }) => { request.get('/override'); new Checkout(request).pay(); });",
+      "});",
+    ].join("\n"),
+    "excluded/wrapped.spec.ts": "import { test } from './wrapper'; test('Wrapped', () => {});",
+    "excluded/invalid.spec.ts": "const = ;",
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await h.send({ type: "save", replace: false });
+  await h.send({ type: "cache", enabled: true });
+  const saved = await fs.readFile(uri(graphPath).fsPath, "utf8");
+  const [cacheKey, selection] = [...state][0]!;
+  const cachedFile = path.join(storage, cacheKey, graphPath);
+  const cachedGraph = await fs.readFile(cachedFile, "utf8");
+  const scan = async (path: string) => {
+    await ui.click("#paths-open");
+    const source = ui.find<HTMLSelectElement>("#paths-source");
+    source.value = "playwright";
+    source.dispatchEvent(new ui.window.Event("change"));
+    ui.find<HTMLInputElement>("#playwright-path").value = path;
+    await ui.click("#paths-scan");
+  };
+  await scan("tests/**/*.spec.ts");
+  expect(h.view().total).toBe(3);
+  expect(ui.find("#scan-gaps-list").textContent).toContain("shadowed or reassigned binding");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("wrapper, hook, modifier or nested declaration");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("A request fixture override could not be verified.");
+  await ui.click("#example");
+  expect(ui.find("#results").textContent).toContain("Suite › Inner");
+  expect(ui.find("#results").textContent).not.toMatch(/Fake|Wrapped/);
+  await ui.click("#results button:last-child");
+  expect(ui.find("#title").textContent).toBe("Overridden › Uses override");
+  expect(ui.find("#canvas").textContent).toContain("Checkout.pay");
+  expect(ui.find("#canvas").textContent).not.toMatch(/\/override|\/outer/);
+  await ui.click("#example");
+  await ui.click("#results button:nth-child(2)");
+  expect(ui.find("#title").textContent).toBe("Suite › Inner");
+  expect(ui.find("#call-gaps").textContent).toContain("1 skipped nested body");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout\.pay|\/inner|\/outer|\/deferred/);
+  await ui.click("#example");
+  await ui.click("#results button:first-child");
+  expect(ui.find("#title").textContent).toBe("Outer");
+  expect(ui.find("#canvas").textContent).toContain("POST /outer");
+  const request = [...ui.find("#canvas").querySelectorAll("g[data-node]")].find(node =>
+    node.querySelector("title")?.textContent?.startsWith("POST /outer"))!;
+  await h.send({ type: "select", id: request.getAttribute("data-node")! });
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Outer");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Inner|Uses override/);
+
+  await scan("excluded");
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 0, skippedFiles: { total: 2 } });
+  expect(ui.find("#empty-help").textContent).toContain("Review the files with incomplete analysis.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("excluded/invalid.spec.ts · Could not parse this file.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("excluded/wrapped.spec.ts · No direct test import");
+  await scan("no-matching-tests");
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 0, skippedFiles: { total: 0 } });
+  expect(ui.find("#scan-gaps").hidden).toBe(true);
+  expect(ui.find("#empty-help").textContent).toContain("Check the test folder or glob in Scan paths.");
+  await h.send({ type: "cache", enabled: false });
+  await h.send({ type: "save", replace: true });
+  expect(state.get(cacheKey)).toBe(selection);
+  expect(await fs.readFile(cachedFile, "utf8")).toBe(cachedGraph);
+  expect(await fs.readFile(uri(graphPath).fsPath, "utf8")).toBe(saved);
+});
+
+it("withholds requests when a fixture escape or competing constructor assignment makes their origin uncertain", async () => {
+  const overrides = [
+    ["computed", "test['use']({ request: mock });"],
+    ["alias", "const another = test; another.use({ request: mock });"],
+    ["escape", "configure(test);"],
+    ["renamed-import", "import { test as configure } from '@playwright/test'; configure.use({ request: mock });"],
+    ["namespace", "import * as pw from '@playwright/test'; pw.test.use({ request: mock });"],
+    ["default-import", "import pw from '@playwright/test'; pw.use({ request: mock });"],
+    ["commonjs", "const { test: configure } = require('@playwright/test'); configure.use({ request: mock });"],
+  ] as const;
+  const playwright = "import { test } from '@playwright/test';";
+  await setupFiles({
+    ...Object.fromEntries(overrides.map(([name, change]) => [`tests/${name}.spec.ts`, [
+      playwright, change, `test('${name}', ({ request }) => request.get('/unverified-${name}'));`,
+    ].join("\n")])),
+    "tests/constructor.spec.ts": [
+      playwright,
+      "class Basket { constructor(private request: any, alternate: any) { this.request = alternate; } pay() { this.request.post('/wrong'); } }",
+      "test('Redirected', ({ request }) => new Basket(request, mock).pay());",
+      "class Orders { constructor(private request: any) {} pay() { this.request.post('/order'); } }",
+      "test('Mock consumer', () => new Orders(mock).pay());",
+      "test('Request consumer', ({ request }) => new Orders(request).pay());",
+    ].join("\n"),
+    "tests/configuration.spec.ts": [
+      "import { test, expect } from '@playwright/test';",
+      "test.describe.configure({ mode: 'parallel' });",
+      "test.setTimeout(5000);",
+      "test('Ordinary request', ({ request }) => { expect(true).toBe(true); request.get('/ordinary'); });",
+    ].join("\n"),
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(h.view().total).toBe(overrides.length + 4);
+  for (const [name] of overrides) {
+    expect(ui.find("#scan-gaps-list").textContent).toContain(`tests/${name}.spec.ts · A request fixture override could not be verified.`);
+  }
+  const choose = async (title: string) => {
+    await ui.click("#example");
+    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    expect(row).toBeDefined();
+    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+  };
+  await choose("Ordinary request");
+  expect(ui.find("#scan-gaps-list").textContent).not.toContain("tests/configuration.spec.ts");
+  expect(ui.find("#canvas").textContent).toContain("GET /ordinary");
+  for (const [name] of overrides) {
+    await choose(name);
+    expect(ui.find("#canvas").textContent).not.toContain("GET /unverified");
+    expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  }
+  await choose("Redirected");
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("Basket.pay");
+  expect(ui.find("#canvas").textContent).not.toContain("POST /wrong");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  await choose("Mock consumer");
+  expect(ui.find("#canvas").textContent).not.toContain("POST /order");
+  await choose("Request consumer");
+  expect(ui.find("#canvas").textContent).toContain("POST /order");
+});
+
 async function discovered(...files: string[]) {
   const controller = new FakeTestController();
   const parser = FeatureParser.create();
@@ -919,6 +1253,321 @@ async function discovered(...files: string[]) {
     hasCurrentDiscovery: true, testIdToScenarioMap, sourceVersionFor: (item) => versions.get(item.uri!.fsPath),
   });
 }
+
+async function useMatchingWorker() {
+  matchingWorker = path.join(directory, "framework-map-worker.cjs");
+  await build({ entryPoints: [path.resolve(__dirname, "../../framework-map/worker.ts")],
+    outfile: matchingWorker, bundle: true, platform: "node" });
+}
+
+it("masks protected request values before shortening labels in the diagram, search and export", async () => {
+  await useMatchingWorker();
+  const value = "TESTCODE742";
+  const fixturePrefix = "/x".repeat(142);
+  const methodPrefix = "/y".repeat(142);
+  const fixtureTitle = `GET ${fixturePrefix}/[redacted]…`;
+  const methodTitle = `GET ${methodPrefix}/[redacted]…`;
+  await setupFiles({
+    "pay.feature": ["Feature: Flight", "  Scenario: Board", "    When I board", "  Scenario Outline: Depart",
+      "    When I depart", "    Examples:", "      | api_key |", `      | ${value} |`].join("\n"),
+    "checkout.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';", "import { Flight } from './flight';",
+      "export const test = base.extend({});", "const { When } = createBdd(test);", "When('I board', () => new Flight().board());"].join("\n"),
+    "flight.ts": `export class Flight { async board() { await this.request.get('${methodPrefix}/${value}/end'); } }`,
+    "depart.steps.ts": ["import { createBdd } from 'playwright-bdd';", "import { test as base } from './checkout.steps';",
+      "const test = base.extend({",
+      `  tower: [async ({ request }, use) => { await request.get('/check/${value}'); await request.get('${fixturePrefix}/${value}/end'); await use(true); }, { auto: true }],`,
+      "});", "const { When } = createBdd(test);", "When('I depart', () => {});"].join("\n"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Board");
+  expect(ui.find("#canvas").textContent).toContain("GET /check/[redacted]");
+  expect(ui.find("#canvas").textContent).toContain(fixtureTitle);
+  expect(ui.find("#canvas").textContent).toContain(methodTitle);
+  expect(ui.find("#canvas").textContent).not.toContain("TESTCODE74");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "/x/x/";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain(fixtureTitle));
+  expect(ui.find("#results").textContent).not.toContain("TESTCODE74");
+  await ui.click("#picker-close");
+
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain(fixtureTitle);
+  expect(ui.find("#canvas").textContent).toContain(methodTitle);
+  const destination = path.join(directory, "flight.json");
+  vi.spyOn(vscode.window, "showSaveDialog").mockResolvedValueOnce(vscode.Uri.file(destination));
+  await ui.click("#export");
+  ui.find<HTMLInputElement>('input[value="full"]').checked = true;
+  await ui.click("#export-save");
+  const json = await fs.readFile(destination, "utf8");
+  expect(json).not.toContain("TESTCODE74");
+  const { nodes } = JSON.parse(json) as MapGraph;
+  expect(nodes).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "API request", title: fixtureTitle, file: "depart.steps.ts", line: 4 }),
+    expect.objectContaining({ type: "API request", title: methodTitle, file: "flight.ts", line: 1 }),
+    expect.objectContaining({ type: "Fixture", title: "tower (auto)", file: "depart.steps.ts", line: 4 }),
+  ]));
+  const strict = await scanFramework(folder(project, 0), config, FeatureParser.create(), new AbortController().signal);
+  expect(JSON.parse(strict.json)).toEqual(JSON.parse(json));
+});
+
+it.each([
+  ["a filtered segment", "DemoQ728W9/Xa12=", "DemoQ728W9/Xa12="],
+  ["an encoded segment", "DemoQ728W9/Xa12=", "DemoQ728W9/Xa12%3D"],
+  ["a query delimiter", "DemoQ728W9?Xa12=", "DemoQ728W9?Xa12="],
+  ["an encoded query value", "DemoQ728W9?Xa12=", "DemoQ728W9?Xa12%3D"],
+  ["a fragment delimiter", "DemoQ728W9#Xa12=", "DemoQ728W9#Xa12="],
+])("masks a protected path prefix when request projection loses %s", async (_kind, value, literal) => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": ["Feature: Flight", "  Scenario: Board", "    When I board", "  Scenario Outline: Depart", "    When I depart",
+      "    Examples:", "      | password |", `      | ${value} |`].join("\n"),
+    "checkout.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';", "const test = base.extend({",
+      "  tower: [async ({ request }, use) => {",
+      `    await request.get('/checkout/${literal}/final');`,
+      `    await request.get('${"/p".repeat(142)}/${literal}/extra');`,
+      `    await request.get('/orders?sample=${encodeURIComponent(value)}');`,
+      `    await request.get('ftp://host.test/${literal}');`,
+      "    await use(true);", "  }, { auto: true }],", "});", "const { When } = createBdd(test);", "When('I board', () => {});"].join("\n"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Board");
+  expect(ui.find("#canvas").textContent).toContain("GET /orders");
+  expect(ui.find("#canvas").textContent).not.toContain("DemoQ728");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "redacted";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain("[redacted]"));
+  expect(ui.find("#results").textContent).not.toContain("DemoQ728");
+  await ui.click("#picker-close");
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain("GET /orders");
+  expect(ui.find("#canvas").textContent).not.toContain("DemoQ728");
+
+  const { json, graph } = await scanFramework(folder(project, 0), config, FeatureParser.create(), new AbortController().signal);
+  expect(json).not.toContain("DemoQ728");
+  expect(graph.nodes.filter(node => node.type === "API request").map(({ line, title }) => [line, title])).toEqual([
+    [4, "[redacted]"], [5, "[redacted]"], [6, "GET /orders"],
+  ]);
+});
+
+it("masks shortened code labels in focus when the feature has protected values", async () => {
+  await useMatchingWorker();
+  const name = "setup".padEnd(289, "x") + "TESTCODE742";
+  await setupFiles({
+    "pay.feature": ["Feature: Flight", "  Scenario: Board", "    When I board", "  Scenario Outline: Depart", "    When I depart",
+      "    Examples:", "      | api_key |", "      | TESTCODE742 |"].join("\n"),
+    "checkout.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';", "const test = base.extend({",
+      `  ${name}: [async ({}, use) => use(true), { auto: true }],`,
+      "});", "const { When } = createBdd(test);", "When('I board', () => {});"].join("\n"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Board");
+  expect(ui.find("#setup").textContent).toContain("[redacted]checkout.steps.ts:3");
+  expect(ui.find("#canvas").textContent).not.toContain("TESTCODE74");
+});
+
+it("keeps a sibling test instance's automatic fixture in the focused map", async () => {
+  await useMatchingWorker();
+  const combo = [
+    "Feature: Combo payments", "  Scenario: Combo sale", "    When I pay",
+    "  @returns", "  Rule: Returns", "    Background:", "      When I prepare a return",
+    "    Scenario Outline: Combo return <api_key>", '      And I refund "<api_key>"',
+    "      Examples:", "        | api_key |", "        | BOARDKEY345 |",
+    ...Array.from({ length: 40 }, (_, index) => `        | private-example-${index} |`),
+  ].join("\n");
+  const refund = [
+    "import { createBdd } from 'playwright-bdd';", "import { test as pay } from './checkout.steps';", "",
+    "const test = pay.extend({",
+    "  audit: [async ({ request }, use) => { await request.get('/audit'); await request.get('/check/BOARDKEY345'); await use(true); }, { auto: true }],",
+    "  refundReceipt: async ({ request }, use) => { await request.get('/receipt'); await use(true); },",
+    "});",
+    "const { When } = createBdd(test, { tags: '@returns' });",
+    "const { Before } = createBdd(pay, { tags: '@returns' });",
+    "Before({ name: 'Return preparation' }, async ({ request }) => { await request.get('/prepare'); });",
+    "async function refund({ request, refundReceipt }) { await request.get('/refund'); }",
+    'When(/^I refund "BOARDKEY345"$/, refund);',
+  ].join("\n");
+  await setupFiles({
+    "pay.feature": "Feature: Payments\n  Scenario: Sale\n    When I pay",
+    "refund.feature": "Feature: Four eyes\n  Scenario: Review a return\n    When I review a return",
+    "combo.feature": combo,
+    "playwright.config.ts": configSource("'**/*.steps.ts', matchKeywords: true"),
+    "checkout.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';",
+      "export const test = base.extend({});", "const { When } = createBdd(test);",
+      "When('I pay', async ({ request }) => { await request.get('/pay'); });",
+      "When('I review a return', () => {});"].join("\n"),
+    "refund.steps.ts": refund,
+  });
+  const file = uri("combo.feature").fsPath;
+  const sale = uri("pay.feature").fsPath;
+  let choices = await discovered(file, sale);
+  const h = open(undefined, root => choices(root));
+  const ui = await mount(h.host);
+  const focus = async (id: string) => {
+    await ui.click("#focus");
+    const row = `#results [data-node="${id}"]`;
+    if (!ui.find(row)) {await ui.click("#next");}
+    await ui.click(row);
+  };
+  const cards = () => ui.find("#canvas").textContent;
+  const assertComboSetup = () => {
+    expect(ui.find("#heading").textContent, ui.find("#notice").textContent ?? undefined).toBe("Combo sale");
+    expect(ui.find("#setup").textContent).toContain("audit (auto)refund.steps.ts:5");
+    expect(cards()).toContain("GET /audit");
+    expect(cards()).toContain("GET /check/[redacted]");
+    expect(cards()).not.toMatch(/Combo return|I refund|I prepare|GET \/refund|refundReceipt|GET \/receipt|Return preparation|GET \/prepare/);
+  };
+  const read = vi.spyOn(evidence, "readDefectFile");
+  await focus("scenario:combo.feature:2");
+  assertComboSetup();
+  expect(ui.find("#counts").textContent).toContain("1 scenario ·");
+  expect(read.mock.calls.map(([ref]) => ref.file).filter(file => file.endsWith(".feature"))).toEqual([file]);
+  expect(JSON.stringify(h.messages)).not.toContain("BOARDKEY345");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "/check/";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain("GET /check/[redacted]"));
+  expect(ui.find("#results").textContent).not.toContain("BOARDKEY345");
+  await ui.click("#picker-close");
+  await ui.click("#setup button");
+  expect(ui.find("#source").textContent).toBe("refund.steps.ts:5");
+  expect(ui.find("#snippet").hidden).toBe(true);
+  expect(ui.find("#related").textContent).toContain("GET /audit");
+  const range = new vscode.Range(4, 0, 4, refund.split("\n")[4]!.length);
+  const document = { uri: uri("refund.steps.ts"), isDirty: false, lineCount: refund.split("\n").length, lineAt: vi.fn(() => ({ range })) } as unknown as vscode.TextDocument;
+  const openText = vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+  const showText = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("refund.steps.ts").fsPath }));
+  expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(4);
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+
+  await ui.click("#scan");
+  assertComboSetup();
+  await focus("scenario:combo.feature:2");
+  assertComboSetup();
+  await focus("scenario:pay.feature:2");
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(cards()).toContain("GET /pay");
+  expect(cards()).not.toContain("GET /audit");
+
+  await fs.writeFile(file, combo.replace("  @returns", "  @other"));
+  choices = await discovered(file, sale);
+  await focus("scenario:combo.feature:2");
+  expect(ui.find("#heading").textContent).toBe("Combo sale");
+  expect(cards()).not.toContain("GET /audit");
+  await fs.writeFile(file, combo);
+  choices = await discovered(file, sale);
+  await focus("scenario:combo.feature:2");
+  assertComboSetup();
+
+  const hookOnly = refund.replace("{ When } = createBdd(test", "{ When } = createBdd(pay")
+    .replace("{ Before } = createBdd(pay", "{ Before } = createBdd(test");
+  await fs.writeFile(uri("refund.steps.ts").fsPath, hookOnly);
+  await ui.click("#refresh");
+  assertComboSetup();
+
+  await fs.writeFile(uri("refund.steps.ts").fsPath, hookOnly.replace("{ auto: true }", "{ auto: false }"));
+  await ui.click("#refresh");
+  expect(ui.find("#heading").textContent).toBe("Combo sale");
+  expect(cards()).not.toContain("GET /audit");
+});
+
+it("keeps focus usable and reports incomplete setup when matching siblings hits a limit", async () => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": ["Feature: Payments", "  Scenario: Sale", "    When I pay", "  Scenario: Return", "    When I return",
+      "  Scenario: Large return", `    When ${"x".repeat(4097)}`].join("\n"),
+    "refund.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';",
+      "const test = base.extend({ audit: [async ({ request }, use) => { await request.get('/audit'); await use(true); }, { auto: true }] });",
+      "const { When } = createBdd(test);", "When('I return', () => {});"].join("\n"),
+  });
+  const file = uri("pay.feature").fsPath;
+  let choices = await discovered(file);
+  const h = open(undefined, root => choices(root));
+  const ui = await mount(h.host);
+  const focusSale = async () => {
+    await ui.click("#focus");
+    await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  };
+  await focusSale();
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#notice").textContent).toContain("Automatic fixture setup is incomplete.");
+  expect(ui.find("#steps").textContent).toContain("When I paycheckout.steps.ts:2");
+  expect(ui.find("#canvas").textContent).not.toContain("GET /audit");
+  await ui.click("#gherkin");
+  expect(ui.find("#source").textContent).toBe("checkout.steps.ts:2");
+  expect(ui.find("#source").disabled).toBe(false);
+  expect(ui.find("#notice").textContent).toContain("Automatic fixture setup is incomplete.");
+
+  const text = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, text.split("\n").slice(0, 5).join("\n"));
+  choices = await discovered(file);
+  await focusSale();
+  expect(ui.find("#notice").textContent).toBe("");
+  expect(ui.find("#canvas").textContent).toContain("GET /audit");
+});
+
+it.each([
+  ["nodes", 49_996, ["When('I pay', async ({ request }) => { await request.get('/pay'); });"], { nodes: 49_999, edges: 99_993 }],
+  ["edges", 1000, Array.from({ length: 99 }, () => "When('I pay', () => {});"), { nodes: 1100, edges: 100_000 }],
+])("keeps focus usable when sibling fixtures would exceed the graph limit for %s", async (_limit, steps, registrations, graphSize) => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": "Feature: Payments\n  Scenario: Sale\n" + "    When I pay\n".repeat(steps) + "  Scenario: Return\n    When I return",
+    "checkout.steps.ts": ["import { createBdd } from 'playwright-bdd';", "const { When } = createBdd();", ...registrations].join("\n"),
+    "refund.steps.ts": ["import { createBdd, test as base } from 'playwright-bdd';",
+      "const test = base.extend({ audit: [async ({ request }, use) => { await request.get('/audit'); await use(true); }, { auto: true }] });",
+      "const { When } = createBdd(test);", "When('I return', () => {});"].join("\n"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#notice").textContent).toContain("Automatic fixture setup is incomplete.");
+  expect(ui.find("#steps").textContent).toContain("When I pay");
+  expect(ui.find("#setup").textContent).not.toContain("audit (auto)");
+  expect(ui.find("#canvas").textContent).not.toContain("GET /audit");
+  expect(ui.find("#source").disabled).toBe(false);
+  expect(h.view()).toMatchObject(graphSize);
+}, 15_000);
+
+it.each([
+  ["an indirect import", "import { When } from '@acme/airport';", 2],
+  ["a dynamic world fixture", ["import { createBdd, test } from 'playwright-bdd';",
+    "const { When } = createBdd(test, { worldFixture: getWorldName() });"].join("\n"), 2],
+])("keeps the fixture setup gap from a sibling using %s", async (_kind, registration, line) => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": "Feature: Payments\n  Scenario: Sale\n    When I pay\n  Scenario: Return\n    When I return",
+    "refund.steps.ts": `${registration}\nWhen('I return', () => {});`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  const marker = `Fixtures not readrefund.steps.ts:${line}`;
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#setup").textContent).toContain(marker);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#setup").textContent).toContain(marker);
+  expect(ui.find("#canvas").textContent).not.toContain("I return");
+});
 
 it("scans chosen app paths with shared steps, refreshes that scope and restores the full folder", async () => {
   await setupFiles({ "shop/pay.feature": scenario("Shop"), "returns/refund.feature": scenario("Returns"),

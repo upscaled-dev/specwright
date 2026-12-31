@@ -42,12 +42,12 @@ export function renderTestInsightsDocument(nonce: string, script: ReportScript):
 <meta http-equiv="Content-Security-Policy" content="${escapeHtml(contentSecurityPolicy(nonce))}">
 <title>Specwright Test Insights</title>
 <style>${workspaceWebviewStyles}
-main,.workspace-wrap{max-width:1180px;margin:auto;padding:0 30px}
 .row,.pages,.tools,#window,.legend,.tools label,#window label,.pager{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row,.pager{justify-content:space-between}
 h1,h2,p{margin:0}h1{font-size:30px;line-height:1.2;letter-spacing:-1px}h2{font-size:17px;letter-spacing:-.4px}p,small,footer,.pager,.legend{color:var(--muted);font-size:13px}
 .intro{padding-top:24px}.intro small{font-weight:600;color:#566d80;font-size:12px}
 #window{gap:12px;margin-top:16px;font-size:13px}
 #window label{gap:7px}#window small{margin-left:auto;font-size:12px}#scope{margin-top:10px}
+#single-run-picker,#single-run{min-width:0;max-width:100%}
 #notice{display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap}
 #notice button{font-size:13px;color:var(--vscode-textLink-foreground,var(--teal))}
 #coverage{margin-top:6px;color:var(--warning-text)}
@@ -59,6 +59,7 @@ h1,h2,p{margin:0}h1{font-size:30px;line-height:1.2;letter-spacing:-1px}h2{font-s
 .stats>div:first-child{padding-left:0;border:0}
 .stats>div:last-child{padding-right:0}
 .stats small{font-size:12px}
+.stats small,#details{overflow-wrap:anywhere}
 .stats strong{display:block;font-size:26px;font-weight:650;letter-spacing:-.85px;line-height:1.25;margin:3px 0}
 .stats>div:first-child strong{font-size:18px;overflow-wrap:anywhere}
 .stats>div:nth-child(2) strong{color:var(--positive-text)}
@@ -67,13 +68,14 @@ h1,h2,p{margin:0}h1{font-size:30px;line-height:1.2;letter-spacing:-1px}h2{font-s
 .workspace-panel p{margin-top:3px}
 .chip{padding:3px 7px;border-radius:4px;background:var(--vscode-badge-background,#edf3f8);color:var(--vscode-badge-foreground,#405d78);font-size:11px;font-weight:600}
 .chart{--series:var(--red)}.chart:nth-child(2){--series:var(--blue)}
-.plot{height:118px;margin:26px 5px 26px 38px;position:relative}
+.plot{--axis-label-gap:9px;height:118px;margin:26px 5px 26px max(38px,calc(var(--axis-label-width,0px) + var(--axis-label-gap) + 2px));position:relative}
 .plot svg{position:absolute;width:100%;height:100%;overflow:visible;pointer-events:none}
 .rule{width:100%;position:absolute;border-top:1px dashed var(--line)}
-.rule span{position:absolute;right:calc(100% + 9px);transform:translateY(-56%);font-size:11px;color:var(--muted)}
+.rule span{position:absolute;right:calc(100% + var(--axis-label-gap));transform:translateY(-56%);font-size:11px;color:var(--muted);white-space:nowrap}
 .plot button{position:absolute;top:0;bottom:0;width:var(--width);transform:translateX(-50%);padding:0;border:0;border-radius:0;background:transparent;font-size:11px;color:var(--muted)}
 .plot button:enabled:hover,.plot button[aria-pressed=true]{background:transparent;color:color-mix(in srgb,var(--series) 75%,var(--ink))}
-.plot button b,.plot button small,.point{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap}
+.plot button b,.plot button small,.point,.missing-value{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap}
+.missing-value{top:50%;transform:translate(-50%,-50%)}
 .plot button small{bottom:-24px;color:inherit;font-size:11px}
 .plot button b{top:calc(var(--point) - 24px);font-size:11px;background:var(--panel);color:var(--ink);border-radius:4px;padding:0 3px}
 .plot button[aria-pressed=true] small{font-weight:750}
@@ -105,7 +107,7 @@ h1,h2,p{margin:0}h1{font-size:30px;line-height:1.2;letter-spacing:-1px}h2{font-s
 #section-navigation{display:flex;gap:5px;flex-wrap:wrap;margin-top:12px}#section-navigation a{color:var(--vscode-textLink-foreground,var(--blue));font-size:12px;text-decoration:none;padding:3px 5px;border-radius:3px}#section-navigation a:hover{text-decoration:underline;background:var(--vscode-toolbar-hoverBackground,#edf3f8)}
 #report{scroll-margin-top:10px}
 footer{padding:16px 0 28px;font-size:12px}
-#printCases,.printOnly,[hidden]{display:none!important}
+#printCases,#print-chart-note,.printOnly,[hidden]{display:none!important}
 @media screen{
  .scroll{max-height:28rem;overflow:auto;isolation:isolate}
  th{position:sticky;top:0;z-index:1;background:var(--panel)}
@@ -116,12 +118,12 @@ footer{padding:16px 0 28px;font-size:12px}
  #ranking tr:hover td:first-child{background:var(--vscode-list-hoverBackground,#f8fafc)}
 }
 @media(max-width:930px){.stats strong{font-size:21px}.stats>div{padding-inline:12px}#window small{margin-left:0}}
-@media(max-width:800px){main,.workspace-wrap{padding-inline:14px}.workspace-panel{padding:14px}.grid{display:block}.stats{grid-template-columns:1fr 1fr;row-gap:18px}.stats>div:nth-child(odd){border:0;padding-left:0}.intro small{display:none}.stats strong{font-size:21px}}
-@media(max-width:570px){.pages{gap:4px}.pages button{padding:7px 5px}.pages input{width:49px}.tools input{min-width:100%}.stats strong{font-size:19px}.stats small{font-size:11px}.stats>div{padding-inline:6px}.plot button b{font-size:10px}.plot button:not([aria-pressed=true]):nth-of-type(even) b{display:none}h1{font-size:25px}#window{gap:7px}#window{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}#window label:first-child,#window small{grid-column:1/-1}#window label:first-child{justify-content:space-between}#window label:has(input){display:grid;min-width:0}#window input{min-width:0}#window input{width:100%;padding:6px}.legend{font-size:11px;gap:7px}}
+@media(max-width:800px){.workspace-panel{padding:14px}.grid{display:block}.stats{grid-template-columns:1fr 1fr;row-gap:18px}.stats>div:nth-child(odd){border:0;padding-left:0}.intro small{display:none}.stats strong{font-size:21px}}
+@media(max-width:570px){.pages{gap:4px}.pages button{padding:7px 5px}.pages input{width:49px}.tools input{min-width:100%}.stats strong{font-size:19px}.stats small{font-size:11px}.stats>div{padding-inline:6px}h1{font-size:25px}#window{gap:7px}#window{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}#window label:first-child,#single-run-picker,#window small{grid-column:1/-1}#window label:first-child{justify-content:space-between}#window label:has(input){display:grid;min-width:0}#window input{min-width:0}#window input{width:100%;padding:6px}.legend{font-size:11px;gap:7px}}
 @page{size:A4 portrait;margin:9mm}
 @media print{
  body{zoom:.76;background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
- .workspace-wrap,main{padding:0}
+ .workspace-wrap{padding:0}
  .workspace-header .workspace-wrap{padding:10px 16px}
  #window,.tools,.pager,#cases,#empty,.screenOnly,.intro small{display:none!important}
  .grid{display:grid}.stats{grid-template-columns:repeat(4,1fr)}.stats>div{padding:0 14px}.stats>div:nth-child(3){padding-left:14px;border-left:1px solid var(--line)}
@@ -129,14 +131,17 @@ footer{padding:16px 0 28px;font-size:12px}
  .intro{padding-top:14px}h1{font-size:23px}h2{font-size:16px}.stats strong{font-size:22px}
  .scroll{overflow:visible}.workspace-table{white-space:normal}.workspace-panel{padding:12px 16px;margin-top:12px}
  .plot{height:105px}.legend,.chip{font-size:11px}.history>*{width:15px;line-height:17px}
+ .plot button :is(b,.missing-value){top:-26px;transform:translateX(-50%)}
+ .plot button:not(.print-label) :is(b,small,.missing-value){display:none}
+ #trends:has(.plot button:not(.print-label)) + #print-chart-note{display:block!important;margin-top:6px}
  td,th{padding:6px 6px 6px 0;font-size:12px}
+ td{overflow-wrap:anywhere}
  #ranking button{color:var(--ink)}.meter{width:48px}
  footer{padding:12px 0 0}
 }
 
 .chart-scroll{overflow-x:auto;padding-top:1px;padding-bottom:3px}
-.chart-scroll .plot{min-width:calc(var(--runs, 0) * 36px)}
-.plot button:not([aria-pressed=true]):nth-of-type(even) small{font-size:10px}
+.chart-scroll .plot{min-width:var(--plot-min-width,0px)}
 .history .missing-result{--color:var(--vscode-list-inactiveSelectionBackground,var(--surface));color:var(--ink)}
 #storage-notice{padding-top:12px;color:var(--warning-text)}
 #run-picker{margin-top:12px;display:flex;gap:8px;align-items:center}
@@ -168,7 +173,7 @@ ${offline ? "" : '<p id="scan-notice" class="workspace-status" role="status" hid
 <small id="limits"></small>
 </div>
 <div id="notice" class="workspace-panel workspace-empty"><p id="message" role="status">Loading workspace history…</p><button class="workspace-action" id="resetPeriod" hidden>Show latest 7 days</button></div>
-</div><main id="content" hidden>
+</div><main id="content" class="workspace-wrap" hidden>
 <p id="scope" class="workspace-status" role="status"></p><p id="coverage" class="workspace-status" hidden></p>
 <nav id="section-navigation" class="workspace-section-navigation" aria-label="Insights sections"><a href="#summary">Summary and trends</a><a href="#leaders">Frequent failures</a><a href="#report">Selected run</a></nav>
 <section id="summary" class="stats workspace-panel" aria-live="polite" tabindex="-1"></section>
@@ -180,6 +185,7 @@ ${offline ? "" : '<p id="scan-notice" class="workspace-status" role="status" hid
 <p>Wall time per run in minutes</p>
 <div class="chart-scroll"><div class="plot" id="times" role="group" aria-label="Elapsed minutes by run"></div></div></section>
 </div>
+<p id="print-chart-note">All recorded points are shown. Some run labels are omitted to fit the page.</p>
 <section class="workspace-panel" id="leaders" tabindex="-1">
 <div class="row"><h2>Most frequent failures</h2><div class="legend"><span class="pass">Passed</span><span class="retry">Passed on retry</span><span class="fail">Failed</span><span class="skip">Skipped</span></div></div>
 <p id="frequent"></p>

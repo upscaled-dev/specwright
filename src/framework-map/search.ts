@@ -169,7 +169,7 @@ export class TitleSearch {
   }
 
   private locate(query: string, candidates: readonly MapNode[]): SearchHit[] | undefined {
-    const location = /^(.*\.[a-z0-9]+|):(\d+)$/i.exec(query.trim());
+    const location = /^(.*\.[a-z0-9]+|):(\d+)(?::(\d+))?$/i.exec(query.trim());
     if (!location) {return undefined;}
     const phrase = normalize(query);
     const exact = candidates.filter((node) => this.literal(node) === phrase);
@@ -178,7 +178,8 @@ export class TitleSearch {
     const line = Number(location[2]);
     const qualified = file.includes("/");
     const path = (node: MapNode) => (qualified ? node.file : node.file.slice(node.file.lastIndexOf("/") + 1));
-    const atLine = candidates.filter((node) => node.line === line);
+    const column = location[3] === undefined ? undefined : Number(location[3]) - 1;
+    const atLine = candidates.filter((node) => node.line === line && (column === undefined || node.span?.column === column));
     const matches = file ? atLine.filter((node) => path(node) === file) : atLine;
     const folded = file.toLowerCase();
     const rows = matches.length ? matches : atLine.filter((node) => path(node).toLowerCase() === folded);

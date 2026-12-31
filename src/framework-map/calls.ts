@@ -1,13 +1,14 @@
 import type { ParserOptions } from "@babel/parser";
 import type * as t from "@babel/types";
 import type { ParsedStepDef } from "../providers/step-definition-provider";
-import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
+import type { LivePlaywrightGraph, MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { bodyWrites, classWrites, constructionMayInvoke, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
-  type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope } from "./bindings";
+  type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope, playwrightRequestParameter } from "./bindings";
 import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import { addEdgeOnce, ensureFrameworkGraphRoom, frameworkMapLabel } from "./presentation";
 import { BDD_PACKAGE, HOOKS, REGISTRATIONS, bddCallName, bindBddFactories, destructuredCalls, factoryDefaultTags, hookOptions, setupRegistrations, member, registration, staticProperty,
   type RegistrationCall } from "./registrations";
+import { playwrightDeclarations, sourceSpan } from "./playwright-tests";
 import { requestNode } from "./requests";
 import type { StepRegistration } from "./matching";
 import { portablePath } from "./storage";
@@ -287,6 +288,11 @@ export function frameworkSourceInspector(read: ReadSource) {
     return true;
   };
 
+  const parseSource = async (text: string): Promise<t.Program | undefined> => {
+    const { parse } = await (parser ??= import("@babel/parser"));
+    try {return parseProgram(text, parse);}
+    catch {return undefined;}
+  };
   const sourceFor: ReadSource = async (file, required) => {
     if (!portablePath(file)) {return null;}
     if (sources.has(file)) {
@@ -312,12 +318,7 @@ export function frameworkSourceInspector(read: ReadSource) {
           if (required) {throw new Error(codeInspectionLimit);}
           return undefined;
         }
-        const { parse } = await (parser ??= import("@babel/parser"));
-        try {
-          program = parseProgram(text, parse);
-        } catch {
-          // An unparseable module supplies no verified registrations or call sites.
-        }
+        program = await parseSource(text);
       }
       if (program) {
         const scope = moduleScope(program);
@@ -410,6 +411,33 @@ export function frameworkSourceInspector(read: ReadSource) {
   const setup = frameworkSetup((file) => load(file, false, factories), resolveFile, resolveFactory);
   let configured = false;
   return {
+    async playwrightTests(graph: LivePlaywrightGraph, files: readonly string[], signal: AbortSignal) {
+      const calls = bodyCallInspector(graph, load, exportResolver(inspection));
+      const rows: { file: string; reason: string }[] = [];
+      let total = 0;
+      const skip = (file: string, reason: string) => {
+        total++;
+        if (rows.length < 25) {rows.push({ file, reason });}
+      };
+      for (const file of files) {
+        signal.throwIfAborted();
+        const text = await sourceFor(file);
+        if (typeof text !== "string") {skip(file, "Source unavailable or scan limit reached."); continue;}
+        if (!reserveParse(text.length)) {skip(file, "Code inspection limit reached."); continue;}
+        const program = await parseSource(text);
+        signal.throwIfAborted();
+        if (!program) {skip(file, "Could not parse this file."); continue;}
+        const { declarations, reasons, module } = playwrightDeclarations(file, program);
+        if (reasons.length) {skip(file, reasons.join(" "));}
+        for (const { node, handler, enclosing, requestOverride } of declarations) {
+          signal.throwIfAborted();
+          ensureFrameworkGraphRoom(graph, 1, 0);
+          graph.nodes.push(node);
+          await calls.addBodyCalls(node, handler, module, file, { enclosing, requestOverride });
+        }
+      }
+      return { rows, total };
+    },
     async registrations(file: string, definitions: readonly ParsedStepDef[]): Promise<StepRegistration[]> {
       stepFiles.add(file);
       if (!definitions.length) {return [];}
@@ -430,20 +458,20 @@ export function frameworkSourceInspector(read: ReadSource) {
         return config;
       }, find);
     },
-    async addCalls(graph: MapGraph): Promise<void> {
+    async addCalls(graph: MapGraph, options?: EnrichmentOptions): Promise<boolean> {
       if (!configured) {
         for (const node of graph.nodes) {
           if (node.type === "Step definition") {stepFiles.add(node.file);}
         }
         await setup.read(stepFiles);
       }
-      await enrichGraph(graph, load, resolveFile, loadHandler, exportResolver(inspection), setup);
+      return enrichGraph(graph, load, resolveFile, loadHandler, exportResolver(inspection), setup, options);
     },
   };
 }
 
-export function addFrameworkCalls(graph: MapGraph, read: ReadSource): Promise<void> {
-  return frameworkSourceInspector(read).addCalls(graph);
+export async function addFrameworkCalls(graph: MapGraph, read: ReadSource): Promise<void> {
+  await frameworkSourceInspector(read).addCalls(graph);
 }
 
 function recordCallGaps(node: MapNode, unclassifiedCalls: number, skippedBodies: number, uninspectedBodies = 0): void {
@@ -452,23 +480,37 @@ function recordCallGaps(node: MapNode, unclassifiedCalls: number, skippedBodies:
   }
 }
 
-async function enrichGraph(
-  graph: MapGraph,
+type EnrichmentOptions = {
+  matchSiblingSources?: (() => Promise<readonly string[]>) | undefined;
+  redactRequest?: ((text: string) => string) | undefined;
+};
+
+function staticPlaywrightConstruction(declaration: t.ClassDeclaration): boolean {
+  if (declaration.decorators?.length) {return false;}
+  return declaration.body.body.every(item => {
+    if (item.type === "StaticBlock" || "decorators" in item && item.decorators?.length) {return false;}
+    if (item.type !== "ClassMethod" || item.kind !== "constructor") {return true;}
+    for (const node of syntax(item.body, inCurrentBody)) {
+      if (node.type === "ReturnStatement" && node.argument) {return false;}
+    }
+    return true;
+  });
+}
+
+function bodyCallInspector(
+  graph: MapGraph | LivePlaywrightGraph,
   load: (file: string) => Promise<ModuleSource | undefined>,
-  resolveFile: (source: string, from: string) => Promise<string | undefined>,
-  loadHandler: (file: string, span: HandlerSpan) => Promise<InlineHandler | undefined>,
   resolveExport: ReturnType<typeof importedHandlerResolver>,
-  setup: ReturnType<typeof frameworkSetup>,
-): Promise<void> {
-  const definitions = graph.nodes.filter((node) => node.type === "Step definition");
-  const resolveHandler = importedHandlerResolver(async (file) => (await load(file))?.namedHandlers.exports, resolveFile);
+  redactRequest?: (text: string) => string,
+) {
+  const playwright = graph.scope === "playwright";
   const classes = new WeakMap<t.ClassDeclaration, {
     methods: ReturnType<typeof indexMethods>; writes: ReturnType<typeof classWrites>; constructionMayInvoke: boolean;
+    staticConstruction: boolean; requestParameter: number;
   }>();
   const ids = new Set(graph.nodes.map((node) => node.id));
   const links = new Map<string, Set<string>>();
   for (const edge of graph.edges) {addEdgeOnce(links, edge.from, edge.to);}
-  const inspectedHandlers = new Set<string>();
   const inspectedMethods = new Set<string>();
   const append = (from: MapNode, node: MapNode): void => {
     if (!addEdgeOnce(links, from.id, node.id)) {return;}
@@ -489,11 +531,32 @@ async function enrichGraph(
     return { binding: owner && local !== undefined ? importedClassBinding(owner, local, name) : null, file };
   }
   const fixtureRequests = new Map<MapNode, string[]>();
-  const addBodyCalls = async (from: MapNode, handler: SourceCallable, module: SourceBindings, bodyFile = from.file): Promise<void> => {
+  const addBodyCalls = async (from: MapNode, handler: SourceCallable, module: SourceBindings, bodyFile = from.file,
+    plain?: { enclosing: readonly SourceBindings[]; requestOverride: boolean }): Promise<void> => {
     const { bindings, fixtures } = handlerBindings(handler, from.type === "Fixture");
     const local = { bindings, writes: bodyWrites(handler.body) };
-    if (fixtures.length && from.type !== "Fixture") {fixtureRequests.set(from, fixtures);}
+    if (!playwright && fixtures.length && from.type !== "Fixture") {fixtureRequests.set(from, fixtures);}
     const { calls, constructors, reads, unclassifiedCalls, skippedBodies } = callSites(handler);
+    const receiverScope = plain ? {
+      bindings: {
+        has: (name: string) => module.bindings.has(name),
+        get: (name: string) => {
+          const binding = module.bindings.get(name);
+          // An outer const instance resolves its constructor where it was created, outside this test.
+          return binding?.kind === "instance" || plain.enclosing.some(scope => scope.bindings.has(name)) ? null : binding;
+        },
+      },
+      writes: {
+        hasMember: (name: string, member: string) => module.writes.hasMember(name, member)
+          || plain.enclosing.some(scope => scope.writes.hasMember(name, member)),
+        hasConstructorWrite: (name: string, method: string) => module.writes.hasConstructorWrite(name, method)
+          || plain.enclosing.some(scope => scope.writes.hasConstructorWrite(name, method)),
+      },
+    } : module;
+    const requestSite = (request: MapNode, call: t.CallExpression) => {
+      const span = playwright && sourceSpan(call.callee);
+      return span ? { ...request, span } : request;
+    };
     let resolved = 0;
     for (const call of calls) {
       if (call.type !== "CallExpression") {continue;}
@@ -511,42 +574,86 @@ async function enrichGraph(
       }
       const target = member(call);
       if (!target) {continue;}
-      const request = requestNode(bodyFile, call, target, local);
-      if (request) {append(from, request); resolved++; continue;}
-      const receiver = newReceiver(target.object, target.name, local, module, call);
+      const request = !plain?.requestOverride && requestNode(bodyFile, call, target, local, undefined, redactRequest);
+      if (request) {append(from, requestSite(request, call)); resolved++; continue;}
+      const receiver = newReceiver(target.object, target.name, local, receiverScope, call);
       if (!receiver) {continue;}
       const { binding, file } = await localClass(receiver.binding, bodyFile, target.name);
       if (binding?.kind !== "class") {continue;}
       const { declaration } = binding;
       let info = classes.get(declaration);
       if (!info) {
-        info = { methods: indexMethods(declaration), writes: classWrites(declaration), constructionMayInvoke: constructionMayInvoke(declaration) };
+        const mayInvoke = constructionMayInvoke(declaration);
+        info = { methods: indexMethods(declaration), writes: classWrites(declaration), constructionMayInvoke: mayInvoke,
+          staticConstruction: !playwright || !mayInvoke && staticPlaywrightConstruction(declaration),
+          requestParameter: playwright ? playwrightRequestParameter(declaration) : -1 };
         classes.set(declaration, info);
       }
-      if (info.writes.hasMember("this", target.name)) {continue;}
+      if (!info.staticConstruction || info.writes.hasMember("this", target.name)) {continue;}
       const method = info.methods.get(target.name);
       const node = method && methodNode(file, declaration.id?.name, target.name, method);
       if (!method || !node) {continue;}
+      const requestArg = receiver.initializer.arguments[info.requestParameter];
+      const hasRequest = !plain?.requestOverride && requestArg?.type === "Identifier" && bindings.get(requestArg.name)?.kind === "request"
+        && !local.writes.hasWrites(requestArg.name)
+        && !receiver.initializer.arguments.slice(0, info.requestParameter).some(arg => arg.type === "SpreadElement")
+        && (target.object.type !== "Identifier" || !local.writes.hasMember(target.object.name, "request")
+          && !local.writes.hasWrites(`${target.object.name}.request`));
+      if (playwright) {
+        const span = sourceSpan(method.key);
+        if (span) {node.span = span;}
+      }
       append(from, node);
       if (info.constructionMayInvoke) {constructors.add(receiver.initializer);}
       else {constructors.delete(receiver.initializer);}
       resolved++;
-      if (inspectedMethods.has(node.id)) {continue;}
+      let firstProof = false;
+      if (graph.scope === "playwright" && hasRequest) {
+        const callers = graph.requestCallers.get(node.id);
+        if (callers) {callers.add(from.id);}
+        else {
+          graph.requestCallers.set(node.id, new Set([from.id]));
+          firstProof = true;
+        }
+      }
+      const firstInspection = !inspectedMethods.has(node.id);
+      if (!firstInspection && !firstProof) {continue;}
       inspectedMethods.add(node.id);
       const sites = callSites(method);
       let requests = 0;
-      for (const call of sites.calls) {
-        if (call.type !== "CallExpression") {continue;}
-        const target = member(call);
-        const request = target && requestNode(node.file, call, target, undefined, info.writes);
-        if (request) {append(node, request); requests++;}
+      if (!playwright || firstProof) {
+        for (const call of sites.calls) {
+          if (call.type !== "CallExpression") {continue;}
+          const target = member(call);
+          const request = target && requestNode(node.file, call, target, undefined, info.writes, redactRequest);
+          if (request) {append(node, requestSite(request, call)); requests++;}
+        }
       }
+      if (!firstInspection) {continue;}
       const reads = sites.reads.filter((read) => !isPlainField(read, declaration)).length;
-      recordCallGaps(node, sites.unclassifiedCalls + reads + sites.constructors.size + sites.calls.length - requests, sites.skippedBodies);
+      // Count live requests as gaps until a selected test supplies the request fixture.
+      recordCallGaps(node, sites.unclassifiedCalls + reads + sites.constructors.size + sites.calls.length - (playwright ? 0 : requests),
+        sites.skippedBodies);
     }
     recordCallGaps(from, unclassifiedCalls + reads.length + constructors.size + calls.length - resolved, skippedBodies);
   };
 
+  return { append, addBodyCalls, fixtureRequests };
+}
+
+async function enrichGraph(
+  graph: MapGraph,
+  load: (file: string) => Promise<ModuleSource | undefined>,
+  resolveFile: (source: string, from: string) => Promise<string | undefined>,
+  loadHandler: (file: string, span: HandlerSpan) => Promise<InlineHandler | undefined>,
+  resolveExport: ReturnType<typeof importedHandlerResolver>,
+  setup: ReturnType<typeof frameworkSetup>,
+  { matchSiblingSources, redactRequest }: EnrichmentOptions = {},
+): Promise<boolean> {
+  const definitions = graph.nodes.filter((node) => node.type === "Step definition");
+  const resolveHandler = importedHandlerResolver(async (file) => (await load(file))?.namedHandlers.exports, resolveFile);
+  const { append, addBodyCalls, fixtureRequests } = bodyCallInspector(graph, load, resolveExport, redactRequest);
+  const inspectedHandlers = new Set<string>();
   const setupCalls = await setup.attach(graph, append, (site, module) => namedStepHandlers(
     module.program, module.definitions, call => verifiedRegistration(call, module), site).bodies, async (node, file, body, owner) => {
     if (body && owner) {await addBodyCalls(node, body, owner, file);}
@@ -556,7 +663,7 @@ async function enrichGraph(
     const owner = imported && await load(imported.node.file);
     const body = owner && await loadHandler(imported.node.file, imported.span);
     return owner && body ? { owner, body, file: imported.node.file } : undefined;
-  });
+  }, matchSiblingSources);
 
   for (const definition of definitions) {
     const module = await load(definition.file);
@@ -597,5 +704,5 @@ async function enrichGraph(
     else {recordCallGaps(definition, 0, 0, 1);}
   }
   for (const [node, names] of fixtureRequests) {setupCalls.request(node, names);}
-  await setupCalls.finish();
+  return setupCalls.finish();
 }

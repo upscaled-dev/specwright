@@ -26,12 +26,12 @@ async function checkout() {
     parsed.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "pay.feature") })),
     definitions.map((def) => ({ ...def, filePath: path.join(root, "pay.steps.ts") })));
   await code.addCalls(graph);
-  return new MapBrowser(graph);
+  return { graph, browser: new MapBrowser(graph) };
 }
 
 it("renders real checkout rows in the built client, scopes the reverse preview and never executes labels", async () => {
-  const browser = await checkout();
-  const json = serializeGraph(browser.graph);
+  const { graph, browser } = await checkout();
+  const json = serializeGraph(graph);
   expect(json).not.toContain("private");
   expect(browser.scenarios).toHaveLength(5000);
   const last = browser.search({ type: "search", query: "", page: 199, filter: "scenarios" });
@@ -130,7 +130,7 @@ it("renders real checkout rows in the built client, scopes the reverse preview a
   expect(enter.defaultPrevented).toBe(true);
   expect(document.querySelector<HTMLDialogElement>("#picker")?.open).toBe(false);
   expect(browser.selected?.line).toBe(5005);
-  expect(serializeGraph(browser.graph) === json).toBe(true);
+  expect(serializeGraph(graph) === json).toBe(true);
   dom.window.close();
 });
 

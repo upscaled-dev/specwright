@@ -1,9 +1,10 @@
-import { chromium, type Page } from "playwright";
+import type { Page } from "playwright";
 import { expect } from "vitest";
 import { renderDefectsDocument } from "../../../defects/defects-document";
 import { TRACKED_DEFECT_LIMIT } from "../../../defects/jira-defect-tracking";
 import type { DefectsHostMessage } from "../../../webview/defects-protocol";
 import { browserClientCode } from "./browser-client-bundle.mjs";
+import { expectWorkspaceGutters, withLayoutPage } from "./workspace-layout.mjs";
 
 // Run with SPECWRIGHT_BROWSER_DEFECTS_ACCEPTANCE=1 and optionally SPECWRIGHT_CHANNEL=chrome.
 // Keep the recorded failure and expand the site name and issue list for the layout checks.
@@ -38,9 +39,7 @@ async function checkTabOrder(page: Page, width: number, height: number): Promise
 }
 
 export async function checkDefectsLayout(messages: readonly DefectsHostMessage[]): Promise<void> {
-  const browser = await chromium.launch(process.env["SPECWRIGHT_CHANNEL"] === "chrome" ? { channel: "chrome" } : {});
-  try {
-    const page = await browser.newPage({ viewport: { width: 327, height: 758 } });
+  await withLayoutPage(async (page) => {
     const script = await browserClientCode("defects");
     await page.route("https://defects.test/client.js", (route) => route.fulfill({ contentType: "text/javascript", body: script }));
     await page.evaluate(() => {
@@ -54,7 +53,7 @@ export async function checkDefectsLayout(messages: readonly DefectsHostMessage[]
     expect(await page.locator("#connection").evaluate((button) =>
       button.getBoundingClientRect().right <= innerWidth && button.scrollWidth <= button.clientWidth
     )).toBe(true);
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(327);
+    await expectWorkspaceGutters(page, ".workspace-header .workspace-wrap", ".defects-toolbar-wrap", "#failed-view");
     await checkTabOrder(page, 327, 360);
     await checkTabOrder(page, 612, 448);
     await checkTabOrder(page, 851, 528);
@@ -79,7 +78,6 @@ export async function checkDefectsLayout(messages: readonly DefectsHostMessage[]
       const rect = node.getBoundingClientRect();
       return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     })).toBe(true);
-  } finally {
-    await browser.close();
-  }
+    await expectWorkspaceGutters(page, ".workspace-header .workspace-wrap", ".defects-toolbar-wrap", "#tracked-view");
+  });
 }

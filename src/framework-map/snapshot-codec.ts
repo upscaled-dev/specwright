@@ -12,7 +12,7 @@ const maxLineLength = maxNodeText * 6 + 256;
 const validTitle = (title: unknown): title is string => typeof title === "string"
   && title.length <= maxNodeText && !/[\x00-\x08\x0b-\x1f]/.test(title);
 
-const allowedTargets: Record<MapNode["type"], readonly MapNode["type"][]> = {
+const allowedTargets: Record<typeof MAP_TYPES[number], readonly MapNode["type"][]> = {
   Scenario: ["Step", "Hook", "Fixture"],
   Example: ["Step", "Hook", "Fixture"],
   Step: ["Step definition"],
@@ -50,7 +50,7 @@ function validCallGaps(value: unknown, type: MapNode["type"]): boolean {
   }) && CALL_GAP_FIELDS.some(key => value[key] !== 0);
 }
 
-function validNode(node: unknown, version: MapGraph["schemaVersion"]): node is MapNode {
+function validNode(node: unknown, version: MapGraph["schemaVersion"]): node is MapNode & { type: typeof MAP_TYPES[number] } {
   if (!record(node)) {return false;}
   const hasIdentity = "caseIdentity" in node;
   const hasCallGaps = "callGaps" in node;
@@ -75,7 +75,7 @@ export function validGraph(value: unknown): value is MapGraph {
   const nodes = value["nodes"];
   const edges = value["edges"];
   if (!Array.isArray(nodes) || !Array.isArray(edges) || nodes.length > MAX_NODES || edges.length > MAX_EDGES) {return false;}
-  const types = new Map<string, MapNode["type"]>();
+  const types = new Map<string, typeof MAP_TYPES[number]>();
   for (const node of nodes) {
     if (!validNode(node, value["schemaVersion"]) || types.has(node.id)) {return false;}
     types.set(node.id, node.type);

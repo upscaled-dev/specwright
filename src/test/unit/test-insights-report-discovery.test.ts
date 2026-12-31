@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
@@ -100,6 +101,127 @@ async function watchReport(uri: vscode.Uri): Promise<void> {
 }
 
 const day = Date.parse(utcDay(Date.now()));
+
+it("keeps possible earlier imports out of scan totals and only keeps a distinct report by explicit choice", async () => {
+  const { temp, root, history } = await fixture(() => ["*.json"]);
+  await history.dispose();
+  const startedAt = Date.now() - 500;
+  const storage = path.join(temp, "test-insights", "v1");
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const title = "Earlier checkout";
+  const context = "checkout.spec.ts";
+  const oldSuite = hash(`\0${context}`);
+  const oldCase = hash(JSON.stringify([context, 3, oldSuite, title, "ci", "ci", ""]));
+  const legacy = { startedAt, elapsedMs: 12, state: "complete", results: [{ id: hash(`${oldCase}\u00000`),
+    name: title, source: `${context}:3`, context, project: "ci", environment: "", status: "P", durationMs: 12, attempts: 1 }] };
+  const fingerprint = hash(JSON.stringify(legacy));
+  const id = `${fingerprint.slice(0, 8)}-${fingerprint.slice(8, 12)}-${fingerprint.slice(12, 16)}-${fingerprint.slice(16, 20)}-${fingerprint.slice(20, 32)}`;
+  const original = JSON.stringify({ ...legacy, id, title: "Playwright JSON report", origin: "imported", importFingerprint: fingerprint, count: 1 });
+  await fs.mkdir(storage, { recursive: true });
+  await fs.writeFile(path.join(storage, `${id}.json`), original);
+  const report = (config: string, time: number) => ({ config: { rootDir: root, configFile: path.join(root, config),
+    projects: [{ id: "ci", name: "ci", repeatEach: 1 }] }, errors: [],
+    stats: { startTime: new Date(time).toISOString(), duration: 12, expected: 1, unexpected: 0, flaky: 0, skipped: 0 },
+    suites: [{ title: context, specs: [{ title, file: context, line: 3, column: 1,
+      tests: [{ projectId: "ci", projectName: "ci", expectedStatus: "passed", results: [{ status: "passed", duration: 12 }] }] }] }],
+  });
+  const files = await Promise.all([["us.config.ts", startedAt], ["ca.config.ts", startedAt], ["us.config.ts", startedAt + 20]]
+    .map(async ([config, time], index) => {
+      const file = path.join(root, `${index}.json`);
+      await fs.writeFile(file, JSON.stringify(report(String(config), Number(time))));
+      return vscode.Uri.file(file);
+    }));
+  const [same, collision, changed] = files as [vscode.Uri, vscode.Uri, vscode.Uri];
+  const choose = vi.spyOn(vscode.window, "showOpenDialog");
+  const info = vi.spyOn(vscode.window, "showInformationMessage");
+  const modal = vi.spyOn(vscode.window, "showWarningMessage");
+  const view = await openInsights(temp, [same]);
+  try {
+    await vi.waitFor(() => expect(view.element("#scan-notice").textContent).toContain("skipped 1 possible earlier import"));
+    expect(view.element("#scan-notice").textContent).toContain("Use Import Playwright Report");
+    await vi.waitFor(() => expect(view.element("#cases").textContent).toContain("earlier import lacks config and case provenance"));
+    expect(view.element("#scope").textContent).toContain("1 run · 1 result");
+    expect(modal).not.toHaveBeenCalled();
+    expect(await fs.readdir(storage)).toEqual([`${id}.json`]);
+
+    choose.mockResolvedValueOnce([same]);
+    modal.mockResolvedValueOnce(undefined);
+    view.element("#import").click();
+    await vi.waitFor(() => expect(info).toHaveBeenLastCalledWith(expect.stringContaining("skipped 1 possible earlier import")));
+    expect(await fs.readdir(storage)).toEqual([`${id}.json`]);
+
+    choose.mockResolvedValueOnce([collision, changed]);
+    modal.mockResolvedValueOnce("Keep separate report" as unknown as vscode.MessageItem);
+    view.element("#import").click();
+    await vi.waitFor(() => expect(view.element("#scope").textContent).toContain("3 runs · 3 results"));
+    expect(modal).toHaveBeenCalledTimes(2);
+    expect(modal).toHaveBeenLastCalledWith(expect.stringContaining("1.json"), expect.objectContaining({ modal: true }), "Keep separate report");
+    expect(await fs.readFile(path.join(storage, `${id}.json`), "utf8")).toBe(original);
+  } finally {await view.close();}
+
+  const restarted = await openInsights(temp, [same, collision, changed]);
+  try {
+    await vi.waitFor(() => expect(restarted.element("#scan-notice").textContent).toContain("skipped 2 duplicates"));
+    expect(restarted.element("#scan-notice").textContent).toContain("skipped 1 possible earlier import");
+    expect(restarted.element("#scope").textContent).toContain("3 runs · 3 results");
+    restarted.set("#run-selection", "0");
+    if (!restarted.element("#cases").textContent?.includes("ca.config.ts")) {restarted.set("#run-selection", "1");}
+    expect(restarted.element("#cases").textContent).toMatch(/ca\.config\.ts.*Passed.*Limited history/u);
+    expect(restarted.element("#summary").textContent).toContain("This report may match an earlier import");
+    choose.mockResolvedValueOnce([collision]);
+    restarted.element("#import").click();
+    await vi.waitFor(() => expect(info).toHaveBeenLastCalledWith(expect.stringContaining("skipped 1 duplicate")));
+    expect(modal).toHaveBeenCalledTimes(2);
+  } finally {await restarted.close();}
+});
+
+it("shows every ambiguous result and withholds cross-run claims when projects reverse or runs repeat", async () => {
+  const { temp, root, history } = await fixture(() => []);
+  await history.dispose();
+  const inputs = [
+    { names: ["ci", "ci"], outcomes: ["passed", "failed"], ids: ["ci", "ci1"], repeatEach: 1 },
+    { names: ["ci", "ci"], outcomes: ["failed", "passed"], ids: ["ci", "ci1"], repeatEach: 1 },
+    { names: ["ci"], outcomes: ["passed", "failed"], ids: ["ci"], repeatEach: 2 },
+  ];
+  const reports = await Promise.all(inputs.map(async ({ names, ids, outcomes, repeatEach }, index) => {
+    const file = path.join(root, `${index}.json`);
+    await fs.writeFile(file, JSON.stringify({
+      config: { rootDir: root, configFile: path.join(root, "playwright.config.ts"),
+        projects: names.map((name, i) => ({ name, id: ids[i], repeatEach })) }, errors: [],
+      stats: { startTime: new Date(Date.now() - 1_000 + index * 100).toISOString(), duration: 12,
+        expected: 1, unexpected: 1, flaky: 0, skipped: 0 },
+      suites: [{ title: "checkout.spec.ts", specs: [{ title: "Approve ambiguous checkout", file: "checkout.spec.ts", line: 3, column: 1,
+        tests: outcomes.map((status, i) => ({ projectId: ids[i] ?? ids[0], projectName: "ci", expectedStatus: "passed",
+          results: [{ status, duration: 12 }] })) }] }],
+    }));
+    return vscode.Uri.file(file);
+  }));
+  const picker = vi.spyOn(vscode.window, "showOpenDialog").mockResolvedValueOnce(reports);
+  const view = await openInsights(temp, []);
+  try {
+    await vi.waitFor(() => expect(view.element("#message").textContent).toContain("No"));
+    view.element("#import").click();
+    await vi.waitFor(() => expect(view.element("#scope").textContent).toContain("3 runs · 6 results"));
+  } finally {await view.close();}
+
+  const restarted = await openInsights(temp, []);
+  try {
+    await vi.waitFor(() => expect(restarted.element("#cases").textContent).toContain("repeated results have no stable identity"));
+    const assertRows = (reason: string) => {
+      const rows = [...restarted.element("#cases").querySelectorAll("tr")];
+      expect(rows.map(row => row.cells[2]?.textContent).sort()).toEqual(["Failed", "Passed"]);
+      expect(rows.map(row => row.cells[5]?.textContent)).toEqual(Array(2).fill(`History unavailable (${reason})`));
+      expect(rows.map(row => row.cells[0]?.textContent)).toEqual(Array(2).fill("Approve ambiguous checkout"));
+    };
+    assertRows("repeated results have no stable identity");
+    for (const run of ["0", "1"]) {
+      restarted.set("#run-selection", run);
+      assertRows("use distinct, non-empty project names");
+    }
+    expect(restarted.element("#frequent").textContent).toContain("No failed cases with comparable history");
+    expect(picker).toHaveBeenCalledOnce();
+  } finally {await restarted.close();}
+});
 
 it.each([
   { situation: "the period exceeds the result limit", first: day - 3_000, second: day - 2_000, next: day - 1_000, count: INSIGHTS_RESULT_LIMIT - 1 },

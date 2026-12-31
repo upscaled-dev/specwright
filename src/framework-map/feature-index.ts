@@ -54,6 +54,7 @@ export async function parseFeatures(
 ) {
   const entries = new Map<string, FeatureEntry>();
   const scenarios: Scenario[] = [];
+  const siblings: Scenario[] = [];
   let hasProtectedExamples = false;
   const expansionBudget = { remaining: maxFeatureExpansion };
   const readBatch = index ? panelBatchSize : 1;
@@ -85,10 +86,12 @@ export async function parseFeatures(
       for (const scenario of entry.scenarios) {
         if (!focus || (scenario.lineNumber === focus.node.line && isOutlineExampleRow(scenario) === (focus.node.type === "Example"))) {
           scenarios.push(scenario);
+        } else {
+          siblings.push(scenario);
         }
       }
     }
   }
   if (focus && scenarios.length !== 1) {throw new Error(focusUnavailable);}
-  return { scenarios, entries, hasProtectedExamples };
+  return { scenarios, siblings, entries, hasProtectedExamples };
 }

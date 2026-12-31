@@ -14,10 +14,13 @@ export interface GraphJob {
   matchKeywords?: boolean;
   live?: boolean;
   hooks?: readonly HookSite[];
+  setupOnly?: true;
 }
 
 // Structured clone preserves object references, but repeats primitive strings across edges.
-export type GraphResult = { graph: Omit<MapGraph, "edges">; links: { from: MapNode; to: MapNode }[] } | { error: string };
+type MatchedGraph = { graph: Omit<MapGraph, "edges">; links: { from: MapNode; to: MapNode }[] };
+type MatchingResult = MatchedGraph | { setupSources: readonly string[] };
+export type GraphResult = MatchingResult | { error: string };
 
 const MAX_MATCHING_INPUT = 16 * 1024 * 1024;
 
@@ -78,6 +81,23 @@ export async function graphInWorker(
   file = path.join(__dirname, "framework-map-worker.js"),
   timeoutMs = 10_000,
 ): Promise<MapGraph> {
+  const result = await matchInWorker(job, signal, file, timeoutMs);
+  if (!("graph" in result)) {throw new Error("Invalid framework map.");}
+  return { ...result.graph, edges: result.links.map(({ from, to }) => ({ from: from.id, to: to.id })) };
+}
+
+export async function setupSourcesInWorker(job: GraphJob, signal: AbortSignal, file?: string): Promise<readonly string[]> {
+  const result = await matchInWorker({ ...job, setupOnly: true }, signal, file);
+  if (!("setupSources" in result)) {throw new Error("Invalid framework map setup.");}
+  return result.setupSources;
+}
+
+async function matchInWorker(
+  job: GraphJob,
+  signal: AbortSignal,
+  file = path.join(__dirname, "framework-map-worker.js"),
+  timeoutMs = 10_000,
+): Promise<MatchingResult> {
   signal.throwIfAborted();
   const worker = new Worker(file, {
     workerData: matchingInput(job),
@@ -93,10 +113,9 @@ export async function graphInWorker(
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       worker.terminate().then(() => {
-        if ("graph" in result) {
-          resolve({ ...result.graph, edges: result.links.map(({ from, to }) => ({ from: from.id, to: to.id })) });
-        }
-        else {reject("failure" in result ? result.failure : new Error(result.error));}
+        if ("failure" in result) {reject(result.failure);}
+        else if ("error" in result) {reject(new Error(result.error));}
+        else {resolve(result);}
       }, reject);
     };
     const onAbort = () => settle({ failure: signal.reason });

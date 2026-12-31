@@ -25,7 +25,7 @@ export class FrameworkRetrieval {
   public readonly back = new Map<string, MapNode[]>();
   private search?: TitleSearch;
 
-  constructor(public readonly graph: MapGraph, private readonly maxTitleWork?: number) {
+  constructor(public readonly graph: Pick<MapGraph, "nodes" | "edges">, private readonly maxTitleWork?: number) {
     for (const node of graph.nodes) {this.nodes.set(node.id, node);}
     for (const { from, to } of graph.edges) {
       const parent = this.nodes.get(from);

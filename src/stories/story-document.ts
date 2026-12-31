@@ -13,7 +13,6 @@ export function renderStoryDocument(webview: vscode.Webview, extensionUri: vscod
 <title>Story Explorer</title>
 <style>${workspaceWebviewStyles}
 [hidden]{display:none!important}
-.workspace-wrap{max-width:1180px;margin:auto;padding-inline:clamp(14px,3vw,32px)}
 main{padding-block:20px 28px}
 h1,p{margin:0}h1{font-size:25px;line-height:1.2;letter-spacing:-.5px;overflow-wrap:anywhere}
 .intro,.tool-row,.story-pager{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
