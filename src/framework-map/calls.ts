@@ -5,7 +5,7 @@ import type { ParsedStepDef } from "../providers/step-definition-provider";
 import type { LivePlaywrightGraph, MapGraph, MapNode } from "../webview/framework-map-protocol";
 import { bodyWrites, classBindingWrites, classWrites, constructionMayInvoke, constructorBinding, fixtureNames, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
   type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope, playwrightRequestParameter } from "./bindings";
-import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
+import { handlerNode, importedHandlerResolver, namedStepHandlers, referenceResolutionLimit, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import type { SetupSourceMatches } from "./graph";
 import { fixtureWorkBudget, scenarioConsumers } from "./fixture-resolution";
 import { constructorReference, constructorWrite, fixtureConstruction, inspectConsumerWrites, stableFixtureReceivers,
@@ -580,25 +580,53 @@ function bodyCallInspector(
     if (fresh) {graph.nodes.push(node); ids.add(node.id);}
     graph.edges.push({ from: from.id, to: node.id });
   };
-  async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, method?: string, resolve = resolveExport) {
-    if (binding?.kind !== "import") {return { binding, file };}
-    const imported = await resolve(binding, file);
-    if (!imported || imported.node.file === PLAYWRIGHT_PACKAGE || imported.node.file === BDD_PACKAGE) {return { binding: null, file };}
-    if (playwright && imported.route.some(site => declarationFile(site.file))) {return { binding: null, file };}
-    ({ file } = imported.node);
-    const owner = await load(file);
-    const local = owner && importedClassBinding(owner, imported.name, method);
-    return { binding: local?.kind === "class" && local.declaration.start === imported.span.start ? local : null, file, route: imported.route };
+  type ClassWriteScope = {
+    files: ReadonlySet<string>;
+    charge: () => void;
+    resolve?: ReturnType<typeof importedHandlerResolver> | undefined;
+  };
+  async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, method?: string,
+    resolve = resolveExport, writeScope?: ClassWriteScope,
+  ) {
+    let remaining = 32;
+    while (binding?.kind === "import") {
+      if (remaining === 0) {return { binding: referenceResolutionLimit, file };}
+      const imported = writeScope ? await resolve.bounded(binding, file) : await resolve(binding, file);
+      if (imported && "kind" in imported) {return { binding: imported, file };}
+      if (!imported || imported.node.file === PLAYWRIGHT_PACKAGE || imported.node.file === BDD_PACKAGE) {return { binding: null, file };}
+      const { route } = imported;
+      remaining -= route.length;
+      if (remaining < 0) {return { binding: referenceResolutionLimit, file };}
+      if (playwright && route.some(site => declarationFile(site.file))) {return { binding: null, file };}
+      ({ file } = imported.node);
+      const owner = await load(file);
+      const local = owner && importedClassBinding(owner, imported.name, method);
+      if (local?.kind === "class" && local.declaration.start === imported.span.start) {return { binding: local, file, route };}
+      if (!writeScope || !owner || local?.kind !== "alias" || !route.every(site => writeScope.files.has(site.file))) {
+        return { binding: null, file };
+      }
+      // Alias exports can identify a write within the verified construction chain.
+      const within = writeScope.resolve ??= chainResolver(writeScope.files);
+      if (!within) {return { binding: null, file };}
+      writeScope.charge();
+      const reference = constructorReference(imported.name, owner, owner);
+      if (reference?.kind === "limit") {return { binding: reference, file };}
+      binding = reference;
+      resolve = within;
+      method = undefined;
+    }
+    return { binding, file };
   }
   async function constructorWrittenByConsumer(declaration: t.ClassDeclaration, method: string,
-    file: string, local: SourceBindings, module: SourceBindings,
+    file: string, local: SourceBindings, module: SourceBindings, writeScope?: ClassWriteScope,
   ): Promise<boolean> {
     for (const scope of [local, module]) {
       for (const name of scope.writes.constructorWrites(method)) {
         const reference = constructorReference(name, scope, module);
+        if (reference?.kind === "limit" && writeScope) {return true;}
         if (reference?.kind !== "class" && reference?.kind !== "import") {continue;}
-        const target = await localClass(reference, file, method);
-        if (target.binding?.kind === "class" && target.binding.declaration === declaration) {return true;}
+        const { binding } = await localClass(reference, file, method, resolveExport, writeScope);
+        if (binding?.kind === "limit" || binding?.kind === "class" && binding.declaration === declaration) {return true;}
       }
     }
     return false;
@@ -636,9 +664,8 @@ function bodyCallInspector(
     if (resolve) {resolversByChain.set(chain, resolve);}
     return resolve;
   }
-  async function methodWrittenInChain(proof: ConstructorProof, method: string, consumerFile: string, charge: () => void): Promise<boolean> {
-    const files = new Set([...proof.files, consumerFile]);
-    let resolve: ReturnType<typeof importedHandlerResolver> | undefined;
+  async function methodWrittenInChain(proof: ConstructorProof, method: string, writeScope: ClassWriteScope): Promise<boolean> {
+    const { files, charge } = writeScope;
 
     async function writesMethod(file: string, source: SourceScope): Promise<boolean> {
       const writes = constructorWritesIn(source.program, source.bindings);
@@ -647,10 +674,11 @@ function bodyCallInspector(
         charge();
         if (!writes.hasConstructorWrite(name, method)) {continue;}
         const reference = constructorReference(name, scope, scope);
+        if (reference?.kind === "limit") {return true;}
         if (reference?.kind !== "class" && reference?.kind !== "import") {continue;}
-        if (reference.kind === "import" && !(resolve ??= chainResolver(files))) {continue;}
-        const { binding } = await localClass(reference, file, undefined, resolve);
-        if (binding?.kind === "class" && binding.declaration === proof.declaration) {return true;}
+        if (reference.kind === "import" && !(writeScope.resolve ??= chainResolver(files))) {continue;}
+        const { binding } = await localClass(reference, file, undefined, writeScope.resolve, writeScope);
+        if (binding?.kind === "limit" || binding?.kind === "class" && binding.declaration === proof.declaration) {return true;}
       }
       return false;
     }
@@ -805,17 +833,20 @@ function bodyCallInspector(
         initializer: provided.initializer, binding: constructorBinding(provided.constructor, target.name, provided.local, provided.module),
       } : newReceiver(target.object, target.name, local, receiverScope, call);
       if (!receiver) {continue;}
+      let writeScope: ClassWriteScope | undefined;
       if (plain) {
         const proof = provided ? provided.verified : await provenConstruction(receiver.initializer);
-        if (!proof || await methodWrittenInChain(proof, target.name, bodyFile, plain.charge)) {continue;}
+        if (!proof) {continue;}
+        writeScope = { files: new Set([...proof.files, bodyFile]), charge: plain.charge };
+        if (await methodWrittenInChain(proof, target.name, writeScope)) {continue;}
       }
       const { binding, file } = await localClass(receiver.binding, provided ? provided.file : bodyFile, target.name);
       if (binding?.kind !== "class") {continue;}
       const { declaration } = binding;
-      if (provided && await constructorWrittenByConsumer(declaration, target.name, bodyFile, local, module)) {continue;}
+      if (provided && await constructorWrittenByConsumer(declaration, target.name, bodyFile, local, module, writeScope)) {continue;}
       let replaced = false;
       for (const writer of scope?.constructorWrites ?? constructorWrites ?? []) {
-        if (await constructorWrittenByConsumer(declaration, target.name, writer.file, writer.local, writer.owner)) {replaced = true; break;}
+        if (await constructorWrittenByConsumer(declaration, target.name, writer.file, writer.local, writer.owner, writeScope)) {replaced = true; break;}
       }
       if (replaced) {continue;}
       const info = classInfo(declaration);

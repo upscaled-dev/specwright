@@ -113,12 +113,13 @@ export function bindDeclaration(bindings: Bindings, statement: t.Node): void {
     bind(bindings, statement.id.name, null);
   } else if (statement.type === "VariableDeclaration") {
     for (const { id, init } of statement.declarations) {
-      if (statement.kind === "const" && id.type === "Identifier" && init?.type === "NewExpression") {
-        bind(bindings, id.name, { kind: "instance", initializer: init });
-      } else if (statement.kind === "const" && id.type === "Identifier" && init?.type === "Identifier") {
-        bind(bindings, id.name, { kind: "alias", name: init.name });
-      } else {
+      if (statement.kind !== "const" || id.type !== "Identifier") {
         blockPattern(bindings, id);
+      } else if (init?.type === "NewExpression") {
+        bind(bindings, id.name, { kind: "instance", initializer: init });
+      } else {
+        const target = init && bareTarget(init);
+        bind(bindings, id.name, target?.type === "Identifier" ? { kind: "alias", name: target.name } : null);
       }
     }
   }
@@ -440,11 +441,11 @@ export function classBindingWrites(root: t.Node, bindings: Bindings): BodyWrites
       case "TSModuleDeclaration": return node.id.type === "Identifier" && !node.declare && !node.global;
       default: return false;
     }
-  });
+  }, bindings);
   return writes;
 }
 
-function visitBodyWrites(root: t.Node, write: WriteVisitor, entersBody?: (node: t.Node) => boolean): void {
+function visitBodyWrites(root: t.Node, write: WriteVisitor, entersBody?: (node: t.Node) => boolean, classBindings?: Bindings): void {
   const shadowed = new Set<string>();
   const isBoundary = (node: t.Node) => introducesScope(node) || entersBody?.(node);
   function* scopeNodes(scope: t.Node, children: Map<t.Node, ReadonlySet<t.Node> | undefined>, outside?: ReadonlySet<t.Node>) {
@@ -467,9 +468,12 @@ function visitBodyWrites(root: t.Node, write: WriteVisitor, entersBody?: (node: 
     const declarations: Bindings = new Map();
     const writesHere: [pattern: t.Node, source: t.Node][] = [];
     const callback = "params" in scope && "body" in scope ? scope : undefined;
+    const binding = scope.type === "ClassDeclaration" && scope.id && classBindings?.get(scope.id.name);
+    // The name inside a tracked class declaration still refers to that class.
+    const trackedClass = binding && binding.kind === "class" && binding.declaration === scope;
     if ((scope.type === "FunctionDeclaration" || scope.type === "FunctionExpression" || scope.type === "TSModuleDeclaration"
       || scope.type === "ClassDeclaration" || scope.type === "ClassExpression") && scope.id?.type === "Identifier") {
-      bind(declarations, scope.id.name, null);
+      if (!trackedClass) {bind(declarations, scope.id.name, null);}
     }
     if (callback) {
       for (const param of callback.params) {blockPattern(declarations, param);}
@@ -493,7 +497,7 @@ function visitBodyWrites(root: t.Node, write: WriteVisitor, entersBody?: (node: 
         if (root.type === "Program") {
           for (const { id } of node.declarations) {writesHere.push([id, node]);}
         }
-      } else if (scope !== root) {
+      } else if (scope !== root && (node !== scope || !trackedClass)) {
         if (node.type === "CatchClause" && node.param) {blockPattern(declarations, node.param);}
         else {bindDeclaration(declarations, node);}
       }

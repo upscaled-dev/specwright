@@ -994,6 +994,30 @@ async function selectMapNode(ui: Awaited<ReturnType<typeof mount>>, title: strin
   await ui.click("#results button");
 }
 
+async function selectMapRow(ui: Awaited<ReturnType<typeof mount>>, section: string, title: string) {
+  const row = [...ui.find(section).querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+  expect(row, `Expected ${title} in ${section}`).toBeDefined();
+  await ui.click(`${section} [data-node="${row!.dataset["node"]}"]`);
+  expect(ui.find("#title").textContent).toBe(title);
+}
+
+async function selectMapTest(ui: Awaited<ReturnType<typeof mount>>, title: string) {
+  await ui.click("#example");
+  await selectMapRow(ui, "#results", title);
+}
+
+function mapSourceExpectation(ui: Awaited<ReturnType<typeof mount>>) {
+  const openSource = mockSavedDocuments();
+  const opened = vi.spyOn(vscode.window, "showTextDocument");
+  return async (file: string, start: [number, number], end: [number, number]) => {
+    await ui.click("#source");
+    const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
+    expect(openSource).toHaveBeenLastCalledWith(expectedUri);
+    expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
+      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(...start, ...end) });
+  };
+}
+
 it.each([
   ["independent", ["Return"]], ["derived", ["Sale", "Return"]], ["shared", ["Sale", "Combo sale", "Combo return"]],
 ])("shows the fixture's callers through Used by with %s feature bindings", async (layout, callers) => {
@@ -1537,27 +1561,10 @@ it("follows Playwright fixture and hook calls from the bundled picker and scopes
   expect(ui.find("#scan-gaps-list").textContent).toContain("tests/fake.spec.ts");
   expect(ui.find("#scan-gaps-list").textContent).toContain("override could not be verified");
 
-  const openSource = mockSavedDocuments();
-  const opened = vi.spyOn(vscode.window, "showTextDocument");
-  const expectSource = async (file: string, start: [number, number], end: [number, number]) => {
-    await ui.click("#source");
-    const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
-    expect(openSource).toHaveBeenLastCalledWith(expectedUri);
-    expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
-      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(...start, ...end) });
-  };
-  const choose = async (selector: string, title: string) => {
-    const row = [...ui.find(selector).querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
-    expect(row).toBeDefined();
-    await ui.click(`${selector} [data-node="${row!.dataset["node"]}"]`);
-  };
-  const selectTest = async (title: string) => {
-    await ui.click("#example");
-    await choose("#results", title);
-  };
-  await selectTest("Retail › Refund");
+  const expectSource = mapSourceExpectation(ui);
+  await selectMapTest(ui, "Retail › Refund");
   await expectSource("tests/checkout.spec.ts", [4, declarations.indexOf("check('Refund'")], [4, declarations.length - 1]);
-  await selectTest("Retail › Visa");
+  await selectMapTest(ui, "Retail › Visa");
   expect(ui.find("#setup").textContent).toMatch(/beforeAll.*Open cart.*afterEach.*afterAll|beforeAll.*afterAll.*Open cart.*afterEach/);
   expect(ui.find("#setup").textContent).toContain("cart");
   expect(ui.find("#setup").textContent).not.toContain("Checkout.pay");
@@ -1565,30 +1572,102 @@ it("follows Playwright fixture and hook calls from the bundled picker and scopes
   expect(canvas()).toContain("Direct calls");
   expect(canvas()).toContain("Hooks and fixtures");
   expect(canvas()).toContain("POST /payments");
-  await choose("#setup", "cart");
+  await selectMapRow(ui, "#setup", "cart");
   await expectSource("tests/fixture.ts", [2, fixture.split("\n")[2]!.indexOf("cart")], [2, fixture.split("\n")[2]!.indexOf("cart") + 4]);
   expect(ui.find("#related").textContent).toContain("GET /seed");
-  await choose("#setup", "Open cart");
+  await selectMapRow(ui, "#setup", "Open cart");
   const hook = spec.split("\n")[5]!;
   await expectSource("tests/checkout.spec.ts", [5, 2], [5, hook.length - 1]);
-  await choose("#related", "Checkout.open");
-  await choose("#related", "GET /open");
+  await selectMapRow(ui, "#related", "Checkout.open");
+  await selectMapRow(ui, "#related", "GET /open");
   await ui.click("#usage");
   await ui.click("#all-usage");
   expect(ui.find("#results").textContent).toContain("Retail › Visa");
   expect(ui.find("#results").textContent).toContain("Retail › Refund");
   expect(ui.find("#results").textContent).not.toMatch(/Mock|Outside/);
-  await selectTest("Outside");
+  await selectMapTest(ui, "Outside");
   expect(canvas()).toContain("Checkout.open");
   expect(canvas()).toContain("GET /start");
   expect(canvas()).toContain("GET /end");
   expect(canvas()).not.toMatch(/GET \/open|\/finish|\/seed|Open cart/);
-  await selectTest("Retail › Override › Mock");
+  await selectMapTest(ui, "Retail › Override › Mock");
   expect(canvas()).toContain("Open cart");
   expect(canvas()).not.toMatch(/Checkout\.open|Checkout\.pay|\/payments|\/seed/);
   expect(ui.find("#setup").textContent).not.toContain("Fixtures not read");
   const mock = spec.split("\n")[7]!;
   await expectSource("tests/checkout.spec.ts", [7, mock.indexOf("check('Mock'")], [7, mock.indexOf("cart.pay());") + "cart.pay())".length]);
+});
+
+it("follows the runnable catalog preview from Scan paths to precise sources and scoped callers", async () => {
+  const spec = "tests/catalog.spec.ts";
+  const fixtures = "tests/catalog.fixtures.ts";
+  const client = "tests/catalog-client.ts";
+  const preview = path.resolve(__dirname, "../../../examples/standard-playwright");
+  await setupFiles(Object.fromEntries(await Promise.all(
+    [spec, fixtures, client, "tests/specwright-testing.spec.ts"].map(async file =>
+      [file, await fs.readFile(path.join(preview, file), "utf8")]),
+  )));
+  const ui = await scanSavedPlaywrightTests();
+  const expectSource = mapSourceExpectation(ui);
+  const expectCallers = async (request: string, expected: string[]) => {
+    await ui.click("#usage");
+    expect(ui.find("#heading").textContent).toBe(`Used by · ${request}`);
+    await ui.click("#all-usage");
+    const callers = [...ui.find("#results").querySelectorAll("button span")].map(row => row.textContent);
+    expect(callers.sort()).toEqual(expected.sort());
+  };
+  const product = "Catalog › reads a product";
+  const availability = "Catalog › checks product availability";
+  const archive = "Archived catalog › reads an archived product";
+
+  await selectMapTest(ui, product);
+  await expectSource(spec, [17, 2], [21, 4]);
+  await selectMapRow(ui, "#setup", "Catalog is ready");
+  await expectSource(spec, [11, 2], [15, 4]);
+  await selectMapRow(ui, "#related", "GET /catalog/ready");
+  await expectSource(spec, [12, 27], [12, 38]);
+  await expectCallers("GET /catalog/ready", [product, availability]);
+  await selectMapRow(ui, "#results", product);
+  await selectMapRow(ui, "#setup", "catalog");
+  await expectSource(fixtures, [36, 2], [36, 9]);
+  await selectMapRow(ui, "#related", "CatalogClient");
+  await expectSource(client, [2, 13], [2, 26]);
+  await selectMapTest(ui, product);
+  await selectMapRow(ui, "#related", "CatalogClient.product");
+  await expectSource(client, [5, 2], [5, 9]);
+  await selectMapRow(ui, "#related", "GET /catalog/product");
+  await expectSource(client, [6, 11], [6, 27]);
+  await expectCallers("GET /catalog/product", [product]);
+
+  await selectMapTest(ui, availability);
+  await expectSource(spec, [23, 2], [27, 4]);
+  await selectMapRow(ui, "#related", "CatalogClient.availability");
+  await expectSource(client, [9, 2], [9, 14]);
+  await selectMapRow(ui, "#related", "GET /catalog/availability");
+  await expectSource(client, [10, 11], [10, 27]);
+  await expectCallers("GET /catalog/availability", [availability]);
+
+  await selectMapTest(ui, archive);
+  await expectSource(spec, [31, 2], [39, 4]);
+  expect(ui.find("#canvas").textContent).not.toMatch(/Catalog is ready|GET \/catalog\//);
+  await selectMapRow(ui, "#setup", "catalog");
+  await expectSource(spec, [5, 2], [5, 9]);
+  const classes = [...ui.find("#related").querySelectorAll("button")].map(row => row.querySelector("span")?.textContent);
+  expect(classes).toEqual(["ArchivedCatalogClient"]);
+  await selectMapRow(ui, "#related", "ArchivedCatalogClient");
+  await expectSource(client, [14, 13], [14, 34]);
+  await selectMapTest(ui, archive);
+  await selectMapRow(ui, "#related", "ArchivedCatalogClient.product");
+  await expectSource(client, [17, 2], [17, 9]);
+  await selectMapRow(ui, "#related", "GET /archive/product");
+  await expectSource(client, [18, 11], [18, 27]);
+  await expectCallers("GET /archive/product", [archive]);
+  await selectMapRow(ui, "#results", archive);
+  await selectMapRow(ui, "#related", "ArchivedCatalogClient.availability");
+  await expectSource(client, [21, 2], [21, 14]);
+  await selectMapRow(ui, "#related", "GET /archive/availability");
+  await expectSource(client, [22, 11], [22, 27]);
+  await expectCallers("GET /archive/availability", [archive]);
 });
 
 it("follows a Playwright hook's class construction from the bundled map to its declaration and callers", async () => {
@@ -1956,6 +2035,18 @@ it("keeps the Playwright class link and withholds an overwritten prototype metho
       "function configure() { ExportedPage.prototype.go = ExportedPage.prototype.status; } configure();",
       "export { ExportedPage };",
     ].join("\n"),
+    "pages/aliases.ts": [
+      "import { Page as Ledger } from './stable';",
+      "const Ref = Ledger;",
+      "export { Ledger as Original, Ref as Alias };",
+    ].join("\n"),
+    "pages/public.ts": [
+      "import { Alias as ImportedAlias, Original } from './aliases';",
+      "export { Original };",
+      "export const Ref = ImportedAlias;",
+    ].join("\n"),
+    "pages/static-method.ts": `${page.replace("class Page {", "export class Page { static redirect() { Page.prototype.go = Page.prototype.status; }")}\nPage.redirect();`,
+    "pages/static-field.ts": page.replace("class Page {", "export class Page { static redirected = (Page.prototype.go = Page.prototype.status);"),
     "tests/alias.spec.ts": [
       "import { test } from '@playwright/test';",
       "import { Page as Client } from '../pages/stable';",
@@ -1988,6 +2079,47 @@ it("keeps the Playwright class link and withholds an overwritten prototype metho
       "test('Consumer replacement', ({cart}) => cart.go());",
       "test('Consumer other method', ({cart}) => cart.status());",
     ].join("\n"),
+    "tests/public-fixture.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Original } from '../pages/public';",
+      "export const test = base.extend({ cart: ({request}, use) => use(new Original(request)) });",
+    ].join("\n"),
+    "tests/public-consumer.spec.ts": [
+      "import { test } from './public-fixture';",
+      "import { Ref as WriteRef } from '../pages/public';",
+      "WriteRef.prototype.go = WriteRef.prototype.status;",
+      "test('Named const re-export replacement', ({cart}) => cart.go());",
+      "test('Re-export other method', ({cart}) => cart.status());",
+    ].join("\n"),
+    "tests/typed-const.spec.ts": [
+      "import { test } from './public-fixture';",
+      "import { Original } from '../pages/public';",
+      "const Ref = Original as typeof Original;",
+      "Ref.prototype.go = Ref.prototype.status;",
+      "test('Type assertion replacement', ({cart}) => cart.go());",
+    ].join("\n"),
+    "tests/body-const.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Original, Ref as ImportedAlias } from '../pages/public';",
+      "test('Body replacement', ({request}) => {",
+      "  const Ref = Original satisfies typeof Original;",
+      "  Ref.prototype.go = Ref.prototype.status;",
+      "  return new Original(request).go();",
+      "});",
+      "test('Body re-export replacement', ({request}) => {",
+      "  const Ref = ImportedAlias;",
+      "  Ref.prototype.go = Ref.prototype.status;",
+      "  return new Original(request).go();",
+      "});",
+    ].join("\n"),
+    "tests/static.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Page as WithMethod } from '../pages/static-method';",
+      "import { Page as WithField } from '../pages/static-field';",
+      "test('Static method replacement', ({request}) => new WithMethod(request).go());",
+      "test('Static field replacement', ({request}) => new WithField(request).go());",
+      "test('Static other method', ({request}) => new WithMethod(request).status());",
+    ].join("\n"),
     "tests/imported.spec.ts": [
       "import { test } from '@playwright/test';",
       "import { Page as Client } from '../pages/replaced';",
@@ -2003,6 +2135,7 @@ it("keeps the Playwright class link and withholds an overwritten prototype metho
     "tests/shadow.spec.ts": [
       "import { test } from '@playwright/test';", page, stub,
       "function useMock(Page: typeof Stub) { Page.prototype.go = Stub.prototype.go; } useMock(Stub);",
+      "const Local = class Page { static redirect() { Page.prototype.go = Stub.prototype.go; } }; Local.redirect();",
       "test('Shadowed write', ({request}) => new Page(request).go());",
     ].join("\n"),
   });
@@ -2010,18 +2143,17 @@ it("keeps the Playwright class link and withholds an overwritten prototype metho
 
   for (const title of ["Imported replacement", "Local replacement", "Fixture replacement", "Alias replacement",
     "Constant alias replacement", "Re-export replacement", "Consumer replacement",
-    "Other method", "Alias other method", "Consumer other method", "Shadowed write"]) {
-    await ui.click("#example");
-    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
-    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
-    expect(ui.find("#title").textContent).toBe(title);
+    "Named const re-export replacement", "Type assertion replacement", "Body replacement", "Body re-export replacement",
+    "Static method replacement", "Static field replacement",
+    "Other method", "Alias other method", "Consumer other method", "Re-export other method", "Static other method", "Shadowed write"]) {
+    await selectMapTest(ui, title);
     const cards = ui.find("#canvas").querySelectorAll("g[data-node^='class:'], g[data-node^='method:'], g[data-node^='request:']");
     const targets = [...cards].map(card => card.querySelector("title")?.textContent?.split(" · ")[0]).sort();
     if (title.endsWith("other method") || title === "Other method") {expect(targets).toEqual(["GET /status", "Page", "Page.status"]);}
     else if (title === "Shadowed write") {expect(targets).toEqual(["GET /production", "Page", "Page.go"]);}
     else {
-      expect(targets).toEqual(["Page"]);
-      expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+      expect(targets, title).toEqual(["Page"]);
+      expect(ui.find("#call-gaps").textContent, title).toMatch(/Incomplete call analysis · [1-9]\d* unresolved calls? or reads?/);
     }
   }
   await ui.click("#related [data-node^='method:']");
@@ -2031,6 +2163,63 @@ it("keeps the Playwright class link and withholds an overwritten prototype metho
   await ui.click("#all-usage");
   expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
   expect(ui.find("#results").textContent).toContain("Shadowed write");
+});
+
+it.each([
+  ["modules", 31, "Ledger"], ["modules", 32, "Ledger"], ["modules", 33, "Ledger"],
+  ["aliases", 31, "Ledger"], ["aliases", 32, "Ledger"], ["aliases", 33, "Ledger"],
+  ["continued module imports", 32, "Ledger"],
+  ["modules", 32, "Different"], ["aliases", 32, "Different"],
+])("scopes overwritten method evidence at the limit of %s (%i) with a write to %s", async (kind, depth, target) => {
+  const barrels = kind === "aliases" ? 0 : depth - 1;
+  const entry = barrels ? "barrel0" : "ledger";
+  const files = Object.fromEntries(Array.from({ length: barrels }, (_, index) => {
+    const next = index + 1 < barrels ? `barrel${index + 1}` : "ledger";
+    return [`pages/barrel${index}.ts`, `export { Original, Ref } from './${next}';`];
+  }));
+  const aliasSource = target === "Different" ? "Different" : "Original";
+  const aliases = kind === "aliases" ? Array.from({ length: depth }, (_, index) =>
+    `const Ref${index} = ${index ? `Ref${index - 1}` : aliasSource};`) : [];
+  const receiver = aliases.length ? `Ref${depth - 1}` : "Ref";
+  await setupFiles({
+    ...files,
+    "pages/ledger.ts": [
+      ...(kind === "continued module imports" ? ["import { Original as Redirect } from './barrel0';"] : []),
+      "export class Ledger { constructor(private request: APIRequestContext) {}",
+      "  buy() { return this.request.get('/buy'); }",
+      "  track() { return this.request.get('/track'); }",
+      "}",
+      ...(target === "Different" ? ["export class Different { buy() {} track() {} }"] : []),
+      `export const Ref = ${kind === "continued module imports" ? "Redirect" : target};`,
+      "export { Ledger as Original };",
+    ].join("\n"),
+    "tests/fixture.ts": [
+      "import { test as base } from '@playwright/test';",
+      `import { Original } from '../pages/${entry}';`,
+      "export const test = base.extend({ orders: ({request}, use) => use(new Original(request)) });",
+    ].join("\n"),
+    "tests/ledger.spec.ts": [
+      "import { test } from './fixture';",
+      `import { ${aliases.length ? aliasSource : "Ref"} } from '../pages/${entry}';`,
+      ...aliases,
+      `${receiver}.prototype.buy = ${receiver}.prototype.track;`,
+      "test('Buys the order', ({orders}) => orders.buy());",
+      "test('Tracks the order', ({orders}) => orders.track());",
+    ].join("\n"),
+  });
+
+  const ui = await scanSavedPlaywrightTests();
+  const canVerifyClass = kind !== "modules" || depth <= 32;
+  const keepsBuy = target === "Different";
+  await selectMapTest(ui, "Buys the order");
+  expect(ui.find("#related").textContent?.includes("Ledger.buy")).toBe(keepsBuy);
+  expect(ui.find("#canvas").textContent?.includes("GET /buy")).toBe(keepsBuy);
+  expect(ui.find("#canvas").querySelectorAll("g[data-node^='class:']")).toHaveLength(canVerifyClass ? 1 : 0);
+  if (keepsBuy) {expect(ui.find("#call-gaps").hidden).toBe(true);}
+  else {expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");}
+  await selectMapTest(ui, "Tracks the order");
+  expect(ui.find("#related").textContent?.includes("Ledger.track")).toBe(canVerifyClass);
+  expect(ui.find("#canvas").textContent?.includes("GET /track")).toBe(canVerifyClass);
 });
 
 it("requires a verified runtime constructor for Playwright fixture links, methods and resolved calls", async () => {

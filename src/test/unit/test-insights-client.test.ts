@@ -130,10 +130,16 @@ if (process.env.SPECWRIGHT_CASE_ORDERS) {
     expect(reopened("#cases").textContent).toMatch(/approve.*us\.config\.cjs.*Passed.*Limited history/u);
     expect(reopened("#cases").textContent).not.toContain("Passing again");
     expect(reopened("#ranking").textContent).toContain("2 of 2");
+    const scope = reopened("#scope");
+    // A duplicate refresh can show the same totals, so wait for the next render.
+    const previousScope = scope.firstChild;
     picker.mockResolvedValueOnce([files[0]!]);
     reopened("#import").click();
-    await vi.waitFor(() => expect(info).toHaveBeenLastCalledWith(expect.stringContaining("skipped 1 duplicate")));
-    expect(reopened("#scope").textContent).toContain("3 runs · 11 results");
+    await vi.waitFor(() => {
+      expect(scope.firstChild).not.toBe(previousScope);
+      expect(scope.textContent).toMatch(/ · 3 runs · 11 results$/u);
+    });
+    expect(info).toHaveBeenLastCalledWith(expect.stringContaining("skipped 1 duplicate"));
     const storage = path.join(directory, "test-insights", "v1");
     const saved = await fs.readdir(storage);
     expect(saved).toHaveLength(3);

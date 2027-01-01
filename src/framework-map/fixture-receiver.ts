@@ -1,7 +1,7 @@
 import type * as t from "@babel/types";
 import type { MapNode } from "../webview/framework-map-protocol";
 import { bareTarget, bodyWrites, handlerBindings, inCurrentBody, type Bindings, type SourceBindings, type SourceCallable } from "./bindings";
-import { syntax } from "./handlers";
+import { referenceResolutionLimit, syntax } from "./handlers";
 import { member } from "./registrations";
 
 export function fixtureUse(handler: SourceCallable, bindings: Bindings) {
@@ -56,13 +56,13 @@ export function stableFixtureReceivers(
 
 export function constructorReference(name: string, local: SourceBindings, module: SourceBindings) {
   let scope = local;
-  for (let depth = 0; depth < 32; depth++) {
+  for (let depth = 0; depth <= 32; depth++) {
     if (!scope.bindings.has(name)) {scope = module;}
     const binding = scope.bindings.get(name);
     if (binding?.kind !== "alias") {return binding ?? null;}
     name = binding.name;
   }
-  return null;
+  return referenceResolutionLimit;
 }
 
 export type ConstructorWrite = { local: SourceBindings; owner: SourceBindings; file: string; enclosing: readonly SourceBindings[] };
@@ -70,7 +70,7 @@ export type ConstructorWrite = { local: SourceBindings; owner: SourceBindings; f
 export function constructorWrite(local: SourceBindings, owner: SourceBindings, file: string, enclosing: readonly SourceBindings[] = []): ConstructorWrite | undefined {
   for (const name of local.writes.constructorWrites()) {
     const binding = constructorReference(name, local, owner);
-    if (binding?.kind === "class" || binding?.kind === "import") {return { local, owner, file, enclosing };}
+    if (binding?.kind === "class" || binding?.kind === "import" || binding?.kind === "limit") {return { local, owner, file, enclosing };}
   }
   return undefined;
 }

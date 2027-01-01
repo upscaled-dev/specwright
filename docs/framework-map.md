@@ -15,13 +15,20 @@ Calls after a fixture's `use(...)` appear when the map can still verify them dur
 
 A **Class** link identifies the source declaration of a class constructed with a direct `new ClassName(...)` in a test, hook or fixture. The declaration can be at module scope or directly inside that callback. The map follows named relative imports and supported re-exports through runtime source files. A binding from an enclosing suite or an assignment that may replace the constructor leaves the construction unresolved. The class appears under the body that constructs it. Constructor internals, inherited members and dynamic calls can still appear as unresolved calls or reads.
 
-The map checks for prototype writes in the class declaration file, the resolved re-export chain, the file that constructs the class, and the file that calls its method. It follows named imports and module-level `const` aliases in those files. A write that can replace a method leaves that call unresolved.
+The map checks for prototype writes in the class declaration file, the resolved re-export chain, the file that constructs the class, and the file that calls its method. It follows named imports and module-level `const` aliases, including their named exports within that chain, for up to 32 module hops or local alias hops. Writes through the class name inside its own declaration also count. A possible replacement or an exhausted write lookup leaves the method call unresolved.
 
 The count is the number of source declarations. In a simple `for (const … of …)` block, a test declaration appears once. A title the scanner cannot read literally in that loop appears as **Dynamic test title**.
 
 Check **Incomplete analysis** for files containing unsupported declarations or unreadable source, including when the scan finds no supported tests. Wrappers, dynamic titles and automatic fixture options, optional calls, modifiers such as `test.only`, imported hook registrations, unresolved `test.use` overrides and shadowed or reassigned bindings can leave gaps. The inspector reports unresolved calls and skipped callback bodies, such as those inside `test.step`. The scanner leaves project modules and configuration unevaluated.
 
 Playwright Test maps are live only. Storage, exports and Impact Analysis are unavailable for these maps. Choose **Gherkin** in **Scan paths** to scan feature paths, or **Scan folder** to return to the full Gherkin map. To check which cases can run through Specwright, see [Run and stop a standard Playwright case](runs.md#run-and-stop-a-standard-playwright-case).
+
+### Follow the catalog preview
+
+1. Open **Specwright BDD → Automation → Framework Map** in the preview window. Choose **Scan paths → Playwright Test**, enter `tests` and click **Scan selected paths**. [Open the repository preview](runs.md#preview-standard-playwright-from-this-repository)
+2. In the test picker, select **Catalog › reads a product** and click its source location. Under **Hooks and fixtures**, open **Catalog is ready** and follow **GET /catalog/ready**. Click the request's source location, then choose **Used by → Browse all usages**. Both **Catalog** cases appear.
+3. Return to **Catalog › reads a product**. Under **Hooks and fixtures**, open the `catalog` fixture and follow **CatalogClient** to its declaration. Under the test's **Direct calls**, open **CatalogClient.product** and follow **GET /catalog/product** to the client source. **Used by** lists only **Catalog › reads a product**. Follow the same route from **Catalog › checks product availability** to see **GET /catalog/availability** and its caller.
+4. In the test picker, select **Archived catalog › reads an archived product**. Its `catalog` fixture opens the override in the spec. Follow **ArchivedCatalogClient.product** to **GET /archive/product** and check **Used by**. Only the archived case appears. Its setup has no **Catalog is ready** hook, and its availability check uses **GET /archive/availability**. [Catalog spec](../examples/standard-playwright/tests/catalog.spec.ts)
 
 ## Scan part of a monorepo
 

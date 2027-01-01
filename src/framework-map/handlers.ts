@@ -225,6 +225,8 @@ export function handlerNode(file: string, { name, line, column }: HandlerSite): 
   return { type: "Handler", id: `handler:${file}:${line}:${column}`, file, title: frameworkMapLabel(name), line };
 }
 
+export const referenceResolutionLimit = { kind: "limit" } as const;
+
 export function importedHandlerResolver(
   loadExports: (file: string) => Promise<ReadonlyMap<string, ExportTarget> | undefined>,
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
@@ -232,7 +234,7 @@ export function importedHandlerResolver(
 ) {
   type Match = { node: MapNode; name: string; span: HandlerSpan; route: readonly { file: string; name: string }[] };
   // null marks an unread part of a relative import chain; undefined is a readable miss.
-  type Lookup = Match | null | undefined;
+  type Lookup = Match | typeof referenceResolutionLimit | null | undefined;
   const bindings = new WeakMap<NamedImport, Lookup>();
   const modules = new Map<string, Map<string, Lookup>>();
   const resolve = async (origin: string, name: string): Promise<Lookup> => {
@@ -253,7 +255,7 @@ export function importedHandlerResolver(
       file = next;
       name = target.name;
     }
-    return null;
+    return referenceResolutionLimit;
   };
   const resolveBinding = async (binding: NamedImport, from: string): Promise<Lookup> => {
     const file = await resolveFile(binding.source, from);
@@ -263,10 +265,14 @@ export function importedHandlerResolver(
     if (!names.has(binding.name)) {names.set(binding.name, await resolve(file, binding.name));}
     return names.get(binding.name);
   };
-  const probe = async (binding: NamedImport, from: string): Promise<Lookup> => {
+  const bounded = async (binding: NamedImport, from: string): Promise<Lookup> => {
     if (!bindings.has(binding)) {bindings.set(binding, await resolveBinding(binding, from));}
     return bindings.get(binding);
   };
+  const probe = async (binding: NamedImport, from: string): Promise<Match | null | undefined> => {
+    const result = await bounded(binding, from);
+    return result && "kind" in result ? null : result;
+  };
   const match = async (binding: NamedImport, from: string): Promise<Match | undefined> => (await probe(binding, from)) ?? undefined;
-  return Object.assign(match, { probe });
+  return Object.assign(match, { probe, bounded });
 }

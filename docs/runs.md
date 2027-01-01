@@ -43,7 +43,7 @@ Specwright saves only verified results from completed runs. See [Test Insights](
 
 ### Preview standard Playwright from this repository
 
-Put a supported Node.js version on PATH for VS Code. From a fresh checkout, install the repository dependencies, compile the extension, and install the preview’s pinned Playwright package and Chromium headless shell.
+Put a supported Node.js version on PATH for VS Code. From a fresh checkout, install the repository dependencies, compile the extension, and install the preview’s pinned Playwright package. Install the Chromium headless shell to run the cart case.
 
 ```sh
 npm ci
@@ -54,8 +54,16 @@ npm --prefix examples/standard-playwright exec -- playwright install chromium --
 
 1. Open this repository in VS Code. In **Run and Debug**, start **Preview Standard Playwright**. The Extension Development Host opens the [preview folder](../examples/standard-playwright) as its workspace.
 2. In that trusted window, choose **Specwright BDD → Automation → Test Explorer**. Click **Load Playwright tests** in the Testing toolbar and confirm the preview folder and config.
-3. Expand **Specwright** and click **Run Playwright Test** beside **adds an item to the cart**. In **Test Results**, confirm it passed. This case uses Chromium to check a cart on a page created by the test. The two manifest checks run without a browser. All three cases run offline after setup.
+3. Expand **Specwright** and click **Run Playwright Test** beside **adds an item to the cart**. In **Test Results**, confirm it passed. This case uses Chromium to check a cart on a page created by the test. The two manifest checks also have **Run Playwright Test** and run without a browser.
 4. To try Debug, open the cart spec and set a breakpoint on the line that awaits `page.getByRole("button", { name: "Add item to cart" }).click()`. Click **Debug Playwright Test** beside the cart case. At the breakpoint, inspect the cart state or continue to the verified result.
+
+The **Catalog** and **Archived catalog** cases appear as **Read-only** in Testing. Use **Open Playwright Source** to inspect their declarations and **Framework Map** to follow their fixture, hook and request calls. [Follow the catalog preview](framework-map.md#follow-the-catalog-preview)
+
+Run the three catalog cases from the repository root with the preview's pinned Playwright CLI. These cases use Playwright's `request` fixture and a local HTTP server on an ephemeral loopback port. They need neither a browser nor an external service.
+
+```sh
+npm --prefix examples/standard-playwright test -- catalog.spec.ts
+```
 
 ## Before you run
 
