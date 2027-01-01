@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Open **Specwright BDD > Automation > Test Explorer**, then choose **Load Playwright tests** in the Testing toolbar. Collection requires Node.js on PATH and one trusted local folder with TypeScript tests, a root TypeScript Playwright config and local Playwright Test 1.64.0. It is limited to 30 seconds and 1,024 cases across projects and repeats. Use **Open Playwright Source** to open a case declaration.
+- In **Testing**, use **Run Playwright Test** or **Debug Playwright Test** for one eligible `.spec.ts` case and **Cancel Test Run** to stop it. Execution requires an isolated CommonJS-mode TypeScript config and a supported Node.js version on arm64 macOS or Linux. [Execution requirements](docs/playwright-execution-safety.md#supported-inputs)
+- Review verified outcomes and retries in **Test Insights**. For a final failure, right-click the case in **Testing** and choose **Open Defects** to review its draft and source.
+- In **Framework Map > Scan paths**, choose **Playwright Test** to scan saved source offline. Follow supported hooks, fixtures, classes, methods and API requests to their source. **Used by** lists verified callers.
+
+### Fixed
+
+- Keep automatic Playwright BDD fixtures visible in focused scenario maps and leave uncertain fixture method and request links unresolved.
+- Keep imported Playwright case histories separate by config, source layout and full title, including leading and trailing spaces. Results without comparable history still contribute to run totals.
+
 ## [0.16.0] - 2026-12-30
 
 ### Added
