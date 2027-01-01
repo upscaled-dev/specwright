@@ -257,14 +257,14 @@ export function newReceiver(
   return { initializer: binding.initializer, binding: constructorBinding(binding.initializer.callee.name, method, local, module, fromLocal) };
 }
 
-export function constructorBinding(name: string, method: string, local: SourceBindings, module: ReceiverScope, useLocal = true): Binding {
+export function constructorBinding(name: string, method: string | undefined, local: SourceBindings, module: ReceiverScope, useLocal = true): Binding {
   const localName = local.bindings.has(name);
   const fromLocal = useLocal && localName;
   if ((!localName || fromLocal) && local.writes.hasConstructorWrite(name, method)) {return null;}
   return fromLocal ? local.bindings.get(name) ?? null : importedClassBinding(module, name, method);
 }
 
-export function importedClassBinding(module: ReceiverScope, name: string, method: string): Binding {
+export function importedClassBinding(module: ReceiverScope, name: string, method?: string): Binding {
   return module.writes.hasConstructorWrite(name, method) ? null : module.bindings.get(name) ?? null;
 }
 
@@ -282,9 +282,18 @@ class BodyWrites {
   private readonly names = new Set<string>();
   private readonly members = new Map<string, Set<string | undefined>>();
 
+  constructor(private readonly classBindings?: Bindings) {}
+
+  private tracks(name: string, shadowed: ReadonlySet<string>, member = false): boolean {
+    if (shadowed.has(name)) {return false;}
+    if (!this.classBindings) {return true;}
+    const binding = this.classBindings.get(name);
+    return binding?.kind === "class" || member && (binding?.kind === "import" || binding?.kind === "alias");
+  }
+
   public add(target: t.Identifier | t.MemberExpression, shadowed: ReadonlySet<string>): void {
     if (target.type === "Identifier") {
-      if (!shadowed.has(target.name)) {this.names.add(target.name);}
+      if (this.tracks(target.name, shadowed)) {this.names.add(target.name);}
       return;
     }
     const object = bareTarget(target.object);
@@ -297,7 +306,7 @@ class BodyWrites {
       if (key !== undefined && key !== relevant) {return;}
       path = relevant;
     }
-    if (!root || shadowed.has(root)) {return;}
+    if (!root || !this.tracks(root, shadowed, true)) {return;}
     const key = path ? `${root}.${path}` : root;
     let names = this.members.get(key);
     if (!names) {this.members.set(key, names = new Set());}
@@ -313,8 +322,8 @@ class BodyWrites {
     return this.hasName(object) || names?.has(undefined) === true || names?.has(member) === true;
   }
 
-  public hasConstructorWrite(name: string, method: string): boolean {
-    return this.hasMember(name, "prototype") || this.hasMember(`${name}.prototype`, method);
+  public hasConstructorWrite(name: string, method?: string): boolean {
+    return method === undefined ? this.hasName(name) : this.hasMember(name, "prototype") || this.hasMember(`${name}.prototype`, method);
   }
 
   public *constructorWrites(method?: string): Iterable<string> {
@@ -331,6 +340,22 @@ class BodyWrites {
 function introducesScope(node: t.Node): boolean {
   return node.type === "BlockStatement" || node.type === "CatchClause" || node.type === "SwitchStatement"
     || node.type === "ForStatement" || node.type === "ForInStatement" || node.type === "ForOfStatement";
+}
+
+// These expressions run before entering the scope of a method, class or switch body.
+function expressionsOutsideScope(node: t.Node): ReadonlySet<t.Node> | undefined {
+  if (node.type === "SwitchStatement") {return new Set([node.discriminant]);}
+  const key = "computed" in node && node.computed && "key" in node ? node.key : undefined;
+  const decorators = "decorators" in node ? node.decorators : undefined;
+  let expressions = decorators?.length ? new Set<t.Node>(decorators) : undefined;
+  if (key) {(expressions ??= new Set()).add(key);}
+  if ("params" in node) {
+    for (const parameter of node.params) {
+      const decorators = "decorators" in parameter ? parameter.decorators : undefined;
+      for (const decorator of decorators ?? []) {(expressions ??= new Set()).add(decorator);}
+    }
+  }
+  return expressions;
 }
 
 type RequestInjection = { assignment: t.AssignmentExpression; member: t.MemberExpression; parameter: string };
@@ -400,28 +425,65 @@ export function visitMemberWrites(program: t.Program, callbacks: ReadonlySet<t.N
   visit: (target: t.MemberExpression, shadowed: ReadonlySet<string>) => void): void {
   visitBodyWrites(program, (target, shadowed) => {
     if (target.type === "MemberExpression") {visit(target, shadowed);}
-  }, callbacks);
+  }, node => callbacks.has(node));
 }
 
-function visitBodyWrites(root: t.Node, write: WriteVisitor, callbacks?: ReadonlySet<t.Node>): void {
+export function classBindingWrites(root: t.Node, bindings: Bindings): BodyWrites {
+  const writes = new BodyWrites(bindings);
+  if (![...bindings.values()].some(binding => binding?.kind === "class" || binding?.kind === "import" || binding?.kind === "alias")) {return writes;}
+  visitBodyWrites(root, (target, shadowed) => writes.add(target, shadowed), node => {
+    switch (node.type) {
+      case "FunctionDeclaration": case "FunctionExpression": case "ArrowFunctionExpression": case "ObjectMethod":
+      case "ClassDeclaration": case "ClassExpression": case "ClassMethod": case "ClassPrivateMethod": case "StaticBlock":
+      case "TSModuleBlock": case "WithStatement":
+        return true;
+      case "TSModuleDeclaration": return node.id.type === "Identifier" && !node.declare && !node.global;
+      default: return false;
+    }
+  });
+  return writes;
+}
+
+function visitBodyWrites(root: t.Node, write: WriteVisitor, entersBody?: (node: t.Node) => boolean): void {
   const shadowed = new Set<string>();
-  const isBoundary = (node: t.Node) => introducesScope(node) || callbacks?.has(node);
-  function visit(scope: t.Node, callbackBody = false): void {
-    const children: t.Node[] = [];
+  const isBoundary = (node: t.Node) => introducesScope(node) || entersBody?.(node);
+  function* scopeNodes(scope: t.Node, children: Map<t.Node, ReadonlySet<t.Node> | undefined>, outside?: ReadonlySet<t.Node>) {
+    const roots = [scope];
+    const descend = (node: t.Node) => !outside?.has(node) && (node === scope || inCurrentBody(node) && !isBoundary(node));
+    for (const branch of roots) {
+      for (const node of syntax(branch, descend)) {
+        if (outside?.has(node)) {continue;}
+        if (node !== scope && isBoundary(node)) {
+          const expressions = expressionsOutsideScope(node);
+          for (const expression of expressions ?? []) {roots.push(expression);}
+          children.set(node, expressions);
+        }
+        yield node;
+      }
+    }
+  }
+  function visit(scope: t.Node, callbackBody = false, outside?: ReadonlySet<t.Node>): void {
+    const children = new Map<t.Node, ReadonlySet<t.Node> | undefined>();
     const declarations: Bindings = new Map();
     const writesHere: [pattern: t.Node, source: t.Node][] = [];
-    const callback = scope.type === "ArrowFunctionExpression" || scope.type === "FunctionExpression" ? scope : undefined;
+    const callback = "params" in scope && "body" in scope ? scope : undefined;
+    if ((scope.type === "FunctionDeclaration" || scope.type === "FunctionExpression" || scope.type === "TSModuleDeclaration"
+      || scope.type === "ClassDeclaration" || scope.type === "ClassExpression") && scope.id?.type === "Identifier") {
+      bind(declarations, scope.id.name, null);
+    }
     if (callback) {
-      if (callback.type === "FunctionExpression" && callback.id) {bind(declarations, callback.id.name, null);}
       for (const param of callback.params) {blockPattern(declarations, param);}
     }
-    if (callbackBody) {
-      for (const node of syntax(scope, inCurrentBody)) {
+    if (callbackBody || scope.type === "StaticBlock" || scope.type === "TSModuleBlock") {
+      for (const node of syntax(scope, node => inCurrentBody(node) || node.type === "WithStatement")) {
         if (node.type === "VariableDeclaration" && node.kind === "var") {bindDeclaration(declarations, node);}
       }
     }
-    for (const node of syntax(scope, (node) => node === scope || (inCurrentBody(node) && !isBoundary(node)))) {
-      if (node !== scope && isBoundary(node)) {children.push(node); continue;}
+    for (const node of scopeNodes(scope, children, outside)) {
+      if (children.has(node)) {
+        if (scope !== root) {bindDeclaration(declarations, node);}
+        continue;
+      }
       if (node.type === "AssignmentExpression" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
         writesHere.push([node.left, node]);
       } else if (node.type === "UpdateExpression" || (node.type === "UnaryExpression" && node.operator === "delete")) {
@@ -443,7 +505,7 @@ function visitBodyWrites(root: t.Node, write: WriteVisitor, callbacks?: Readonly
         write(target, shadowed, source);
       }
     }
-    for (const child of children) {visit(child, child === callback?.body);}
+    for (const [child, expressions] of children) {visit(child, child === callback?.body, expressions);}
     for (const name of added) {shadowed.delete(name);}
   }
   visit(root);

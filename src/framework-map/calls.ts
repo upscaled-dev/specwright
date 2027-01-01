@@ -3,7 +3,7 @@ import type { ParserOptions } from "@babel/parser";
 import type * as t from "@babel/types";
 import type { ParsedStepDef } from "../providers/step-definition-provider";
 import type { LivePlaywrightGraph, MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { bodyWrites, classWrites, constructionMayInvoke, constructorBinding, fixtureNames, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
+import { bodyWrites, classBindingWrites, classWrites, constructionMayInvoke, constructorBinding, fixtureNames, handlerBindings, importedClassBinding, inCurrentBody, isInvocation, newReceiver,
   type Bindings, type InlineHandler, type SourceBindings, type SourceCallable, bareTarget, moduleScope, playwrightRequestParameter } from "./bindings";
 import { handlerNode, importedHandlerResolver, namedStepHandlers, relativeModuleCandidates, relativeModulePath, syntax, type HandlerSpan, type NamedHandler } from "./handlers";
 import type { SetupSourceMatches } from "./graph";
@@ -115,6 +115,8 @@ function isPlainField({ object, property, computed }: t.MemberExpression | t.Opt
       && (item.computed || item.key.type !== "Identifier" || item.key.name === property.name));
 }
 
+const sourceOrder = (a: t.Node, b: t.Node) => (a.start ?? 0) - (b.start ?? 0);
+
 function callSites({ body, params }: SourceCallable | t.ClassMethod) {
   const calls: (t.CallExpression | t.OptionalCallExpression)[] = [];
   const constructors = new Set<t.NewExpression>();
@@ -129,14 +131,14 @@ function callSites({ body, params }: SourceCallable | t.ClassMethod) {
       // Parameter expressions run before body bindings are available.
       if (isInvocation(node)) {
         callees.add(node.type === "TaggedTemplateExpression" ? node.tag : node.callee);
-        if (node.type === "NewExpression") {constructors.add(node);}
-        else if (root !== body || node.type === "TaggedTemplateExpression") {unclassifiedCalls++;}
+        if (root !== body || node.type === "TaggedTemplateExpression") {unclassifiedCalls++;}
+        else if (node.type === "NewExpression") {constructors.add(node);}
         else {calls.push(node);}
       }
       if (!inCurrentBody(node)) {skippedBodies++;}
     }
   }
-  calls.sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
+  calls.sort(sourceOrder);
   return { calls, constructors, reads, unclassifiedCalls, skippedBodies };
 }
 
@@ -158,6 +160,12 @@ function methodNode(file: string, className: string | undefined, name: string, m
   if (!loc) {return undefined;}
   const title = frameworkMapLabel(`${className}.${name}`);
   return { type: "Method", id: `method:${file}:${loc.line}:${loc.column}`, file, title, line: loc.line };
+}
+
+function classNode(file: string, { id }: t.ClassDeclaration): MapNode | undefined {
+  const span = id && sourceSpan(id);
+  if (!id?.loc || !span) {return undefined;}
+  return { type: "Class", id: `class:${file}:${span.start}`, file, title: frameworkMapLabel(id.name), line: id.loc.start.line, span };
 }
 
 export function parseProgram(text: string, parse: typeof import("@babel/parser").parse): t.Program {
@@ -386,13 +394,22 @@ export function frameworkSourceInspector(read: ReadSource) {
     resolutions.set(base, resolved);
     return resolved;
   };
-  const exportResolver = (budget: typeof inspection, required = false) => importedHandlerResolver(async (file) => {
+  const exportResolver = (budget: typeof inspection, required = false, within?: ReadonlySet<string>) => importedHandlerResolver(async (file) => {
+    if (within) {return within.has(file) ? exportsByFile.get(file) : undefined;}
     if (!exportsByFile.has(file)) {
       const module = await load(file, required, budget);
       if (!module && required) {throw new Error(sharedFactoryReadFailure);}
     }
     return exportsByFile.get(file);
-  }, async (source, from) => (source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE ? source : resolveFile(source, from, required)),
+  }, async (source, from) => {
+    if (within) {
+      const base = relativeModulePath(source, from);
+      if (base === undefined || !relativeModuleCandidates(base).some(file => within.has(file))) {return undefined;}
+      const resolved = await resolveFile(source, from);
+      return resolved && within.has(resolved) ? resolved : undefined;
+    }
+    return source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE ? source : resolveFile(source, from, required);
+  },
   file => starExports.has(file));
   const resolveFactory = exportResolver(factories);
   const resolveRequiredFactory = exportResolver(factories, true);
@@ -425,7 +442,8 @@ export function frameworkSourceInspector(read: ReadSource) {
         return !reserveParse(module.program.end ?? 0, providerBudget) || playwrightProviderEffects(module, provider, fixtures, next, sameExport);
       });
       const charge = fixtureWorkBudget();
-      const examine = playwrightCallAnalysis(bodyCallInspector(graph, load, resolveExport), load, charge);
+      const importsIn = (files: ReadonlySet<string>) => exportResolver(inspection, false, files);
+      const examine = playwrightCallAnalysis(bodyCallInspector(graph, load, resolveExport, undefined, importsIn), load, charge);
       const rows: { file: string; reason: string }[] = [];
       let total = 0;
       let processed = 0;
@@ -536,11 +554,14 @@ function staticPlaywrightConstruction(declaration: t.ClassDeclaration): boolean 
   });
 }
 
+const declarationFile = (file: string) => /\.d\.[cm]?ts$/.test(file);
+
 function bodyCallInspector(
   graph: MapGraph | LivePlaywrightGraph,
   load: (file: string) => Promise<ModuleSource | undefined>,
   resolveExport: ReturnType<typeof importedHandlerResolver>,
   redactRequest?: (text: string) => string,
+  importsIn?: (files: ReadonlySet<string>) => ReturnType<typeof importedHandlerResolver>,
 ) {
   const playwright = graph.scope === "playwright";
   const classes = new WeakMap<t.ClassDeclaration, {
@@ -559,16 +580,15 @@ function bodyCallInspector(
     if (fresh) {graph.nodes.push(node); ids.add(node.id);}
     graph.edges.push({ from: from.id, to: node.id });
   };
-  async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, name: string) {
+  async function localClass(binding: ReturnType<typeof importedClassBinding>, file: string, method?: string, resolve = resolveExport) {
     if (binding?.kind !== "import") {return { binding, file };}
-    const imported = await resolveExport(binding, file);
-    if (!imported) {return { binding: null, file };}
+    const imported = await resolve(binding, file);
+    if (!imported || imported.node.file === PLAYWRIGHT_PACKAGE || imported.node.file === BDD_PACKAGE) {return { binding: null, file };}
+    if (playwright && imported.route.some(site => declarationFile(site.file))) {return { binding: null, file };}
     ({ file } = imported.node);
     const owner = await load(file);
-    // A class is the only declaration at its offset in the imported module.
-    const local = [...owner?.bindings ?? []].find(([, item]) =>
-      item?.kind === "class" && item.declaration.start === imported.span.start)?.[0];
-    return { binding: owner && local !== undefined ? importedClassBinding(owner, local, name) : null, file };
+    const local = owner && importedClassBinding(owner, imported.name, method);
+    return { binding: local?.kind === "class" && local.declaration.start === imported.span.start ? local : null, file, route: imported.route };
   }
   async function constructorWrittenByConsumer(declaration: t.ClassDeclaration, method: string,
     file: string, local: SourceBindings, module: SourceBindings,
@@ -582,6 +602,77 @@ function bodyCallInspector(
       }
     }
     return false;
+  }
+  const writesByConsumer = new WeakMap<ConstructorWrite, Set<t.ClassDeclaration>>();
+  async function consumerClassWrites(writer: ConstructorWrite, charge: () => void): Promise<Set<t.ClassDeclaration>> {
+    let declarations = writesByConsumer.get(writer);
+    if (declarations) {return declarations;}
+    declarations = new Set();
+    const { local, owner, enclosing, file } = writer;
+    for (const name of local.writes.constructorWrites()) {
+      charge();
+      const declaredHere = local.bindings.has(name);
+      if (!local.writes.hasName(name) || !declaredHere && enclosing.some(scope => scope.bindings.has(name))) {continue;}
+      const reference = (declaredHere ? local : owner).bindings.get(name);
+      if (!reference) {continue;}
+      const { binding } = await localClass(reference, file);
+      if (binding?.kind === "class") {declarations.add(binding.declaration);}
+    }
+    writesByConsumer.set(writer, declarations);
+    return declarations;
+  }
+  type SourceScope = { program: t.Node; bindings: Bindings };
+  type ConstructorProof = { declaration: t.ClassDeclaration; file: string; files: readonly string[]; local?: SourceScope };
+  const writesByBody = new WeakMap<t.Node, ReturnType<typeof classBindingWrites>>();
+  function constructorWritesIn(body: t.Node, bindings: Bindings) {
+    let writes = writesByBody.get(body);
+    if (!writes) {writesByBody.set(body, writes = classBindingWrites(body, bindings));}
+    return writes;
+  }
+  const resolversByChain = new Map<string, ReturnType<typeof importedHandlerResolver>>();
+  function chainResolver(files: ReadonlySet<string>) {
+    const chain = [...files].sort().join("\0");
+    const resolve = resolversByChain.get(chain) ?? importsIn?.(files);
+    if (resolve) {resolversByChain.set(chain, resolve);}
+    return resolve;
+  }
+  async function methodWrittenInChain(proof: ConstructorProof, method: string, consumerFile: string, charge: () => void): Promise<boolean> {
+    const files = new Set([...proof.files, consumerFile]);
+    let resolve: ReturnType<typeof importedHandlerResolver> | undefined;
+
+    async function writesMethod(file: string, source: SourceScope): Promise<boolean> {
+      const writes = constructorWritesIn(source.program, source.bindings);
+      const scope = { bindings: source.bindings, writes };
+      for (const name of writes.constructorWrites()) {
+        charge();
+        if (!writes.hasConstructorWrite(name, method)) {continue;}
+        const reference = constructorReference(name, scope, scope);
+        if (reference?.kind !== "class" && reference?.kind !== "import") {continue;}
+        if (reference.kind === "import" && !(resolve ??= chainResolver(files))) {continue;}
+        const { binding } = await localClass(reference, file, undefined, resolve);
+        if (binding?.kind === "class" && binding.declaration === proof.declaration) {return true;}
+      }
+      return false;
+    }
+
+    if (proof.local && await writesMethod(proof.file, proof.local)) {return true;}
+    for (const file of files) {
+      charge();
+      const source = await load(file);
+      if (source && await writesMethod(file, source)) {return true;}
+    }
+    return false;
+  }
+  function classInfo(declaration: t.ClassDeclaration) {
+    let info = classes.get(declaration);
+    if (!info) {
+      const mayInvoke = constructionMayInvoke(declaration);
+      info = { methods: indexMethods(declaration), writes: classWrites(declaration), constructionMayInvoke: mayInvoke,
+        staticConstruction: !mayInvoke && staticPlaywrightConstruction(declaration),
+        requestParameter: playwrightRequestParameter(declaration) };
+      classes.set(declaration, info);
+    }
+    return info;
   }
   function methodBody(file: string, method: t.ClassMethod, writes: ReturnType<typeof classWrites>) {
     let body = methodBodies.get(method);
@@ -598,7 +689,7 @@ function bodyCallInspector(
     return body;
   }
   const constructed = new Map<MapNode, NonNullable<ReturnType<typeof fixtureConstruction>> & {
-    local: SourceBindings; module: SourceBindings; file: string;
+    local: SourceBindings; module: SourceBindings; file: string; verified?: ConstructorProof;
   }>();
   const prepareFixture = (node: MapNode, handler: SourceCallable, module: SourceBindings, file: string) => {
     const local = { bindings: handlerBindings(handler, "fixture").bindings, writes: bodyWrites(handler.body) };
@@ -610,7 +701,8 @@ function bodyCallInspector(
     fixtureBindings?: ReadonlyMap<string, MapNode>,
     consumerWrites?: FixtureWrites, constructorWrites?: readonly ConstructorWrite[],
   ): Promise<void> => {
-    const local = constructed.get(from)?.local ?? {
+    const construction = constructed.get(from);
+    const local = construction?.local ?? {
       bindings: handlerBindings(handler, from.type === "Fixture" ? "fixture" : fixtureBindings ? "bdd consumer" : undefined).bindings,
       writes: bodyWrites(handler.body),
     };
@@ -631,7 +723,7 @@ function bodyCallInspector(
       writes: {
         hasMember: (name: string, member: string) => module.writes.hasMember(name, member)
           || plain.enclosing.some(scope => scope.writes.hasMember(name, member)),
-        hasConstructorWrite: (name: string, method: string) => module.writes.hasConstructorWrite(name, method)
+        hasConstructorWrite: (name: string, method?: string) => module.writes.hasConstructorWrite(name, method)
           || plain.enclosing.some(scope => scope.writes.hasConstructorWrite(name, method)),
       },
     } : module;
@@ -639,12 +731,56 @@ function bodyCallInspector(
       const span = playwright && sourceSpan(call.callee);
       return span ? { ...request, span } : request;
     };
+    const invocationScope = (call: t.Node) => (
+      plain?.teardown && (call.start ?? Infinity) >= plain.teardown.from ? plain.teardown : plain
+    );
+    async function verifyConstruction(initializer: t.NewExpression): Promise<ConstructorProof | undefined> {
+      if (!plain || initializer.callee.type !== "Identifier") {return undefined;}
+      plain.charge();
+      const name = initializer.callee.name;
+      const reference = constructorBinding(name, undefined, local, receiverScope);
+      const { binding, file, route } = await localClass(reference, bodyFile);
+      if (binding?.kind !== "class" || declarationFile(file)) {return undefined;}
+      const { declaration } = binding;
+      if (!declaration.id || declaration.declare || declaration.decorators?.length) {return undefined;}
+      const localClassBinding = local.bindings.get(name) === binding;
+      if (localClassBinding && sourceOrder(declaration, initializer) > 0) {return undefined;}
+      const owner = localClassBinding ? { program: handler.body, bindings: local.bindings } : await load(file);
+      if (!owner) {return undefined;}
+      const declaredName = declaration.id.name;
+      const writes = constructorWritesIn(owner.program, owner.bindings);
+      if (writes.hasConstructorWrite(declaredName)) {return undefined;}
+      for (const writer of invocationScope(initializer)?.constructorWrites ?? []) {
+        plain.charge();
+        if ((await consumerClassWrites(writer, plain.charge)).has(declaration)) {return undefined;}
+      }
+      const proof = { declaration, file, files: [bodyFile, ...(route?.map(site => site.file) ?? [])],
+        ...(localClassBinding && { local: owner }) };
+      if (construction?.initializer === initializer) {construction.verified = proof;}
+      return proof;
+    }
+    const proofs = new Map<t.NewExpression, ReturnType<typeof verifyConstruction>>();
+    function provenConstruction(initializer: t.NewExpression) {
+      const proof = proofs.get(initializer) ?? verifyConstruction(initializer);
+      proofs.set(initializer, proof);
+      return proof;
+    }
     let resolved = 0;
-    for (const call of calls) {
+    const invocations = plain && constructors.size ? [...calls, ...constructors].sort(sourceOrder) : calls;
+    for (const call of invocations) {
+      if (call.type === "NewExpression") {
+        const source = await provenConstruction(call);
+        if (!source) {continue;}
+        if (classInfo(source.declaration).staticConstruction) {constructors.delete(call);}
+        const node = classNode(source.file, source.declaration);
+        if (node) {append(from, node);}
+        continue;
+      }
       if (call.type !== "CallExpression") {continue;}
       if (call.callee.type === "Identifier" && bindings.get(call.callee.name)?.kind === "fixture use"
         && !local.writes.hasName(call.callee.name)) {
         resolved++;
+        if (plain) {continue;}
         for (const arg of call.arguments) {
           if (arg.type !== "NewExpression" || arg.callee.type !== "Identifier") {continue;}
           const name = arg.callee.name;
@@ -656,7 +792,7 @@ function bodyCallInspector(
       }
       const target = member(call);
       if (!target) {continue;}
-      const scope = plain?.teardown && (call.start ?? Infinity) >= plain.teardown.from ? plain.teardown : plain;
+      const scope = invocationScope(call);
       const request = !scope?.requestOverride && !requestAffected(target.name) && requestNode(bodyFile, call, target, local, undefined, redactRequest);
       if (request) {append(from, requestSite(request, call)); resolved++; continue;}
       const alias = target.object.type === "Identifier" && receivers?.has(target.object.name) ? bindings.get(target.object.name) : undefined;
@@ -669,6 +805,10 @@ function bodyCallInspector(
         initializer: provided.initializer, binding: constructorBinding(provided.constructor, target.name, provided.local, provided.module),
       } : newReceiver(target.object, target.name, local, receiverScope, call);
       if (!receiver) {continue;}
+      if (plain) {
+        const proof = provided ? provided.verified : await provenConstruction(receiver.initializer);
+        if (!proof || await methodWrittenInChain(proof, target.name, bodyFile, plain.charge)) {continue;}
+      }
       const { binding, file } = await localClass(receiver.binding, provided ? provided.file : bodyFile, target.name);
       if (binding?.kind !== "class") {continue;}
       const { declaration } = binding;
@@ -678,14 +818,7 @@ function bodyCallInspector(
         if (await constructorWrittenByConsumer(declaration, target.name, writer.file, writer.local, writer.owner)) {replaced = true; break;}
       }
       if (replaced) {continue;}
-      let info = classes.get(declaration);
-      if (!info) {
-        const mayInvoke = constructionMayInvoke(declaration);
-        info = { methods: indexMethods(declaration), writes: classWrites(declaration), constructionMayInvoke: mayInvoke,
-          staticConstruction: !mayInvoke && staticPlaywrightConstruction(declaration),
-          requestParameter: playwrightRequestParameter(declaration) };
-        classes.set(declaration, info);
-      }
+      const info = classInfo(declaration);
       if (((playwright || provided) && !info.staticConstruction) || info.writes.hasMember("this", target.name)) {continue;}
       const method = info.methods.get(target.name);
       const node = method && methodNode(file, declaration.id?.name, target.name, method);
@@ -707,8 +840,10 @@ function bodyCallInspector(
         if (span) {node.span = span;}
       }
       append(from, node);
-      if (info.constructionMayInvoke) {constructors.add(receiver.initializer);}
-      else {constructors.delete(receiver.initializer);}
+      if (!playwright) {
+        if (info.constructionMayInvoke) {constructors.add(receiver.initializer);}
+        else {constructors.delete(receiver.initializer);}
+      }
       resolved++;
       let firstProof = false;
       if (graph.scope === "playwright" && hasRequest) {

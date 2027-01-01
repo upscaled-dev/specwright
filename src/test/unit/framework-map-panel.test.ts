@@ -172,6 +172,19 @@ async function setupFiles(files: Record<string, string>) {
   }
 }
 
+function mockSavedDocuments() {
+  return vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (file) => {
+    const resource = file as vscode.Uri;
+    const text = (await fs.readFile(resource.fsPath, "utf8")).replace(/^\uFEFF/, "");
+    return { uri: resource, isDirty: false, lineCount: text.split("\n").length, getText: () => text,
+      positionAt(offset: number) {
+        const lines = text.slice(0, offset).split("\n");
+        return new vscode.Position(lines.length - 1, lines.at(-1)!.length);
+      },
+    } as vscode.TextDocument;
+  });
+}
+
 async function scanRevision(revision: string) {
   const { json } = await scanFramework(folder(project, 0), config, FeatureParser.create(), new AbortController().signal);
   return bindImpactGraph(JSON.parse(json) as MapGraph, "checkout", revision.repeat(40));
@@ -946,6 +959,17 @@ async function mount(host: ReturnType<typeof open>["host"]) {
   return { click, find, settle, window: browser.window };
 }
 
+async function scanSavedPlaywrightTests() {
+  const ui = await mount(open().host);
+  await ui.click("#paths-open");
+  const mode = ui.find<HTMLSelectElement>("#paths-source");
+  mode.value = "playwright";
+  mode.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  return ui;
+}
+
 const cartSteps = (base: string, route: string, step: string, call: string) => [
   "import { createBdd } from 'playwright-bdd';",
   `import { test as base } from '${base}';`,
@@ -1513,16 +1537,7 @@ it("follows Playwright fixture and hook calls from the bundled picker and scopes
   expect(ui.find("#scan-gaps-list").textContent).toContain("tests/fake.spec.ts");
   expect(ui.find("#scan-gaps-list").textContent).toContain("override could not be verified");
 
-  const openSource = vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (file) => {
-    const resource = file as vscode.Uri;
-    const text = await fs.readFile(resource.fsPath, "utf8");
-    return { uri: resource, isDirty: false, lineCount: text.split("\n").length, getText: () => text,
-      positionAt(offset: number) {
-        const lines = text.slice(0, offset).split("\n");
-        return new vscode.Position(lines.length - 1, lines.at(-1)!.length);
-      },
-    } as vscode.TextDocument;
-  });
+  const openSource = mockSavedDocuments();
   const opened = vi.spyOn(vscode.window, "showTextDocument");
   const expectSource = async (file: string, start: [number, number], end: [number, number]) => {
     await ui.click("#source");
@@ -1576,6 +1591,505 @@ it("follows Playwright fixture and hook calls from the bundled picker and scopes
   await expectSource("tests/checkout.spec.ts", [7, mock.indexOf("check('Mock'")], [7, mock.indexOf("cart.pay());") + "cart.pay())".length]);
 });
 
+it("follows a Playwright hook's class construction from the bundled map to its declaration and callers", async () => {
+  const spec = [
+    "import { test } from '@playwright/test';",
+    "import { Checkout as Cart } from '../pages/cart.ts';",
+    "test.describe('Orders', () => {",
+    "  let cart: Cart;",
+    "  test.beforeEach('Open checkout', async ({ page }) => { cart = new Cart(page); await cart.navigate(); });",
+    "  test('Pay', async () => { await cart.menu.open(); });",
+    "});",
+    "test('Independent', () => {});",
+  ].join("\n");
+  const page = [
+    "class BasePage { navigate() { return load(); } }",
+    "export class Checkout extends BasePage { constructor(page: Page) { super(); init(page); } }",
+  ].join("\n");
+  await setupFiles({ "tests/cart.spec.ts": spec, "pages/cart.ts": page });
+  const host = open();
+  const ui = await mount(host.host);
+  await ui.click("#paths-open");
+  const mode = ui.find<HTMLSelectElement>("#paths-source");
+  mode.value = "playwright";
+  mode.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+
+  expect(ui.find("#title").textContent).toBe("Orders › Pay");
+  expect(ui.find("#related").textContent).not.toContain("Checkout");
+  expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("Open checkout");
+  expect(ui.find("#related").textContent).toContain("Checkout");
+  expect(ui.find("#related").textContent).not.toMatch(/navigate|BasePage/);
+  expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("Checkout");
+  expect(ui.find("#canvas g[data-node^='class:']").textContent).toContain("Class");
+  expect(ui.find("#related").querySelectorAll("button")).toHaveLength(0);
+
+  const openSource = mockSavedDocuments();
+  const opened = vi.spyOn(vscode.window, "showTextDocument");
+  await ui.click("#source");
+  const expectedUri = expect.objectContaining({ fsPath: uri("pages/cart.ts").fsPath });
+  expect(openSource).toHaveBeenLastCalledWith(expectedUri);
+  expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
+    { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(1, 13, 1, 21) });
+  await ui.click("#usage");
+  expect(ui.find("#heading").textContent).toBe("Used by · Checkout");
+  expect(ui.find("#canvas g[data-node^='class:']").textContent).toContain("Class");
+  expect(ui.find("#canvas").textContent).toContain("Open checkout");
+  await ui.click("#all-usage");
+  expect([...ui.find("#results").querySelectorAll("button span")].map(item => item.textContent)).toContain("Orders › Pay");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  await ui.click("#results button");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "pages/cart.ts";
+  query.dispatchEvent(new ui.window.Event("input"));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain("Checkout"));
+  await ui.click("#results button");
+  expect(ui.find("#title").textContent).toBe("Checkout");
+  await fs.writeFile(uri("pages/cart.ts").fsPath, "\n" + page);
+  opened.mockClear();
+  await ui.click("#source");
+  expect(opened).not.toHaveBeenCalled();
+  expect(host.view().stale).toBe(true);
+  expect(ui.find("#source").disabled).toBe(true);
+  await ui.click("#refresh");
+  await ui.click("#setup button");
+  await ui.click("#related button");
+  await ui.click("#source");
+  expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
+    { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(2, 13, 2, 21) });
+});
+
+it("shows distinct Playwright class declarations and exact callers from test and fixture construction", async () => {
+  await setupFiles({
+    "tests/cart.spec.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Cart as ImportedCart } from './barrel';",
+      "import { test } from './fixture';",
+      "class Checkout {}",
+      "test('Fixture consumer', async ({ cart }) => cart.pay());",
+      "base('Direct import', () => { new ImportedCart(); new ImportedCart(); });",
+      "base('Local construction', () => { new Checkout(); class Receipt {} new Receipt(); });",
+    ].join("\n"),
+    "tests/fixture.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Cart } from './barrel';",
+      "export const test = base.extend({ cart: ({ request }, use) => use(new Cart(request)) });",
+    ].join("\n"),
+    "tests/barrel.ts": "export { Checkout as Cart } from '../pages/cart';",
+    "pages/cart.ts": checkoutClass,
+  });
+  const host = open();
+  const ui = await mount(host.host);
+  await ui.click("#paths-open");
+  const mode = ui.find<HTMLSelectElement>("#paths-source");
+  mode.value = "playwright";
+  mode.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(ui.find("#title").textContent).toBe("Fixture consumer");
+  expect(ui.find("#related").textContent).toContain("Checkout.pay");
+  expect(ui.find("#canvas").textContent).toContain("POST /payments");
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("cart");
+  await ui.click("#related button");
+  expect(host.view().diagram?.selected).toMatchObject({ type: "Class", file: "pages/cart.ts", title: "Checkout" });
+  expect(ui.find("#related").querySelectorAll("button")).toHaveLength(0);
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Direct import");
+  expect(ui.find("#canvas").textContent).toContain("Fixture consumer");
+  expect(ui.find("#canvas g[data-node^='class:']").textContent).toContain("pages/cart.ts:1:14");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(2);
+  expect(ui.find("#results").textContent).not.toContain("Local construction");
+  const direct = [...ui.find("#results").querySelectorAll("button")].find(row => row.textContent?.includes("Direct import"))!;
+  await ui.click(`#results [data-node="${direct.dataset["node"]}"]`);
+  expect(ui.find("#title").textContent).toBe("Direct import");
+  expect(ui.find("#related").querySelectorAll("button")).toHaveLength(1);
+  expect(ui.find("#canvas g[aria-label='Direct calls']").querySelectorAll("circle")).toHaveLength(1);
+  expect(ui.find("#canvas g[data-node^='class:']").textContent).toContain("Checkout");
+
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "Checkout";
+  query.dispatchEvent(new ui.window.Event("input"));
+  const classes = () => [...ui.find("#results").querySelectorAll<HTMLButtonElement>("button[data-node^='class:']")];
+  await vi.waitFor(() => expect(classes()).toHaveLength(2));
+  expect(classes().map(row => row.textContent).join("\n")).toMatch(/pages\/cart.ts:1:14/);
+  const local = classes().find(row => row.textContent?.includes("tests/cart.spec.ts:4:7"))!;
+  await ui.click(`#results [data-node="${local.dataset["node"]}"]`);
+  expect(host.view().diagram?.selected).toMatchObject({ type: "Class", file: "tests/cart.spec.ts", title: "Checkout" });
+  expect(ui.find("#canvas").textContent).toContain("Receipt");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  expect(ui.find("#results").textContent).toContain("Local construction");
+});
+
+it("keeps unverified Playwright constructions out of the bundled class map", async () => {
+  await setupFiles({
+    "tests/cart.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Cart } from './cart';",
+      "import type { Cart as TypeOnly } from './cart';",
+      "import { Cart as External } from 'external-cart';",
+      "import * as namespace from './cart';",
+      "declare class Ambient {}",
+      "class Early {}",
+      "test('Unsupported', (Cart, defaultValue = new Early()) => {",
+      "  new Cart(); new TypeOnly(); new External(); new namespace.Cart(); new Ambient();",
+      "  let current = Cart; new current();",
+      "  new Later(); class Later {}",
+      "  test.step('Nested body', () => new Early());",
+      "});",
+      "wrapper('Wrapped test', () => new Early());",
+      "test.describe('Shadowed suite', () => {",
+      "  const Cart = selectCart(); test('No known class', () => new Cart());",
+      "});",
+      "test.describe('Suite-local class', () => {",
+      "  class SuiteCart {} test('Captured suite class', () => new SuiteCart());",
+      "});",
+      "test.describe('Changed constructor', () => {",
+      "  test.beforeEach(() => { Cart = replacement; });",
+      "  test('No stable class', () => new Cart());",
+      "});",
+      "test('Known class', () => new Cart());",
+    ].join("\n"),
+    "tests/cart.ts": "export class Cart {}",
+  });
+  const host = open();
+  const ui = await mount(host.host);
+  await ui.click("#paths-open");
+  const mode = ui.find<HTMLSelectElement>("#paths-source");
+  mode.value = "playwright";
+  mode.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(ui.find("#title").textContent).toBe("Unsupported");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("A wrapper, hook, modifier or nested declaration could not be mapped.");
+  expect(ui.find("#canvas").querySelectorAll("g[data-node^='class:']")).toHaveLength(0);
+  expect(ui.find("#call-gaps").textContent).toMatch(/unresolved.*skipped nested bodies/);
+  await ui.click("#find");
+  const classes = ui.find("#results").querySelectorAll<HTMLButtonElement>("button[data-node^='class:']");
+  expect(classes).toHaveLength(1);
+  await ui.click(`#results [data-node="${classes[0]!.dataset["node"]}"]`);
+  expect(host.view().diagram?.selected).toMatchObject({ type: "Class", title: "Cart", file: "tests/cart.ts" });
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  expect(ui.find("#results").textContent).toContain("Known class");
+});
+
+it("keeps Playwright class and method links tied to lexical bindings when a constructor can change", async () => {
+  const playwright = "import { test } from '@playwright/test';";
+  const classes = "class Page { go() {} } class Other {}";
+  await setupFiles({
+    "tests/registration.spec.ts": [
+      playwright, classes, "import { Control } from './control';",
+      "test.describe('Configuration', () => { Page = Other; });",
+      "test.beforeEach('Registration hook', () => { new Page().go(); });",
+      "test('Changed at registration', () => { new Page().go(); new Control().go(); });",
+    ].join("\n"),
+    "tests/block.spec.ts": [
+      playwright, classes,
+      "test.beforeEach(() => { { const Page = 0; } Page = Other; });",
+      "test('Writes after a nested block', () => new Page().go());",
+    ].join("\n"),
+    "tests/shared.spec.ts": [
+      playwright, classes,
+      "test('Writer', () => { Page = Other; });",
+      "test('Shared reader', () => new Page().go());",
+    ].join("\n"),
+    "tests/closure.spec.ts": [
+      playwright, classes,
+      "test('Immediate call', () => { (() => { Page = Other; })(); new Page().go(); });",
+      "test('Local immediate call', () => { class Local { go() {} } (() => { Local = Other; })(); new Local().go(); });",
+    ].join("\n"),
+    "tests/shadow.spec.ts": [
+      playwright, classes,
+      "test.describe('Suite', () => { let Page = Other; Page = Other; test('Shadow', () => new Page()); });",
+      "test.beforeEach(() => { { let Page = 0; Page = 1; } });",
+      "test('Stable declaration', () => new Page().go());",
+    ].join("\n"),
+    "tests/control.ts": "export class Control { go() {} }",
+  });
+  const ui = await scanSavedPlaywrightTests();
+
+  const selectTest = async (title: string) => {
+    await ui.click("#example");
+    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+  };
+  const targets = () => [...ui.find("#canvas").querySelectorAll("g[data-node^='class:'], g[data-node^='method:']")]
+    .map(card => card.querySelector("title")?.textContent?.split(" · ")[0]).sort();
+  for (const title of ["Writes after a nested block", "Shared reader", "Immediate call", "Local immediate call", "Suite › Shadow"]) {
+    await selectTest(title);
+    expect(targets()).toEqual([]);
+    expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  }
+  await selectTest("Changed at registration");
+  expect(targets()).toEqual(["Control", "Control.go"]);
+  expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("Registration hook");
+  expect(ui.find("#related").querySelectorAll("button")).toHaveLength(0);
+  expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  await selectTest("Stable declaration");
+  expect(targets()).toEqual(["Page", "Page.go"]);
+});
+
+it("keeps Playwright request evidence tied to constructor writes in the enclosing scope", async () => {
+  const cases = {
+    Namespace: "namespace Settings { export function configure() { Page = Stub; } } Settings.configure();",
+    Switch: "switch (Page = Stub) { case null: let Page; }",
+    "Object key": "const actions = { [(Page = Stub, 'prepare')](Page: string) {} };",
+    "Class key": "class Actions { [(Page = Stub, 'prepare')](Page: string) {} }",
+    "Method decorator": [
+      "function decorate(_page: typeof Stub) { return () => {}; }",
+      "class Actions { @decorate(Page = Stub) prepare(Page: string) {} }",
+    ].join("\n"),
+    "Parameter decorator": [
+      "function decorate(_page: typeof Stub) { return () => {}; }",
+      "class Actions { prepare(@decorate(Page = Stub) Page: string) {} }",
+    ].join("\n"),
+    Stable: [
+      "namespace Settings { export function configure() { let Page = Stub; Page = Stub; } } Settings.configure();",
+      "switch (null) { case null: let Page = Stub; Page = Stub; }",
+      "const actions = { ['prepare'](Page: typeof Stub) { Page = Stub; } }; actions.prepare(Stub);",
+      "class Actions { ['prepare'](Page: typeof Stub) { Page = Stub; } } new Actions().prepare(Stub);",
+    ].join("\n"),
+  };
+  await setupFiles(Object.fromEntries(Object.entries(cases).map(([name, setup], index) => [`tests/scope-${index}.spec.ts`, [
+    "import { test } from '@playwright/test';",
+    "class Page { constructor(public request: any) {} go() { return this.request.get('/production'); } }",
+    "class Stub { constructor(public request: any) {} go() { return this.request.get('/stub'); } }",
+    setup,
+    `test('${name}', async ({ request }) => { await new Page(request).go(); });`,
+  ].join("\n")])));
+  const ui = await scanSavedPlaywrightTests();
+
+  for (const title of Object.keys(cases)) {
+    await ui.click("#example");
+    const test = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    await ui.click(`#results [data-node="${test!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+    const cards = ui.find("#canvas").querySelectorAll("g[data-node^='class:'], g[data-node^='method:'], g[data-node^='request:']");
+    if (title === "Stable") {
+      expect([...cards].map(card => card.querySelector("title")?.textContent?.split(" · ")[0]).sort())
+        .toEqual(["GET /production", "Page", "Page.go"]);
+    } else {
+      expect(cards).toHaveLength(0);
+      expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+    }
+  }
+
+  const method = [...ui.find("#related").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === "Page.go");
+  await ui.click(`#related [data-node="${method!.dataset["node"]}"]`);
+  expect(ui.find("#related").textContent).toContain("GET /production");
+  await ui.click("#related button");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  expect(ui.find("#results").textContent).toContain("Stable");
+});
+
+it("clears only verified static Playwright constructions from the owning body's call gaps", async () => {
+  await setupFiles({
+    "tests/construction.spec.ts": [
+      "import { test as base } from '@playwright/test';",
+      "class Plain {}",
+      "class WithWork { constructor() { recordEvent(); } }",
+      "const test = base.extend({ ready: ({}, use) => use(new Plain()) });",
+      "test.beforeEach('Plain setup', () => { new Plain(); });",
+      "test('Direct', () => { new Plain(); });",
+      "test('Fixture', ({ ready }) => {});",
+      "test('Impure', () => { new WithWork(); });",
+      "test('Unverified', () => { new Unbound(); });",
+    ].join("\n"),
+  });
+  const ui = await scanSavedPlaywrightTests();
+  expect(ui.find("#title").textContent).toBe("Direct");
+  expect(ui.find("#related").textContent).toContain("Plain");
+  expect(ui.find("#call-gaps").hidden).toBe(true);
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("Plain setup");
+  expect(ui.find("#related").textContent).toContain("Plain");
+  expect(ui.find("#call-gaps").hidden).toBe(true);
+
+  for (const title of ["Fixture", "Impure", "Unverified"]) {
+    await ui.click("#example");
+    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+    if (title === "Fixture") {
+      const fixture = [...ui.find("#setup").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === "ready");
+      await ui.click(`#setup [data-node="${fixture!.dataset["node"]}"]`);
+      expect(ui.find("#related").textContent).toContain("Plain");
+      expect(ui.find("#call-gaps").hidden).toBe(true);
+    } else {
+      expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+      expect(ui.find("#related").textContent?.includes("WithWork")).toBe(title === "Impure");
+    }
+  }
+});
+
+it("keeps the Playwright class link and withholds an overwritten prototype method and its request", async () => {
+  const page = [
+    "class Page { constructor(public request: any) {}",
+    "  go() { return this.request.get('/production'); }",
+    "  status() { return this.request.get('/status'); }",
+    "}",
+  ].join("\n");
+  const stub = "class Stub { constructor(public request: any) {} go() { return this.request.get('/stub'); } }";
+  const replace = "function useMock() { Page.prototype.go = Stub.prototype.go; } useMock();";
+  await setupFiles({
+    "pages/replaced.ts": [`export ${page}`, stub, replace].join("\n"),
+    "pages/stable.ts": `export ${page}`,
+    "pages/entry.ts": [
+      "import { Page as ExportedPage } from './stable';",
+      "function configure() { ExportedPage.prototype.go = ExportedPage.prototype.status; } configure();",
+      "export { ExportedPage };",
+    ].join("\n"),
+    "tests/alias.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Page as Client } from '../pages/stable';",
+      "import { Page as Other } from '../pages/stable';",
+      "function configure() { Other.prototype.go = Other.prototype.status; } configure();",
+      "test('Alias replacement', ({request}) => new Client(request).go());",
+      "test('Alias other method', ({request}) => new Client(request).status());",
+    ].join("\n"),
+    "tests/constant.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Page as Client } from '../pages/stable';",
+      "const other = Client;",
+      "function configure() { other.prototype.go = other.prototype.status; } configure();",
+      "test('Constant alias replacement', ({request}) => new Client(request).go());",
+    ].join("\n"),
+    "tests/barrel.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { ExportedPage } from '../pages/entry';",
+      "test('Re-export replacement', ({request}) => new ExportedPage(request).go());",
+    ].join("\n"),
+    "tests/fixture.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Page } from '../pages/stable';",
+      "export const test = base.extend({ cart: ({request}, use) => use(new Page(request)) });",
+    ].join("\n"),
+    "tests/consumer.spec.ts": [
+      "import { test } from './fixture';",
+      "import { Page as Client } from '../pages/stable';",
+      "function configure() { Client.prototype.go = Client.prototype.status; } configure();",
+      "test('Consumer replacement', ({cart}) => cart.go());",
+      "test('Consumer other method', ({cart}) => cart.status());",
+    ].join("\n"),
+    "tests/imported.spec.ts": [
+      "import { test } from '@playwright/test';",
+      "import { Page as Client } from '../pages/replaced';",
+      "test('Imported replacement', ({request}) => new Client(request).go());",
+      "test('Other method', ({request}) => new Client(request).status());",
+      "const check = test.extend({ client: ({request}, use) => use(new Client(request)) });",
+      "check('Fixture replacement', ({client}) => client.go());",
+    ].join("\n"),
+    "tests/local.spec.ts": [
+      "import { test } from '@playwright/test';", page, stub, replace,
+      "test('Local replacement', ({request}) => new Page(request).go());",
+    ].join("\n"),
+    "tests/shadow.spec.ts": [
+      "import { test } from '@playwright/test';", page, stub,
+      "function useMock(Page: typeof Stub) { Page.prototype.go = Stub.prototype.go; } useMock(Stub);",
+      "test('Shadowed write', ({request}) => new Page(request).go());",
+    ].join("\n"),
+  });
+  const ui = await scanSavedPlaywrightTests();
+
+  for (const title of ["Imported replacement", "Local replacement", "Fixture replacement", "Alias replacement",
+    "Constant alias replacement", "Re-export replacement", "Consumer replacement",
+    "Other method", "Alias other method", "Consumer other method", "Shadowed write"]) {
+    await ui.click("#example");
+    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+    const cards = ui.find("#canvas").querySelectorAll("g[data-node^='class:'], g[data-node^='method:'], g[data-node^='request:']");
+    const targets = [...cards].map(card => card.querySelector("title")?.textContent?.split(" · ")[0]).sort();
+    if (title.endsWith("other method") || title === "Other method") {expect(targets).toEqual(["GET /status", "Page", "Page.status"]);}
+    else if (title === "Shadowed write") {expect(targets).toEqual(["GET /production", "Page", "Page.go"]);}
+    else {
+      expect(targets).toEqual(["Page"]);
+      expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+    }
+  }
+  await ui.click("#related [data-node^='method:']");
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("GET /production");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  expect(ui.find("#results").textContent).toContain("Shadowed write");
+});
+
+it("requires a verified runtime constructor for Playwright fixture links, methods and resolved calls", async () => {
+  await setupFiles({
+    "tests/fixtures.spec.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Page } from './entry';",
+      "import { Model } from './model.d';",
+      "import { CModel } from './common.d.cts';",
+      "import { MModel } from './module.d.mts';",
+      "class Kept { go() {} } class Replaced { go() {} } class Other {}",
+      "const test = base.extend({",
+      "  cart: ({}, use) => use(new Kept()),",
+      "  replaced: ({}, use) => use(new Replaced()),",
+      "  temporal: ({}, use) => { use(new Future()); class Future { go() {} } },",
+      "  ambient: ({}, use) => use(new Page()),",
+      "});",
+      "test('Live fixture', ({ cart }) => cart.go());",
+      "test('Temporal fixture', ({ temporal }) => temporal.go());",
+      "test('Ambient fixture', ({ ambient }) => ambient.go());",
+      "test('Declaration-only imports', () => { new Model().go(); new CModel().go(); new MModel().go(); });",
+      "test.describe('Changed', () => {",
+      "  test.beforeEach(() => { Replaced = Other; });",
+      "  test('Lazy fixture', ({ replaced }) => replaced.go());",
+      "});",
+    ].join("\n"),
+    "tests/entry.ts": "export { Page } from './page.d';",
+    "tests/page.d.ts": "export { Runtime as Page } from './runtime';",
+    "tests/runtime.ts": "export class Runtime { go() {} }",
+    "tests/model.d.ts": "export class Model { go() {} }",
+    "tests/common.d.cts": "export class CModel { go() {} }",
+    "tests/module.d.mts": "export class MModel { go() {} }",
+  });
+  const ui = await scanSavedPlaywrightTests();
+
+  expect(ui.find("#title").textContent).toBe("Live fixture");
+  expect(ui.find("#related").textContent).toContain("Kept.go");
+  await ui.click("#setup button");
+  expect(ui.find("#title").textContent).toBe("cart");
+  expect(ui.find("#related").textContent).toContain("Kept");
+  expect(ui.find("#call-gaps").hidden).toBe(true);
+  for (const [title, fixture] of [
+    ["Temporal fixture", "temporal"], ["Ambient fixture", "ambient"],
+    ["Changed › Lazy fixture", "replaced"], ["Declaration-only imports", undefined],
+  ] as const) {
+    await ui.click("#example");
+    const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+    expect(ui.find("#title").textContent).toBe(title);
+    expect(ui.find("#canvas").querySelectorAll("g[data-node^='class:'], g[data-node^='method:']")).toHaveLength(0);
+    if (fixture) {
+      const site = [...ui.find("#setup").querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === fixture);
+      await ui.click(`#setup [data-node="${site!.dataset["node"]}"]`);
+      expect(ui.find("#title").textContent).toBe(fixture);
+    }
+    expect(ui.find("#call-gaps").textContent).toContain("unresolved");
+  }
+});
+
 it("follows aliased and plain Playwright tests from the bundled picker to precise source and back through Used by", async () => {
   const sameLine = "check('Visa', async ({ request }) => { await request.get('/visa'); await new Checkout(request).pay(); }); "
     + "verify('Amex', async ({ request }) => { await request.get('/amex'); });";
@@ -1609,16 +2123,7 @@ it("follows aliased and plain Playwright tests from the bundled picker to precis
   const discovery = vi.fn();
   const h = open(undefined, discovery, discovery);
   const ui = await mount(h.host);
-  const openSource = vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (file) => {
-    const resource = file as vscode.Uri;
-    const text = (await fs.readFile(resource.fsPath, "utf8")).replace(/^\uFEFF/, "");
-    return { uri: resource, isDirty: false, lineCount: text.split("\n").length, getText: () => text,
-      positionAt(offset: number) {
-        const lines = text.slice(0, offset).split("\n");
-        return new vscode.Position(lines.length - 1, lines.at(-1)!.length);
-      },
-    } as vscode.TextDocument;
-  });
+  const openSource = mockSavedDocuments();
   const opened = vi.spyOn(vscode.window, "showTextDocument");
   const expectSource = async (file: string, line: number, start: number, end: number) => {
     await ui.click("#source");

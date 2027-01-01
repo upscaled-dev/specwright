@@ -384,6 +384,7 @@ type Calls = {
 type InvocationScope = { requestOverride: boolean; constructorWrites: readonly ConstructorWrite[] };
 export type PlaywrightCallScope = InvocationScope & {
   enclosing: readonly SourceBindings[];
+  charge: () => void;
   teardown?: InvocationScope & { from: number };
 };
 type Effects = { id: number; writes: FixtureWrites; constructorWrite?: ConstructorWrite };
@@ -417,12 +418,12 @@ export function playwrightCallAnalysis(calls: Calls, load: (file: string) => Pro
   let effectId = 0;
   const gap = (node: MapNode) => {node.callGaps = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 };};
 
-  function inspect(handler: SourceCallable, owner: SourceBindings, file: string) {
+  function inspect(handler: SourceCallable, owner: SourceBindings, file: string, enclosing?: readonly SourceBindings[]) {
     let known = effects.get(handler);
     if (!known) {
       const writes: FixtureWrites = new Map();
       const local = inspectConsumerWrites(writes, handler, undefined, true);
-      const constructor = constructorWrite(local, owner, file);
+      const constructor = constructorWrite(local, owner, file, enclosing);
       known = { id: ++effectId, writes, ...(constructor && { constructorWrite: constructor }) };
       effects.set(handler, known);
     }
@@ -489,12 +490,12 @@ export function playwrightCallAnalysis(calls: Calls, load: (file: string) => Pro
     }
     const requestUnknown = requestOverride || !test.known || registry.has("request") || unreadFixture;
     const forBody = ({ writes, constructorWrites }: ReturnType<typeof combinedEffects>, enclosing: readonly SourceBindings[] = []) =>
-      ({ enclosing, requestOverride: requestUnknown || writes.has("request"), constructorWrites });
+      ({ enclosing, charge, requestOverride: requestUnknown || writes.has("request"), constructorWrites });
     const before = [...fixtureEffects];
     const after: Effects[] = [];
-    for (const hook of hooks) {(hook.teardown ? after : before).push(inspect(hook.handler, owner, node.file));}
+    for (const hook of hooks) {(hook.teardown ? after : before).push(inspect(hook.handler, owner, node.file, hook.enclosing));}
     const beforeScope = combinedEffects(before, charge);
-    const testEffects = [...before, inspect(handler, owner, node.file)];
+    const testEffects = [...before, inspect(handler, owner, node.file, enclosing)];
     const testScope = combinedEffects(testEffects, charge);
     const afterScope = combinedEffects([...testEffects, ...after], charge);
     const fixtureTeardown = forBody(afterScope);

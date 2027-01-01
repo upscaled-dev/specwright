@@ -308,7 +308,7 @@ function diagramEdges(nodes: MapNode[], visible: Set<MapNode>, hidden: readonly 
 type Slice = NonNullable<ReturnType<MapBrowser["slice"]>>;
 const colors: Record<MapNode["type"], string> = {
   "Playwright test": "#63dfbd", Scenario: "#63dfbd", Example: "#63dfbd", Step: "#c3a1ff", "Step definition": "#86bcff",
-  Hook: "#f5acbf", Handler: "#d1a9f2", Fixture: "#b4de8a", Method: "#82dbea", "API request": "#f8c473",
+  Hook: "#f5acbf", Handler: "#d1a9f2", Fixture: "#b4de8a", Class: "#9ebaff", Method: "#82dbea", "API request": "#f8c473",
 };
 
 const columnWidth = 278;
@@ -318,7 +318,7 @@ const rowPitch = 120;
 const railX = 26;
 const flowX = 50;
 const flowTop = 152;
-const flowTypes: MapNode["type"][] = ["Step", "Step definition", "Handler", "Method", "API request"];
+const flowTypes: MapNode["type"][] = ["Step", "Step definition", "Handler", "Class", "Method", "API request"];
 const setupTypes: MapNode["type"][] = ["Hook", "Fixture", ...flowTypes.slice(1)];
 
 interface Card { node: MapNode; x: number; y: number; }
@@ -326,7 +326,7 @@ interface Sequence { rows: Map<number, number>; setupTop?: number; setupBridge: 
 interface DiagramLayout { cards: Card[]; width: number; height: number; sequence?: Sequence; }
 
 function usageLayout(nodes: MapNode[]): DiagramLayout {
-  const columns = MAP_TYPES.slice(1).map((type) => nodes.filter((node) => node.type === type
+  const columns = [...MAP_TYPES.slice(1), "Class"].map((type) => nodes.filter((node) => node.type === type
     || (type === "Example" && isRoot(node)))).filter((column) => column.length);
   const height = Math.max(1, ...columns.map((column) => column.length)) * rowPitch + 24;
   const cards = columns.flatMap((column, i) => column.map((node, j) => ({

@@ -12,7 +12,7 @@ export const DIAGRAM_FILTERS = [
 type HiddenNode = typeof DIAGRAM_FILTERS[number]["type"];
 export interface MapNode {
   id: string;
-  type: typeof MAP_TYPES[number] | "Playwright test";
+  type: typeof MAP_TYPES[number] | "Playwright test" | "Class";
   title: string;
   file: string;
   line: number;

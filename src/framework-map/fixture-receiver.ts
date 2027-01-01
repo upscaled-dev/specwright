@@ -65,12 +65,12 @@ export function constructorReference(name: string, local: SourceBindings, module
   return null;
 }
 
-export type ConstructorWrite = { local: SourceBindings; owner: SourceBindings; file: string };
+export type ConstructorWrite = { local: SourceBindings; owner: SourceBindings; file: string; enclosing: readonly SourceBindings[] };
 
-export function constructorWrite(local: SourceBindings, owner: SourceBindings, file: string): ConstructorWrite | undefined {
+export function constructorWrite(local: SourceBindings, owner: SourceBindings, file: string, enclosing: readonly SourceBindings[] = []): ConstructorWrite | undefined {
   for (const name of local.writes.constructorWrites()) {
     const binding = constructorReference(name, local, owner);
-    if (binding?.kind === "class" || binding?.kind === "import") {return { local, owner, file };}
+    if (binding?.kind === "class" || binding?.kind === "import") {return { local, owner, file, enclosing };}
   }
   return undefined;
 }
