@@ -9,9 +9,10 @@ import * as vscode from "vscode";
 import type { ExtensionConfig } from "../../core/extension-config";
 import { WorkspaceTrust } from "../../core/workspace-trust";
 import * as evidence from "../../defects/defect-evidence";
+import { frameworkSourceInspector } from "../../framework-map/calls";
 import { FeatureIndex, parseFeatures } from "../../framework-map/feature-index";
 import { discoveredScenarios, focusUnavailable } from "../../framework-map/focus";
-import { buildFrameworkGraph, matchSetupSources } from "../../framework-map/graph";
+import { matchFrameworkGraph, matchSetupSources } from "../../framework-map/graph";
 import { FrameworkMapPanel } from "../../framework-map/panel";
 import { SECRET_HEADER } from "../../framework-map/presentation";
 import { scanFramework } from "../../framework-map/scan";
@@ -21,7 +22,7 @@ import { analyzeImpact, bindImpactGraph, rankImpact, reviewCallers } from "../..
 import { FeatureParser } from "../../parsers/feature-parser";
 import { sourceFileVersion } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
-import type { MapAction, MapGraph, MapMessage, MapNode } from "../../webview/framework-map-protocol";
+import type { LivePlaywrightGraph, MapAction, MapGraph, MapMessage, MapNode } from "../../webview/framework-map-protocol";
 import { __fireFileWatcher, __resetFileWatchers, window as hostWindow, workspace as hostWorkspace } from "../__mocks__/vscode";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
 import { FakeTestController } from "./helpers/fake-test-controller";
@@ -34,12 +35,12 @@ vi.mock(import("../../framework-map/worker-client"), async (original) => {
     graphInWorker: async (job: GraphJob, signal: AbortSignal) => {
       if (matchingWorker) {return client.graphInWorker(job, signal, matchingWorker);}
       signal.throwIfAborted();
-      return buildFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
+      return matchFrameworkGraph(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
     },
     setupSourcesInWorker: async (job: GraphJob, signal: AbortSignal) => {
       if (matchingWorker) {return client.setupSourcesInWorker(job, signal, matchingWorker);}
       signal.throwIfAborted();
-      return [...matchSetupSources(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) })];
+      return matchSetupSources(job.root, job.scenarios, job.definitions, { matchKeywords: job.matchKeywords, ...(job.hooks && { hooks: job.hooks }) });
     },
   };
 });
@@ -472,7 +473,8 @@ it("attaches inherited auto fixtures only along the feature's active instance an
     ].join("\n"),
   });
   const result = await scanRevision("b");
-  expect(result.graph.nodes.filter(({ type }) => type === "Fixture")).toHaveLength(513);
+  expect(result.graph.nodes.filter(({ type }) => type === "Fixture")).toHaveLength(512);
+  expect(result.graph.nodes.filter(({ title }) => title === "auto0 (auto)")).toHaveLength(1);
   expect(result.graph.nodes.some(({ title }) => title === "POST /different")).toBe(false);
   expect(reviewAudit(result, result)).toMatchObject({ status: "complete", current: [{ caller: { title: "Card audit" } }] });
 });
@@ -537,13 +539,13 @@ it("links a named step handler to each requested fixture and maps changes to the
   const target = after.graph.nodes.find(node => node.title === "GET /session")!;
   const request = { source: after.source, nodeIds: [target.id] };
   expect(reviewCallers(after, after, { before: request, after: request })).toMatchObject({
-    status: "complete", reasons: [], current: [{ caller: { title: "Card audit" }, path: [
+    status: "incomplete", reasons: ["unresolved-before-calls", "unresolved-after-calls"], current: [{ caller: { title: "Card audit" }, path: [
       "scenario:pay.feature:3", "step:pay.feature:3:4", "definition:checkout.steps.ts:5", "handler:support/pay.ts:1:13",
       expect.stringMatching(/^fixture:support\/fixtures\.ts:5:/), target.id,
     ] }],
   });
   expect(after.graph.nodes.filter(node => node.type === "Fixture").map(({ title, callGaps }) => [title, callGaps])).toEqual([
-    ["cart", undefined], ["api", undefined],
+    ["cart (possible)", undefined], ["api (possible)", undefined],
   ]);
   expect(analyzeImpact(after, { changes: [{
     file: "support/fixtures.ts", before: fixtures.replace("/session", "/login"), after: fixtures,
@@ -559,11 +561,11 @@ it("keeps same-line fixture bodies distinct and excludes fixture names from IDs"
       "import { createBdd } from 'playwright-bdd';",
       "import { test } from './support/fixtures';",
       "const { Given } = createBdd(test);",
-      "Given('I pay', ({ seed }) => {});",
+      "Given('I pay', ({ seed, following }) => {});",
     ].join("\n"),
     "support/fixtures.ts": [
       "import { test as base } from 'playwright-bdd';",
-      "const first = base.extend({ seed: async ({request}, use) => { await request.get('/first'); await use(true); } }); export const test = first.extend({ seed: async ({request}, use) => { await request.get('/second'); await use(true); } });",
+      "const first = base.extend({ seed: async ({request}, use) => { await request.get('/first'); await use(true); } }); export const test = first.extend({ following: async ({request}, use) => { await request.get('/second'); await use(true); } });",
       `export const extras = test.extend({ '${secret}': [async ({}, use) => use(true), { auto: 'all-hooks-included' }], '${oversized}': [async ({}, use) => use(true), { auto: true }] });`,
     ].join("\n"),
   });
@@ -678,13 +680,13 @@ it("connects a hook to its fixture method and reports unread fixture bodies as a
     ({ file: fixtures, line, title, callGaps });
   const unread = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 };
   expect(linkedSetup(graph, "Card audit")).toEqual([
-    assignment(12, "Before @checkout"),
-    assignment(4, "ready (auto)"),
+    assignment(12, "Before @checkout", unread),
+    assignment(4, "ready (auto, possible)"),
     assignment(5, "42 (auto)", unread),
     assignment(6, "region (auto)", unread),
   ]);
   expect(linkedSetup(graph, "Before @checkout")).toEqual([
-    assignment(3, "audit"), assignment(4, "ready (auto)"),
+    assignment(3, "audit (possible)"), assignment(4, "ready (auto, possible)"),
   ]);
   expect(linkedSetup(graph, "Outside audit")).toEqual([]);
   expect(reviewAudit(snapshot, snapshot).current).toMatchObject([{
@@ -944,16 +946,646 @@ async function mount(host: ReturnType<typeof open>["host"]) {
   return { click, find, settle, window: browser.window };
 }
 
-it("follows a featureless Playwright Test scan from the bundled picker to precise source and back through Used by", async () => {
-  const sameLine = "test('Visa', async ({ request }) => { await request.get('/visa'); await new Checkout(request).pay(); }); "
-    + "test('Amex', async ({ request }) => { await request.get('/amex'); });";
+const cartSteps = (base: string, route: string, step: string, call: string) => [
+  "import { createBdd } from 'playwright-bdd';",
+  `import { test as base } from '${base}';`,
+  "import { Checkout } from './checkout';", "export const test = base.extend({",
+  "  cart: async ({ request }, use) => {",
+  `    await request.get('/${route}');`, "    await use(new Checkout(request));",
+  "  },", "});", "const { When } = createBdd(test);", `When('I ${step}', async ({ cart }) => cart.${call}());`,
+].join("\n");
+const cartFeature = (feature: string, ...scenarios: [string, string][]) =>
+  [`Feature: ${feature}`, ...scenarios.flatMap(([title, step]) => [`  Scenario: ${title}`, `    When I ${step}`])].join("\n");
+const checkoutClass = [
+  "export class Checkout {", "  constructor(private readonly request: any) {}",
+  "  pay() { return this.request.post('/payments'); }", "  cancel() { return this.request.delete('/payments'); }", "}",
+].join("\n");
+
+async function selectMapNode(ui: Awaited<ReturnType<typeof mount>>, title: string) {
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = title;
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results button")?.textContent ?? "").toContain(title));
+  await ui.click("#results button");
+}
+
+it.each([
+  ["independent", ["Return"]], ["derived", ["Sale", "Return"]], ["shared", ["Sale", "Combo sale", "Combo return"]],
+])("shows the fixture's callers through Used by with %s feature bindings", async (layout, callers) => {
+  await setupFiles({
+    "playwright.config.ts": configSource("'**/*.steps.ts'"),
+    "checkout.steps.ts": "",
+    "refund.feature": layout === "independent" ? cartFeature("Returns", ["Return", "refund"]) : "Feature: Unused",
+    "pay.feature": layout === "derived" ? cartFeature("Payments", ["Sale", "pay"], ["Return", "refund"])
+      : cartFeature("Payments", ["Sale", "pay"]),
+    ...(layout === "shared" && { "combo.feature": cartFeature("Combo", ["Combo sale", "pay"], ["Combo return", "refund"]) }),
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": cartSteps(layout === "independent" ? "playwright-bdd" : "./pay.steps", "refund", "refund", "cancel"),
+    "checkout.ts": checkoutClass,
+  });
+  const paths = ["pay.feature", ...(layout === "independent" ? ["refund.feature"] : layout === "shared" ? ["combo.feature"] : [])];
+  const h = open(undefined, await discovered(...paths.map(file => uri(file).fsPath)));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await selectMapNode(ui, "GET /refund");
+  await ui.click("#usage");
+  expect(ui.find("#heading").textContent).toBe("Used by · GET /refund");
+  await ui.click("#all-usage");
+  const rows = [...ui.find("#results").querySelectorAll("button")];
+  expect(rows.map(row => row.textContent?.replace(/Scenario · .*$/, "")).sort()).toEqual([...callers].sort());
+  await ui.click("#picker-close");
+  const flow = ui.find("#canvas").textContent;
+  expect(flow).toContain(layout === "shared" ? "cart (possible)" : "cart");
+  if (layout !== "shared") {expect(flow).not.toContain("cart (possible)");}
+  if (layout === "derived") {expect(flow).not.toContain("GET /pay");}
+});
+
+it("follows fixture-provided methods through the bundled map and separates their consumers", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource("'**/*.steps.ts'"),
+    "checkout.steps.ts": "", "refund.feature": "Feature: Unused",
+    "pay.feature": cartFeature("Payment", ["Sale", "pay"], ["Cancellation", "cancel"]),
+    "pay.steps.ts": `${cartSteps("playwright-bdd", "pay", "pay", "pay")}\nWhen('I cancel', async ({ cart: basket }) => basket.cancel());`,
+    "checkout.ts": checkoutClass,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#canvas").textContent).toContain("Checkout.pay");
+  expect(ui.find("#canvas").textContent).toContain("POST /payments");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout.cancel|DELETE \/payments/);
+  await selectMapNode(ui, "Checkout.pay");
+  expect(ui.find("#source").textContent).toBe("checkout.ts:3");
+  await ui.click("#related button");
+  expect(ui.find("#title").textContent).toBe("POST /payments");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Sale");
+  expect(ui.find("#canvas").textContent).not.toContain("Cancellation");
+  await selectMapNode(ui, "Checkout.cancel");
+  expect(ui.find("#source").textContent).toBe("checkout.ts:4");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Cancellation");
+  expect(ui.find("#canvas").textContent).not.toContain("Sale");
+});
+
+it("keeps named fixture bindings from a focused scenario's sibling without importing its scenario or step", async () => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Return", "refund"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": cartSteps("./pay.steps", "refund", "refund", "cancel"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  const flow = ui.find("#canvas").textContent;
+  expect(flow).toContain("GET /refund");
+  expect(flow).toContain("Checkout.pay");
+  expect(flow).not.toMatch(/Return|When I refund|Checkout.cancel|GET \/pay\b/);
+});
+
+it.each([
+  ["@skip", "  @skip\n  Scenario: Return\n    When I refund"],
+  ["inherited @fixme", "  @fixme\n  Rule: Returns\n    Scenario: Return\n      When I refund"],
+])("keeps fixture candidates in full and focused maps when a sibling has %s", async (_tag, skipped) => {
+  await useMatchingWorker();
+  await setupFiles({
+    "pay.feature": `${cartFeature("Payments", ["Sale", "pay"])}\n${skipped}`,
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": cartSteps("./pay.steps", "refund", "refund", "cancel"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  const inspectSale = () => {
+    expect(ui.find("#heading").textContent).toBe("Sale");
+    expect(ui.find("#canvas").textContent).toContain("GET /pay");
+    expect(ui.find("#canvas").textContent).toContain("cart (possible)");
+  };
+  await ui.click("#scan");
+  inspectSale();
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:2"]');
+  inspectSale();
+  expect(ui.find("#canvas").textContent).not.toMatch(/Return|When I refund/);
+});
+
+it.each([["Before", "/refund", "/pay"], ["BeforeStep", "/pay", "/refund"]])(
+  "shows %s while applying its effect on the feature's test instance", async (hook, active, inactive) => {
+    await setupFiles({
+      "pay.feature": cartFeature("Payments", ["Sale", "pay"]),
+      "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+      "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+      "refund.steps.ts": cartSteps("./pay.steps", "refund", "refund", "cancel")
+        .replace("{ When }", `{ ${hook} }`).replace("When('I refund', async ({ cart }) => cart.cancel());", `${hook}(async ({}) => {});`),
+    });
+    const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+    const ui = await mount(h.host);
+    await ui.click("#scan");
+    expect(ui.find("#setup").textContent).toContain(hook);
+    expect(ui.find("#canvas").textContent).toContain(`GET ${active}`);
+    expect(ui.find("#canvas").textContent).not.toContain(`GET ${inactive}`);
+  },
+);
+
+it.each(["step", "hook"])("keeps fixture candidates when a configured %s has dynamic tags", async (kind) => {
+  const tagged = cartSteps("./pay.steps", "refund", "pay", "cancel");
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": `const tags = '@refund';\n${kind === "step" ? tagged.replace("'I pay',", "'I pay', { tags },")
+      : tagged.replace("{ When }", "{ Before }").replace("When('I pay', async ({ cart }) => cart.cancel());", "Before({ tags }, async ({}) => {});")}`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  expect(ui.find("#canvas").textContent).toContain("GET /refund");
+  expect(ui.find("#canvas").textContent).toContain("cart (possible)");
+});
+
+it.each([
+  ["a configured tagged step", true], ["a configured support file with no steps", false],
+])("keeps accurate fixture evidence after Scan paths omits %s", async (_layout, hasStep) => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]).replace("  Scenario:", "  @refund\n  Scenario:"),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": hasStep ? cartSteps("./pay.steps", "refund", "pay", "cancel").replace("'I pay',", "'I pay', { tags: '@refund' },")
+      : "export const refundSettings = { currency: 'USD' };",
+  });
+  const settings = vscode.workspace.getConfiguration("playwrightBddRunner");
+  vi.spyOn(settings, "get").mockImplementation((key, fallback) => key === "stepDefinitionPaths" ? ["pay.steps.ts", "refund.steps.ts"] : fallback);
+  const find = vi.mocked(vscode.workspace.findFiles).getMockImplementation()!;
+  vi.spyOn(vscode.workspace, "findFiles").mockImplementation(async (glob, ...args) => {
+    if (typeof glob !== "string" && /^\w+\.steps\.ts$/.test(glob.pattern)) {return [uri(glob.pattern)];}
+    return find(glob, ...args);
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain(hasStep ? "GET /refund" : "GET /pay");
+  expect(ui.find("#canvas").textContent).not.toContain(hasStep ? "GET /pay" : "GET /refund");
+  await ui.click("#paths-open");
+  await ui.click('#step-paths input[value="refund.steps.ts"]');
+  await ui.click("#paths-scan");
+  expect(h.view().scope).toBe("paths");
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  if (hasStep) {
+    expect(ui.find("#canvas").textContent).toContain("GET /refund");
+    expect(ui.find("#canvas").textContent).toContain("cart (possible)");
+  } else {
+    expect(ui.find("#canvas").textContent).not.toMatch(/GET \/refund|cart \(possible\)/);
+  }
+});
+
+it.each([
+  ["Checkout", ""], ["ShopCheckout", ""], ["Subject", "const Subject = Checkout; "],
+])("rejects a constructor prototype override through %s and keeps the sibling method", async (name, alias) => {
+  const source = cartSteps("playwright-bdd", "pay", "pay", "pay")
+    .replace("{ Checkout }", "{ Checkout, Checkout as ShopCheckout }")
+    .replace("cart.pay()", `{ ${alias}${name}.prototype.pay = ${name}.prototype.cancel; await cart.pay(); }`);
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Return", "cancel"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": `${source}\nWhen('I cancel', async ({ cart }) => cart.cancel());`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout.pay|POST \/payments/);
+  await selectMapNode(ui, "Checkout.cancel");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Return");
+  expect(ui.find("#canvas").textContent).not.toContain("Sale");
+});
+
+it.each([
+  ["rejected by the matching worker", [
+    "import { defineParameterType } from 'playwright-bdd';",
+    "defineParameterType({ name: 'mode', regexp: /pay|cancel/, transformer: value => value });",
+    "When('I {mode}', { tags: '@refund' }, async ({ cart }, mode) => cart.pay());",
+  ].join("\n")],
+  ["omitted before matching", "When(/* override */ 'I pay', { tags: '@refund' }, async ({ cart }) => cart.pay());"],
+])("keeps a caller path unresolved when a tagged step is %s", async (_kind, registration) => {
+  await useMatchingWorker();
+  const refund = cartSteps("playwright-bdd", "refund", "refund", "cancel");
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]).replace("  Scenario:", "  @refund @SW_CASE_sale\n  Scenario:"),
+    "refund.feature": cartFeature("Returns", ["Return", "refund"]).replace("  Scenario:", "  @SW_CASE_return\n  Scenario:"),
+    "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": `${refund}\nWhen('I pay', { tags: '@refund' }, async ({ cart }) => cart.pay());`,
+  });
+  const before = await scanRevision("a");
+  const target = before.graph.nodes.find(node => node.title === "GET /refund")!;
+  const request = { source: before.source, nodeIds: [target.id] };
+  expect(reviewCallers(before, before, { before: request, after: request }).current.map(row => row.caller.title)).toEqual(["Sale", "Return"]);
+  await fs.writeFile(uri("refund.steps.ts").fsPath, `${refund}\n${registration}`);
+  const after = await scanRevision("b");
+  const afterTarget = after.graph.nodes.find(node => node.title === "GET /refund")!;
+  expect(reviewCallers(before, after, { before: request, after: { source: after.source, nodeIds: [afterTarget.id] } })).toMatchObject({
+    status: "incomplete", removed: [], current: [{ caller: { title: "Sale" } }, { caller: { title: "Return" } }],
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:3"]');
+  expect(ui.find("#canvas").textContent).toContain("GET /refund");
+  expect(ui.find("#canvas").textContent).toContain("cart (possible)");
+  expect(ui.find("#setup").textContent).toContain("Fixtures not read");
+});
+
+it("protects an automatic-only caller when a tagged registration becomes unverified", async () => {
+  const auto = (route: string) => [
+    "import { createBdd, test as base } from 'playwright-bdd';",
+    `export const test = base.extend({ audit: [async ({ request }, use) => { await request.get('/${route}'); await use(true); }, { auto: true }] });`,
+    "const { When } = createBdd(test);",
+  ].join("\n");
+  const refund = `${auto("refund")}\nWhen('I refund', async ({}) => {});`;
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]).replace("  Scenario:", "  @refund @SW_CASE_sale\n  Scenario:"),
+    "refund.feature": cartFeature("Returns", ["Return", "refund"]).replace("  Scenario:", "  @SW_CASE_return\n  Scenario:"),
+    "checkout.steps.ts": "", "pay.steps.ts": `${auto("pay")}\nWhen('I pay', async ({}) => {});`,
+    "refund.steps.ts": `${refund}\nWhen('I pay', { tags: '@refund' }, async ({}) => {});`,
+  });
+  const before = await scanRevision("a");
+  const target = before.graph.nodes.find(node => node.title === "GET /refund")!;
+  await fs.writeFile(uri("refund.steps.ts").fsPath, `${refund}\nconst tags = '@refund';\nWhen('I pay', { tags }, async ({}) => {});`);
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.some(node => node.title === "audit (auto, possible)")).toBe(true);
+  const result = reviewCallers(before, after, {
+    before: { source: before.source, nodeIds: [target.id] }, after: { source: after.source, nodeIds: [target.id] },
+  });
+  expect(result).toMatchObject({ status: "incomplete", removed: [], current: [{ caller: { title: "Sale" } }, { caller: { title: "Return" } }] });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#setup").textContent).toContain("Fixtures not read");
+  expect(ui.find("#canvas").textContent).toContain("GET /refund");
+});
+
+it("maps repeated fixture requests with a wide shared dependency without exhausting the setup budget", async () => {
+  const options = Array.from({ length: 100 }, (_, i) => `option${i}`);
+  const fixtures = Array.from({ length: 10 }, (_, i) => `part${i}`);
+  const steps = Array.from({ length: 500 }, (_, i) => `flow ${i}`);
+  await setupFiles({
+    "pay.feature": ["Feature: Payments", "  Scenario: All flows", ...steps.map(step => `    When ${step}`)].join("\n"),
+    "refund.feature": "Feature: Unused",
+    "checkout.steps.ts": [
+      "import { createBdd, test as base } from 'playwright-bdd';", "export const test = base.extend({",
+      ...options.map(name => `  ${name}: false,`),
+      `  shared: async ({ request, ${options.join(", ")} }, use) => { await request.get('/seed'); await use(true); },`,
+      ...fixtures.map(name => `  ${name}: async ({ shared }, use) => use(shared),`), "});",
+      "const { When } = createBdd(test);", ...steps.map(step => `When('${step}', ({ ${fixtures.join(", ")} }) => {});`),
+    ].join("\n"),
+  });
+  const { graph } = await scanRevision("a");
+  const seed = graph.nodes.find(node => node.title === "GET /seed")!;
+  const shared = graph.nodes.find(node => node.title === "shared")!;
+  expect(graph.edges).toContainEqual({ from: shared.id, to: seed.id });
+  for (const title of ["When flow 0", "When flow 499"]) {
+    const step = graph.nodes.find(node => node.type === "Step definition" && node.title === title)!;
+    expect(graph.edges).toContainEqual({ from: step.id, to: shared.id });
+  }
+});
+
+it.each([
+  ["a hook", "Before(async ({ cart }) => { cart.pay = cart.cancel; });", ""],
+  ["a step", "Given('I replace pay', async ({ cart }) => { cart.pay = cart.cancel; });", "    Given I replace pay\n"],
+  ["a named handler", "function replace({ cart }) { cart.pay = cart.cancel; }\nGiven('I replace pay', replace);", "    Given I replace pay\n"],
+])("withholds a fixture method replaced by %s and keeps the unaffected sibling method", async (kind, rewrite, step) => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Cancellation", "cancel"]).replace("    When I pay", `${step}    When I pay`),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": `${cartSteps("playwright-bdd", "pay", "pay", "pay").replace("{ When }", "{ Before, Given, When }")}
+${rewrite}
+When('I cancel', async ({ cart }) => cart.cancel());`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  if (kind === "a hook") {expect(ui.find("#setup").textContent).toContain("Before");}
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout.pay|POST \/payments/);
+  if (step) {await ui.click("#steps button:last-child");}
+  else {await ui.click("#gherkin");}
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  await selectMapNode(ui, "Checkout.cancel");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Cancellation");
+  expect(ui.find("#canvas").textContent).not.toContain("Sale");
+});
+
+it.each([
+  ["the prototype", "Checkout.prototype.pay = Checkout.prototype.cancel;", "{}", false],
+  ["an escaped fixture", "const basket = cart; basket.pay = basket.cancel;", "{ cart }", false],
+  ["the request client", "request.post = replacement;", "{ request }", true],
+])("withholds a BDD request changed through %s in a scoped hook", async (_kind, override, params, replacesRequest) => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Patched", "pay"], ["Ordinary", "buy"], ["Cancellation", "cancel"])
+      .replace("  Scenario: Patched", "  @patch @SW_CASE_patched\n  Scenario: Patched")
+      .replace("  Scenario: Ordinary", "  @SW_CASE_ordinary\n  Scenario: Ordinary"),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": `${cartSteps("playwright-bdd", "pay", "pay", "pay").replace("{ When }", "{ Before, When }")
+      .replace("await request.get('/pay');", "await request.get('/pay'); await request.post('/seed');")}
+Before({ tags: '@patch' }, async (${params}) => { ${override} });
+When('I buy', async ({ cart }) => cart.pay());
+When('I cancel', async ({ cart }) => cart.cancel());`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  expect(ui.find("#canvas").textContent?.includes("POST /seed")).toBe(!replacesRequest);
+  expect(ui.find("#canvas").textContent).not.toContain("POST /payments");
+  await ui.click("#gherkin");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  await selectMapNode(ui, "POST /payments");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Ordinary");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  await ui.click("#picker-close");
+  await ui.click("#storage-open");
+  await ui.click("#save");
+  const saved = bindImpactGraph(JSON.parse(await fs.readFile(uri(graphPath).fsPath, "utf8")) as MapGraph, "checkout", "a".repeat(40));
+  expect(saved.graph.nodes.some(node => node.title === "POST /seed")).toBe(!replacesRequest);
+  const request = { source: saved.source, nodeIds: saved.graph.nodes.filter(node => node.title === "POST /payments").map(node => node.id) };
+  expect(reviewCallers(saved, saved, { before: request, after: request }).current.map(({ caller }) => caller.title)).toEqual(["Ordinary"]);
+  await ui.click("#storage-close");
+  await ui.click("#focus");
+  await ui.click('#results [data-node="scenario:pay.feature:3"]');
+  expect(ui.find("#heading").textContent).toBe("Patched");
+  expect(ui.find("#canvas").textContent).not.toContain("POST /payments");
+  expect(ui.find("#canvas").textContent?.includes("POST /seed")).toBe(!replacesRequest);
+  await ui.click("#gherkin");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+});
+
+it("uses a configured base instance even when the feature includes a derived registration", async () => {
+  await setupFiles({
+    "playwright.config.ts": configSource("'**/*.steps.ts'").replace("steps:", "importTestFrom: './pay.steps', steps:"),
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Return", "refund"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": cartSteps("./pay.steps", "refund", "refund", "cancel"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await selectMapNode(ui, "GET /pay");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Sale");
+  expect(ui.find("#canvas").textContent).toContain("Return");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "GET /refund";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toBe("No matches."));
+});
+
+it("does not resolve a shadowed fixture constructor through a literal override", async () => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Return", "refund"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+    "refund.steps.ts": cartSteps("./pay.steps", "refund", "refund", "cancel")
+      .replace(/cart: async [\s\S]*?\n  \},/, "cart: false,"),
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#heading").textContent).toBe("Sale");
+  expect(ui.find("#canvas").textContent).not.toMatch(/GET \/pay|Checkout.pay|POST \/payments/);
+  await ui.click("#gherkin");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+});
+
+it("keeps a former fixture-method caller unresolved when the configured binding becomes dynamic", async () => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]).replace("  Scenario:", "  @SW_CASE_sale\n  Scenario:"),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "pay.steps.ts": cartSteps("playwright-bdd", "pay", "pay", "pay"),
+  });
+  const before = await scanRevision("a");
+  const request = before.graph.nodes.find(node => node.title === "POST /payments")!;
+  expect(request).toMatchObject({ file: "checkout.ts", line: 3 });
+  await fs.writeFile(uri("playwright.config.ts").fsPath, configSource("'**/*.steps.ts'").replace("steps:", "importTestFrom: selectTest(), steps:"));
+  const after = await scanRevision("b");
+  expect(after.graph.nodes.some(node => node.title === "cart (possible)")).toBe(true);
+  expect(after.graph.nodes.some(node => node.title === "POST /payments")).toBe(false);
+  expect(reviewCallers(before, after, {
+    before: { source: before.source, nodeIds: [request.id] }, after: { source: after.source, nodeIds: [] },
+  })).toMatchObject({
+    status: "incomplete", removed: [], unresolved: [{ caller: { title: "Sale" }, side: "after", reason: "unresolved-path" }],
+  });
+});
+
+it("keeps bindings possible on a handler used by different feature instances", async () => {
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]), "refund.feature": cartFeature("Returns", ["Return", "refund"]),
+    "checkout.steps.ts": "", "checkout.ts": checkoutClass,
+    "shared.ts": "export const act = async ({ cart }) => cart.pay();",
+    "pay.steps.ts": `import { act } from './shared';\n${cartSteps("playwright-bdd", "pay", "pay", "pay").replace("async ({ cart }) => cart.pay()", "act")}`,
+    "refund.steps.ts": `import { act } from './shared';\n${cartSteps("playwright-bdd", "refund", "refund", "pay").replace("async ({ cart }) => cart.pay()", "act")}`,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath, uri("refund.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await selectMapNode(ui, "act");
+  expect(ui.find("#source").textContent).toBe("shared.ts:1");
+  expect(ui.find("#related").textContent).toMatch(/cart \(possible\).*pay\.steps\.ts:6.*cart \(possible\).*refund\.steps\.ts:6/);
+  expect(ui.find("#call-gaps").textContent).toContain("1 uninspected body");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout.pay|POST \/payments/);
+});
+
+it.each<[string, { step?: string; body?: string; params?: string }]>([
+  ["a locally shadowed receiver", { step: "async ({ cart }) => { if (useFake) { const cart = fake; cart.pay(); } }" }],
+  ["a mutated receiver", { step: "async ({ cart }) => { cart.pay = replace; cart.pay(); }" }],
+  ["an escaped receiver", { step: "async ({ cart }) => { changeLater(cart); cart.pay(); }" }],
+  ["a reassigned continuation", { body: "use = other; await use(new Checkout(request));" }],
+  ["an escaped continuation", { body: "record(use); await use(new Checkout(request));" }],
+  ["competing construction paths", { body: "if (useFake) { await use(new Fake(request)); } else { await use(new Checkout(request)); }" }],
+  ["a fixture requesting its base value", { params: "{ request, cart }, use", body: "await use(new Checkout(request));" }],
+])("keeps unverified receiver calls as gaps for %s", async (_case, { step, body, params }) => {
+  const source = cartSteps("playwright-bdd", "pay", "pay", "pay")
+    .replace("{ request }, use", params ?? "{ request }, use")
+    .replace("await use(new Checkout(request));", body ?? "await use(new Checkout(request));")
+    .replace("async ({ cart }) => cart.pay()", step ?? "async ({ cart }) => cart.pay()");
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"]), "refund.feature": "Feature: Unused",
+    "checkout.steps.ts": "", "checkout.ts": checkoutClass, "pay.steps.ts": source,
+  });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  expect(ui.find("#canvas").textContent).toContain("GET /pay");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Checkout.pay|POST \/payments/);
+  await ui.click("#gherkin");
+  expect(ui.find("#call-gaps").textContent).toMatch(/unresolved call or read|unresolved calls or reads/);
+});
+
+it("follows page-backed fixture methods and withholds a shared method's unverified request path", async () => {
+  const source = cartSteps("playwright-bdd", "pay", "pay", "pay")
+    .replace("const { When }", [
+      "const expanded = test.extend({",
+      "  browser: async ({ page }, use) => use(new Screen(page)),",
+      "  other: async ({ page }, use) => use(new Checkout(page)),",
+      "});", "const { When }",
+    ].join("\n")).replace("createBdd(test)", "createBdd(expanded)")
+    .replace("{ Checkout }", "{ Checkout, Screen }");
+  await setupFiles({
+    "pay.feature": cartFeature("Payments", ["Sale", "pay"], ["Browser", "browse"], ["Other", "try another client"]),
+    "refund.feature": "Feature: Unused", "checkout.steps.ts": "",
+    "checkout.ts": `${checkoutClass}\nexport class Screen { constructor(private page: any) {} open() { return this.page.click('button'); } }`,
+    "pay.steps.ts": `${source}\nWhen('I browse', ({ browser }) => browser.open());\nWhen('I try another client', ({ other }) => other.pay());`,
+  });
+  const snapshot = await scanRevision("a");
+  const snapshotBrowser = snapshot.graph.nodes.find(node => node.title === "Screen.open");
+  expect(snapshotBrowser).toMatchObject({ file: "checkout.ts", line: 6 });
+  const h = open(undefined, await discovered(uri("pay.feature").fsPath));
+  const ui = await mount(h.host);
+  await ui.click("#scan");
+  await selectMapNode(ui, "Screen.open");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Browser");
+  await selectMapNode(ui, "POST /payments");
+  await ui.click("#usage");
+  expect(ui.find("#canvas").textContent).toContain("Sale");
+  expect(ui.find("#canvas").textContent).not.toMatch(/Other|Browser/);
+});
+
+it("allows a pending host cancellation during one large Playwright file", async () => {
+  const controller = new AbortController();
+  const graph: LivePlaywrightGraph = { scope: "playwright", nodes: [], edges: [], requestCallers: new Map() };
+  const imports = "import { test } from '@playwright/test';\n";
+  const declarations = Array.from({ length: 6000 }, (_, index) => `test('Case ${index}', ({ request }) => request.get('/read'));`);
+  const inspector = frameworkSourceInspector(async file => {
+    if (file === "warm.spec.ts") {return `${imports}test('Warm', () => {});`;}
+    setImmediate(() => controller.abort());
+    return imports + declarations.join("\n");
+  });
+  await inspector.playwrightTests(graph, ["warm.spec.ts"], controller.signal);
+  await expect(inspector.playwrightTests(graph, ["large.spec.ts"], controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(graph.nodes.length).toBeLessThan(declarations.length);
+});
+
+it("follows Playwright fixture and hook calls from the bundled picker and scopes reverse usage", async () => {
+  const declarations = "  check('Visa', async ({ cart }) => cart.pay()); check('Refund', async ({ cart }) => cart.cancel());";
+  const spec = [
+    "import { shop as account } from './index';", "const check = account;",
+    "check.beforeAll(async ({ request }) => request.get('/start'));",
+    "check.describe('Retail', () => {", declarations,
+    "  check.beforeEach('Open cart', async ({ cart }) => cart.open());",
+    "  check.afterEach(async ({ request }) => request.post('/finish'));",
+    "  check.describe('Override', () => { check.use({ cart: replacement }); check('Mock', ({ cart }) => cart.pay()); });",
+    "});",
+    "check('Outside', async ({ request }) => new Checkout(mock).open());",
+    "check.afterAll(async ({ request }) => request.get('/end'));",
+    "import { Checkout } from './checkout';",
+  ].join("\n");
+  const fixture = ["import { test as base } from '@playwright/test';", "import { Checkout } from './checkout';",
+    "export const test = base.extend({ cart: async ({ request }, use) => {",
+    "  await request.get('/seed'); await use(new Checkout(request));", "} });"].join("\n");
+  await setupFiles({
+    "tests/checkout.spec.ts": spec, "tests/fixture.ts": fixture,
+    "tests/index.ts": "export { test as shop } from './fixture';",
+    "tests/checkout.ts": checkoutClass.replace("  pay()", "  open() { return this.request.get('/open'); }\n  pay()"),
+    "tests/fake.spec.ts": "import { test } from './fake'; test('Lookalike', () => {});",
+    "tests/fake.ts": "export const test = { call() {} };",
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 4, canStore: false });
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/fake.spec.ts");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("override could not be verified");
+
+  const openSource = vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async (file) => {
+    const resource = file as vscode.Uri;
+    const text = await fs.readFile(resource.fsPath, "utf8");
+    return { uri: resource, isDirty: false, lineCount: text.split("\n").length, getText: () => text,
+      positionAt(offset: number) {
+        const lines = text.slice(0, offset).split("\n");
+        return new vscode.Position(lines.length - 1, lines.at(-1)!.length);
+      },
+    } as vscode.TextDocument;
+  });
+  const opened = vi.spyOn(vscode.window, "showTextDocument");
+  const expectSource = async (file: string, start: [number, number], end: [number, number]) => {
+    await ui.click("#source");
+    const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
+    expect(openSource).toHaveBeenLastCalledWith(expectedUri);
+    expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
+      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(...start, ...end) });
+  };
+  const choose = async (selector: string, title: string) => {
+    const row = [...ui.find(selector).querySelectorAll("button")].find(button => button.querySelector("span")?.textContent === title);
+    expect(row).toBeDefined();
+    await ui.click(`${selector} [data-node="${row!.dataset["node"]}"]`);
+  };
+  const selectTest = async (title: string) => {
+    await ui.click("#example");
+    await choose("#results", title);
+  };
+  await selectTest("Retail › Refund");
+  await expectSource("tests/checkout.spec.ts", [4, declarations.indexOf("check('Refund'")], [4, declarations.length - 1]);
+  await selectTest("Retail › Visa");
+  expect(ui.find("#setup").textContent).toMatch(/beforeAll.*Open cart.*afterEach.*afterAll|beforeAll.*afterAll.*Open cart.*afterEach/);
+  expect(ui.find("#setup").textContent).toContain("cart");
+  expect(ui.find("#setup").textContent).not.toContain("Checkout.pay");
+  const canvas = () => ui.find("#canvas").textContent;
+  expect(canvas()).toContain("Direct calls");
+  expect(canvas()).toContain("Hooks and fixtures");
+  expect(canvas()).toContain("POST /payments");
+  await choose("#setup", "cart");
+  await expectSource("tests/fixture.ts", [2, fixture.split("\n")[2]!.indexOf("cart")], [2, fixture.split("\n")[2]!.indexOf("cart") + 4]);
+  expect(ui.find("#related").textContent).toContain("GET /seed");
+  await choose("#setup", "Open cart");
+  const hook = spec.split("\n")[5]!;
+  await expectSource("tests/checkout.spec.ts", [5, 2], [5, hook.length - 1]);
+  await choose("#related", "Checkout.open");
+  await choose("#related", "GET /open");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Retail › Visa");
+  expect(ui.find("#results").textContent).toContain("Retail › Refund");
+  expect(ui.find("#results").textContent).not.toMatch(/Mock|Outside/);
+  await selectTest("Outside");
+  expect(canvas()).toContain("Checkout.open");
+  expect(canvas()).toContain("GET /start");
+  expect(canvas()).toContain("GET /end");
+  expect(canvas()).not.toMatch(/GET \/open|\/finish|\/seed|Open cart/);
+  await selectTest("Retail › Override › Mock");
+  expect(canvas()).toContain("Open cart");
+  expect(canvas()).not.toMatch(/Checkout\.open|Checkout\.pay|\/payments|\/seed/);
+  expect(ui.find("#setup").textContent).not.toContain("Fixtures not read");
+  const mock = spec.split("\n")[7]!;
+  await expectSource("tests/checkout.spec.ts", [7, mock.indexOf("check('Mock'")], [7, mock.indexOf("cart.pay());") + "cart.pay())".length]);
+});
+
+it("follows aliased and plain Playwright tests from the bundled picker to precise source and back through Used by", async () => {
+  const sameLine = "check('Visa', async ({ request }) => { await request.get('/visa'); await new Checkout(request).pay(); }); "
+    + "verify('Amex', async ({ request }) => { await request.get('/amex'); });";
   const sentinel = path.join(project, "loaded.marker");
   const testSource = [
-    "import { test } from '@playwright/test';",
+    "import { test, test as check, test as verify } from '@playwright/test';",
     "import { writeFileSync } from 'node:fs';",
     "import { Checkout } from './checkout';",
     `writeFileSync(${JSON.stringify(sentinel)}, 'executed');`,
-    "test.describe('Retail', () => { test.describe('Card', () => {",
+    "check.describe('Retail', () => { verify.describe('Card', () => {",
     sameLine,
     "}); });",
     "test('Other client', async () => { await new Checkout(otherClient).pay(); });",
@@ -968,7 +1600,7 @@ it("follows a featureless Playwright Test scan from the bundled picker to precis
     "tests/checkout.spec.ts": testSource,
     "tests/checkout.ts": "\uFEFF" + pageSource,
     "tests/jest.spec.ts": "import { test } from '@jest/globals'; test('Jest lookalike', () => {});",
-    "tests/dynamic.spec.ts": "import { test } from '@playwright/test'; for (const title of names) { test(title, () => {}); }",
+    "tests/dynamic.spec.ts": "import { test as check } from '@playwright/test'; for (const title of names) { check(title, () => {}); }",
   });
   await Promise.all(["pay.feature", "checkout.steps.ts", "checkout.page.ts", "playwright.config.ts"]
     .map(file => fs.unlink(uri(file).fsPath)));
@@ -1002,24 +1634,27 @@ it("follows a featureless Playwright Test scan from the bundled picker to precis
   source.dispatchEvent(new ui.window.Event("change"));
   ui.find<HTMLInputElement>("#playwright-path").value = "tests";
   await ui.click("#paths-scan");
-  expect(h.view()).toMatchObject({ scope: "playwright", total: 3, canStore: false });
   expect(discovery).not.toHaveBeenCalled();
   await expect(fs.access(sentinel)).rejects.toMatchObject({ code: "ENOENT" });
   await ui.click("#scan-gaps-summary");
   expect(ui.find("#scan-gaps-list").textContent).toContain("tests/jest.spec.ts · No direct test import from @playwright/test.");
-  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/dynamic.spec.ts");
+  expect(ui.find("#scan-gaps-list").textContent).toContain(
+    "tests/dynamic.spec.ts · A declaration has a dynamic title or uses an unsupported callback or options.");
 
   const search = async (value: string, title: string) => {
     await ui.click("#example");
     const query = ui.find<HTMLInputElement>("#query");
     query.value = value;
     query.dispatchEvent(new ui.window.Event("input"));
-    await vi.waitFor(() => expect(ui.find("#results button")?.textContent).toContain(title));
+    await vi.waitFor(() => expect(ui.find("#results button")?.textContent ?? "").toContain(title));
     await ui.click("#results button");
     expect(ui.find("#title").textContent).toBe(title);
   };
+  await search("Dynamic test title", "Dynamic test title");
   await search("Amex", "Retail › Card › Amex");
-  const amex = sameLine.indexOf("test('Amex'");
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 4, canStore: false });
+  expect(ui.find("#counts").textContent).toContain("4 Playwright test declarations");
+  const amex = sameLine.indexOf("verify('Amex'");
   await expectSource("tests/checkout.spec.ts", 6, amex, sameLine.length - 1);
   await search("Visa", "Retail › Card › Visa");
   await expectSource("tests/checkout.spec.ts", 6, 0, amex - 2);
@@ -1085,24 +1720,296 @@ it("follows a featureless Playwright Test scan from the bundled picker to precis
   expect(ui.find("#heading").textContent).toContain("Retail › Card › Mastercard");
 });
 
-it("reports shadowing and skipped bodies without inventing an outer caller, and explains a zero-root scan", async () => {
+it("keeps native request usage scoped to tests and setup with an unchanged fixture", async () => {
   await setupFiles({
-    "tests/shadows.spec.ts": [
-      "import { test } from '@playwright/test';",
-      "class Checkout { constructor(private request: unknown) {} pay() { this.request.post('/outer'); } }",
-      "test('Outer', ({ request }) => new Checkout(request).pay());",
-      "test.describe('Suite', () => {",
-      "  class Checkout { pay() { this.request.post('/inner'); } }",
-      "  test('Inner', ({ request }) => { new Checkout(request).pay(); test.step('deferred', () => request.get('/deferred')); });",
+    "tests/checkout.ts": checkoutClass,
+    "tests/shop.spec.ts": [
+      "import { test as base } from '@playwright/test';",
+      "import { Checkout } from './checkout';",
+      "const check = base.extend({",
+      "  cart: async ({ request }, use) => use(new Checkout(request)),",
+      "  patch: async ({ cart }, use) => { cart.pay = cart.cancel; await use(1); },",
+      "  requestPatch: async ({ request }, use) => { mutate(request); await use(1); },",
       "});",
-      "test.describe('Shadowed suite', function test() { test('Fake', () => {}); });",
-      "wrap('Unverified', () => test('Wrapped', () => {}));",
-      "test.describe('Overridden', () => {",
-      "  test.use({ request: otherClient });",
-      "  test('Uses override', ({ request }) => { request.get('/override'); new Checkout(request).pay(); });",
+      "check.afterEach(async ({ cart }) => cart.pay());",
+      "check('ordinary', async ({ cart }) => cart.pay());",
+      "check('test rewrites cart', async ({ cart }) => { cart.pay = cart.cancel; });",
+      "check('test rewrites request', async ({ cart, request }) => { request.post = replacement; await cart.pay(); });",
+      "check('fixture rewrites cart', async ({ cart, patch }) => { await cart.pay(); });",
+      "check('fixture escapes request', async ({ cart, requestPatch }) => { await cart.pay(); });",
+      "check.describe('Before hook', () => {",
+      "  check.beforeEach(async ({ cart }) => cart.pay());",
+      "  check('available before rewrite', async ({ cart }) => { cart.pay = cart.cancel; });",
       "});",
     ].join("\n"),
-    "excluded/wrapped.spec.ts": "import { test } from './wrapper'; test('Wrapped', () => {});",
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(h.view().total).toBe(6);
+  await selectMapNode(ui, "POST /payments");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("ordinary");
+  expect(ui.find("#results").textContent).toContain("Before hook › available before rewrite");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(2);
+  await ui.click("#example");
+  const test = [...ui.find("#results").querySelectorAll("button")].find(button => button.textContent?.includes("test rewrites cart"));
+  await ui.click(`#results [data-node="${test!.dataset["node"]}"]`);
+  await ui.click("#setup button:last-child");
+  expect(ui.find("#title").textContent).toBe("afterEach");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+  expect(ui.find("#related").textContent).not.toContain("Checkout.pay");
+});
+
+it("keeps fixture requests scoped to the verified side of use", async () => {
+  await setupFiles({ "tests/lifetime.spec.ts": [
+    "import { test as base } from '@playwright/test';",
+    "const check = base.extend({ cart: async ({ request }, use) => {",
+    "  await request.post('/seed'); await use(1); await request.post('/cleanup');",
+    "} });",
+    "check('Ordinary', async ({ cart }) => {});",
+    "check('Patched in test', async ({ cart, request }) => { request.post = replacement; });",
+    "check.describe('Before fixture', () => {",
+    "  check.beforeEach(async ({ request }) => { request.post = replacement; });",
+    "  check('Patched before test', async ({ cart }) => {});",
+    "});",
+    "check.describe('Late demand', () => {",
+    "  check.afterEach(async ({ cart }) => {});",
+    "  check('Patched before demand', async ({ request }) => { request.post = replacement; });",
+    "});",
+    "check.describe('Early demand', () => {",
+    "  check.beforeEach(async ({ cart }) => {});",
+    "  check('Patched after demand', async ({ request }) => { request.post = replacement; });",
+    "});",
+  ].join("\n") });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  const callers = async (request: string) => {
+    await selectMapNode(ui, request);
+    await ui.click("#usage");
+    await ui.click("#all-usage");
+    return [...ui.find("#results").querySelectorAll("button span")].map(row => row.textContent);
+  };
+  expect(await callers("POST /cleanup")).toEqual(["Ordinary"]);
+  expect(await callers("POST /seed")).toEqual(["Ordinary", "Patched in test", "Early demand › Patched after demand"]);
+  await ui.click("#example");
+  const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.textContent?.includes("Patched in test"));
+  await ui.click(`#results [data-node="${row!.dataset["node"]}"]`);
+  await ui.click("#setup button");
+  expect(ui.find("#related").textContent).toContain("POST /seed");
+  expect(ui.find("#related").textContent).not.toContain("POST /cleanup");
+  expect(ui.find("#call-gaps").textContent).toContain("1 unresolved call or read");
+});
+
+it("finds one source declaration for Playwright setup with different request evidence", async () => {
+  await setupFiles({ "tests/variants.spec.ts": [
+    "import { test as base } from '@playwright/test';",
+    "const check = base.extend({ seed: async ({ request }, use) => { await request.post('/init'); await use(1); } });",
+    "check.afterEach(async ({ seed, request }) => { await request.post('/finish'); });",
+    "check('First', async ({}) => { let n = 0; n++; });",
+    "check('Second', async ({}) => { let n = 0; n++; });",
+    "check('Third', async ({}) => {});",
+    "check('Patched', async ({ request }) => { request.post = replacement; });",
+  ].join("\n") });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  for (const title of ["seed", "afterEach"]) {
+    await ui.click("#find");
+    const query = ui.find<HTMLInputElement>("#query");
+    query.value = title;
+    query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(ui.find("#results button")?.textContent).toContain(title));
+    expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+    await ui.click("#results button");
+    await ui.click("#usage");
+    await ui.click("#all-usage");
+    expect([...ui.find("#results").querySelectorAll("button span")].map(row => row.textContent)).toEqual(["First", "Second", "Third", "Patched"]);
+  }
+  await selectMapNode(ui, "POST /init");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect([...ui.find("#results").querySelectorAll("button span")].map(row => row.textContent)).toEqual(["First", "Second", "Third"]);
+});
+
+it("maps the effective automatic fixture when a derived Playwright test overrides its body", async () => {
+  await setupFiles({ "tests/automatic.spec.ts": [
+    "import { test as base } from '@playwright/test';",
+    "const first = base.extend({ init: [async ({ request }, use) => { await request.get('/base'); await use(1); }, { auto: true }] });",
+    "const second = first.extend({ init: async ({ request }, use) => { await request.get('/child'); await use(2); } });",
+    "second('derived', async ({}) => {});",
+    "first('base', async ({}) => {});",
+  ].join("\n") });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(ui.find("#setup").textContent).toContain("init (auto)");
+  expect(ui.find("#canvas").textContent).toContain("GET /child");
+  expect(ui.find("#canvas").textContent).not.toContain("GET /base");
+  await selectMapNode(ui, "GET /child");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("derived");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+});
+
+it("keeps native fixture writes and imported configuration out of confirmed request callers", async () => {
+  const fixture = ["import { test as base } from '@playwright/test';", "import { Checkout } from './checkout';",
+    "export const test = base.extend({ cart: async ({ request }, use) => use(new Checkout(request)) });"].join("\n");
+  await setupFiles({
+    "tests/checkout.ts": checkoutClass,
+    "tests/fixtures.ts": `${fixture}\nexport { test as alternate };\nexport const alias = test;\nexport const independent = test.extend({});`,
+    "tests/scoped.spec.ts": [
+      "import { test as check } from './fixtures';",
+      "check.describe('Masked', () => {",
+      "  check('Pay', ({ cart }) => cart.pay());",
+      "  check('Cancel', ({ cart }) => cart.cancel());",
+      "  check.beforeEach(({ cart }) => { cart.pay = cart.cancel; });",
+      "});",
+      "check.describe('Request masked', () => {",
+      "  check('Uses client', ({ cart }) => cart.pay());",
+      "  check.beforeEach(({ request }) => { request.post = replacement; });",
+      "});",
+      "check('Normal', ({ cart }) => cart.pay());",
+    ].join("\n"),
+    "tests/configured.spec.ts": "import { test } from './bridge'; test('Configured', ({ cart }) => cart.pay());",
+    "tests/bridge.ts": "import { test as check } from './fixtures'; check.use({ cart: replacement }); export { check as test };",
+    "tests/barrel.spec.ts": "import { test } from './barrel'; test('Barrel alias', ({ cart }) => cart.pay());",
+    "tests/barrel.ts": "import { alternate as alter } from './fixtures.js'; alter.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/converging.spec.ts": "import { test } from './converging'; test('Converging barrels', ({ cart }) => cart.pay());",
+    "tests/converging.ts": "import { other } from './relay'; other.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/extended-alias.spec.ts": "import { test } from './extended-alias'; test('Extended alternate', ({ cart }) => cart.pay());",
+    "tests/extended-alias.ts": "import { other } from './relay'; const configured = other.extend({}).extend({}); configured.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/relay.ts": "export { test as other } from './fixtures'; export { Checkout as Utility } from './checkout';",
+    "tests/constant-alias.spec.ts": "import { test } from './constant-alias'; test('Constant alias', ({ cart }) => cart.pay());",
+    "tests/constant-alias.ts": "import { alias } from './fixtures'; alias.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/namespace.spec.ts": "import { test } from './namespace'; test('Namespace import', ({ cart }) => cart.pay());",
+    "tests/namespace.ts": "import * as other from './fixtures'; other.test.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/spec-namespace.spec.ts": "import { test } from './fixtures'; import * as other from './fixtures'; other.test.use({ cart: replacement }); test('Namespace override in spec', ({ cart }) => cart.pay());",
+    "tests/independent.spec.ts": "import { test } from './independent'; test('Independent override', ({ cart }) => cart.pay());",
+    "tests/independent.ts": "import { independent } from './fixtures'; independent.use({ cart: replacement }); export { test } from './fixtures';",
+    "tests/unrelated.spec.ts": "import { test } from './unrelated'; test('Unrelated import', ({ request }) => request.get('/unrelated'));",
+    "tests/unrelated.ts": "import { Utility, other } from './relay'; new Utility(mock); const unused = other.extend({}); export { test } from './fixtures';",
+    "tests/side-effect.spec.ts": "import { test } from './side-effect'; test('Imported hook', ({ cart }) => cart.pay());",
+    "tests/side-effect.ts": "import './register'; export { test } from './fixtures';",
+    "tests/register.ts": "import { test } from './fixtures'; test.beforeEach(({ cart }) => { cart.pay = cart.cancel; });",
+    "tests/prototype.spec.ts": [
+      "import { test } from './fixtures'; import { Checkout as Page } from './checkout';",
+      "test.beforeEach(async ({}) => { Page.prototype.pay = Page.prototype.cancel; });",
+      "test('Prototype patch', ({ cart }) => cart.pay());",
+    ].join("\n"),
+    "tests/conditional.spec.ts": [
+      "import { test as base } from '@playwright/test';",
+      "const test = base.extend({ seed: [async ({ request }, use) => { await request.get('/conditional'); await use(1); },",
+      "  { auto: process.env.SEED === 'yes' }] });",
+      "test('Conditional setup', async ({}) => {});",
+    ].join("\n"),
+    "tests/bdd.spec.ts": "import { test } from './bdd'; test('Wrong runner', () => {});",
+    "tests/bdd.ts": fixture.replace("@playwright/test", "playwright-bdd"),
+    "tests/mutated.spec.ts": ["import { test as check, test as alias } from '@playwright/test';",
+      "alias.beforeEach = replacement; check.beforeEach(() => {}); check('Ordinary', () => {});"].join("\n"),
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  expect(h.view().total).toBe(17);
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/configured.spec.ts · A fixture extension could not be verified.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/barrel.spec.ts · A fixture extension could not be verified.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/side-effect.spec.ts · A fixture extension could not be verified.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/conditional.spec.ts · A fixture extension could not be verified.");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/mutated.spec.ts · A request fixture override could not be verified.");
+  await selectMapNode(ui, "POST /payments");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Normal");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  for (const file of ["converging", "constant-alias", "namespace", "independent", "extended-alias"]) {
+    expect(ui.find("#scan-gaps-list").textContent).toContain(`tests/${file}.spec.ts · A fixture extension could not be verified.`);
+  }
+  expect(ui.find("#scan-gaps-list").textContent).toContain("tests/spec-namespace.spec.ts · A custom fixture override could not be verified.");
+  expect(ui.find("#scan-gaps-list").textContent).not.toContain("tests/unrelated.spec.ts");
+  await selectMapNode(ui, "GET /unrelated");
+  await selectMapNode(ui, "DELETE /payments");
+  await ui.click("#usage");
+  await ui.click("#all-usage");
+  expect(ui.find("#results").textContent).toContain("Masked › Cancel");
+  expect(ui.find("#results").querySelectorAll("button")).toHaveLength(1);
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "GET /conditional";
+  query.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toBe("No matches."));
+  await ui.click("#example");
+  expect(ui.find("#results").textContent).not.toContain("Wrong runner");
+  const ordinary = [...ui.find("#results").querySelectorAll("button")].find(button => button.textContent?.includes("Ordinary"));
+  await ui.click(`#results [data-node="${ordinary!.dataset["node"]}"]`);
+  expect(ui.find("#setup").textContent).toBe("");
+});
+
+it("reports shadowing and skipped bodies without inventing an outer caller, and explains a zero-root scan", async () => {
+  const unverified = {
+    "default": "import check from '@playwright/test';",
+    "namespace": "import * as playwright from '@playwright/test'; const check = playwright.test;",
+    "quoted-export": "import { 'test' as check } from '@playwright/test';",
+    "type-import": "import type { test as check } from '@playwright/test';",
+    "type-specifier": "import { type test as check } from '@playwright/test';",
+    "wrong-export": "import { expect as check } from '@playwright/test';",
+    "wrapper": "import { test as check } from './wrapper';",
+  };
+  await setupFiles({
+    "tests/shadows.spec.ts": [
+      "import { test as check } from '@playwright/test';",
+      "class Checkout { constructor(private request: unknown) {} pay() { this.request.post('/outer'); } }",
+      "check('Outer', ({ request }) => new Checkout(request).pay());",
+      "check.describe('Suite', () => {",
+      "  class Checkout { pay() { this.request.post('/inner'); } }",
+      "  check('Inner', ({ request }) => { new Checkout(request).pay(); check.step('deferred', () => request.get('/deferred')); });",
+      "});",
+      "check.describe('Shadowed suite', function check() { check('Fake', () => {}); });",
+      "check.describe('Reassigned suite', () => { check = wrapper; check('Reassigned', () => {}); });",
+      "function it() {} it('Lookalike', () => {});",
+      "wrap('Unverified', () => check('Wrapped', () => {}));",
+      "check.describe('Overridden', () => {",
+      "  check.use({ request: otherClient });",
+      "  check('Uses override', ({ request }) => { request.get('/override'); new Checkout(request).pay(); });",
+      "});",
+    ].join("\n"),
+    "mutation/checkout.spec.ts": [
+      "import { test as check, test as other } from '@playwright/test';",
+      "check.describe('Body shadow', () => { { var other = { describe: () => {} }; } other.describe = () => {}; });",
+      "check.describe('Local shadow', function other() { other.describe = wrap; check('Visible', () => {}); });",
+      "check.describe('Mutator', () => { other.describe = wrap; });",
+      "check.describe('Shared mutation', () => { check('Invented', () => {}); });",
+    ].join("\n"),
+    ...Object.fromEntries(Object.entries(unverified).map(([name, statement]) =>
+      [`excluded/${name}.spec.ts`, `${statement} check('Unverified ${name}', () => {});`])),
     "excluded/invalid.spec.ts": "const = ;",
   });
   const h = open();
@@ -1129,7 +2036,7 @@ it("reports shadowing and skipped bodies without inventing an outer caller, and 
   expect(ui.find("#scan-gaps-list").textContent).toContain("A request fixture override could not be verified.");
   await ui.click("#example");
   expect(ui.find("#results").textContent).toContain("Suite › Inner");
-  expect(ui.find("#results").textContent).not.toMatch(/Fake|Wrapped/);
+  expect(ui.find("#results").textContent).not.toMatch(/Fake|Reassigned|Lookalike|Wrapped/);
   await ui.click("#results button:last-child");
   expect(ui.find("#title").textContent).toBe("Overridden › Uses override");
   expect(ui.find("#canvas").textContent).toContain("Checkout.pay");
@@ -1150,11 +2057,21 @@ it("reports shadowing and skipped bodies without inventing an outer caller, and 
   expect(ui.find("#canvas").textContent).toContain("Outer");
   expect(ui.find("#canvas").textContent).not.toMatch(/Inner|Uses override/);
 
+  await scan("mutation");
+  expect(ui.find("#scan-gaps-list").textContent).toContain("A test or suite uses a shadowed or reassigned binding.");
+  await ui.click("#example");
+  expect(ui.find("#results").textContent).toContain("Local shadow › Visible");
+  expect(ui.find("#results").textContent).not.toMatch(/Invented|Shared mutation/);
+  await ui.click("#results button");
+  expect(ui.find("#title").textContent).toBe("Local shadow › Visible");
+
   await scan("excluded");
-  expect(h.view()).toMatchObject({ scope: "playwright", total: 0, skippedFiles: { total: 2 } });
+  expect(h.view()).toMatchObject({ scope: "playwright", total: 0, skippedFiles: { total: Object.keys(unverified).length + 1 } });
   expect(ui.find("#empty-help").textContent).toContain("Review the files with incomplete analysis.");
   expect(ui.find("#scan-gaps-list").textContent).toContain("excluded/invalid.spec.ts · Could not parse this file.");
-  expect(ui.find("#scan-gaps-list").textContent).toContain("excluded/wrapped.spec.ts · No direct test import");
+  for (const name of Object.keys(unverified)) {
+    expect(ui.find("#scan-gaps-list").textContent).toContain(`excluded/${name}.spec.ts · No direct test import from @playwright/test.`);
+  }
   await scan("no-matching-tests");
   expect(h.view()).toMatchObject({ scope: "playwright", total: 0, skippedFiles: { total: 0 } });
   expect(ui.find("#scan-gaps").hidden).toBe(true);
@@ -1193,6 +2110,7 @@ it("withholds requests when a fixture escape or competing constructor assignment
       "import { test, expect } from '@playwright/test';",
       "test.describe.configure({ mode: 'parallel' });",
       "test.setTimeout(5000);",
+      "test.use({ locale: 'en-US' });",
       "test('Ordinary request', ({ request }) => { expect(true).toBe(true); request.get('/ordinary'); });",
     ].join("\n"),
   });
@@ -1232,6 +2150,66 @@ it("withholds requests when a fixture escape or competing constructor assignment
   expect(ui.find("#canvas").textContent).not.toContain("POST /order");
   await choose("Request consumer");
   expect(ui.find("#canvas").textContent).toContain("POST /order");
+});
+
+it("keeps suite mutations and omitted alias calls visible in incomplete Playwright analysis", async () => {
+  const playwright = "import { test as swim, test as dive } from '@playwright/test';";
+  const mutations = {
+    block: "swim.describe('Bridge', () => { { const dive = 1; } dive.describe = () => {}; });",
+    expression: "swim.describe('Bridge', () => dive.describe = () => {});",
+    satisfies: "swim.describe('Bridge', (() => { dive.describe = () => {}; }) satisfies () => void);",
+    parameter: "swim.describe('Bridge', (set = (dive.describe = () => {})) => { var dive; });",
+    dynamic: "const name = 'Bridge'; swim.describe(name, () => { dive.describe = () => {}; });",
+    default: "import other from '@playwright/test'; other.describe = () => {};",
+    quoted: "import { 'test' as other } from '@playwright/test'; other.describe = () => {};",
+    namespace: "import * as pw from '@playwright/test'; pw.test.describe = () => {};",
+  };
+  const skipped = {
+    optional: "dive?.('Coral', () => {});",
+    computed: "const name = 'Coral'; dive['only'](name, () => {});",
+  };
+  await setupFiles({
+    ...Object.fromEntries(Object.entries(mutations).map(([name, change]) => [`tests/${name}.spec.ts`, [playwright, change,
+      `swim.describe('Deep', () => { dive('Diver ${name}', ({ request }) => request.post('/diver')); });`,
+      `dive('Ordinary ${name}', () => {});`,
+    ].join("\n")])),
+    ...Object.fromEntries(Object.entries(skipped).map(([name, change]) => [`tests/${name}.spec.ts`, [playwright, change,
+      `swim('Basic ${name}', ({ request }) => request.get('/basic-${name}'));`,
+    ].join("\n")])),
+  });
+  const h = open();
+  const ui = await mount(h.host);
+  await ui.click("#paths-open");
+  const source = ui.find<HTMLSelectElement>("#paths-source");
+  source.value = "playwright";
+  source.dispatchEvent(new ui.window.Event("change"));
+  ui.find<HTMLInputElement>("#playwright-path").value = "tests";
+  await ui.click("#paths-scan");
+  await ui.click("#example");
+  const titles = ui.find("#results").textContent;
+  const gapRows = [...ui.find("#scan-gaps-list").querySelectorAll("li")];
+  const gapFor = (name: string) => gapRows.find(row => row.textContent?.startsWith(`tests/${name}.spec.ts ·`))?.textContent ?? "";
+  for (const name of Object.keys(mutations)) {
+    expect.soft(titles).toContain(`Ordinary ${name}`);
+    expect.soft(titles).not.toContain(`Deep › Diver ${name}`);
+    expect.soft(gapFor(name)).toContain("A test or suite uses a shadowed or reassigned binding.");
+  }
+  for (const name of Object.keys(skipped)) {
+    expect.soft(titles).toContain(`Basic ${name}`);
+    expect.soft(gapFor(name)).toContain("A wrapper, hook, modifier or nested declaration could not be mapped.");
+  }
+  expect(titles).not.toContain("Coral");
+  const row = [...ui.find("#results").querySelectorAll("button")].find(button => button.textContent?.includes("Basic optional"))!;
+  await ui.click(`#results [data-node="${row.dataset["node"]}"]`);
+  expect(ui.find("#canvas").textContent).toContain("GET /basic-optional");
+  await ui.click("#find");
+  const query = ui.find<HTMLInputElement>("#query");
+  query.value = "GET /basic-optional";
+  query.dispatchEvent(new ui.window.Event("input"));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toContain("GET /basic-optional"));
+  query.value = "POST /diver";
+  query.dispatchEvent(new ui.window.Event("input"));
+  await vi.waitFor(() => expect(ui.find("#results").textContent).toBe("No matches."));
 });
 
 async function discovered(...files: string[]) {

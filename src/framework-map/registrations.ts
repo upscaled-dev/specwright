@@ -130,14 +130,17 @@ export type HookRegistration = Registrar & {
   body: t.Node | undefined;
   tags: string | undefined;
   defaultTags: string | undefined;
+  unverifiedTags: boolean;
   title: string;
 };
 
 export function hookOptions(call: t.CallExpression) {
   const [first, second] = call.arguments;
   const options = second && first?.type === "ObjectExpression" ? first : undefined;
-  const tags = options ? literalString(staticProperty(options, "tags")) : second ? literalString(first) : undefined;
-  return { body: second ?? first, tags, name: options && literalString(staticProperty(options, "name")) };
+  const tagOption = options ? staticProperty(options, "tags") : second ? first : undefined;
+  const tags = literalString(tagOption);
+  return { body: second ?? first, tags, unverifiedTags: tagOption !== undefined && tags === undefined,
+    name: options && literalString(staticProperty(options, "name")) };
 }
 
 export function setupRegistrations(
@@ -230,11 +233,11 @@ export function setupRegistrations(
     if (origin && target) {safe.add(target.object);}
     if (registrar.origin) {origins.set(node, registrar.origin);}
     if (!HOOKS.has(registrar.name)) {continue;}
-    const { body, tags, name } = hookOptions(node);
-    const defaults = registrar.origin?.call.arguments[1];
-    const defaultTags = defaults?.type === "ObjectExpression" ? literalString(staticProperty(defaults, "tags")) : undefined;
+    const { body, tags, name, unverifiedTags } = hookOptions(node);
+    const defaults = registrar.origin && factoryDefaultTags(registrar.origin.call);
+    const defaultTags = defaults ?? undefined;
     const title = [registrar.name, name === "" ? tags : name ?? tags].filter(Boolean).join(" ");
-    hooks.set(node, { ...registrar, call: node, body, tags, defaultTags, title });
+    hooks.set(node, { ...registrar, call: node, body, tags, defaultTags, unverifiedTags: unverifiedTags || defaults === null, title });
   }
   for (const node of nodes) {
     const key = staticKey(node);

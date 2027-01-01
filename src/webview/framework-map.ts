@@ -355,7 +355,7 @@ function render(state: View, previousTrace: string | undefined): void {
   const sizeNotice = compactStorage && scope === "full" && !saved
     ? `Compact snapshot ${mib(compactStorage.storedBytes)} · Full JSON ${mib(compactStorage.bytes)}` : "";
   element("snapshot-storage").textContent = storageNotice;
-  const cases = playwright ? state.total === 1 ? "Playwright test" : "Playwright tests"
+  const cases = playwright ? state.total === 1 ? "Playwright test declaration" : "Playwright test declarations"
     : state.total === 1 ? diagram?.scenario.type === "Example" ? "example" : "scenario" : "scenarios and examples";
   const counts = `${number(state.total)} ${cases} · ${number(state.nodes)} nodes · ${number(state.edges)} edges`;
   element("counts").textContent = element("storage-counts").textContent = counts;
@@ -390,7 +390,7 @@ function render(state: View, previousTrace: string | undefined): void {
     return item;
   }));
   element("empty-title").textContent = scope === "empty" ? "Open a framework map"
-    : playwright ? "No Playwright tests to display" : "No scenarios to display";
+    : playwright ? "No Playwright test declarations to display" : "No scenarios to display";
   element("empty-help").textContent = scope === "empty" ? canFocus
     ? "Choose a scenario or example from Testing, or scan the folder." : "Scan the folder to see its scenarios."
     : playwright ? gaps?.total ? "Review the files with incomplete analysis." : "Check the test folder or glob in Scan paths."

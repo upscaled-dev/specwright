@@ -35,7 +35,7 @@ export interface BddFileData {
   gherkinLinesByTest?: Map<number, Map<number, number | undefined>>;
 }
 
-function deliberatelySkipped(tags: readonly string[] | undefined): boolean {
+export function deliberatelySkipped(tags: readonly string[] | undefined): boolean {
   return (tags ?? []).some((tag) => tag === "@skip" || tag === "@fixme");
 }
 

@@ -1,11 +1,14 @@
 import { posix, sep } from "node:path";
 import type * as t from "@babel/types";
+import { parse as parseTags } from "@cucumber/tag-expressions";
 import { MAX_ONE_SHOT_GLOBS, MAX_ONE_SHOT_GLOB_LENGTH } from "../utils/path-keys";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
-import { stepDefinitionId } from "./graph";
-import { bareTarget, constantValue, fixtureNames, moduleInitializers, type SourceBindings, type SourceCallable } from "./bindings";
-import type { importedHandlerResolver, namedStepHandlers } from "./handlers";
-import { frameworkGraphLimit, frameworkMapLabel } from "./presentation";
+import { stepDefinitionId, type SetupSourceMatches } from "./graph";
+import { bareTarget, constantValue, fixtureNames, inCurrentBody, moduleInitializers, type SourceBindings, type SourceCallable } from "./bindings";
+import { syntax, type importedHandlerResolver, type namedStepHandlers } from "./handlers";
+import type { StepRegistration } from "./matching";
+import { fixtureRegistry, lineage, resolveFixtureBindings, type Fixture, type TestInstance } from "./fixture-resolution";
+import { addEdgeOnce, ensureFrameworkGraphRoom, fixtureLabel, frameworkMapLabel } from "./presentation";
 import { BDD_PACKAGE, HOOKS, literalString, member, setupImports, setupImportUses, setupRegistrations, staticProperty, type BddOrigin, type HookRegistration, type Registrar } from "./registrations";
 
 export const PLAYWRIGHT_PACKAGE = "@playwright/test";
@@ -28,19 +31,22 @@ export function setupGap(type: "Hook" | "Fixture", file: string, site?: t.Node):
     callGaps: { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 } };
 }
 
-export function stepPatterns(option: t.Node | undefined): string[] | undefined {
-  if (option?.type !== "ObjectExpression" || ["paths", "require", "import"].some(key => staticProperty(option, key) !== undefined)) {
-    return undefined;
-  }
-  const steps = staticProperty(option, "steps");
-  const elements = steps?.type === "ArrayExpression" ? steps.elements : [steps];
+function literalPatterns(value: t.Node | null | undefined): string[] | undefined {
+  const elements = value?.type === "ArrayExpression" ? value.elements : [value];
   if (elements.length > MAX_ONE_SHOT_GLOBS) {return undefined;}
   const patterns = elements.map(literalString);
   if (patterns.some(pattern => pattern === undefined || !pattern || pattern.length > MAX_ONE_SHOT_GLOB_LENGTH || pattern.startsWith("!") || /[?*+@!]\(/.test(pattern))) {
     return undefined;
   }
+  return patterns as string[];
+}
+
+export function stepPatterns(option: t.Node | undefined): string[] | undefined {
+  if (option?.type !== "ObjectExpression" || ["paths", "require", "import"].some(key => staticProperty(option, key) !== undefined)) {
+    return undefined;
+  }
   const extensions = "{js,mjs,cjs,ts,mts,cts}";
-  return (patterns as string[]).map(input => {
+  return literalPatterns(staticProperty(option, "steps"))?.map(input => {
     const pattern = sep === "\\" ? input.replaceAll("\\", "/") : input;
     if (pattern.endsWith("**")) {return `${pattern}/*.${extensions}`;}
     if (pattern.endsWith("*")) {return `${pattern}.${extensions}`;}
@@ -48,17 +54,52 @@ export function stepPatterns(option: t.Node | undefined): string[] | undefined {
   });
 }
 
-type BddConfig = { configs: readonly t.CallExpression[]; matchKeywords: boolean };
+type BddConfig = SourceBindings & { program: t.Program; configs: readonly t.CallExpression[]; matchKeywords: boolean };
+
+function configuredFeatures(config: BddConfig): string[] | undefined {
+  const call = config.configs.length === 1 ? config.configs[0] : undefined;
+  const options = call?.arguments[0];
+  if (call?.callee.type !== "Identifier" || config.writes.hasName(call.callee.name) || options?.type !== "ObjectExpression"
+    || ["tags", "featuresRoot", "skip", "statefulPoms", "language", "missingSteps"].some(key => staticProperty(options, key) !== undefined)) {
+    return undefined;
+  }
+  const matchKeywords = staticProperty(options, "matchKeywords");
+  if (matchKeywords !== undefined && matchKeywords?.type !== "BooleanLiteral") {return undefined;}
+  const patterns = literalPatterns(staticProperty(options, "features"));
+  if (!patterns || patterns.some(pattern => /[{}\\]/.test(pattern) || posix.isAbsolute(pattern))) {return undefined;}
+  for (const node of syntax(config.program, node => inCurrentBody(node) && node.type !== "BlockStatement"
+    && node.type !== "ConditionalExpression" && node.type !== "LogicalExpression" && node.type !== "IfStatement")) {
+    if (node === call) {return patterns.map(pattern => pattern.replace(/^\.\//, ""));}
+  }
+  return undefined;
+}
 type SetupModule = SourceBindings & {
   program: t.Program;
-  definitions: ReadonlyMap<t.Node, unknown>;
+  definitions: ReadonlyMap<t.Node, StepRegistration>;
 };
+
+function readableTags({ tags, defaultTags }: { tags?: string | undefined; defaultTags?: string | undefined }): boolean {
+  try {
+    if (tags) {parseTags(tags);}
+    if (defaultTags) {parseTags(defaultTags);}
+    return true;
+  } catch {return false;}
+}
 
 type FixtureProperty = {
   name: string;
   node: MapNode;
   property: t.ObjectProperty | t.ObjectMethod;
 };
+
+function dynamicAuto({ property }: FixtureProperty): boolean {
+  if (property.type !== "ObjectProperty") {return false;}
+  const value = bareTarget(property.value);
+  const options = value.type === "ArrayExpression" ? value.elements[1] : undefined;
+  if (options?.type !== "ObjectExpression") {return false;}
+  const auto = staticProperty(options, "auto");
+  return auto !== undefined && auto?.type !== "BooleanLiteral" && !(auto?.type === "StringLiteral" && auto.value === "all-hooks-included");
+}
 export function fixtureProperties(file: string, object: t.ObjectExpression): FixtureProperty[] {
   return object.properties.flatMap((property) => {
     if (property.type === "SpreadElement" || property.computed || !property.loc) {return [];}
@@ -67,13 +108,11 @@ export function fixtureProperties(file: string, object: t.ObjectExpression): Fix
         : property.key.type === "NumericLiteral" ? String(property.key.value) : undefined;
     if (name === undefined) {return [];}
     const { line, column } = property.loc.start;
-    const node: MapNode = { id: `fixture:${file}:${line}:${column}`, type: "Fixture", title: frameworkMapLabel(name), file, line };
+    const node: MapNode = { id: `fixture:${file}:${line}:${column}`, type: "Fixture", title: fixtureLabel(name), file, line };
     return [{ name, node, property }];
   });
 }
 
-type Fixture = { node: MapNode; name?: string; auto: boolean; body?: t.Node; property?: t.Node };
-type TestInstance = { bases: TestInstance[]; fixtures: Fixture[]; known: boolean };
 const baseTest: TestInstance = { bases: [], fixtures: [], known: true };
 
 function isLiteral(node: t.Node | null | undefined): boolean {
@@ -89,14 +128,14 @@ function isLiteral(node: t.Node | null | undefined): boolean {
   }
 }
 
-function callable(node: t.Node | null | undefined): SourceCallable | undefined {
+export function callable(node: t.Node | null | undefined): SourceCallable | undefined {
   return node?.type === "ArrowFunctionExpression" || node?.type === "FunctionExpression" || node?.type === "FunctionDeclaration"
     || (node?.type === "ObjectMethod" && node.kind === "method") ? node : undefined;
 }
 
 export function fixtureEntry({ name, node, property }: FixtureProperty): Fixture[] {
   const value = property.type === "ObjectMethod" ? property : bareTarget(property.value);
-  if (value.type !== "ArrayExpression" && isLiteral(value)) {return [];}
+  if (value.type !== "ArrayExpression" && isLiteral(value)) {return [{ node, name, auto: false, value: true }];}
   let body = value;
   let auto = false;
   if (value.type === "ArrayExpression") {
@@ -108,11 +147,11 @@ export function fixtureEntry({ name, node, property }: FixtureProperty): Fixture
         || (autoValue?.type === "StringLiteral" && autoValue.value === "all-hooks-included")
         || (autoValue !== undefined && !isLiteral(autoValue));
       const option = staticProperty(options, "option");
-      if (isLiteral(body) && option?.type === "BooleanLiteral" && option.value) {return [];}
+      if (isLiteral(body) && option?.type === "BooleanLiteral" && option.value) {return [{ node, name, auto, value: true }];}
     }
   }
   return callable(body) || body.type === "Identifier" ? [{ node, name, auto, body, property }]
-    : [{ node, name, auto: true }];
+    : [{ node, name, auto: true, property }];
 }
 
 function configuredTest(call: t.CallExpression) {
@@ -131,6 +170,8 @@ export function frameworkSetup(
   load: (file: string) => Promise<SetupModule | undefined>,
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
   resolveExport: ReturnType<typeof importedHandlerResolver>,
+  playwright?: (module: SetupModule, provider: { file: string; name: string }, fixtures: ReadonlySet<string>,
+    next: { file: string; name: string } | undefined, sameExport: (binding: { source: string; name: string }) => Promise<boolean>) => Promise<boolean>,
 ) {
   type Registrations = ReturnType<typeof setupRegistrations>;
   const local = new Map<string, Registrations>();
@@ -138,6 +179,11 @@ export function frameworkSetup(
   const hooks = new Map<string, HookSite>();
   const hookBodies = new Map<string, HookRegistration>();
   const configTests = new Map<string, NonNullable<ReturnType<typeof configuredTest>>[]>();
+  const configuredSources = new Set<string>();
+  const sideEffects = new Map<string, Set<string>>();
+  let featurePatterns: string[] | undefined;
+  let configFile: string | undefined;
+  let lostRegistration: MapNode | undefined;
   const localSetup = (file: string, module: SetupModule): Registrations => {
     let known = local.get(file);
     if (!known) {
@@ -177,7 +223,7 @@ export function frameworkSetup(
   }
   async function read(files: Iterable<string>) {
     const pending = new Map<string, { file: string; site: t.Node } | undefined>();
-    for (const file of files) {pending.set(file, undefined);}
+    for (const file of [...files].sort()) {pending.set(file, undefined);}
     for (const [file, from] of pending) {
       const module = await load(file);
       if (!module) {gap(from?.file ?? file, from?.site); continue;}
@@ -189,7 +235,12 @@ export function frameworkSetup(
         if (!alias) {
           const target = await resolveFile(source, file);
           if (!target) {gap(file, site);}
-          else if (!pending.has(target)) {pending.set(target, { file, site });}
+          else {
+            let imports = sideEffects.get(file);
+            if (!imports) {sideEffects.set(file, imports = new Set());}
+            imports.add(target);
+            if (!pending.has(target)) {pending.set(target, { file, site });}
+          }
           continue;
         }
         const members = uses.members.get(alias);
@@ -221,18 +272,20 @@ export function frameworkSetup(
     }
   }
   async function sources(
-    names: readonly string[], roots: ReadonlySet<string>, configFor: (file: string) => Promise<BddConfig | undefined>,
+    names: readonly string[], roots: ReadonlyMap<string, ReadonlySet<StepRegistration>>, configFor: (file: string) => Promise<BddConfig | undefined>,
     find: (pattern: string) => Promise<readonly string[] | undefined>,
   ) {
-    const files = new Set(roots);
+    const files = new Set(roots.keys());
     let matchKeywords = false;
     let found = false;
     for (const file of names) {
       const config = await configFor(file);
       if (!config) {continue;}
       found = true;
+      configFile = file;
       matchKeywords = config.matchKeywords;
       if (!config.configs.length) {gap(file);}
+      featurePatterns = configuredFeatures(config);
       const checked = new Set<string>();
       for (const call of config.configs) {
         const test = configuredTest(call);
@@ -241,7 +294,7 @@ export function frameworkSetup(
           if (entries) {entries.push(test);}
           else {configTests.set(file, [test]);}
           const source = test.source && await resolveFile(test.source, file);
-          if (source) {files.add(source);}
+          if (source) {files.add(source); configuredSources.add(source);}
         }
         const patterns = stepPatterns(call.arguments[0]);
         if (!patterns) {gap(file, call); continue;}
@@ -251,13 +304,28 @@ export function frameworkSetup(
           checked.add(pattern);
           const matched = await find(pattern);
           if (!matched) {gap(file, call); continue;}
-          for (const source of matched) {files.add(source);}
+          for (const source of matched) {files.add(source); configuredSources.add(source);}
         }
       }
       break;
     }
     if (!found && names[0]) {gap(names[0]);}
     await read(files);
+    if ([...hooks.values()].some(hook => hook.gap)) {featurePatterns = undefined;}
+    for (const source of configuredSources) {
+      for (const dependency of sideEffects.get(source) ?? []) {configuredSources.add(dependency);}
+      const module = await load(source);
+      const setup = reads.get(source);
+      const definitions = module?.definitions;
+      const accepted = roots.get(source);
+      const missing = [...definitions ?? []].find(([, definition]) => !accepted?.has(definition))?.[0]
+        ?? [...setup?.origins.keys() ?? []].find(call => !setup?.hooks.has(call) && !definitions?.has(call));
+      if (missing) {lostRegistration ??= setupGap("Fixture", source, missing);}
+      if (!definitions || !setup || missing
+        || [...setup.hooks.values()].some(hook => hook.unverifiedTags || !readableTags(hook))) {
+        featurePatterns = undefined;
+      }
+    }
     return { matchKeywords, hooks: [...hooks.values()] };
   }
   const constants = new Map<string, ReturnType<typeof moduleInitializers>>();
@@ -285,20 +353,42 @@ export function frameworkSetup(
     return literalString(name) ?? value;
   }
   const instances = new WeakMap<t.Node, TestInstance>();
+  const nativeExports = new WeakMap<object, TestInstance>();
   const visiting = new Set<t.Node>();
   const unread = (file: string, at: t.Node): TestInstance => ({
     bases: [], fixtures: [{ auto: true, node: setupGap("Fixture", file, at) }], known: false,
   });
   const packageBinding = ({ source, name }: { source: string; name: string }, member: string) =>
-    (source === BDD_PACKAGE || source === PLAYWRIGHT_PACKAGE) && name === member;
+    (source === PLAYWRIGHT_PACKAGE || !playwright && source === BDD_PACKAGE) && name === member;
   async function exportedTest(source: string, name: string, file: string): Promise<TestInstance | undefined> {
     const match = await resolveExport({ source, name }, file);
     if (!match) {return undefined;}
-    if (packageBinding({ source: match.node.file, name: match.node.title }, "test")) {return baseTest;}
-    const module = await load(match.node.file);
-    if (!module) {return undefined;}
-    const expression = moduleConstants(match.node.file, module).offsets.get(match.span.start);
-    return expression && instance(match.node.file, expression);
+    const known = playwright && nativeExports.get(match);
+    if (known) {return known;}
+    let test = baseTest;
+    if (!packageBinding({ source: match.node.file, name: match.node.title }, "test")) {
+      const module = await load(match.node.file);
+      const expression = module && moduleConstants(match.node.file, module).offsets.get(match.span.start);
+      if (!expression) {return undefined;}
+      test = await instance(match.node.file, expression);
+    }
+    if (playwright && test.known) {
+      const fixtures = new Set(fixtureRegistry(lineage(test) ?? []).keys());
+      for (const [index, provider] of match.route.entries()) {
+        if (provider.file === PLAYWRIGHT_PACKAGE) {continue;}
+        const module = await load(provider.file);
+        const sameExport = async (binding: { source: string; name: string }) => {
+          const alternate = await resolveExport(binding, provider.file);
+          return alternate?.node.file === match.node.file && alternate.node.title === match.node.title && alternate.span.start === match.span.start;
+        };
+        if (!module || await playwright(module, provider, fixtures, match.route[index + 1], sameExport)) {
+          test = { bases: [test], fixtures: [], known: false };
+          break;
+        }
+      }
+    }
+    if (playwright) {nativeExports.set(match, test);}
+    return test;
   }
   async function instance(file: string, expression: t.Node): Promise<TestInstance> {
     const node = bareTarget(expression);
@@ -316,7 +406,7 @@ export function frameworkSetup(
     if (!module) {return undefined;}
     const { bindings, writes } = module;
     if (node.type === "NullLiteral" || (node.type === "Identifier" && node.name === "undefined" && !bindings.has("undefined"))) {
-      return baseTest;
+      return playwright ? undefined : baseTest;
     }
     if (node.type === "Identifier") {
       if (writes.hasName(node.name)) {return undefined;}
@@ -325,10 +415,12 @@ export function frameworkSetup(
         return packageBinding(binding, "test") ? baseTest : exportedTest(binding.source, binding.name, file);
       }
       const initializer = moduleConstants(file, module).names.get(node.name);
+      if (playwright && (initializer?.end ?? 0) > (node.start ?? Infinity)) {return undefined;}
       return initializer && instance(file, initializer);
     }
     if (node.type !== "CallExpression") {return undefined;}
     if (node.callee.type === "Identifier") {
+      if (playwright) {return undefined;}
       const binding = bindings.get(node.callee.name);
       if (binding?.kind !== "import" || writes.hasName(node.callee.name)) {return undefined;}
       const found = !packageBinding(binding, "mergeTests") && await resolveExport(binding, file);
@@ -340,6 +432,8 @@ export function frameworkSetup(
     }
     const target = member(node);
     if (target?.name !== "extend") {return undefined;}
+    if (playwright && (node.callee.type !== "MemberExpression" || node.callee.computed || node.arguments.length !== 1
+      || target.object.type !== "Identifier" || writes.hasMember(target.object.name, "extend"))) {return undefined;}
     const base = await instance(file, target.object);
     const arg = node.arguments[0];
     const object = arg && bareTarget(arg);
@@ -348,19 +442,24 @@ export function frameworkSetup(
     const invalid = object?.type === "ObjectExpression"
       ? object.properties.find((property, index) => property !== properties[index]?.property) : object ?? node;
     if (invalid) {fixtures.push(...unread(file, invalid).fixtures);}
-    return { bases: [base], fixtures, known: base.known };
+    const unique = new Set(properties.map(property => property.name)).size === properties.length;
+    return { bases: [base], fixtures, known: base.known && !invalid && unique && (!playwright || !properties.some(dynamicAuto)) };
   }
   type Names = ReturnType<typeof namedStepHandlers>["bodies"];
   async function attach(
     graph: MapGraph, append: (from: MapNode, to: MapNode) => void,
     named: (sites: ReadonlyMap<t.Identifier, t.Node>, module: SetupModule) => Names,
-    inspect: (node: MapNode, file: string, body?: SourceCallable, module?: SetupModule) => Promise<void>,
+    inspect: (node: MapNode, file: string, body?: SourceCallable, module?: SetupModule) => void,
     importedBody: (binding: { source: string; name: string }, file: string) => Promise<{ owner: SetupModule; body: SourceCallable; file: string } | undefined>,
-    matchSiblingSources?: () => Promise<readonly string[]>,
+    { siblings, skippedFeatures, incompleteMatching }: {
+      siblings?: SetupSourceMatches | undefined; skippedFeatures?: ReadonlySet<string> | undefined; incompleteMatching?: boolean | undefined;
+    } = {},
   ) {
     const definitions = graph.nodes.filter(node => node.type === "Step definition");
     const attachedHooks = graph.nodes.filter(node => node.type === "Hook");
     const setupBySource = new Map<string, TestInstance>();
+    const stepHooks = new Set<string>();
+    const sourceFiles = new Map<string, string>();
     const requested = new Map<MapNode, Set<string>>();
     const request = (node: MapNode, names: Iterable<string>) => {
       for (const name of names) {
@@ -372,31 +471,34 @@ export function frameworkSetup(
     const sources = [...definitions, ...attachedHooks];
     const nodesById = new Map(sources.map(node => [node.id, node]));
     const allInstances = new Set<TestInstance>();
-    const demand = async (id: string | undefined, origin: BddOrigin) => {
+    const demand = async (id: string | undefined, origin: BddOrigin, file: string) => {
       const arg = origin.call.arguments[0];
       const resolved = arg ? await instance(origin.file, arg) : baseTest;
       allInstances.add(resolved);
       if (!id) {return;}
       const node = nodesById.get(id);
-      if (!node && !matchSiblingSources) {return;}
+      if (!node && !siblings) {return;}
       const world = await worldFixture(origin);
       if (node && typeof world === "string" && world) {request(node, [world]);}
       const selected = world && typeof world !== "string"
         ? { ...unread(origin.file, world), bases: [resolved] }
         : resolved;
       allInstances.add(selected);
-      setupBySource.set(id, selected);
+      const previous = setupBySource.get(id);
+      setupBySource.set(id, previous ? { ...unread(origin.file, origin.call), bases: [previous, selected] } : selected);
+      sourceFiles.set(id, file);
     };
     for (const [file, setup] of reads) {
       for (const [call, origin] of setup.origins) {
         if (setup.hooks.has(call)) {continue;}
         const line = call.callee.loc?.start.line;
-        await demand(line === undefined ? undefined : stepDefinitionId(file, line), origin);
+        await demand(line === undefined ? undefined : stepDefinitionId(file, line), origin, file);
       }
       for (const registration of setup.hooks.values()) {
         if (!registration.origin) {continue;}
         const site = hookSite(file, registration);
-        await demand(site?.node.id, registration.origin);
+        if (site && (registration.name === "BeforeStep" || registration.name === "AfterStep")) {stepHooks.add(site.node.id);}
+        await demand(site?.node.id, registration.origin, file);
       }
       const owner = await load(file);
       if (!owner) {continue;}
@@ -406,17 +508,17 @@ export function frameworkSetup(
         const line = call.callee.loc?.start.line;
         if (line === undefined) {continue;}
         const id = stepDefinitionId(file, line);
-        if (binding?.kind === "import" && binding.source !== "@cucumber/cucumber" && (nodesById.has(id) || matchSiblingSources)) {
+        if (binding?.kind === "import" && binding.source !== "@cucumber/cucumber" && (nodesById.has(id) || siblings)) {
           const selected = unread(file, call.callee);
           setupBySource.set(id, selected);
-          if (matchSiblingSources) {allInstances.add(selected);}
+          if (siblings) {allInstances.add(selected);}
         }
       }
       for (const initializer of moduleConstants(file, owner).names.values()) {
         const expression = bareTarget(initializer);
         if (expression.type !== "CallExpression" || member(expression)?.name !== "extend") {continue;}
         const found = await instance(file, expression);
-        if (found.known) {allInstances.add(found);}
+        if (found.known || found.fixtures.some(fixture => fixture.name !== undefined)) {allInstances.add(found);}
       }
     }
     const everyFile = new Set<TestInstance>();
@@ -460,12 +562,12 @@ export function frameworkSetup(
       if (!site || !owner) {continue;}
       const { body } = site;
       const inline = callable(body);
-      if (inline) {await inspect(hook, hook.file, inline, owner); continue;}
+      if (inline) {inspect(hook, hook.file, inline, owner); continue;}
       const found = body?.type === "Identifier" ? names.get(hook.file)?.get(body) : undefined;
-      if (found && "callable" in found) {await inspect(hook, hook.file, found.callable, owner); continue;}
+      if (found && "callable" in found) {inspect(hook, hook.file, found.callable, owner); continue;}
       const match = found && await importedBody(found, hook.file);
-      if (match) {await inspect(hook, match.file, match.body, match.owner); continue;}
-      await inspect(hook, hook.file);
+      if (match) {inspect(hook, match.file, match.body, match.owner); continue;}
+      inspect(hook, hook.file);
     }
 
     const byName = new Map<string, Fixture[]>();
@@ -473,52 +575,56 @@ export function frameworkSetup(
     for (const fixture of fixtures.values()) {
       const { node, name, body } = fixture;
       if (name === undefined) {continue;}
+      const entries = byName.get(name);
+      if (entries) {entries.push(fixture);}
+      else {byName.set(name, [fixture]);}
+      if (fixture.value) {continue;}
+      node.title = fixtureLabel(name);
+      delete node.callGaps;
       const found = body?.type === "Identifier" ? names.get(node.file)?.get(body) : undefined;
       const handler = found && "callable" in found ? found.callable : callable(body);
       if (handler) {bodies.set(node, handler); request(node, fixtureNames(handler));}
       else {fixture.auto = true; node.callGaps = { unclassifiedCalls: 0, skippedBodies: 0, uninspectedBodies: 1 };}
-      const entries = byName.get(name);
-      if (entries) {entries.push(fixture);}
-      else {byName.set(name, [fixture]);}
     }
     inheritAutoFixtures(allInstances);
-    const inspectFixtures = async (nodes: readonly MapNode[]) => {
-      for (const node of nodes) {
-        const handler = bodies.get(node);
-        const owner = handler && await load(node.file);
-        if (handler && owner) {await inspect(node, node.file, handler, owner);}
-      }
-    };
     return {
       request,
-      async finish(): Promise<boolean> {
-        const attachSiblingSources = attachFixtures(graph, setupBySource, everyFile, requested, byName, append);
-        // Compute bodies only for fixtures attached to a scenario or to an inspected consumer.
-        await inspectFixtures(graph.nodes.filter(node => node.type === "Fixture"));
-        if (!attachSiblingSources || !matchSiblingSources || ![...setupBySource.keys()].some(id => !nodesById.has(id))
-          || ![...fixtures.values()].some(fixture => fixture.auto)) {return false;}
-        const siblings = await matchSiblingSources();
-        if (!siblings.length) {return false;}
-        const nodeCount = graph.nodes.length;
-        const edgeCount = graph.edges.length;
-        try {
-          attachSiblingSources(siblings);
-          await inspectFixtures(graph.nodes.slice(nodeCount));
-          return false;
-        } catch (error) {
-          if (!(error instanceof Error) || error.message !== frameworkGraphLimit) {throw error;}
-          // This is the last enrichment pass. Its new nodes and edges can be dropped together.
-          graph.nodes.length = nodeCount;
-          graph.edges.length = edgeCount;
-          return true;
+      async resolve() {
+        const attached = new Set<MapNode>();
+        const seen = new Map<string, Set<string>>();
+        const links: { from: MapNode; to: MapNode }[] = [];
+        const gap = lostRegistration ?? (incompleteMatching && configFile ? setupGap("Fixture", configFile) : undefined);
+        const verified = resolveFixtureBindings(graph, setupBySource, everyFile, requested, byName, {
+          feature: file => !gap && !skippedFeatures?.has(file) && (featurePatterns?.some(pattern => posix.matchesGlob(file, pattern)) ?? false),
+          source: id => configuredSources.has(sourceFiles.get(id) ?? ""),
+          selectsTest: id => !stepHooks.has(id),
+          gap,
+        }, (from, to) => {
+          if (!addEdgeOnce(seen, from.id, to.id)) {return;}
+          attached.add(to);
+          ensureFrameworkGraphRoom(graph, attached.size, links.length + 1);
+          links.push({ from, to });
+        }, siblings);
+        for (const node of attached) {
+          const handler = bodies.get(node);
+          const owner = handler && await load(node.file);
+          if (handler && owner) {inspect(node, node.file, handler, owner);}
         }
+        return { verified, links, attach() {for (const { from, to } of links) {append(from, to);}} };
       },
     };
   }
-  return { read, sources, attach };
+  async function playwrightTest(file: string, receiver: t.Identifier) {
+    const test = await instance(file, receiver);
+    for (let entry: TestInstance | undefined = test; entry; entry = entry.bases[0]) {
+      if (entry === baseTest) {return test;}
+    }
+    return undefined;
+  }
+  return { read, sources, attach, playwrightTest };
 }
 
-function inheritAutoFixtures(instances: ReadonlySet<TestInstance>): void {
+export function inheritAutoFixtures(instances: ReadonlySet<TestInstance>): void {
   const automatic = new Map<TestInstance, Set<string>>();
   const names = new Set<string>();
   for (const test of instances) {
@@ -528,7 +634,7 @@ function inheritAutoFixtures(instances: ReadonlySet<TestInstance>): void {
       if (!own) {automatic.set(test, own = new Set());}
       own.add(fixture.name);
       names.add(fixture.name);
-      fixture.node.title = frameworkMapLabel(`${fixture.name} (auto)`);
+      fixture.node.title = fixtureLabel(fixture.name, true);
     }
   }
   for (const test of instances) {
@@ -541,88 +647,11 @@ function inheritAutoFixtures(instances: ReadonlySet<TestInstance>): void {
       for (const [name, fixture] of overrides) {
         if (!own?.has(name)) {continue;}
         fixture.auto = true;
-        fixture.node.title = frameworkMapLabel(`${name} (auto)`);
+        fixture.node.title = fixtureLabel(name, true);
         overrides.delete(name);
       }
       if (!overrides.size) {break;}
       for (const parent of base.bases) {bases.add(parent);}
     }
   }
-}
-
-function attachFixtures(
-  graph: MapGraph, setup: ReadonlyMap<string, TestInstance>, everyFile: ReadonlySet<TestInstance>,
-  requested: ReadonlyMap<MapNode, Set<string>>, byName: ReadonlyMap<string, Fixture[]>,
-  append: (from: MapNode, to: MapNode) => void,
-) {
-  if (!setup.size && !everyFile.size && !byName.size) {return;}
-  const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-  const outgoing = new Map<string, MapNode[]>();
-  for (const { from, to } of graph.edges) {
-    const node = nodes.get(to);
-    if (!node) {continue;}
-    const known = outgoing.get(from);
-    if (known) {known.push(node);}
-    else {outgoing.set(from, [node]);}
-  }
-  function closure(names: Iterable<string>, initial: Iterable<Fixture> = []) {
-    const fixtures = new Set(initial);
-    const pending = new Set(names);
-    const includeNames = (fixture: Fixture) => {
-      for (const name of requested.get(fixture.node) ?? []) {pending.add(name);}
-    };
-    for (const fixture of fixtures) {includeNames(fixture);}
-    for (const name of pending) {
-      for (const fixture of byName.get(name) ?? []) {
-        if (fixtures.has(fixture)) {continue;}
-        fixtures.add(fixture);
-        includeNames(fixture);
-      }
-    }
-    return fixtures;
-  }
-  for (const [node, names] of requested) {
-    if (node.type === "Fixture") {continue;}
-    for (const fixture of closure(names)) {append(node, fixture.node);}
-  }
-
-  const byFile = new Map<string, { scenarios: MapNode[]; instances: Set<TestInstance> }>();
-  for (const node of graph.nodes) {
-    if (node.type !== "Scenario" && node.type !== "Example") {continue;}
-    let feature = byFile.get(node.file);
-    if (!feature) {
-      feature = { scenarios: [], instances: new Set(everyFile) };
-      byFile.set(node.file, feature);
-    }
-    feature.scenarios.push(node);
-    for (const child of outgoing.get(node.id) ?? []) {
-      const sources = child.type === "Step" ? outgoing.get(child.id) ?? [] : [child];
-      for (const { id } of sources) {
-        const test = setup.get(id);
-        if (test) {feature.instances.add(test);}
-      }
-    }
-  }
-  const addAutomatic = (scenarios: readonly MapNode[], instances: Set<TestInstance>) => {
-    const auto = new Set<Fixture>();
-    for (const test of instances) {
-      for (const base of test.bases) {instances.add(base);}
-      for (const fixture of test.fixtures) {if (fixture.auto) {auto.add(fixture);}}
-    }
-    for (const fixture of closure([], auto)) {
-      for (const node of scenarios) {append(node, fixture.node);}
-    }
-  };
-  for (const { scenarios, instances } of byFile.values()) {addAutomatic(scenarios, instances);}
-  return (siblingSources: readonly string[]) => {
-    // Sibling sources belong to the focused graph's only feature.
-    for (const { scenarios, instances } of byFile.values()) {
-      const additional = new Set<TestInstance>();
-      for (const id of siblingSources) {
-        const test = setup.get(id);
-        if (test && !instances.has(test)) {additional.add(test);}
-      }
-      addAutomatic(scenarios, additional);
-    }
-  };
 }

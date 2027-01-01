@@ -3,6 +3,7 @@ import { lstat, realpath } from "node:fs/promises";
 import * as vscode from "vscode";
 import type { ExtensionConfig } from "../core/extension-config";
 import { captureDefectFile, readDefectFile, type DefectFile } from "../defects/defect-evidence";
+import { deliberatelySkipped } from "../parsers/bdd-file-data-parser";
 import type { FeatureParser } from "../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../providers/step-definition-provider";
 import { dropStructuralCopies, findStepFilesInFolder, isStepSourceFile, stepPatterns } from "../providers/step-resolver";
@@ -200,19 +201,21 @@ async function scanGraph(folder: vscode.WorkspaceFolder, config: ExtensionConfig
       }
     });
     const job = { root, scenarios, definitions, matchKeywords, hooks, live };
-    const graph = await graphInWorker(job, signal);
+    const { graph, incomplete: incompleteMatching } = await graphInWorker(job, signal);
     let incompleteSetup = false;
-    const matchSiblingSources = siblings.length ? async () => {
+    const matchSiblingSources = focus ? async () => {
+      if (!siblings.length) {return { ids: [], incomplete: false };}
       try {return await setupSourcesInWorker({ ...job, scenarios: siblings }, signal);}
       catch {
         signal.throwIfAborted();
         incompleteSetup = true;
-        return [];
+        return { ids: [], incomplete: true };
       }
     } : undefined;
     const redactionRows = siblings.length ? [...scenarios, ...siblings] : scenarios;
     const redactRequest = protectedLabelRedactor(redactionRows);
-    const setupGraphLimit = await code.addCalls(graph, { matchSiblingSources, redactRequest });
+    const skippedFeatures = new Set(redactionRows.filter(scenario => deliberatelySkipped(scenario.tags)).map(scenario => relative(scenario.filePath)));
+    const setupGraphLimit = await code.addCalls(graph, { matchSiblingSources, redactRequest, skippedFeatures, incompleteMatching });
     signal.throwIfAborted();
     if (focus && redactRequest) {redactFocusedCodeLabels(graph, redactRequest);}
     options.features?.replace(entries);

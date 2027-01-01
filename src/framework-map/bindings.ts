@@ -9,6 +9,8 @@ type Binding =
   | { kind: "import"; source: string; name: string }
   | { kind: "step"; keyword: string; defaultTags: string | null | undefined }
   | { kind: "request" | "fixture use" }
+  | { kind: "fixture"; name: string }
+  | { kind: "alias"; name: string }
   | null;
 export type Bindings = Map<string, Binding>;
 export type SourceBindings = { bindings: Bindings; writes: BodyWrites };
@@ -81,22 +83,23 @@ function* patternTargets(input: t.Node): Iterable<t.Identifier | t.MemberExpress
   }
 }
 
-function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false): string[] {
+function blockPattern(bindings: Bindings, pattern: t.Node, fixtures = false, receivers = false): string[] {
   const names: string[] = [];
   const input = pattern.type === "AssignmentPattern" ? pattern.left : pattern;
-  let requests: Set<t.Identifier> | undefined;
+  const parameters = new Map<t.Identifier, Binding>();
   if (fixtures && input.type === "ObjectPattern") {
     for (const prop of input.properties) {
       if (prop.type !== "ObjectProperty" || prop.computed) {continue;}
       const name = prop.key.type === "Identifier" ? prop.key.name : prop.key.type === "StringLiteral" ? prop.key.value : undefined;
       if (name !== undefined) {names.push(name);}
-      if (pattern === input && name === "request" && prop.key.type === "Identifier" && prop.value.type === "Identifier") {
-        (requests ??= new Set()).add(prop.value);
+      if (pattern === input && name !== undefined && prop.value.type === "Identifier") {
+        if (name === "request" && prop.key.type === "Identifier") {parameters.set(prop.value, { kind: "request" });}
+        else if (receivers) {parameters.set(prop.value, { kind: "fixture", name });}
       }
     }
   }
   for (const target of patternTargets(pattern)) {
-    if (target.type === "Identifier") {bind(bindings, target.name, requests?.has(target) ? { kind: "request" } : null);}
+    if (target.type === "Identifier") {bind(bindings, target.name, parameters.get(target) ?? null);}
   }
   return names;
 }
@@ -112,6 +115,8 @@ export function bindDeclaration(bindings: Bindings, statement: t.Node): void {
     for (const { id, init } of statement.declarations) {
       if (statement.kind === "const" && id.type === "Identifier" && init?.type === "NewExpression") {
         bind(bindings, id.name, { kind: "instance", initializer: init });
+      } else if (statement.kind === "const" && id.type === "Identifier" && init?.type === "Identifier") {
+        bind(bindings, id.name, { kind: "alias", name: init.name });
       } else {
         blockPattern(bindings, id);
       }
@@ -208,16 +213,21 @@ export function moduleScope(program: t.Program): { bindings: Bindings; exports: 
   return { bindings, exports };
 }
 
-export function handlerBindings(handler: SourceCallable, fixture = false) {
+export function handlerBindings(handler: SourceCallable, role?: "fixture" | "bdd consumer") {
   const bindings: Bindings = new Map();
   const fixtures = handler.params.flatMap((param, index) => {
-    if (fixture && index === 1 && param.type === "Identifier") {bind(bindings, param.name, { kind: "fixture use" }); return [];}
-    return blockPattern(bindings, param, index === 0);
+    if (role === "fixture" && index === 1 && param.type === "Identifier") {bind(bindings, param.name, { kind: "fixture use" }); return [];}
+    return blockPattern(bindings, param, index === 0, role === "bdd consumer");
   });
   if (handler.type === "FunctionExpression" && handler.id) {bind(bindings, handler.id.name, null);}
-  const direct = new Set<t.Node>(handler.body.type === "BlockStatement" ? handler.body.body : []);
+  bindBodyDeclarations(bindings, handler.body);
+  return { bindings, fixtures };
+}
+
+export function bindBodyDeclarations(bindings: Bindings, body: SourceCallable["body"]): void {
+  const direct = new Set<t.Node>(body.type === "BlockStatement" ? body.body : []);
   // Nested block bindings can shadow a direct receiver. Leave that name unresolved.
-  for (const node of syntax(handler.body, inCurrentBody)) {
+  for (const node of syntax(body, inCurrentBody)) {
     if (direct.has(node)) {
       bindDeclaration(bindings, node);
     } else if (node.type === "VariableDeclaration") {
@@ -230,7 +240,6 @@ export function handlerBindings(handler: SourceCallable, fixture = false) {
       bindDeclaration(bindings, node);
     }
   }
-  return { bindings, fixtures };
 }
 
 export function newReceiver(
@@ -248,7 +257,7 @@ export function newReceiver(
   return { initializer: binding.initializer, binding: constructorBinding(binding.initializer.callee.name, method, local, module, fromLocal) };
 }
 
-function constructorBinding(name: string, method: string, local: SourceBindings, module: ReceiverScope, useLocal = true): Binding {
+export function constructorBinding(name: string, method: string, local: SourceBindings, module: ReceiverScope, useLocal = true): Binding {
   const localName = local.bindings.has(name);
   const fromLocal = useLocal && localName;
   if ((!localName || fromLocal) && local.writes.hasConstructorWrite(name, method)) {return null;}
@@ -307,6 +316,16 @@ class BodyWrites {
   public hasConstructorWrite(name: string, method: string): boolean {
     return this.hasMember(name, "prototype") || this.hasMember(`${name}.prototype`, method);
   }
+
+  public *constructorWrites(method?: string): Iterable<string> {
+    yield* this.names;
+    for (const receiver of this.members.keys()) {
+      const prototype = receiver.endsWith(".prototype");
+      if (prototype ? method === undefined || this.hasMember(receiver, method) : this.hasMember(receiver, "prototype")) {
+        yield prototype ? receiver.slice(0, -".prototype".length) : receiver;
+      }
+    }
+  }
 }
 
 function introducesScope(node: t.Node): boolean {
@@ -363,21 +382,55 @@ export function classWrites(declaration: t.ClassDeclaration): BodyWrites {
 }
 
 export function bodyWrites(root: t.Node, writes = new BodyWrites(), injection?: RequestInjection): BodyWrites {
-  const shadowed = new Set<string>();
   let parameterReassigned = false;
-  function visit(scope: t.Node): void {
+  visitBodyWrites(root, (target, shadowed, source) => {
+    if (source === injection?.assignment) {return;}
+    if (target.type === "Identifier" && target.name === injection?.parameter && !shadowed.has(target.name)) {
+      parameterReassigned = true;
+    }
+    writes.add(target, shadowed);
+  });
+  if (injection && parameterReassigned) {writes.add(injection.member, new Set());}
+  return writes;
+}
+
+type WriteVisitor = (target: t.Identifier | t.MemberExpression, shadowed: ReadonlySet<string>, source: t.Node) => void;
+
+export function visitMemberWrites(program: t.Program, callbacks: ReadonlySet<t.Node>,
+  visit: (target: t.MemberExpression, shadowed: ReadonlySet<string>) => void): void {
+  visitBodyWrites(program, (target, shadowed) => {
+    if (target.type === "MemberExpression") {visit(target, shadowed);}
+  }, callbacks);
+}
+
+function visitBodyWrites(root: t.Node, write: WriteVisitor, callbacks?: ReadonlySet<t.Node>): void {
+  const shadowed = new Set<string>();
+  const isBoundary = (node: t.Node) => introducesScope(node) || callbacks?.has(node);
+  function visit(scope: t.Node, callbackBody = false): void {
     const children: t.Node[] = [];
     const declarations: Bindings = new Map();
-    const writesHere: t.Node[] = [];
-    for (const node of syntax(scope, (node) => node === scope || (inCurrentBody(node) && !introducesScope(node)))) {
-      if (node !== scope && introducesScope(node)) {children.push(node); continue;}
-      if (node !== injection?.assignment && (node.type === "AssignmentExpression" || node.type === "ForInStatement" || node.type === "ForOfStatement")) {
-        writesHere.push(node.left);
+    const writesHere: [pattern: t.Node, source: t.Node][] = [];
+    const callback = scope.type === "ArrowFunctionExpression" || scope.type === "FunctionExpression" ? scope : undefined;
+    if (callback) {
+      if (callback.type === "FunctionExpression" && callback.id) {bind(declarations, callback.id.name, null);}
+      for (const param of callback.params) {blockPattern(declarations, param);}
+    }
+    if (callbackBody) {
+      for (const node of syntax(scope, inCurrentBody)) {
+        if (node.type === "VariableDeclaration" && node.kind === "var") {bindDeclaration(declarations, node);}
+      }
+    }
+    for (const node of syntax(scope, (node) => node === scope || (inCurrentBody(node) && !isBoundary(node)))) {
+      if (node !== scope && isBoundary(node)) {children.push(node); continue;}
+      if (node.type === "AssignmentExpression" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
+        writesHere.push([node.left, node]);
       } else if (node.type === "UpdateExpression" || (node.type === "UnaryExpression" && node.operator === "delete")) {
-        writesHere.push(node.argument);
+        writesHere.push([node.argument, node]);
       }
       if (node.type === "VariableDeclaration" && node.kind === "var") {
-        if (root.type === "Program") {writesHere.push(...node.declarations.map(({ id }) => id));}
+        if (root.type === "Program") {
+          for (const { id } of node.declarations) {writesHere.push([id, node]);}
+        }
       } else if (scope !== root) {
         if (node.type === "CatchClause" && node.param) {blockPattern(declarations, node.param);}
         else {bindDeclaration(declarations, node);}
@@ -385,18 +438,13 @@ export function bodyWrites(root: t.Node, writes = new BodyWrites(), injection?: 
     }
     const added = [...declarations.keys()].filter((name) => !shadowed.has(name));
     for (const name of added) {shadowed.add(name);}
-    for (const pattern of writesHere) {
+    for (const [pattern, source] of writesHere) {
       for (const target of patternTargets(pattern)) {
-        if (target.type === "Identifier" && target.name === injection?.parameter && !shadowed.has(target.name)) {
-          parameterReassigned = true;
-        }
-        writes.add(target, shadowed);
+        write(target, shadowed, source);
       }
     }
-    for (const child of children) {visit(child);}
+    for (const child of children) {visit(child, child === callback?.body);}
     for (const name of added) {shadowed.delete(name);}
   }
   visit(root);
-  if (injection && parameterReassigned) {writes.add(injection.member, shadowed);}
-  return writes;
 }

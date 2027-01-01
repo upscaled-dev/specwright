@@ -82,6 +82,11 @@ export function scenarioNodeId(file: string, line: number): string {
   return `scenario:${file}:${line}`;
 }
 
+export function fixtureLabel(name: string, automatic = false, possible = false): string {
+  if (possible) {return frameworkMapLabel(`${name} (${automatic ? "auto, " : ""}possible)`);}
+  return frameworkMapLabel(automatic ? `${name} (auto)` : name);
+}
+
 export function frameworkMapLabel(text: string, redact?: (text: string) => string): string {
   if (text.length > MAX_STEP_TEXT) {return "[long label]";}
   const safe = redactFrameworkMapText(text);

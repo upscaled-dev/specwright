@@ -5,7 +5,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WorkspaceTrust } from "../../core/workspace-trust";
-import { buildFrameworkGraph } from "../../framework-map/graph";
+import { matchFrameworkGraph } from "../../framework-map/graph";
 import { textIndexLimits } from "../../framework-map/search";
 import type { GraphJob } from "../../framework-map/worker-client";
 import { impactReviewForArtifact } from "../../impact-analysis/run-review";
@@ -25,7 +25,7 @@ vi.mock(import("../../framework-map/worker-client"), async original => ({
   ...await original(),
   graphInWorker: async (job: GraphJob, signal: AbortSignal) => {
     signal.throwIfAborted();
-    return buildFrameworkGraph(job.root, job.scenarios, job.definitions, job);
+    return matchFrameworkGraph(job.root, job.scenarios, job.definitions, job);
   },
 }));
 

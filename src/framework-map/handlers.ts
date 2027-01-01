@@ -230,20 +230,22 @@ export function importedHandlerResolver(
   resolveFile: (source: string, from: string) => Promise<string | undefined>,
   hasStarExports?: (file: string) => boolean,
 ) {
-  type Match = { node: MapNode; span: HandlerSpan };
+  type Match = { node: MapNode; span: HandlerSpan; route: readonly { file: string; name: string }[] };
   // null marks an unread part of a relative import chain; undefined is a readable miss.
   type Lookup = Match | null | undefined;
   const bindings = new WeakMap<NamedImport, Lookup>();
   const modules = new Map<string, Map<string, Lookup>>();
   const resolve = async (origin: string, name: string): Promise<Lookup> => {
     const seen = new Set<NamedImport>();
+    const route: { file: string; name: string }[] = [];
     let file = origin;
     for (let depth = 0; depth < 32; depth++) {
       const exports = await loadExports(file);
       if (!exports) {return null;}
       const target = exports.get(name);
       if (!target) {return hasStarExports?.(file) ? null : undefined;}
-      if ("span" in target) {return { node: handlerNode(file, target), span: target.span };}
+      route.push({ file, name });
+      if ("span" in target) {return { node: handlerNode(file, target), span: target.span, route };}
       if (seen.has(target)) {return null;}
       seen.add(target);
       const next = await resolveFile(target.source, file);

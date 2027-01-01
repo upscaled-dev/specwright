@@ -4,7 +4,7 @@ import { isScenario } from "../framework-map/browser";
 import { frameworkSourceRegions } from "../framework-map/calls";
 import { stepDefinitionNode, stepDefinitionTitle } from "../framework-map/graph";
 import { syntax, type NamedHandler } from "../framework-map/handlers";
-import { frameworkMapLabel } from "../framework-map/presentation";
+import { fixtureLabel, frameworkMapLabel } from "../framework-map/presentation";
 import type { MapNode } from "../webview/framework-map-protocol";
 
 export interface SourceChange {
@@ -22,7 +22,7 @@ interface Region {
   node: Node;
   site: MapNode;
   ambiguous?: boolean;
-  genericTitle?: string;
+  alternateTitles?: readonly string[];
   registration?: { tags?: string | undefined; defaultTags?: string | undefined };
   handlerKey?: number;
   member?: { name: string; declaration: ClassDeclaration };
@@ -128,7 +128,8 @@ function sourceView(
     add({ key: regionKey("hook", callee), node, site, registration: { tags, defaultTags }, ...registerHandler(namedHandler) });
   }
   for (const { property, node: site, name, namedHandler } of fixtures) {
-    add({ key: regionKey("fixture", name), node: property, site, genericTitle: frameworkMapLabel(`${name} (auto)`),
+    add({ key: regionKey("fixture", name), node: property, site,
+      alternateTitles: [fixtureLabel(name, true), fixtureLabel(name, false, true), fixtureLabel(name, true, true)],
       ...registerHandler(namedHandler) });
   }
   for (const { call, definition, namedHandler, uniqueAtLine } of steps) {
@@ -138,7 +139,7 @@ function sourceView(
     add({
       key: JSON.stringify(["definition", keyword, pattern, isRegex, flags]), node: call,
       site,
-      ambiguous: !uniqueAtLine, genericTitle, registration: definition,
+      ambiguous: !uniqueAtLine, alternateTitles: [genericTitle], registration: definition,
       ...registerHandler(namedHandler),
     });
   }
@@ -208,10 +209,10 @@ function sameTags(before: Region | undefined, after: Region): boolean {
     && before?.registration?.defaultTags === after.registration?.defaultTags;
 }
 
-function graphSiteMatches(known: MapNode | undefined, site: MapNode, genericTitle?: string): boolean {
+function graphSiteMatches(known: MapNode | undefined, site: MapNode, alternateTitles?: readonly string[]): boolean {
   return known?.file === site.file && known.line === site.line
     && (known.type === site.type || (site.type === "Handler" && known.type === "Method"))
-    && (known.title === site.title || known.title === genericTitle);
+    && (known.title === site.title || alternateTitles?.includes(known.title) === true);
 }
 
 function usedThroughThis({ node: method, member }: Region): boolean {
@@ -296,8 +297,8 @@ function compareFile(change: SourceChange, graphNodes: ReadonlyMap<string, MapNo
     if (handler && !handler.verified) {unmapped = true; continue;}
     if (previous.length > 1 || current.length > 1 || match.ambiguous) {ambiguous = true; continue;}
     if (previous.length === 1 && !sameTags(previous[0], match)) {changedTags = true;}
-    const { site, genericTitle } = match;
-    if (graphSiteMatches(graphNodes.get(site.id), site, genericTitle)) {
+    const { site, alternateTitles } = match;
+    if (graphSiteMatches(graphNodes.get(site.id), site, alternateTitles)) {
       ids.push(site.id);
       ranges.set(site.id, sourceRanges(match.node, ...(handler && handlerChanged ? [handler.node] : [])));
       if (usedThroughThis(match)) {indirect = true;}

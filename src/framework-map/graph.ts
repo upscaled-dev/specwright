@@ -159,17 +159,28 @@ export function buildFrameworkGraph(
   definitions: readonly FrameworkStepDefinition[],
   options: MatchOptions = {},
 ): MapGraph {
-  const graph: MapGraph = { schemaVersion: 2, scope: "full", nodes: [], edges: [] };
-  matchScenarios(root, scenarios, definitions, options, graph);
-  return graph;
+  return matchFrameworkGraph(root, scenarios, definitions, options).graph;
 }
+
+export function matchFrameworkGraph(
+  root: string,
+  scenarios: readonly Scenario[],
+  definitions: readonly FrameworkStepDefinition[],
+  options: MatchOptions = {},
+) {
+  const graph: MapGraph = { schemaVersion: 2, scope: "full", nodes: [], edges: [] };
+  const { incomplete } = matchScenarios(root, scenarios, definitions, options, graph);
+  return { graph, incomplete };
+}
+
+export type SetupSourceMatches = { ids: readonly string[]; incomplete: boolean };
 
 export function matchSetupSources(
   root: string,
   scenarios: readonly Scenario[],
   definitions: readonly FrameworkStepDefinition[],
   options: MatchOptions,
-): Set<string> {
+): SetupSourceMatches {
   return matchScenarios(root, scenarios, definitions, options);
 }
 
@@ -179,8 +190,9 @@ function matchScenarios(
   definitions: readonly FrameworkStepDefinition[],
   { matchKeywords = false, hooks = [] }: MatchOptions,
   graph?: MapGraph,
-): Set<string> {
+): SetupSourceMatches {
   const sourceIds = new Set<string>();
+  let incomplete = false;
   type Candidate = FrameworkStepDefinition & { id: string; file: string; matcher: NonNullable<ReturnType<typeof compileRegistration>> };
   const byLocation = new Map<string, Candidate>();
   for (const definition of definitions) {
@@ -191,6 +203,7 @@ function matchScenarios(
     if (byLocation.size === MAX_DEFINITIONS) {throw new Error("Framework Map exceeds the step definition limit.");}
     const matcher = compileRegistration(definition, file);
     if (matcher) {byLocation.set(id, { ...definition, id, file, matcher });}
+    else {incomplete = true;}
   }
   const candidates = Array.from(byLocation.values()).sort(sourceOrder);
   const compiledHooks = [...hooks].sort((a, b) => sourceOrder(a.node, b.node)).map(compileHook);
@@ -302,7 +315,7 @@ function matchScenarios(
         if (text.length > MAX_STEP_TEXT) {throw new Error("Framework Map exceeds the step text limit.");}
         if (!graph) {
           chargeChecks(1);
-          findMatches(text, effectiveKeyword);
+          if (findMatches(text, effectiveKeyword).length !== 1) {incomplete = true;}
           continue;
         }
         const stepId = `step:${file}:${line}:${stepLine}`;
@@ -329,5 +342,5 @@ function matchScenarios(
     appendSteps(scenario.backgroundSteps ?? [], scenario.backgroundStepLines, false);
     appendSteps(scenario.steps, scenario.stepLines, true);
   }
-  return sourceIds;
+  return { ids: [...sourceIds], incomplete };
 }

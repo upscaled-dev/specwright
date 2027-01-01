@@ -10,6 +10,11 @@ const pageSize = 25;
 const previewLimit = 3;
 const diagramLimit = 100;
 
+function setupSource(node: MapNode): string | undefined {
+  const { type, file, span } = node;
+  return (type === "Hook" || type === "Fixture") && span ? `${type}:${file}:${span.start}:${span.end}` : undefined;
+}
+
 function walk(start: MapNode[], adjacency: Map<string, MapNode[]>, within?: Set<MapNode>,
   follows?: (from: MapNode, to: MapNode) => boolean): Set<MapNode> {
   const seen = new Set(start);
@@ -28,14 +33,15 @@ function resolvedRequests(node: MapNode, count: number): MapNode {
   return Object.values(gaps).some(Boolean) ? { ...site, callGaps: gaps } : site;
 }
 
-function stepOrder(steps: MapNode[], visible: Set<MapNode>, forward: Map<string, MapNode[]>, through?: readonly MapNode["type"][]): Map<string, number> {
+function stepOrder(steps: MapNode[], visible: Set<MapNode>, forward: Map<string, MapNode[]>, through?: readonly MapNode["type"][],
+  follows?: (node: MapNode) => boolean): Map<string, number> {
   const order = new Map<string, number>();
   for (const [index, step] of steps.entries()) {
     const pending = new Set([step]);
     for (const node of pending) {
       if (!visible.has(node) || order.has(node.id)) {continue;}
       order.set(node.id, index + 1);
-      if (through && !through.includes(node.type)) {continue;}
+      if (through && !through.includes(node.type) || follows && !follows(node)) {continue;}
       for (const child of forward.get(node.id) ?? []) {pending.add(child);}
     }
   }
@@ -44,6 +50,8 @@ function stepOrder(steps: MapNode[], visible: Set<MapNode>, forward: Map<string,
 
 export class MapBrowser {
   private readonly retrieval: FrameworkRetrieval;
+  private readonly setupVariants = new Map<string, MapNode[]>();
+  private readonly searchableNodes: readonly MapNode[];
   public readonly scenarios: MapNode[];
   public scenario: MapNode | undefined;
   public selected: MapNode | undefined;
@@ -51,12 +59,20 @@ export class MapBrowser {
   private anchor: MapNode | undefined;
   private callers: MapNode[] = [];
   private usagePath: Set<MapNode> | undefined;
-  private previousSearch: { key: string; rows: MapNode[]; summary: string;
+  private previousSearch: { key: string; rows: readonly MapNode[]; summary: string;
     evidence?: ReturnType<FrameworkRetrieval["retrieve"]> } | undefined;
 
   constructor(public readonly graph: MapGraph | LivePlaywrightGraph, initial?: string) {
     this.scenarios = graph.nodes.filter(isRoot);
     this.retrieval = new FrameworkRetrieval(graph, textIndexLimits.work);
+    this.searchableNodes = graph.scope === "playwright" ? graph.nodes.filter(node => {
+      const source = setupSource(node);
+      if (!source) {return true;}
+      const variants = this.setupVariants.get(source);
+      if (variants) {variants.push(node); return false;}
+      this.setupVariants.set(source, [node]);
+      return true;
+    }) : graph.nodes;
     this.scenario = this.scenarios.find((item) => item.id === initial) ?? this.scenarios[0];
     this.selected = this.scenario;
   }
@@ -65,21 +81,34 @@ export class MapBrowser {
     return [...this.usageOf(node)].filter(isRoot);
   }
 
-  private requestsVisible(method: MapNode, test: MapNode): boolean {
-    return this.graph.scope !== "playwright" || method.type !== "Method" || this.graph.requestCallers.get(method.id)?.has(test.id) === true;
+  private requestPath(method: MapNode, caller: MapNode): boolean {
+    return this.graph.scope !== "playwright" || method.type !== "Method" || this.graph.requestCallers.get(method.id)?.has(caller.id) === true;
   }
 
   private flowFrom(test: MapNode): Set<MapNode> {
-    return walk([test], this.retrieval.forward, undefined, from => this.requestsVisible(from, test));
+    if (this.graph.scope !== "playwright") {return walk([test], this.retrieval.forward);}
+    const visible = walk([test], this.retrieval.forward, undefined, from => from.type !== "Method");
+    for (const method of visible) {
+      if (method.type !== "Method" || !this.retrieval.back.get(method.id)?.some(caller => visible.has(caller) && this.requestPath(method, caller))) {continue;}
+      for (const request of this.retrieval.forward.get(method.id) ?? []) {visible.add(request);}
+    }
+    return visible;
   }
 
-  private usageOf(node: MapNode): Set<MapNode> {
-    return walk([node], this.retrieval.back, undefined, (child, parent) =>
-      node.type !== "API request" || !isRoot(parent) || this.requestsVisible(child, parent));
+  private usageOf(node: MapNode, includeSetupVariants = false): Set<MapNode> {
+    const source = includeSetupVariants ? setupSource(node) : undefined;
+    const variants = source ? this.setupVariants.get(source) : undefined;
+    return walk(variants ?? [node], this.retrieval.back, undefined, (child, parent) =>
+      node.type !== "API request" || this.requestPath(child, parent));
   }
 
   private connections(node: MapNode): MapNode[] {
-    return this.scenario && this.requestsVisible(node, this.scenario) ? this.retrieval.forward.get(node.id) ?? [] : [];
+    const children = this.retrieval.forward.get(node.id) ?? [];
+    if (this.graph.scope !== "playwright") {return children;}
+    if (node.type === "Playwright test") {return children.filter(child => child.type !== "Hook" && child.type !== "Fixture");}
+    if (node.type !== "Method" || !this.scenario || !children.length) {return children;}
+    const visible = walk([this.scenario], this.retrieval.forward, undefined, from => from.type !== "Method");
+    return this.retrieval.back.get(node.id)?.some(caller => visible.has(caller) && this.requestPath(node, caller)) ? children : [];
   }
 
   public select(id: string, stepId?: string): void {
@@ -110,7 +139,7 @@ export class MapBrowser {
     if (!this.selected) {return;}
     if (usage && !isRoot(this.selected)) {
       this.anchor = this.selected;
-      this.usagePath = this.usageOf(this.selected);
+      this.usagePath = this.usageOf(this.selected, true);
       this.callers = [...this.usagePath].filter(isRoot);
       this.previousSearch = undefined;
     } else {
@@ -124,6 +153,15 @@ export class MapBrowser {
   private scenarioItems(filter: "steps" | "setup") {
     return (this.retrieval.forward.get(this.scenario?.id ?? "") ?? []).filter((node) =>
       (filter === "steps" ? node.type === "Step" : node.type === "Hook" || node.type === "Fixture"));
+  }
+
+  private searchableInContext() {
+    if (!this.setupVariants.size) {return this.searchableNodes;}
+    const local = new Map(this.scenarioItems("setup").map(node => [setupSource(node), node]));
+    return this.searchableNodes.map(node => {
+      const source = setupSource(node);
+      return (source ? local.get(source) : undefined) ?? node;
+    });
   }
 
   private find(key: string, filter: Search["filter"], query: string) {
@@ -150,7 +188,7 @@ export class MapBrowser {
       ].filter(Boolean).join(" ");
       return { key, rows, evidence, summary };
     }
-    const candidates = filter === "nodes" ? this.graph.nodes : filter === "usage" ? this.callers
+    const candidates = filter === "nodes" ? this.searchableInContext() : filter === "usage" ? this.callers
       : filter === "steps" || filter === "setup" ? this.scenarioItems(filter)
       : filter === "related" ? this.selected ? this.connections(this.selected) : [] : this.scenarios;
     if (!query.trim()) {return { key, rows: candidates, summary: "" };}
@@ -194,7 +232,12 @@ export class MapBrowser {
       if (trace) {for (const node of trace) {priority.add(node);}}
     }
     const nodes = [...new Set([...priority, ...display])].filter(node => !hidden.includes(node.type)).slice(0, diagramLimit);
-    const { edges, highlighted, bridged } = diagramEdges(nodes, visible, hidden, this.retrieval.forward, step, traced);
+    const forward = this.graph.scope === "playwright" ? (node: MapNode) => {
+      const children = this.retrieval.forward.get(node.id) ?? [];
+      if (!anchor && node.type === "Method") {return this.connections(node);}
+      return anchor?.type === "API request" ? children.filter(child => this.requestPath(child, node)) : children;
+    } : (node: MapNode) => this.retrieval.forward.get(node.id) ?? [];
+    const { edges, highlighted, bridged } = diagramEdges(nodes, visible, hidden, forward, step, traced);
     const partial = display.length > diagramLimit;
     const view = {
       schemaVersion: 1, scope: anchor ? "usage-preview" : "scenario-flow",
@@ -203,7 +246,7 @@ export class MapBrowser {
     };
     const heading = anchor ? `Used by · ${anchor.title}` : scenario.title;
     const playwright = scenario.type === "Playwright test";
-    const usage = anchor ? `Showing ${roots.length} of ${this.callers.length.toLocaleString("en-US")} ${playwright ? "tests" : "scenarios"} · ` : "";
+    const usage = anchor ? `Showing ${roots.length} of ${this.callers.length.toLocaleString("en-US")} ${playwright ? "test declarations" : "scenarios"} · ` : "";
     const summary = `${usage}${nodes.length}${partial ? ` of ${display.length}` : ""} nodes · ${edges.length} edges`;
     const scenarioSteps = this.scenarioItems("steps");
     const scenarioSetup = this.scenarioItems("setup");
@@ -215,8 +258,9 @@ export class MapBrowser {
     const inspection = playwright && selected.type === "Method" ? resolvedRequests(selected, related.length) : selected;
     const matchCounts = new Map(nodes.filter((node) => node.type === "Step")
       .map((node) => [node, this.retrieval.forward.get(node.id)?.length ?? 0]));
-    const flow = playwright ? this.retrieval.forward.get(scenario.id) ?? [] : scenarioSteps;
-    const order = anchor ? new Map<string, number>() : stepOrder(flow, visible, this.retrieval.forward);
+    const flow = playwright ? this.connections(scenario) : scenarioSteps;
+    const order = anchor ? new Map<string, number>() : stepOrder(flow, visible, this.retrieval.forward, undefined,
+      node => this.requestPath(node, scenario));
     const bridgeOrder = !anchor && hidden.includes("Step")
       ? stepOrder(scenarioSteps, visible, this.retrieval.forward, hidden) : new Map<string, number>();
     return { view, matchCounts, traced, highlighted, bridged, traceStepId: step?.id, order, bridgeOrder,
@@ -228,26 +272,26 @@ export class MapBrowser {
 
 // Follow only hidden nodes. Stop at the next visible card, even if the preview omitted it.
 function diagramEdges(nodes: MapNode[], visible: Set<MapNode>, hidden: readonly MapNode["type"][],
-  forward: Map<string, MapNode[]>, step: MapNode | undefined, traced: Set<string>) {
+  forward: (node: MapNode) => readonly MapNode[], step: MapNode | undefined, traced: Set<string>) {
   const included = new Set(nodes);
   const edges: MapGraph["edges"] = [];
   const highlighted = new Set<MapGraph["edges"][number]>();
   const bridged = new Set<MapGraph["edges"][number]>();
-  const targets = (start: MapNode[]) => {
+  const targets = (start: readonly MapNode[]) => {
     const queue = new Set(start);
     const found = new Set<MapNode>();
     for (const child of queue) {
       if (!visible.has(child)) {continue;}
       if (included.has(child)) {found.add(child);}
       else if (hidden.includes(child.type)) {
-        for (const next of forward.get(child.id) ?? []) {queue.add(next);}
+        for (const next of forward(child)) {queue.add(next);}
       }
     }
     return found;
   };
   const first = step && targets([step]);
   for (const node of nodes) {
-    const direct = forward.get(node.id) ?? [];
+    const direct = forward(node);
     const immediate = new Set(direct);
     for (const child of targets(direct)) {
       const edge = { from: node.id, to: child.id };

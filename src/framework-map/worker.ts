@@ -1,5 +1,5 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { buildFrameworkGraph, matchSetupSources } from "./graph";
+import { matchFrameworkGraph, matchSetupSources } from "./graph";
 import { serializeGraph } from "./storage";
 import type { GraphJob, GraphResult } from "./worker-client";
 
@@ -9,9 +9,9 @@ if (parentPort) {
   try {
     const options = { matchKeywords, ...(hooks && { hooks }) };
     if (setupOnly) {
-      result = { setupSources: [...matchSetupSources(root, scenarios, definitions, options)] };
+      result = { setupSources: matchSetupSources(root, scenarios, definitions, options) };
     } else {
-      const graph = buildFrameworkGraph(root, scenarios, definitions, options);
+      const { graph, incomplete } = matchFrameworkGraph(root, scenarios, definitions, options);
       if (!live) {serializeGraph(graph);}
       const { edges, ...body } = graph;
       const nodes = new Map(graph.nodes.map(node => [node.id, node]));
@@ -21,7 +21,7 @@ if (parentPort) {
         return node;
       };
       const links = edges.map(({ from, to }) => ({ from: endpoint(from), to: endpoint(to) }));
-      result = { graph: body, links };
+      result = { graph: body, links, incomplete };
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "";

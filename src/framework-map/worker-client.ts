@@ -4,6 +4,7 @@ import { isOutlineExampleRow } from "../parsers/scenario-display";
 import type { Scenario } from "../types";
 import type { MapGraph, MapNode } from "../webview/framework-map-protocol";
 import type { FrameworkStepDefinition } from "./matching";
+import type { SetupSourceMatches } from "./graph";
 import { MAX_DEFINITIONS, MAX_NODES } from "./presentation";
 import type { HookSite } from "./setup";
 
@@ -18,8 +19,8 @@ export interface GraphJob {
 }
 
 // Structured clone preserves object references, but repeats primitive strings across edges.
-type MatchedGraph = { graph: Omit<MapGraph, "edges">; links: { from: MapNode; to: MapNode }[] };
-type MatchingResult = MatchedGraph | { setupSources: readonly string[] };
+type MatchedGraph = { graph: Omit<MapGraph, "edges">; links: { from: MapNode; to: MapNode }[]; incomplete: boolean };
+type MatchingResult = MatchedGraph | { setupSources: SetupSourceMatches };
 export type GraphResult = MatchingResult | { error: string };
 
 const MAX_MATCHING_INPUT = 16 * 1024 * 1024;
@@ -80,13 +81,14 @@ export async function graphInWorker(
   signal: AbortSignal,
   file = path.join(__dirname, "framework-map-worker.js"),
   timeoutMs = 10_000,
-): Promise<MapGraph> {
+) {
   const result = await matchInWorker(job, signal, file, timeoutMs);
   if (!("graph" in result)) {throw new Error("Invalid framework map.");}
-  return { ...result.graph, edges: result.links.map(({ from, to }) => ({ from: from.id, to: to.id })) };
+  const graph: MapGraph = { ...result.graph, edges: result.links.map(({ from, to }) => ({ from: from.id, to: to.id })) };
+  return { graph, incomplete: result.incomplete };
 }
 
-export async function setupSourcesInWorker(job: GraphJob, signal: AbortSignal, file?: string): Promise<readonly string[]> {
+export async function setupSourcesInWorker(job: GraphJob, signal: AbortSignal, file?: string): Promise<SetupSourceMatches> {
   const result = await matchInWorker({ ...job, setupOnly: true }, signal, file);
   if (!("setupSources" in result)) {throw new Error("Invalid framework map setup.");}
   return result.setupSources;

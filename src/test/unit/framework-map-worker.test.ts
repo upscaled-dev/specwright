@@ -41,7 +41,7 @@ describe("framework-map matching worker", () => {
     const code = frameworkSourceInspector(async () => source);
     const definitions = (await code.registrations("checkout.steps.ts", extractStepDefsFromSource(source)))
       .map((definition) => ({ ...definition, filePath: path.join(root, "checkout.steps.ts") }));
-    const graph = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
+    const { graph } = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
     expect(graph.nodes.map(({ type, title, file, line }) => [type, title, file, line])).toEqual([
       ["Scenario", "Pay", "checkout.feature", 2],
       ["Step", "Given I have 2 items", "checkout.feature", 3],
@@ -97,7 +97,7 @@ describe("framework-map matching worker", () => {
     const code = frameworkSourceInspector(async () => source);
     const definitions = (await code.registrations(stepFile, extractStepDefsFromSource(source)))
       .map((definition) => ({ ...definition, filePath: path.join(temporary, stepFile) }));
-    const graph = await graphInWorker({ root: temporary, scenarios, definitions }, new AbortController().signal, worker);
+    const { graph } = await graphInWorker({ root: temporary, scenarios, definitions }, new AbortController().signal, worker);
     const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
     const targets = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
     const mapped = graph.nodes.filter(({ type }) => type === "Scenario" || type === "Example");
@@ -124,7 +124,7 @@ describe("framework-map matching worker", () => {
       "  Scenario: Pay online", "    When I submit a card",
     ].join("\n"), { captureStepLocations: true })!;
     const scenarios = feature.scenarios.map((scenario) => ({ ...scenario, filePath: path.join(root, "checkout.feature") }));
-    const graph = await graphInWorker({ root, scenarios, definitions: [] }, new AbortController().signal, worker);
+    const { graph } = await graphInWorker({ root, scenarios, definitions: [] }, new AbortController().signal, worker);
 
     const stepsFor = (title: string): Array<[string, string, number]> => {
       const scenario = graph.nodes.find((node) => node.type === "Scenario" && node.title === title);
@@ -197,7 +197,7 @@ describe("framework-map matching worker", () => {
     const definitions = (await code.registrations(stepsFile, extractStepDefsFromSource(source)))
       .map((definition) => ({ ...definition, filePath: path.join(root, stepsFile) }));
     const { matchKeywords } = await code.setupSources(PLAYWRIGHT_CONFIG_NAMES, async () => []);
-    const graph = await graphInWorker({ root, scenarios, definitions, matchKeywords }, new AbortController().signal, worker);
+    const { graph } = await graphInWorker({ root, scenarios, definitions, matchKeywords }, new AbortController().signal, worker);
     const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
     const targets = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
     const scenariosAndDefinitions = graph.nodes
@@ -264,7 +264,7 @@ describe("framework-map matching worker", () => {
       const registrations = await code.registrations(file, extractStepDefsFromSource(source));
       definitions.push(...registrations.map((definition) => ({ ...definition, filePath: path.join(root, file) })));
     }
-    const graph = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
+    const { graph } = await graphInWorker({ root, scenarios, definitions }, new AbortController().signal, worker);
     const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
     const outgoing = (id: string) => graph.edges.filter(({ from }) => from === id).map(({ to }) => nodes.get(to)!);
     const byScenario = graph.nodes.filter(({ type }) => type === "Scenario").map(({ id, title }) =>
@@ -375,7 +375,7 @@ it("keeps the strict worker budget and prepares compact storage from its live gr
   const job = { root: temporary, scenarios, definitions: [] };
   const signal = new AbortController().signal;
   await expect(graphInWorker(job, signal, worker)).rejects.toThrow("snapshot size limit");
-  const graph = await graphInWorker({ ...job, live: true }, signal, worker);
+  const { graph } = await graphInWorker({ ...job, live: true }, signal, worker);
   expect(graph.edges).toHaveLength(16_000);
   expect(graph.nodes.at(-1)).toMatchObject({ file, line: 16_002, title: "Given I pay" });
   const snapshot = prepareSnapshot(graph);
@@ -384,7 +384,7 @@ it("keeps the strict worker budget and prepares compact storage from its live gr
   expect(snapshot.storedBytes).toBeLessThan(maxGraphBytes);
   const longer = file.repeat(2);
   const oversized = scenarios.map(row => ({ ...row, filePath: path.join(temporary, longer) }));
-  const larger = await graphInWorker({ ...job, scenarios: oversized, live: true }, signal, worker);
+  const { graph: larger } = await graphInWorker({ ...job, scenarios: oversized, live: true }, signal, worker);
   expect(prepareSnapshot(larger).snapshotBytes).toBeGreaterThan(32 * 1024 * 1024);
   expect(larger.edges.at(-1)?.to).toBe(larger.nodes.at(-1)?.id);
 }, 15_000);

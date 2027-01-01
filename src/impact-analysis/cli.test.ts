@@ -119,7 +119,7 @@ it("reconnects the reviewed Visa row through a full Framework Map export after i
         expansionBudget: { remaining: maxGraphBytes },
       })!;
       const scenarios = parsed.scenarios.map(scenario => ({ ...scenario, filePath: path.join(cwd, file) }));
-      const graph = await graphInWorker({ root: cwd, scenarios, definitions: [] }, new AbortController().signal, worker);
+      const { graph } = await graphInWorker({ root: cwd, scenarios, definitions: [] }, new AbortController().signal, worker);
       const json = serializeGraph(graph);
       expect(json).not.toContain("private-marker");
       const binding = run("--bind-graph", jsonFile(revision, json), "checkout", revision.repeat(40));
