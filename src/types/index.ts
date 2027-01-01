@@ -200,6 +200,8 @@ export interface PlaywrightBddExtensionContext {
   stories?: Pick<import("../stories/story-panel").StoryPanel, "open" | "linkFromBoard"> | undefined;
   frameworkMap?: Pick<import("../framework-map/panel").FrameworkMapPanel, "open">;
   overview?: Pick<import("../workspace-overview/workspace-overview").WorkspaceOverview, "open"> | undefined;
+  standardPlaywright?: Pick<import("../test-providers/standard-playwright-discovery").StandardPlaywrightDiscovery,
+    "load" | "openSource" | "run" | "debug" | "defectTarget"> | undefined;
   connections?: Pick<import("../connections/connections-panel").ConnectionsPanel, "open"> | undefined;
   bddgenDiagnostics?: import("../providers/bddgen-diagnostics-provider").BddgenDiagnosticsProvider | undefined;
   traceabilityAdapter: import("../traceability/contracts").TraceabilityAdapter;

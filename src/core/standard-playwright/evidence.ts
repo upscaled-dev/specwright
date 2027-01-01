@@ -5,6 +5,15 @@ import { EXECUTION_LIMITS } from "../execution-limits";
 
 export const PROOF_VERSION = "1.64.0";
 export const PROOF_MANIFEST = "SPECWRIGHT_PLAYWRIGHT_PROOF";
+export const PROOF_TSCONFIG = { name: "tsconfig.json", text: "{}\n" } as const;
+export const PROOF_DEBUG = {
+  endpoint: "debug-endpoint.json",
+  resumed: "debug-resumed.json",
+  completed: "debug-completed.json",
+  startupMs: 20_000,
+  runMs: 5 * 60_000,
+  hostMs: 5 * 60_000 + 5_000,
+} as const;
 export const PROOF_LIMITS = {
   sourceBytes: 64 * 1024,
   evidenceBytes: 2 * 1024 * 1024,
@@ -62,10 +71,12 @@ export interface ProofManifest extends ProofSources {
   readonly mirrorRoot: string;
   readonly titleFile: string;
   readonly testPackage: string;
+  readonly bridge: string;
   readonly reporter: string;
   readonly projects: readonly string[];
   readonly repeats: number;
   readonly retries: number;
+  readonly debug?: true;
   readonly declarations: readonly Declaration[];
   readonly selection?: ProofSelection;
 }
@@ -143,6 +154,18 @@ export function writeEvidence(file: string, value: unknown): void {
   writePrivate(file, evidenceText(value));
 }
 
+export function writeDebugEvidence(file: string, value: unknown): void {
+  const incoming = `${file}.incoming`;
+  writeEvidence(incoming, value);
+  fs.renameSync(incoming, file);
+}
+
+export function isProofInspectorUrl(value: unknown): value is string {
+  if (typeof value !== "string") {return false;}
+  const port = /^ws:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.exec(value)?.[1];
+  return port !== undefined && Number(port) <= 65_535;
+}
+
 /** Compare exact, ordered fields. Property order in caller-supplied evidence is irrelevant. */
 export function caseKey(value: ProofCase): string {
   return JSON.stringify([value.file, value.project, value.titlePath, value.line, value.column, value.id, value.repeat]);
@@ -187,7 +210,10 @@ export function inventoryKey(cases: readonly ProofCase[]): string {
   return JSON.stringify(casesFrom(cases).map(caseKey).sort());
 }
 
-export function declaredInventory(manifest: ProofManifest, value: unknown): readonly ProofCase[] {
+export function declaredInventory(
+  manifest: Pick<ProofManifest, "projects" | "repeats" | "declarations" | "specFile">,
+  value: unknown,
+): readonly ProofCase[] {
   const cases = casesFrom(value);
   const expected = new Set<string>();
   for (const project of manifest.projects) {
@@ -226,21 +252,55 @@ export function proofDigest(contents: Buffer | string): string {
   return createHash("sha256").update(contents).digest("hex");
 }
 
+export function bridgeSource(bridge: string, manifestPath: string, binding: string, kind: "config" | "spec"): string {
+  const args = `${JSON.stringify(manifestPath)}, __filename, ${JSON.stringify(binding)}`;
+  const requireBridge = `require(${JSON.stringify(bridge)})`;
+  return kind === "config" ? `module.exports = ${requireBridge}.loadProofConfig(${args});\n`
+    : `${requireBridge}.loadProofSpec(${args});\n`;
+}
+
 export function readOperation(manifestPath: string, binding: string): { manifest: ProofManifest; directory: string } {
   const directory = path.dirname(manifestPath);
   const bytes = bytesFrom(manifestPath, PROOF_LIMITS.evidenceBytes);
   requireProof(proofDigest(bytes) === binding, "the operation manifest differs from the prepared operation.");
   const manifest = parseEvidence(bytes) as ProofManifest;
   requireProof(bytesFrom(path.join(directory, "active"), 64).toString() === manifest.token, "the operation is no longer active.");
+  requireProof(bytesFrom(manifest.mirrorConfig, PROOF_LIMITS.sourceBytes).toString() ===
+    bridgeSource(manifest.bridge, manifestPath, binding, "config") &&
+    bytesFrom(manifest.mirrorSpec, PROOF_LIMITS.sourceBytes).toString() ===
+    bridgeSource(manifest.bridge, manifestPath, binding, "spec"), "the generated config or spec bridge changed.");
   return { manifest, directory };
 }
 
+/** Match the pinned runner's nearest package boundary for .ts files. */
+export function requireCommonJsTypeScript(file: string): void {
+  for (let folder = path.dirname(file);;) {
+    const manifest = path.join(folder, "package.json");
+    if (fs.existsSync(manifest)) {
+      const data = record(jsonFrom(manifest));
+      const type = data?.["type"];
+      requireProof(data && (type === undefined || type === "commonjs"),
+        "TypeScript config and specs must use a CommonJS package scope.");
+      return;
+    }
+    const parent = path.dirname(folder);
+    if (parent === folder) {return;}
+    folder = parent;
+  }
+}
+
 export function verifiedSources(manifest: ProofManifest, directory: string): { config: Buffer; spec: Buffer } {
-  const config = bytesFrom(manifest.configFile, PROOF_LIMITS.sourceBytes);
-  const spec = bytesFrom(manifest.specFile, PROOF_LIMITS.sourceBytes);
+  const config = bytesFrom(path.join(directory, "config.source"), PROOF_LIMITS.sourceBytes);
+  const spec = bytesFrom(path.join(directory, "spec.source"), PROOF_LIMITS.sourceBytes);
   requireProof(proofDigest(config) === manifest.configDigest && proofDigest(spec) === manifest.specDigest &&
-    config.equals(bytesFrom(path.join(directory, "config.source"), PROOF_LIMITS.sourceBytes)) &&
-    spec.equals(bytesFrom(path.join(directory, "spec.source"), PROOF_LIMITS.sourceBytes)),
+    config.equals(bytesFrom(manifest.configFile, PROOF_LIMITS.sourceBytes)) &&
+    spec.equals(bytesFrom(manifest.specFile, PROOF_LIMITS.sourceBytes)),
   "the original config or spec changed after admission.");
+  if (manifest.configFile.endsWith(".ts")) {
+    requireCommonJsTypeScript(manifest.configFile);
+    requireCommonJsTypeScript(manifest.specFile);
+    requireProof(bytesFrom(path.join(directory, PROOF_TSCONFIG.name), 64).toString() === PROOF_TSCONFIG.text,
+      "the private TypeScript config changed after admission.");
+  }
   return { config, spec };
 }

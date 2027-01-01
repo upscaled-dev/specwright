@@ -163,7 +163,7 @@ it("keeps possible earlier imports out of scan totals and only keeps a distinct 
   try {
     await vi.waitFor(() => expect(restarted.element("#scan-notice").textContent).toContain("skipped 2 duplicates"));
     expect(restarted.element("#scan-notice").textContent).toContain("skipped 1 possible earlier import");
-    expect(restarted.element("#scope").textContent).toContain("3 runs · 3 results");
+    await vi.waitFor(() => expect(restarted.element("#scope").textContent).toContain("3 runs · 3 results"));
     restarted.set("#run-selection", "0");
     if (!restarted.element("#cases").textContent?.includes("ca.config.ts")) {restarted.set("#run-selection", "1");}
     expect(restarted.element("#cases").textContent).toMatch(/ca\.config\.ts.*Passed.*Limited history/u);

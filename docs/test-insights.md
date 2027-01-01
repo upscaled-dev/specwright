@@ -12,6 +12,12 @@ Test Insights opens to the latest seven calendar days ending on the most recent 
 - Open one of the five cases in **Most frequent failures** to see its latest failure. Search by case, context, source or known Jira issue key, or filter the selected run by result. A dash in the case history means that run has no result for the case. For longer reports, the table shows up to 20 runs around the selected run. The first column and headings stay visible while you scroll either table. Long case names wrap in the first column, and changing a filter, page, or selected run returns the table to its top.
 - Coverage shows the days with recorded runs and identifies periods with partial, cancelled, or unavailable results. Cases reported as skipped, interrupted, and unavailable appear separately. Configuration, project, and environment help distinguish otherwise identical cases. Jira issue keys appear when an existing Defects record confirms the association for the same captured failure.
 
+### Standard Playwright results
+
+In **Testing**, click **Load Playwright tests**, confirm the folder and config, and run or debug one eligible case. Open **Test Insights** from the Testing toolbar. **Selected run**, the case table and the failure ranking show the spec path relative to the workspace, with its line and column. Use the source to tell apart cases with identical titles. The saved result includes the project, repeat, attempt count and final outcome. A case that passes after a failure appears as **Passed on retry**. Test duration is unavailable for these runs.
+
+History follows the case across line changes when its workspace, config, project, relative spec path, suite and test titles, repeat and environment match. Each verified run has the same run ID in Test Insights and Defects. For a final failure, go back to the case in **Testing** and choose **Open Defects**. See [Run and debug tests](runs.md#review-a-standard-playwright-result) for the full workflow.
+
 ## Export a report
 
 **Save HTML** creates a standalone interactive report for the current period, including any history warning shown in the panel. Open it in a browser to browse it offline. **Print / PDF** saves the HTML and opens it for printing. Use **Print / PDF** in the browser and choose its PDF destination. The print layout summarizes the selected run and includes up to eight of its slowest cases. Dense charts keep all data points and show a sample of the run labels to fit the page.

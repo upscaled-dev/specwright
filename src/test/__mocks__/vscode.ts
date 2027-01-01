@@ -714,6 +714,7 @@ export const debug = {
     debug.breakpoints = debug.breakpoints.filter((bp) => !bps.includes(bp));
   },
   onDidChangeBreakpoints: (_listener?: unknown) => ({ dispose: () => { /* no-op */ } }),
+  registerDebugAdapterTrackerFactory: (_type: unknown, _factory: unknown) => ({ dispose: () => { /* no-op */ } }),
   onDidStartDebugSession: (listener?: DebugSessionListener) =>
     subscription(__debugStartListeners, listener),
   onDidTerminateDebugSession: (listener?: DebugSessionListener) =>

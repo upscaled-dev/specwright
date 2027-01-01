@@ -380,7 +380,8 @@ function drawDetail(value: DefectDetail): void {
   element("empty-review").hidden = true;
   element("failure-info").hidden = false;
   element("error").textContent = value.error;
-  element("failed-step").textContent = value.failedStep ?? "No failed Gherkin step was reported.";
+  element("failure-location").textContent = value.playwright ? "Playwright test" : "Failed step";
+  element("failed-step").textContent = value.playwright ? value.name : value.failedStep ?? "No failed Gherkin step was reported.";
   const source = element<HTMLButtonElement>("source");
   source.textContent = value.source;
   source.hidden = !value.source;

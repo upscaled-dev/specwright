@@ -2,7 +2,7 @@ import { insightsCsv } from "./test-insights-csv";
 import { buildInsightsReport, historyLimit, recentPattern, resultContext, RESULT_COLOR, STATE_LABEL,
   type CaseHistory } from "./test-insights-model";
 import { DAY_MS, INSIGHTS_PERIOD_DAYS, INSIGHTS_RESULT_LIMIT, LEGACY_IMPORT_MATCH, RESULT_LABELS, periodError, utcDay,
-  type InsightPeriod, type InsightReportRun, type InsightResult, type InsightRun, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
+  type InsightCatalogRun, type InsightPeriod, type InsightReportRun, type InsightResult, type InsightRun, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "./test-insights-protocol";
 
 interface ViewState {
@@ -131,7 +131,7 @@ function drawTrend(plot: HTMLElement, runs: readonly RenderedRun[], values: read
 }
 
 class ReportView {
-  private catalog: readonly InsightRun[] = [];
+  private catalog: readonly InsightCatalogRun[] = [];
   private data: readonly InsightReportRun[] = [];
   private offlineSelection: string | undefined;
   private model = buildInsightsReport([]);
@@ -401,7 +401,8 @@ class ReportView {
     if (count > INSIGHTS_RESULT_LIMIT) {
       this.singleRun.add(new Option("Choose a run", ""));
       for (const run of range) {
-        const label = `${runLabel(run.id)} · ${run.title} · ${dateLabel.format(run.startedAt)} · ${number(run.count)} results`;
+        const label = [runLabel(run.id), run.playwrightSource, run.title, dateLabel.format(run.startedAt), `${number(run.count)} results`]
+          .filter(Boolean).join(" · ");
         this.singleRun.add(new Option(label, run.id, false, run.id === previous));
       }
       element("single-run-picker").hidden = false;
@@ -454,7 +455,8 @@ class ReportView {
     this.runSelection.replaceChildren(...report.map((run, i) => {
       const option = document.createElement("option");
       option.value = String(i);
-      option.textContent = `${runLabel(run.id)} · ${originLabel(run)} · ${run.title} · ${dateLabel.format(run.startedAt)}`;
+      option.textContent = [runLabel(run.id), originLabel(run), run.playwrightSource, run.title, dateLabel.format(run.startedAt)]
+        .filter(Boolean).join(" · ");
       return option;
     }));
     this.drawRanking();
@@ -486,8 +488,14 @@ class ReportView {
       : model.runs.some((run) => run.failures > 0) ? "No failed cases with comparable history in this period." : "No failures recorded in this period.";
     for (const test of model.frequent.slice(0, 5)) {
       const row = table.insertRow();
-      const label = text(row.insertCell(), "button", test.name, "ranking-case") as HTMLButtonElement;
+      const name = row.insertCell();
+      const lastFailure = model.runs[test.lastFailed] as RenderedRun;
+      const label = text(name, "button", test.name, "ranking-case") as HTMLButtonElement;
       label.title = test.context;
+      if (lastFailure.playwrightSource) {
+        label.setAttribute("aria-label", `${test.name} · ${lastFailure.playwrightSource}`);
+        text(name, "small", lastFailure.playwrightSource, "case-source");
+      }
       label.onclick = () => {
         this.query.value = test.name;
         this.status.value = "";
@@ -496,11 +504,11 @@ class ReportView {
         element("report").scrollIntoView();
         this.query.focus({ preventScroll: true });
       };
-      text(row.cells[0] as HTMLTableCellElement, "small", test.context, "case-context");
+      text(name, "small", test.context, "case-context");
       row.insertCell().textContent = `${test.failed} of ${test.executed}`;
       row.insertCell().textContent = `${(100 * test.failed / test.executed).toFixed(1)}%`;
       this.drawHistory(row.insertCell(), test, test.lastFailed, false);
-      row.insertCell().textContent = runLabel((model.runs[test.lastFailed] as RenderedRun).id);
+      row.insertCell().textContent = runLabel(lastFailure.id);
       row.insertCell().textContent = [...test.bugs].join(", ") || "None";
     }
   }
@@ -536,6 +544,7 @@ class ReportView {
       const title = row.insertCell();
       title.textContent = result.name;
       title.title = result.source;
+      if (run.playwrightSource) {text(title, "small", run.playwrightSource, "case-source");}
       row.insertCell().textContent = resultContext(result) || "N/A";
       row.insertCell().textContent = RESULT_LABELS[result.status];
       row.insertCell().textContent = result.durationMs === null ? "N/A" : duration(result.durationMs);

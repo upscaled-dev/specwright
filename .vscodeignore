@@ -2,6 +2,7 @@
 src/**
 scripts/**
 features/**
+examples/standard-playwright/**
 playwright.config.ts
 
 # Tooling configs — only meaningful at dev time

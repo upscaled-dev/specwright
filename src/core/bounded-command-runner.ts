@@ -130,6 +130,7 @@ export interface BoundedCommandOptions {
   readonly workingDir: string;
   readonly extraEnv?: NodeJS.ProcessEnv | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly freezeOnCancel?: boolean;
   readonly shutdown?: AbortSignal | undefined;
   readonly onOutput?: CommandOutputHandler | undefined;
   readonly logger: Logger;
@@ -305,6 +306,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       let outputDelivered = false;
       let settled = false;
       let cancelled = false;
+      let frozen = false;
       let exitCode: number | null = null;
       let termination: Promise<void> | undefined;
 
@@ -381,7 +383,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
         const hookLeftovers = shell && exitCode === 0 && process.platform !== "win32" &&
           child.pid !== undefined && processGroupExists(child.pid);
         const stopCli = cancelled && cooperative !== undefined ? () => stopPlaywrightCli(child, shutdown) : undefined;
-        termination = terminateOwnedTree(child, logger, windowsIdentity, cancelled, shutdown, stopCli)
+        termination = terminateOwnedTree(child, logger, windowsIdentity, cancelled, shutdown, stopCli, frozen)
           // Bookkeeping that throws proves nothing about the tree, and a run left unsettled would
           // hold the execution slot for the rest of the session.
           .catch((error: unknown) => unconfirmedStop(`Process termination could not be confirmed: ${errMsg(error)}.`))
@@ -397,6 +399,12 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       };
       const onAbort = (): void => {
         cancelled = true;
+        // Debugger detach can resume a paused worker. Freeze this still-live owned group
+        // before yielding to process inventory and the normal verified termination path.
+        if (options.freezeOnCancel && process.platform !== "win32" && child.pid !== undefined &&
+            child.exitCode === null && child.signalCode === null) {
+          frozen = signalProcessGroup(child.pid, "SIGSTOP", logger);
+        }
         finishAfterTermination();
       };
 
@@ -468,10 +476,10 @@ function publish(
   }
 }
 
-function delay(ms: number): Promise<void> {
+function delay(ms: number, referenced = true): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    if (!referenced) {timer.unref?.();}
   });
 }
 
@@ -486,15 +494,17 @@ export function processGroupExists(pid: number): boolean {
 
 function signalProcessGroup(
   pid: number,
-  signal: "SIGTERM" | "SIGKILL",
+  signal: "SIGSTOP" | "SIGTERM" | "SIGKILL",
   logger: Logger
-): void {
+): boolean {
   try {
     process.kill(-pid, signal);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
       logger.warn(`Failed to signal process group with ${signal}: ${errMsg(error)}`);
     }
+    return false;
   }
 }
 
@@ -516,15 +526,22 @@ async function waitForGroupGone(pid: number, shutdown?: AbortSignal): Promise<bo
   return !processGroupExists(pid);
 }
 
-async function terminatePosixTree(pid: number, logger: Logger, shutdown?: AbortSignal): Promise<TerminationOutcome | undefined> {
+async function terminatePosixTree(
+  pid: number,
+  logger: Logger,
+  shutdown?: AbortSignal,
+  frozen = false,
+): Promise<TerminationOutcome | undefined> {
   if (!processGroupExists(pid)) {return undefined;}
-  signalProcessGroup(pid, "SIGTERM", logger);
-  // On extension shutdown, escalate early and retain the full confirmation window after SIGKILL.
-  if (await waitForGroupGone(pid, shutdown)) {return undefined;}
+  if (!frozen) {
+    signalProcessGroup(pid, "SIGTERM", logger);
+    // On extension shutdown, escalate early and retain the full confirmation window after SIGKILL.
+    if (await waitForGroupGone(pid, shutdown)) {return undefined;}
+  }
+  // An owned group frozen to prevent debugger detach from resuming the worker cannot handle SIGTERM.
   signalProcessGroup(pid, "SIGKILL", logger);
   if (await waitForGroupGone(pid)) {return undefined;}
-  const failure = "Process-group termination could not be confirmed: the group was still present after " +
-    "SIGTERM and SIGKILL.";
+  const failure = `Process-group termination could not be confirmed: the group was still present after ${frozen ? "SIGKILL" : "SIGTERM and SIGKILL"}.`;
   return { failure, lease: { kind: "posix-group", pgid: pid, failure } };
 }
 
@@ -537,22 +554,31 @@ async function cancelPosixTree(
   pid: number,
   logger: Logger,
   shutdown: AbortSignal | undefined,
-  stopCli: (() => Promise<boolean>) | undefined
+  stopCli: (() => Promise<boolean>) | undefined,
+  frozen: boolean,
 ): Promise<TerminationOutcome | undefined> {
+  const stopWithoutInventory = async (): Promise<void> => {
+    // The successful freeze bound this group to the direct child before the census.
+    // Never signal the group through a PID whose direct child has been reaped.
+    if (frozen && child.exitCode === null && child.signalCode === null) {
+      if (signalProcessGroup(pid, "SIGKILL", logger)) {return;}
+    }
+    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+  };
   let before: readonly PosixProcess[];
   try {before = await readPosixProcesses();}
   catch (error) {
-    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    await stopWithoutInventory();
     return unconfirmedStop(`Process-tree termination could not be confirmed: ${errMsg(error)}.`);
   }
   const root = before.find((row) => row.pid === pid && row.parentPid === process.pid && row.groupId === pid);
   if (!root) {
-    if (!await stopCli?.()) {stopOwnedRoot(child, logger);}
+    await stopWithoutInventory();
     return unconfirmedStop("Process-tree termination could not be confirmed: the owned POSIX root was not in the inventory.");
   }
   const tracked = treeMembers(before, [root]);
   await stopCli?.();
-  const group = await terminatePosixTree(pid, logger, shutdown);
+  const group = await terminatePosixTree(pid, logger, shutdown, frozen && child.exitCode === null && child.signalCode === null);
 
   // After the group exits, surviving detached children may have been reparented. Check each
   // recorded creation identity against a fresh inventory before signaling its individual pid.
@@ -677,7 +703,7 @@ function stopOwnedRoot(child: ChildProcess, logger: Logger): void {
 /** Kill the tree, let it settle the way the POSIX escalation does, then re-read the table. */
 async function killAndProbe(pid: number, deadline: number): Promise<KillAttempt> {
   const killed = await runTaskkill(pid);
-  await withDeadline(delay(TERMINATION_GRACE_MS), deadline);
+  await withDeadline(delay(TERMINATION_GRACE_MS, false), deadline);
   return { killed, probe: await probeTable(deadline) };
 }
 
@@ -821,11 +847,12 @@ function terminateOwnedTree(
   logger: Logger,
   identity: Promise<RootCapture>,
   cancelled: boolean,
-  shutdown?: AbortSignal,
-  stopCli?: () => Promise<boolean>
+  shutdown: AbortSignal | undefined,
+  stopCli: (() => Promise<boolean>) | undefined,
+  frozen: boolean,
 ): Promise<TerminationOutcome | undefined> {
   if (child.pid === undefined) {return Promise.resolve(undefined);}
   return process.platform === "win32"
     ? terminateWindowsTree(child, identity, logger, stopCli)
-    : cancelled ? cancelPosixTree(child, child.pid, logger, shutdown, stopCli) : terminatePosixTree(child.pid, logger, shutdown);
+    : cancelled ? cancelPosixTree(child, child.pid, logger, shutdown, stopCli, frozen) : terminatePosixTree(child.pid, logger, shutdown);
 }

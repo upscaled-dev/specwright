@@ -717,6 +717,33 @@
         "category": "Specwright"
       },
       {
+        "command": "playwrightBddRunner.loadStandardPlaywrightTests",
+        "title": "Load Playwright tests",
+        "category": "Specwright",
+        "icon": "$(list-tree)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "playwrightBddRunner.openStandardPlaywrightTest",
+        "title": "Open Playwright Source",
+        "category": "Specwright",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "playwrightBddRunner.runStandardPlaywrightTest",
+        "title": "Run Playwright Test",
+        "category": "Specwright",
+        "icon": "$(run)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "playwrightBddRunner.debugStandardPlaywrightTest",
+        "title": "Debug Playwright Test",
+        "category": "Specwright",
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
         "command": "playwrightBddRunner.openSteps",
         "title": "Open Steps",
         "category": "Specwright"
@@ -1142,7 +1169,7 @@
       {
         "view": "workbench.view.testing",
         "when": "isWorkspaceTrusted",
-        "contents": "No BDD scenarios are visible yet. Diagnose project and execution-provider readiness, then refresh discovery.\n\n[Diagnose workspace](command:playwrightBddRunner.diagnoseWorkspace)\n\n[Discover scenarios](command:playwrightBddRunner.discoverTests)"
+        "contents": "No tests are visible yet. Load standard Playwright tests or discover BDD scenarios.\n\n[Load Playwright tests](command:playwrightBddRunner.loadStandardPlaywrightTests)\n\n[Diagnose workspace](command:playwrightBddRunner.diagnoseWorkspace)\n\n[Discover scenarios](command:playwrightBddRunner.discoverTests)"
       },
       {
         "view": "playwrightBddRunner.stepsExplorer",
@@ -1154,6 +1181,22 @@
       "commandPalette": [
         {
           "command": "playwrightBddRunner.openTesting",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.loadStandardPlaywrightTests",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.openStandardPlaywrightTest",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.runStandardPlaywrightTest",
+          "when": "false"
+        },
+        {
+          "command": "playwrightBddRunner.debugStandardPlaywrightTest",
           "when": "false"
         },
         {
@@ -1291,6 +1334,11 @@
       ],
       "view/title": [
         {
+          "command": "playwrightBddRunner.loadStandardPlaywrightTests",
+          "when": "view == workbench.view.testing && isWorkspaceTrusted",
+          "group": "navigation@2"
+        },
+        {
           "command": "playwrightBddRunner.openTestInsights",
           "when": "view == workbench.view.testing",
           "group": "navigation@4"
@@ -1411,6 +1459,21 @@
       ],
       "testing/item/context": [
         {
+          "command": "playwrightBddRunner.openStandardPlaywrightTest",
+          "when": "isWorkspaceTrusted && controllerId == playwrightBddRunner.standardPlaywright && testId =~ /^playwright-(run|source):/",
+          "group": "inline@3"
+        },
+        {
+          "command": "playwrightBddRunner.runStandardPlaywrightTest",
+          "when": "isWorkspaceTrusted && controllerId == playwrightBddRunner.standardPlaywright && testId =~ /^playwright-run:/",
+          "group": "inline@1"
+        },
+        {
+          "command": "playwrightBddRunner.debugStandardPlaywrightTest",
+          "when": "isWorkspaceTrusted && controllerId == playwrightBddRunner.standardPlaywright && testId =~ /^playwright-run:/",
+          "group": "inline@2"
+        },
+        {
           "command": "playwrightBddRunner.openTestInsights",
           "when": "controllerId == playwrightBddRunner",
           "group": "playwrightBddRunner@3"
@@ -1418,6 +1481,11 @@
         {
           "command": "playwrightBddRunner.showDefects",
           "when": "controllerId == playwrightBddRunner",
+          "group": "playwrightBddRunner@2"
+        },
+        {
+          "command": "playwrightBddRunner.showDefects",
+          "when": "isWorkspaceTrusted && controllerId == playwrightBddRunner.standardPlaywright && testId =~ /^playwright-run:/",
           "group": "playwrightBddRunner@2"
         },
         {

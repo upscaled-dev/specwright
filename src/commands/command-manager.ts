@@ -4,6 +4,9 @@ import { StepResolver, UnmatchedStep } from "../providers/step-resolver";
 import { StepUsageIndex } from "../providers/step-usage-index";
 import { StepDefinitionNode, UnmatchedFileNode, UnmatchedStepNode } from "../providers/steps-tree-data-provider";
 import type { PlaywrightBddTestProvider } from "../test-providers/playwright-bdd-test-provider";
+import {
+  DEBUG_STANDARD_PLAYWRIGHT_TEST, LOAD_STANDARD_PLAYWRIGHT_TESTS, OPEN_STANDARD_PLAYWRIGHT_SOURCE, RUN_STANDARD_PLAYWRIGHT_TEST,
+} from "../test-providers/standard-playwright-discovery";
 import type { PublishLedger } from "../traceability/publish-ledger";
 import type { TraceabilitySubsystem } from "../traceability/traceability-subsystem";
 import {
@@ -75,6 +78,9 @@ export const PRIVILEGED_COMMANDS: ReadonlySet<string> = new Set([
   "playwrightBddRunner.diagnoseWorkspace",
   "playwrightBddRunner.reviewImpact",
   "playwrightBddRunner.runScenario",
+  RUN_STANDARD_PLAYWRIGHT_TEST,
+  DEBUG_STANDARD_PLAYWRIGHT_TEST,
+  LOAD_STANDARD_PLAYWRIGHT_TESTS,
   "playwrightBddRunner.runFeatureFile",
   "playwrightBddRunner.runAllTests",
   "playwrightBddRunner.debugScenario",
@@ -176,7 +182,14 @@ export class CommandManager {
       const commands: CommandOptions[] = [
         { command: "playwrightBddRunner.diagnoseWorkspace", title: "Diagnose Workspace", category: CATEGORY, handler: () => this.onboardingCommands.diagnoseWorkspace() },
         { command: "playwrightBddRunner.openTesting", title: "Open Testing", category: CATEGORY, handler: () => this.onboardingCommands.openTesting() },
-        { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: (item) => this.context.defects?.open(item) },
+        { command: LOAD_STANDARD_PLAYWRIGHT_TESTS, title: "Load Playwright tests", category: CATEGORY, handler: () => this.context.standardPlaywright?.load() },
+        { command: OPEN_STANDARD_PLAYWRIGHT_SOURCE, title: "Open Playwright Source", category: CATEGORY, handler: (...items) => this.context.standardPlaywright?.openSource(...items) },
+        { command: RUN_STANDARD_PLAYWRIGHT_TEST, title: "Run Playwright Test", category: CATEGORY, handler: (...items) => this.context.standardPlaywright?.run(...items) },
+        { command: DEBUG_STANDARD_PLAYWRIGHT_TEST, title: "Debug Playwright Test", category: CATEGORY, handler: (...items) => this.context.standardPlaywright?.debug(...items) },
+        { command: "playwrightBddRunner.showDefects", title: "Open Defects", category: CATEGORY, handler: async (item) => {
+          const target = await this.context.standardPlaywright?.defectTarget(item);
+          if (target !== null) {this.context.defects?.open(target ?? item);}
+        } },
         { command: "playwrightBddRunner.openJiraProjectSearch", title: "Search Jira Project", category: CATEGORY, handler: () => this.context.projectSearch?.open() },
         { command: "playwrightBddRunner.openStoryExplorer", title: "Open Story Explorer", category: CATEGORY, handler: () => this.context.stories?.open("stories") },
         { command: "playwrightBddRunner.openCoverage", title: "Open Coverage", category: CATEGORY, handler: () => this.context.stories?.open("coverage") },

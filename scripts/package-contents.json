@@ -22,6 +22,7 @@
   "dist/standard-playwright-proof.js",
   "dist/standard-playwright-proof-bridge.js",
   "dist/standard-playwright-proof-reporter.js",
+  "dist/standard-playwright-collection-reporter.js",
   "icons/gherkin-dark.svg",
   "icons/gherkin-light.svg",
   "language-configuration.json",

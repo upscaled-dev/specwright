@@ -6,8 +6,8 @@ Under **Quality**, open **Defects** to review a failed case, its saved draft and
 
 ## Review a failed run
 
-1. Right-click a failed scenario or Examples row in **Testing** and choose **Open Defects** to find its latest recorded failure. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
-2. Select a run and a failure from **Run history**. Search by run, scenario, Playwright project, environment or issue key, or narrow the date range. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
+1. Right-click a failed scenario, Examples row or Playwright case in **Testing** and choose **Open Defects**. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
+2. Select a run and a failure from **Run history**. Standard Playwright runs show the spec path relative to the workspace, with its line and column. Choose **All runs** to include passes and passes on retry. Older passes saved without a source show a short run ID. Search by run, scenario, Playwright project, environment, standard Playwright source or issue key, or narrow the date range. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
 3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. New bug descriptions include an editable **Impact** example alongside the details from the failure. Replace it with your own details, or leave it unchanged to omit it from **Preview**, **Copy**, **Export**, and Jira.
 4. Review **Evidence**. Select a filename to preview it where supported. Uncheck anything you want to leave out, or use **Add files**. Check screenshots, logs and error text for sensitive data.
 5. Choose **Copy** for Markdown on the clipboard or **Export** to save `defect.md` and the checked files in a new folder. Both work offline. You can also [send the report to Jira](#send-a-report-to-jira).
@@ -15,6 +15,10 @@ Under **Quality**, open **Defects** to review a failed case, its saved draft and
 ![The Visa draft shows the checkout error from attempt 2. The screenshot and log are selected and error-context.md is unchecked.](../images/defects-review.png)
 
 Defects uses the final attempt. In this run, Visa and Amex failed twice. Debit passed on retry, so it stays out of the failure list. Cancelled runs do not generate failure drafts. Specwright saves edits automatically in this workspace. If saving fails, keep the editor open and retry the action.
+
+For a [standard Playwright case](runs.md#review-a-standard-playwright-result), **Open Defects** selects a failure when Defects and Test Insights agree on the case's latest saved run and its final failed or timed-out outcome, and Test Insights marks the run complete. The draft shows the project, repeat, final attempt and error. Click the source to open the declaration at its recorded line and column. Use the Defects toolbar button to browse saved runs and older drafts.
+
+You can add attachments by hand. With team tracking enabled, **Create bug** shares the issue with the suite when you create it in a configured Jira project. After using **Link existing**, choose **Share with team** to add suite tracking. Team case matching and **Verify fix** use Gherkin scenarios.
 
 ### Customize the template
 

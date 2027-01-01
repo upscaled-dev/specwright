@@ -3,9 +3,9 @@ import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { EventEmitter } from "vscode";
-import { summarizeInsightRun, type InsightRunTotals } from "../webview/test-insights-model";
+import { playwrightRunCase, summarizeInsightRun, type InsightRunTotals } from "../webview/test-insights-model";
 import { DAY_MS, IMPORT_HISTORY_LIMITS, INSIGHTS_RESULT_LIMIT, RESULT_LABELS, periodError, utcDay,
-  type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
+  type InsightCatalogRun, type InsightPeriod, type InsightReportRun, type InsightRun, type InsightState,
 } from "../webview/test-insights-protocol";
 
 type HistoryOperation = "capture" | "import" | "scan" | "prune" | "temporary";
@@ -27,6 +27,7 @@ interface StoredRun {
   readonly summary: InsightRun;
   readonly totals: InsightRunTotals;
   readonly file: OwnedFile;
+  readonly playwrightCase?: { readonly id: string; readonly source: string };
 }
 
 function fileId(name: string): string | undefined {
@@ -47,7 +48,9 @@ function fileFingerprint(info: Stats): string {
 
 function catalogEntry(file: OwnedFile, run: InsightReportRun): StoredRun {
   const { results, ...summary } = run;
-  return { file, summary, totals: summarizeInsightRun({ results }) };
+  const test = playwrightRunCase(run);
+  return { file, summary, totals: summarizeInsightRun({ results }),
+    ...(test ? { playwrightCase: { id: test.id, source: test.source } } : {}) };
 }
 
 function storedRun(value: unknown): value is InsightReportRun {
@@ -57,13 +60,14 @@ function storedRun(value: unknown): value is InsightReportRun {
     && Number.isFinite(run.startedAt) && run.startedAt >= 0 && run.startedAt <= 253_402_300_799_999
     && Number.isFinite(run.elapsedMs) && run.elapsedMs >= 0 && STATES.has(run.state)
     && (run.origin === undefined || run.origin === "specwright" || run.origin === "imported")
+    && (run.runner === undefined || (run.runner === "playwright" && run.origin === "specwright" && run.count === 1))
     && (run.importFingerprint === undefined || FINGERPRINT.test(run.importFingerprint))
     && (run.importIdentityVersion === undefined || run.importIdentityVersion === 2)
     && (run.possibleEarlierImport === undefined || run.possibleEarlierImport === true)
     && Array.isArray(run.results) && run.results.length <= INSIGHTS_RESULT_LIMIT && run.count === run.results.length
     && run.results.every((row) => row && typeof row.id === "string" && typeof row.name === "string"
       && typeof row.source === "string" && typeof row.context === "string" && typeof row.project === "string"
-      && typeof row.environment === "string" && Object.hasOwn(RESULT_LABELS, row.status)
+      && typeof row.environment === "string" && typeof row.status === "string" && Object.hasOwn(RESULT_LABELS, row.status)
       && (row.configuration === undefined || typeof row.configuration === "string")
       && (row.historyLimit === undefined || Object.hasOwn(IMPORT_HISTORY_LIMITS, row.historyLimit))
       && (row.durationMs === null || (Number.isFinite(row.durationMs) && row.durationMs >= 0))
@@ -207,9 +211,23 @@ export class TestInsightsHistory {
     return outcome;
   }
 
-  public async catalog(): Promise<readonly InsightRun[]> {
+  public async catalog(): Promise<readonly InsightCatalogRun[]> {
     const { entries } = await this.serial(() => this.scan());
-    return entries.map(({ summary }) => summary);
+    return entries.map(({ summary, playwrightCase }) =>
+      (playwrightCase?.source ? { ...summary, playwrightSource: playwrightCase.source } : summary));
+  }
+
+  public latestPlaywrightFailure(caseId: string): Promise<{ id: string; status: "F" | "T" } | undefined> {
+    return this.serial(async () => {
+      const { entries, unavailable } = await this.scan();
+      if (!this.directory || unavailable.some(({ name }) => fileId(name))) {return undefined;}
+      const latest = entries.reduce<StoredRun | undefined>((match, entry) =>
+        (entry.playwrightCase?.id === caseId ? entry : match), undefined);
+      if (latest?.summary.state !== "complete") {return undefined;}
+      const { F, T } = latest.totals.total;
+      if (F === 1 || T === 1) {return { id: latest.summary.id, status: F === 1 ? "F" : "T" };}
+      return undefined;
+    });
   }
 
   /** Recheck file fingerprints, keeping only compact totals with each validated summary. */

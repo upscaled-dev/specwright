@@ -30,6 +30,8 @@ To trace a step, open **Specwright BDD → Automation → Framework Map**. Choos
 
 For standard Playwright, choose **Scan paths → Playwright Test**. Enter a test folder or glob to map direct test declarations, page methods and API requests in a live view. [Follow a Playwright test](docs/framework-map.md#follow-a-playwright-test)
 
+To load standard Playwright TypeScript cases, open **Specwright BDD → Automation → Test Explorer** and click **Load Playwright tests** in the Testing toolbar. Confirm the folder and config in the dialog. [Load standard Playwright tests](docs/runs.md#load-standard-playwright-tests)
+
 **Monorepos** · Open [Scan paths](docs/framework-map.md#scan-part-of-a-monorepo) to inspect one app with its shared step definitions. Configure several feature globs in [settings](docs/settings.md#execution) to keep Testing and the map in sync across workspace folders.
 
 [Getting started](docs/getting-started.md) covers prerequisites, package managers, and monorepos. VS Code declares `1.99.0` as its minimum host. See the [compatibility record](docs/compatibility.md) for tested versions.

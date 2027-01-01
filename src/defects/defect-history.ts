@@ -62,6 +62,8 @@ export interface CapturedFailure {
   readonly source: string;
   readonly sourceRoot?: string | undefined;
   readonly sourceLine?: number | undefined;
+  readonly sourceColumn?: number;
+  readonly sourceFingerprint?: string;
   readonly steps: readonly string[];
   readonly teamCase?: { readonly suite: string; readonly identity: DefectCase } | undefined;
   readonly evidence: readonly DefectFile[];
@@ -78,6 +80,9 @@ export interface DefectRun {
   readonly failures: readonly CapturedFailure[];
   readonly pinned: boolean;
   readonly status: DefectRunRow["status"];
+  readonly playwrightCaseId?: string;
+  readonly playwrightSource?: string;
+  readonly playwrightSuperseded?: boolean;
 }
 
 type History = {
@@ -115,10 +120,15 @@ function expectation(steps: readonly string[]): string {
   }).join("\n");
 }
 
+export function defectSourceLabel({ source, sourceLine, sourceColumn }: CapturedFailure): string {
+  return source && sourceLine ? `${source}:${sourceLine}${sourceColumn ? `:${sourceColumn}` : ""}` : source;
+}
+
 export function defectText(failure: CapturedFailure, template: string): { summary: string; description: string } {
+  const noSteps = failure.sourceColumn ? "Open the Playwright test and run this case from Testing." : "No Gherkin steps were recorded.";
   const values = new Map(Object.entries({
     scenario: failure.name,
-    steps: failure.steps.map((step, index) => `${index + 1}. ${step}`).join("\n") || "No Gherkin steps were recorded.",
+    steps: failure.steps.map((step, index) => `${index + 1}. ${step}`).join("\n") || noSteps,
     expected: expectation(failure.steps) || "Describe the expected result.",
     actual: failure.error,
     project: failure.project ?? "",
@@ -127,7 +137,7 @@ export function defectText(failure: CapturedFailure, template: string): { summar
       failure.project && `Project: ${failure.project}`,
       failure.environment && `Environment: ${failure.environment}`,
       `Attempt: ${failure.attempt}`,
-      failure.source && `Source: ${failure.source}${failure.sourceLine ? `:${failure.sourceLine}` : ""}`,
+      failure.source && `Source: ${defectSourceLabel(failure)}`,
     ].filter(Boolean).join("\n"),
   }));
   return {
@@ -147,16 +157,20 @@ export function defectText(failure: CapturedFailure, template: string): { summar
 }
 
 export function defectRunRows(runs: readonly DefectRun[]): DefectRunRow[] {
-  return runs.map(({ id, name, createdAt, count, omitted, pinned, status, failures }) => ({
-    id, name, createdAt, count, omitted, pinned, status,
-    failures: failures.map((failure) => ({
-      id: failure.id, name: failure.name, project: failure.project, environment: failure.environment, key: failure.report?.key,
-      status: failure.report?.kind === "created" ? "Created"
-        : failure.report?.kind === "linked" ? "Linked"
-          : failure.report?.kind === "creating" ? "Check Jira"
-            : failure.draft ? "Draft" : "Unreported",
-    })),
-  }));
+  return runs.map((run) => {
+    const { id, name, createdAt, count, omitted, pinned, status, failures, playwrightCaseId, playwrightSource } = run;
+    const source = failures[0] ? defectSourceLabel(failures[0]) : playwrightSource;
+    return {
+      id, name: playwrightCaseId ? `${name} · ${source ?? `#${id.slice(0, 8)}`}` : name, createdAt, count, omitted, pinned, status,
+      failures: failures.map((failure) => ({
+        id: failure.id, name: failure.name, project: failure.project, environment: failure.environment, key: failure.report?.key,
+        status: failure.report?.kind === "created" ? "Created"
+          : failure.report?.kind === "linked" ? "Linked"
+            : failure.report?.kind === "creating" ? "Check Jira"
+              : failure.draft ? "Draft" : "Unreported",
+      })),
+    };
+  });
 }
 
 function optionalString(value: unknown): boolean {
@@ -191,8 +205,9 @@ function readableReport(report: DefectReport): boolean {
 function readableFailure(failure: CapturedFailure): boolean {
   return isId(failure?.id) && typeof failure.name === "string" && Number.isSafeInteger(failure.attempt)
     && typeof failure.error === "string" && typeof failure.source === "string"
-    && [failure.sourceRoot, failure.project, failure.environment, failure.failedStep].every(optionalString)
+    && [failure.sourceRoot, failure.project, failure.environment, failure.failedStep, failure.sourceFingerprint].every(optionalString)
     && (failure.sourceLine === undefined || (Number.isSafeInteger(failure.sourceLine) && failure.sourceLine > 0))
+    && (failure.sourceColumn === undefined || (Number.isSafeInteger(failure.sourceColumn) && failure.sourceColumn > 0))
     && (failure.outcome === "failed" || failure.outcome === "timed-out")
     && Array.isArray(failure.steps) && failure.steps.every((step) => typeof step === "string")
     && readableFiles(failure.evidence) && (failure.draft === undefined || readableDraft(failure.draft))
@@ -206,8 +221,13 @@ function readableRun(run: DefectRun): boolean {
   return isId(run?.id) && typeof run.name === "string" && Number.isFinite(run.createdAt)
     && Number.isFinite(new Date(run.createdAt).getTime()) && typeof run.pinned === "boolean"
     && Number.isSafeInteger(run.count) && Number.isSafeInteger(run.omitted)
+    && (run.playwrightCaseId === undefined || (typeof run.playwrightCaseId === "string" && /^[a-f0-9]{64}$/u.test(run.playwrightCaseId)))
+    && optionalString(run.playwrightSource)
+    && (run.playwrightSuperseded === undefined || typeof run.playwrightSuperseded === "boolean")
     && ["failed", "passed", "partial", "cancelled"].includes(run.status)
-    && Array.isArray(run.failures) && run.failures.every(readableFailure);
+    && Array.isArray(run.failures) && run.failures.every((failure) => readableFailure(failure)
+      && (run.playwrightCaseId === undefined || (failure.sourceRoot && failure.sourceLine && failure.sourceColumn
+        && typeof failure.sourceFingerprint === "string" && /^[a-f0-9]{64}$/u.test(failure.sourceFingerprint))));
 }
 
 function protectedRun(run: DefectRun): boolean {
@@ -333,16 +353,22 @@ export class DefectHistory {
     const omitted = cancelled || discardResults ? 0 : capture.omitted;
     const status = cancelled ? "cancelled" : failures.length || omitted ? "failed"
       : artifact.state === "partial" || (!discardResults && capture.unfinished) ? "partial" : "passed";
-    await this.update((history) => {
-      const run = {
-        id: artifact.id, name: runCaptureTitle(artifact).slice(0, 255), createdAt: artifact.createdAt,
-        count: discardResults ? 0 : capture.count, omitted, failures, pinned: false, status,
-      } satisfies DefectRun;
+    await this.record({
+      id: artifact.id, name: runCaptureTitle(artifact).slice(0, 255), createdAt: artifact.createdAt,
+      count: discardResults ? 0 : capture.count, omitted, failures, pinned: false, status,
+    });
+  }
+
+  public record(run: DefectRun): Promise<void> {
+    return this.update((history) => {
+      const previous = run.playwrightCaseId === undefined ? history.runs : history.runs.map((entry) =>
+        (entry.playwrightCaseId === run.playwrightCaseId && entry.failures.length && !entry.playwrightSuperseded
+          ? { ...entry, playwrightSuperseded: true } : entry));
       try {
-        const { runs, removedDraft } = retain([run, ...history.runs], new Set([run.id, ...this.draftRunIds]), history.unreadable);
+        const { runs, removedDraft } = retain([run, ...previous], new Set([run.id, ...this.draftRunIds]), history.unreadable);
         return { ...history, runs, retentionNotice: removedDraft ? "draft-cleaned" : undefined };
       } catch {
-        return { ...history, retentionNotice: "full" };
+        return { ...history, runs: previous, retentionNotice: "full" };
       }
     }, "recorded");
   }

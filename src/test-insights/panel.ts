@@ -8,7 +8,7 @@ import type { Logger } from "../utils/logger";
 import { createNonce } from "../utils/webview";
 import { insightsCsv } from "../webview/test-insights-csv";
 import { LEGACY_IMPORT_MATCH, parseInsightsRequest, periodError, PLAYWRIGHT_IMPORT_COMMAND, utcDay,
-  type InsightPeriod, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
+  type InsightPeriod, type InsightReportRun, type InsightSnapshot, type InsightsRequest, type InsightsUpdate,
 } from "../webview/test-insights-protocol";
 import { attachKnownBugs, captureTestInsights } from "./capture";
 import { TestInsightsHistory } from "./history";
@@ -72,6 +72,14 @@ export class TestInsights implements vscode.Disposable {
     for (const disposable of this.disposables) {disposable.dispose();}
     this.closing = this.discovery.dispose().finally(() => this.history.dispose());
     return this.closing;
+  }
+
+  public record(run: InsightReportRun): Promise<void> {
+    return this.history.record(run).then(() => undefined);
+  }
+
+  public latestPlaywrightFailure(caseId: string) {
+    return this.history.latestPlaywrightFailure(caseId);
   }
 
   public open(): void {

@@ -25,6 +25,8 @@ import { discoveredScenarios } from "./framework-map/focus";
 import { FrameworkMapPanel } from "./framework-map/panel";
 import { ObservationImportStore } from "./impact-analysis/observation-import-store";
 import { WorkspaceOverview } from "./workspace-overview/workspace-overview";
+import { StandardPlaywrightDiscovery } from "./test-providers/standard-playwright-discovery";
+import { StandardPlaywrightResults } from "./test-providers/standard-playwright-results";
 import { ConnectionsPanel } from "./connections/connections-panel";
 import { TestInsights } from "./test-insights/panel";
 import { TraceabilityAdapterRegistry } from "./traceability/adapter-registry";
@@ -335,6 +337,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
   const executionSelection = new ExecutionSelectionOwner({
     developmentHostEnvironment: selectedDevelopmentEngine,
   });
+  let standardPlaywright: StandardPlaywrightDiscovery | undefined;
   const executionGateway = new SelectedExecutionGateway(
     executionSelection,
     {
@@ -346,7 +349,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
         () => traceabilitySubsystem?.getSnapshot()?.links.map((link) => link.scenario) ?? []
       ),
       "core-client": new UnavailableCoreExecutionGateway(coreIdentity),
-    }
+    },
+    () => standardPlaywright?.ownsWorkspace === true
   );
   const artifactCatalog = new SelectedArtifactCatalog(executionSelection, new Map([
     [`${legacyIdentity.engine}:${legacyIdentity.schemaProfile}`, runArtifactStore],
@@ -494,8 +498,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Extens
       () => mapProvider.overviewSnapshot(), logger);
     context.subscriptions.push(frameworkMap);
     sharedContext.frameworkMap = frameworkMap;
+    standardPlaywright = new StandardPlaywrightDiscovery(
+      executionGateway, workspaceTrust, executionAdmission, vscode.Uri.joinPath(context.extensionUri, "dist").fsPath, logger,
+      new StandardPlaywrightResults(defectHistory, activeTestInsights, defectsEnvironment, logger),
+    );
+    sharedContext.standardPlaywright = standardPlaywright;
     const overview = new WorkspaceOverview(testProvider, providerRegistry, activeTestInsights, defectHistory);
-    context.subscriptions.push(overview);
+    context.subscriptions.push(standardPlaywright, overview);
     sharedContext.overview = overview;
     const stories = new StoryPanel({
       context, shared: sharedContext, provider: testProvider, controller: testController,

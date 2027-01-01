@@ -147,6 +147,7 @@ footer{padding:16px 0 28px;font-size:12px}
 #run-picker{margin-top:12px;display:flex;gap:8px;align-items:center}
 #run-picker select{max-width:80%}
 .case-context{display:block;overflow:hidden;text-overflow:ellipsis;max-width:32ch}
+.case-source{display:block;overflow-wrap:anywhere}
 #html,#cleanup,#import{background:var(--vscode-button-secondaryBackground,#244258);color:var(--vscode-button-secondaryForeground,#fff);border-color:var(--vscode-button-border,transparent);margin-right:5px}
 .import-actions{display:flex;gap:5px;align-items:center}
 #import-help{border-color:currentColor;background:transparent;color:inherit;padding:7px 10px;font-size:13px;line-height:1}

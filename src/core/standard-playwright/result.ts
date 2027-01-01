@@ -1,16 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { readPlaywrightReport } from "../../utils/playwright-report-reader";
 import {
   attemptFrom, caseFrom, caseKey, declaredInventory, inventoryKey, jsonFrom, PROOF_VERSION, record, requireProof,
   type ProofAttempt, type ProofCase, type ProofManifest,
 } from "./evidence";
 
-export interface ProofResult {
+export type ProofResult = {
   readonly selected: ProofCase;
   readonly attempts: readonly ProofAttempt[];
-  readonly status: "passed" | "failed";
-}
+} & ({ readonly status: "passed" } | { readonly status: "failed"; readonly error: string });
 
 export async function readProofReports(directory: string, manifest: ProofManifest, signal: AbortSignal) {
   const evidence = record(jsonFrom(path.join(directory, "reporter.json")));
@@ -108,5 +108,12 @@ export function reconcileProof(
     (passed || attempts.length === manifest.retries + 1) && json.outcome === outcome && json.ok === passed &&
     ["expected", "skipped", "unexpected", "flaky"].every((key) => stats?.[key] === Number(key === outcome)),
   "the final JSON outcome, reporter attempts and CLI exit disagree.");
-  return { selected, attempts, status };
+  if (passed) {return { selected, attempts, status: "passed" };}
+  const error = record(record(json.results.at(-1))?.["error"]);
+  const detail = typeof error?.["message"] === "string" ? error["message"] : error?.["value"];
+  const message = typeof detail === "string" ? stripVTControlCharacters(detail).trim().slice(0, 6_000) : "";
+  return {
+    selected, attempts, status: "failed",
+    error: message || (attempts.at(-1)?.status === "timedOut" ? "The test timed out." : "No error message was recorded."),
+  };
 }

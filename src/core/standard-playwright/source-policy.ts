@@ -1,6 +1,8 @@
 import { parse } from "@babel/parser";
 import type * as t from "@babel/types";
-import { PROOF_LIMITS, requireProof, type Declaration } from "./evidence";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { inside, PROOF_LIMITS, requireProof, type Declaration } from "./evidence";
 
 export interface ProofConfig {
   readonly testDir: string;
@@ -9,11 +11,42 @@ export interface ProofConfig {
   readonly retries: number;
 }
 
-function statements(bytes: Buffer): readonly t.Statement[] {
+export function proofTestDirectory(configFile: string, specFile: string, testDir: string): string {
+  const configDirectory = path.dirname(configFile);
+  const testDirectory = path.resolve(configDirectory, testDir);
+  requireProof(testDir.length > 0 && !path.isAbsolute(testDir) &&
+    (testDirectory === configDirectory || inside(configDirectory, testDirectory)) &&
+    inside(testDirectory, specFile) && fs.realpathSync(testDirectory) === testDirectory,
+  "testDir must be in the config directory and contain the selected spec.");
+  return testDirectory;
+}
+
+function statements(bytes: Buffer, typescript: boolean): readonly t.Statement[] {
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-  const { program } = parse(text, { sourceType: "script", attachComment: false });
-  requireProof(!program.interpreter, "the CommonJS file must not begin with an interpreter directive.");
+  const { program, comments } = parse(text, {
+    sourceType: typescript ? "module" : "script", plugins: typescript ? ["typescript"] : [], attachComment: false,
+  });
+  requireProof(!program.interpreter, "a source file must not begin with an interpreter directive.");
+  requireProof(!typescript || !comments?.some(({ value }) => /^\s*[@#]\s*source(?:Mapping)?URL\s*=/u.test(value)),
+    "TypeScript source map directives and source URL overrides are outside the proof.");
   return program.body;
+}
+
+function playwrightImports(statements: readonly t.Statement[]): ReadonlyMap<string, "type" | "value"> {
+  const names = new Map<string, "type" | "value">();
+  for (const statement of statements) {
+    requireProof(statement.type === "ImportDeclaration" && statement.source.value === "@playwright/test" &&
+      !statement.attributes?.length && !statement.assertions?.length && statement.specifiers.length > 0,
+    "TypeScript sources support only named imports from @playwright/test.");
+    for (const specifier of statement.specifiers) {
+      const name = specifier.local.name;
+      requireProof(specifier.type === "ImportSpecifier" && specifier.imported.type === "Identifier" &&
+        specifier.imported.name === name && !names.has(name),
+      "TypeScript imports must use distinct, unaliased names.");
+      names.set(name, statement.importKind === "type" || specifier.importKind === "type" ? "type" : "value");
+    }
+  }
+  return names;
 }
 
 function member(node: t.Node | undefined, owner: string, name: string): boolean {
@@ -50,13 +83,28 @@ function title(node: t.Node | undefined): string {
   return node.value;
 }
 
-export function admitConfig(bytes: Buffer): ProofConfig {
-  const body = statements(bytes);
+function configOptions(body: readonly t.Statement[], typescript: boolean): t.Node {
+  if (typescript) {
+    const names = playwrightImports(body.slice(0, 1));
+    const exported = body[1];
+    const call = exported?.type === "ExportDefaultDeclaration" ? exported.declaration : undefined;
+    const options = call?.type === "CallExpression" && call.arguments[0];
+    requireProof(body.length === 2 && names.size === 1 && names.get("defineConfig") === "value" &&
+      call?.type === "CallExpression" && call.callee.type === "Identifier" && call.callee.name === "defineConfig" &&
+      call.arguments.length === 1 && options,
+    "the TypeScript config must import defineConfig and default-export one literal defineConfig call.");
+    return options;
+  }
   const statement = body[0];
   const assignment = statement?.type === "ExpressionStatement" ? statement.expression : undefined;
   requireProof(body.length === 1 && assignment?.type === "AssignmentExpression" && assignment.operator === "=" &&
     member(assignment.left, "module", "exports"), "the CommonJS config must export one literal object.");
-  const options = literalProperties(assignment.right, ["testDir", "workers", "projects", "repeatEach", "retries"]);
+  return assignment.right;
+}
+
+export function admitConfig(bytes: Buffer, typescript: boolean): ProofConfig {
+  const options = literalProperties(configOptions(statements(bytes, typescript), typescript),
+    ["testDir", "workers", "projects", "repeatEach", "retries"]);
   numberOption(options, "workers", 1, 1);
   const testDir = options.get("testDir");
   requireProof(!testDir || testDir.type === "StringLiteral", "testDir must be a relative directory literal.");
@@ -90,9 +138,32 @@ function isTestImport(statement: t.Statement | undefined): boolean {
   return dependency?.type === "StringLiteral" && dependency.value === "@playwright/test";
 }
 
-export function admitSpec(bytes: Buffer): readonly Declaration[] {
-  const [binding, ...registrations] = statements(bytes);
-  requireProof(isTestImport(binding), "the spec must begin with const { test } = require('@playwright/test').");
+function specRegistrations(body: readonly t.Statement[], typescript: boolean): readonly t.Statement[] {
+  if (!typescript) {
+    const [binding, ...registrations] = body;
+    requireProof(isTestImport(binding), "the spec must begin with const { test } = require('@playwright/test').");
+    return registrations;
+  }
+  const firstRegistration = body.findIndex((statement) => statement.type !== "ImportDeclaration");
+  const importCount = firstRegistration === -1 ? body.length : firstRegistration;
+  const names = playwrightImports(body.slice(0, importCount));
+  requireProof(names.get("test") === "value" && [...names].every(([name, kind]) =>
+    ((name === "test" || name === "expect") && kind === "value") || (name === "TestInfo" && kind === "type")),
+  "the TypeScript spec must import test and may also import expect or type TestInfo from @playwright/test.");
+  return body.slice(importCount);
+}
+
+const BUILTIN_FIXTURES = new Set(["page", "context", "browser", "browserName", "request"]);
+
+function admittedFixtures(fixtures: t.Node | undefined, typescript: boolean): boolean {
+  return fixtures === undefined || (fixtures.type === "ObjectPattern" && fixtures.properties.every((property) =>
+    typescript && property.type === "ObjectProperty" && property.shorthand && !property.computed &&
+    property.key.type === "Identifier" && property.value.type === "Identifier" &&
+    BUILTIN_FIXTURES.has(property.key.name)));
+}
+
+export function admitSpec(bytes: Buffer, typescript: boolean): readonly Declaration[] {
+  const registrations = specRegistrations(statements(bytes, typescript), typescript);
   const declarations: Declaration[] = [];
   function visit(body: readonly t.Statement[], suites: readonly string[]): void {
     requireProof(suites.length <= PROOF_LIMITS.nesting, "the suite nesting limit was exceeded.");
@@ -111,11 +182,15 @@ export function admitSpec(bytes: Buffer): readonly Declaration[] {
       } else {
         const [fixtures, info] = callback.params;
         requireProof(call.callee.type === "Identifier" && call.callee.name === "test" && callback.params.length <= 2 &&
-          (!fixtures || (fixtures.type === "ObjectPattern" && fixtures.properties.length === 0)) &&
-          (!info || info.type === "Identifier") && call.loc,
-        "only direct tests with an optional empty fixture pattern and test info parameter are supported.");
+          (!info || info.type === "Identifier") && call.callee.loc,
+        "only direct tests with an inline callback and optional test info parameter are supported.");
+        requireProof(admittedFixtures(fixtures, typescript), typescript
+          ? "use only supported shorthand fixtures (page, context, browser, browserName, request)."
+          : "CommonJS tests require an empty fixture pattern.");
         requireProof(declarations.length < PROOF_LIMITS.cases, "the declaration limit was exceeded.");
-        declarations.push({ titlePath, line: call.loc.start.line, column: call.loc.start.column + 1 });
+        // The pinned Babel transform maps the imported invocation to the end of its identifier.
+        const point = typescript ? call.callee.loc.end : call.callee.loc.start;
+        declarations.push({ titlePath, line: point.line, column: point.column + 1 });
       }
     }
   }

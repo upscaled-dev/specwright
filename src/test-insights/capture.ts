@@ -154,14 +154,21 @@ export function attachKnownBugs(
 ): readonly InsightReportRun[] {
   const byRun = new Map(defects.map((run) => [run.id, run]));
   return runs.map((run) => {
-    const failures = byRun.get(run.id)?.failures;
+    const defectRun = byRun.get(run.id);
+    if (run.runner === "playwright" || defectRun?.playwrightCaseId) {
+      const row = run.results.length === 1 ? run.results[0] : undefined;
+      const failure = defectRun?.failures.length === 1 ? defectRun.failures[0] : undefined;
+      const bug = failure && bugFor(failure);
+      return row && bug && run.runner === "playwright" && row.id === defectRun?.playwrightCaseId
+        && (row.status === "F" || row.status === "T") ? { ...run, results: [{ ...row, bug }] } : run;
+    }
     const bugs = new Map<string, string | undefined>();
     const owners = new Map<string, number>();
     const recorded = run.results as readonly StoredResult[];
     for (const { defectMatch } of recorded) {
       if (defectMatch) {owners.set(defectMatch, (owners.get(defectMatch) ?? 0) + 1);}
     }
-    for (const failure of failures ?? []) {
+    for (const failure of defectRun?.failures ?? []) {
       const key = caseKey([normalizePathKey(failure.sourceRoot ?? ""), normalizePathKey(failure.source),
         failure.sourceLine, failure.project ?? "", failure.environment ?? ""]);
       bugs.set(key, bugs.has(key) ? undefined : bugFor(failure));

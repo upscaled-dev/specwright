@@ -49,6 +49,10 @@ export function historyLimit(run: InsightReportRun, row: InsightResult): string 
   return reason && IMPORT_HISTORY_LIMITS[reason];
 }
 
+export function playwrightRunCase(run: InsightReportRun): InsightResult | undefined {
+  return run.runner === "playwright" && run.origin === "specwright" && run.results.length === 1 ? run.results[0] : undefined;
+}
+
 export function buildInsightsReport(input: readonly InsightReportRun[]) {
   const cases = new Map<string, CaseHistory>();
   const runs = input.map((run, index) => {
@@ -71,7 +75,7 @@ export function buildInsightsReport(input: readonly InsightReportRun[]) {
       if (failed(row.status) || row.status === "P" || row.status === "R") {test.executed += 1;}
     });
     return {
-      ...run, total, combinedMs, failures,
+      ...run, total, combinedMs, failures, playwrightSource: playwrightRunCase(run)?.source,
       date: utcDay(run.startedAt), rate,
       rows: [...run.results].sort((a, b) => (b.durationMs ?? -1) - (a.durationMs ?? -1) || a.name.localeCompare(b.name)),
     };

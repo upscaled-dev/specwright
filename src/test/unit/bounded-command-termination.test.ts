@@ -70,6 +70,8 @@ class JsonStore implements AdmissionStore {
 
 class FakeChild extends EventEmitter {
   public readonly pid = 4242;
+  public readonly exitCode = null;
+  public readonly signalCode = null;
   public readonly stdout = new PassThrough();
   public readonly stderr = new PassThrough();
   public readonly kill = vi.fn(() => true);
@@ -146,7 +148,9 @@ describe("runBoundedCommand cancellation", () => {
     return killer;
   }
 
-  function cancelledRun(options: { killer?: FakeChild; taskkillExit?: number; workingDir?: string; command?: string } = {}) {
+  function cancelledRun(options: {
+    killer?: FakeChild; taskkillExit?: number; workingDir?: string; command?: string; freezeOnCancel?: boolean;
+  } = {}) {
     const child = new FakeChild();
     const killers: FakeChild[] = [];
     vi.mocked(spawn).mockImplementation((command) => {
@@ -164,6 +168,7 @@ describe("runBoundedCommand cancellation", () => {
       workingDir: options.workingDir ?? "/ws",
       logger,
       signal: controller.signal,
+      freezeOnCancel: options.freezeOnCancel ?? false,
     });
     void result.then(() => {settled = true;});
     controller.abort();
@@ -237,6 +242,22 @@ describe("runBoundedCommand cancellation", () => {
     await expect(run.result).resolves.toMatchObject({
       returnCode: 1, terminationLease: { kind: "posix-group", pgid: 4242 },
     });
+  });
+
+  it("freezes a debug group before the census and stops it directly after verifying ownership", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    vi.mocked(readPosixProcesses).mockClear();
+    const run = cancelledRun({ freezeOnCancel: true });
+    expect(signals()).toEqual([[-4242, "SIGSTOP"]]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals()).toEqual([[-4242, "SIGSTOP"], [-4242, "SIGKILL"]]);
+    expect(run.settled()).toBe(false);
+
+    groupAlive = false;
+    await vi.advanceTimersToNextTimerAsync();
+    await expect(run.result).resolves.toMatchObject({ error: "Cancelled", returnCode: 130 });
+    expect(readPosixProcesses).toHaveBeenCalledTimes(2);
+    expect((await run.result).terminationLease).toBeUndefined();
   });
 
   /** Runs `afterProbe` following each liveness probe, with a way to stall the monotonic clock. */

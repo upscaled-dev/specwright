@@ -61,7 +61,7 @@ function recentRuns(insights: Insights | null | undefined): string {
   const rows = recent.map((run) => {
     const source = run.origin === "imported" ? "Imported · " : "";
     return `<li>
-      <strong>${escapeHtml(run.title)}</strong>
+      <strong>${escapeHtml(run.runner === "playwright" ? "Playwright test run" : run.title)}</strong>
       <span>${source}${STATE_LABEL[run.state]} · ${plural(run.count, "result")} · ${RUN_TIME.format(run.startedAt)} · ${elapsed(run.elapsedMs)}</span>
     </li>`;
   });
@@ -90,6 +90,9 @@ function failureLink(history: FailureHistory): string {
         || (failure.outcome !== "failed" && failure.outcome !== "timed-out")
         || (failure.sourceLine !== undefined && (!Number.isSafeInteger(failure.sourceLine) || failure.sourceLine < 1))) {
         return unavailable;
+      }
+      if (run.playwrightCaseId) {
+        return `<p class="workspace-status">Latest recorded Playwright failure · ${RUN_TIME.format(run.createdAt)}</p>`;
       }
       const href = commandUri("playwrightBddRunner.showDefects", { runId: run.id, failureId: failure.id });
       const line = failure.sourceLine ? `:${failure.sourceLine}` : "";

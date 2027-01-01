@@ -210,7 +210,7 @@ ${renderWorkspaceHeader("Specwright", "Quality / Defects", `<button id="connecti
     <div id="evidence-list"></div>
     <p id="evidence-total" class="muted"></p>
     <div id="failure-info" hidden>
-      <hr><h2>Failed step</h2>
+      <hr><h2 id="failure-location">Failed step</h2>
       <p id="failed-step"></p><button class="text" id="source"></button>
       <pre id="error"></pre>
     </div>

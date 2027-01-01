@@ -46,11 +46,14 @@ export class FakeTestItem {
 }
 
 export class FakeTestRun {
-  public readonly token = new CancellationTokenSource().token;
+  private readonly cancellation = new CancellationTokenSource();
+  public readonly token = this.cancellation.token;
+  public readonly errors: Array<{ id: string; message: string }> = [];
+  public endCount = 0;
   public readonly outcome: RunOutcome = {
     passed: [], failed: [], skipped: [], started: [], output: [], ended: false, durations: {},
   };
-  constructor(public readonly request: unknown) {}
+  constructor(public readonly request: unknown, public readonly name?: string, public readonly persist?: boolean) {}
 
   started(item: FakeTestItem): void { this.outcome.started.push(item.id); }
   passed(item: FakeTestItem, duration?: number): void {
@@ -62,8 +65,10 @@ export class FakeTestRun {
     this.outcome.durations[item.id] = duration;
   }
   skipped(item: FakeTestItem): void { this.outcome.skipped.push(item.id); }
+  errored(item: FakeTestItem, message: { message: string }): void { this.errors.push({ id: item.id, message: message.message }); }
   appendOutput(text: string): void { this.outcome.output.push(text); }
-  end(): void { this.outcome.ended = true; }
+  cancel(): void { this.cancellation.cancel(); }
+  end(): void { this.endCount++; this.outcome.ended = true; }
 }
 
 export interface FakeRunProfile {
@@ -100,8 +105,8 @@ export class FakeTestController {
     return profile;
   }
 
-  createTestRun(request: unknown): FakeTestRun {
-    const run = new FakeTestRun(request);
+  createTestRun(request: unknown, name?: string, persist?: boolean): FakeTestRun {
+    const run = new FakeTestRun(request, name, persist);
     this.runs.push(run);
     return run;
   }

@@ -8,7 +8,7 @@ import { createNonce } from "../utils/webview";
 import { DEFECT_ATTACHMENT_LIMIT, defectSubmissionId, parseDefectsClientMessage, type DefectsClientMessage, type DefectsHostMessage } from "../webview/defects-protocol";
 import type { XrayCredentialStore } from "../xray/xray-credential-store";
 import { captureDefectFile, exportDefectDraft, readDefectFile, screenshotType, usableDefectFile } from "./defect-evidence";
-import { defectRunRows, defectText, type CapturedFailure, type DefectHistory } from "./defect-history";
+import { defectRunRows, defectSourceLabel, defectText, type CapturedFailure, type DefectHistory } from "./defect-history";
 import { DefectReports, failureFiles, selectedFiles } from "./defect-reports";
 import { renderDefectsDocument } from "./defects-document";
 import { jiraCloudSite, type DefectJiraConnection } from "./jira-defects";
@@ -349,7 +349,8 @@ export class DefectsPanel implements vscode.Disposable {
         project: draft.project ?? this.defaultProject(), priority: draft.priority ?? "", issue: draft.issue ?? "" },
       name: failure.name, project: failure.project, environment: failure.environment, attempt: failure.attempt,
       error: failure.error, failedStep: failure.failedStep,
-      source: failure.source && failure.sourceLine ? `${failure.source}:${failure.sourceLine}` : failure.source,
+      ...(failure.sourceColumn === undefined ? {} : { playwright: true }),
+      source: defectSourceLabel(failure),
       evidence, report,
     } });
   }
@@ -414,7 +415,7 @@ export class DefectsPanel implements vscode.Disposable {
     }
     if (message.type === "remove" || message.type === "removeRuns") {
       const ids = message.type === "removeRuns" ? message.runIds : [message.runId];
-      const runs = this.history.list().filter(({ id }) => ids.includes(id));
+      const runs = defectRunRows(this.history.list().filter(({ id }) => ids.includes(id)));
       const [first] = runs;
       if (!first) {return;}
       const confirmation = await vscode.window.showWarningMessage(

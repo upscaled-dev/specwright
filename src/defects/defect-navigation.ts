@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import type { WorkspaceTrust } from "../core/workspace-trust";
+import { readPlaywrightSource } from "../test-providers/standard-playwright-source";
 import { normalizePathKey } from "../utils/playwright-json-parser";
 import { inFolder } from "./defect-evidence";
 import type { CapturedFailure, DefectRun } from "./defect-history";
@@ -62,6 +63,17 @@ export async function openDefectSource(failure: CapturedFailure, trust: Workspac
   if (!failure.sourceRoot) {return;}
   trust.require();
   const file = path.join(failure.sourceRoot, failure.source);
+  if (failure.sourceColumn !== undefined) {
+    const { sourceLine: line, sourceColumn: column, sourceFingerprint } = failure;
+    try {
+      if (!line || !sourceFingerprint) {throw new Error("The recorded source location is incomplete.");}
+      const { document, selection } = await readPlaywrightSource(failure.sourceRoot, { file, line, column, sourceFingerprint });
+      await vscode.window.showTextDocument(document, { selection, preview: true });
+    } catch {
+      vscode.window.showWarningMessage("The Playwright source changed or is unavailable.");
+    }
+    return;
+  }
   const resolved = await fs.realpath(file).catch(() => undefined);
   const root = await fs.realpath(failure.sourceRoot).catch(() => undefined);
   if (!root || !resolved || !inFolder(root, resolved)) {return;}

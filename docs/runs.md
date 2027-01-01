@@ -2,6 +2,61 @@
 
 Specwright discovers `.feature` files and presents their scenarios in VS Code's **Testing** view. Discovery starts when the Testing view resolves, when you refresh, or when a run needs tests. It does not perform a full workspace discovery during ordinary startup. You can run or debug the whole workspace, one feature, one scenario, a Scenario Outline, or one Examples row.
 
+## Load standard Playwright tests
+
+1. In the **Specwright BDD** activity bar, open **Automation → Test Explorer** to go to VS Code **Testing**.
+2. Click **Load Playwright tests** in the Testing toolbar. Confirm the folder and config in the dialog to start collection. The config, specs and their imports run with your editor's permissions. Use **Cancel** in the progress notification to stop collection.
+3. Expand a project under **Playwright Tests**. Use **Open Playwright Source** beside a case to go to its exact line and column. VS Code may show the projects directly when **Playwright Tests** is the only provider with tests.
+
+Use one trusted local folder with one root Playwright config (`playwright.config.ts`, `playwright.config.mts` or `playwright.config.cts`), local `@playwright/test` version 1.64.0 and Node.js on PATH. The config must select TypeScript tests inside that folder. Playwright applies the config's project, match, ignore and repeat settings.
+
+Declare tests in their spec files. Specs can import fixtures and helpers. For a config that includes generated Playwright BDD tests, use a standalone config in its own folder.
+
+Give projects distinct visible names and cases distinct visible titles within each spec and project, including the labels shown for repeats. Collection stops on control characters, blank titles or ambiguous labels. The comparison treats Braille blanks as spaces and recognises canonically equivalent Unicode titles. Joined emoji remain visible in titles. Rename the affected project or test, save the file and load the inventory again.
+
+After a successful collection, including when no tests match, Specwright blocks whole-suite and tag-expression BDD runs while that folder stays open in the current session.
+
+After editing a spec, fixture or config, save the changes and click **Load Playwright tests** in Testing again. Refreshing Testing or Overview does not start collection. Collection stops at 30 seconds or 1,024 cases across projects and repeats. Narrow `testMatch` if the configured suite exceeds those limits.
+
+### Run and stop a standard Playwright case
+
+1. In **Testing**, click **Load Playwright tests** and confirm the folder and config.
+2. Expand the project and click the play icon on one case. Its tooltip is **Run Playwright Test**. Testing reports the case as **Running** and shows its project and source while the run is active.
+3. Open **Test Results** to see the selected project, repeat, source position, and attempts. If Specwright cannot confirm the outcome, it reports **No verified result** and gives the reason.
+4. Click **Cancel Test Run** in the **Testing** toolbar to stop the active run. The case is marked **Skipped** after cancellation settles. Choose a case from the same inventory to run again. If you edit the workspace, use **Load Playwright tests** again.
+
+Run requires the isolated CommonJS-mode TypeScript config and `.spec.ts` format, with direct literal test declarations. Tests can destructure the built-in `page`, `context`, `browser`, `browserName` and `request` fixtures using shorthand. Use standalone Node.js 22.14.0 or 26.15.1 on PATH on arm64 macOS, or 22.17.1 on arm64 Linux. Cases marked **Read-only** remain available for navigation. **Run Playwright Test** runs one case at a time. [Supported config and spec examples](playwright-execution-safety.md#supported-inputs)
+
+### Debug a standard Playwright case
+
+Set a breakpoint in the spec, then click **Debug Playwright Test** beside one eligible case in **Testing**. Testing reports the case as **Running** and shows **Debug** beside its project and source while the debug run is active. Use **Continue** to finish the test and inspect its result in **Test Results**. To stop before completion, use **Disconnect** on the debug toolbar or **Cancel Test Run** in **Testing**.
+
+Debug makes one attempt, using the case’s selected project and repeat. The selected worker must resume from debugger startup within 20 seconds. The debug run has a five-minute limit, including time spent paused at a breakpoint.
+
+### Review a standard Playwright result
+
+1. In **Testing**, click **Load Playwright tests** and confirm the folder and config. Run or debug one eligible case.
+2. Open **Test Insights** from the Testing toolbar to see the case, project, repeat and retry outcome in workspace history.
+3. For a final failure, right-click the case and choose **Open Defects**. Select the source in the draft to open the declaration at its line and column.
+
+Specwright saves only verified results from completed runs. See [Test Insights](test-insights.md#standard-playwright-results) and [Defects](defects.md#review-a-failed-run) for review and storage details.
+
+### Preview standard Playwright from this repository
+
+Put a supported Node.js version on PATH for VS Code. From a fresh checkout, install the repository dependencies, compile the extension, and install the preview’s pinned Playwright package and Chromium headless shell.
+
+```sh
+npm ci
+npm run compile
+npm --prefix examples/standard-playwright ci --ignore-scripts --no-audit --no-fund
+npm --prefix examples/standard-playwright exec -- playwright install chromium --only-shell
+```
+
+1. Open this repository in VS Code. In **Run and Debug**, start **Preview Standard Playwright**. The Extension Development Host opens the [preview folder](../examples/standard-playwright) as its workspace.
+2. In that trusted window, choose **Specwright BDD → Automation → Test Explorer**. Click **Load Playwright tests** in the Testing toolbar and confirm the preview folder and config.
+3. Expand **Specwright** and click **Run Playwright Test** beside **adds an item to the cart**. In **Test Results**, confirm it passed. This case uses Chromium to check a cart on a page created by the test. The two manifest checks run without a browser. All three cases run offline after setup.
+4. To try Debug, open the cart spec and set a breakpoint on the line that awaits `page.getByRole("button", { name: "Add item to cart" }).click()`. Click **Debug Playwright Test** beside the cart case. At the breakpoint, inspect the cart state or continue to the verified result.
+
 ## Before you run
 
 Your workspace needs a working [`playwright-bdd`](https://vitalets.github.io/playwright-bdd/) and Playwright configuration. Specwright generates specs before Playwright unless an eligible exact run reuses verified output, or your Playwright configuration already performs generation.

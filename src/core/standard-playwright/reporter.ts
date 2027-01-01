@@ -2,8 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { FullConfig, FullResult, Reporter, Suite, TestCase, TestResult } from "@playwright/test/reporter";
 import {
-  attemptFrom, caseFrom, caseKey, declaredInventory, inventoryKey, PROOF_LIMITS, PROOF_VERSION,
-  readOperation, requireProof, verifiedSources, writeEvidence, type ProofAttempt, type ProofCase, type ProofPermit,
+  attemptFrom, caseFrom, caseKey, declaredInventory, inventoryKey, PROOF_DEBUG, PROOF_LIMITS, PROOF_VERSION,
+  readOperation, requireProof, verifiedSources, writeDebugEvidence, writeEvidence, type ProofAttempt, type ProofCase, type ProofPermit,
 } from "./evidence";
 
 type Preprocess = NonNullable<Reporter["preprocess"]>;
@@ -28,6 +28,7 @@ export default class ProofReporter implements Reporter {
   private readonly attempts: ProofAttempt[] = [];
   private completeSuite = false;
   private clean = true;
+  private debug = false;
   private outputBytes = 0;
   private steps = 0;
 
@@ -78,6 +79,7 @@ export default class ProofReporter implements Reporter {
     }
     this.directory = directory;
     this.token = manifest.token;
+    this.debug = manifest.debug === true;
     this.cases = cases;
     return Promise.resolve();
   }
@@ -107,6 +109,9 @@ export default class ProofReporter implements Reporter {
     this.attempts.push(attemptFrom({
       retry: result.retry, worker: result.workerIndex, parallel: result.parallelIndex, status: result.status,
     }));
+    if (this.debug && this.completeSuite && this.directory && this.token && result.retry === 0) {
+      writeDebugEvidence(path.join(this.directory, PROOF_DEBUG.completed), { token: this.token, selected: this.selected });
+    }
   }
 
   public onStepBegin(): void {

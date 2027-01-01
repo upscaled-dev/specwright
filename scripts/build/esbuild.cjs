@@ -40,6 +40,7 @@ async function main() {
       "standard-playwright-proof": "src/core/standard-playwright/proof.ts",
       "standard-playwright-proof-bridge": "src/core/standard-playwright/bridge.ts",
       "standard-playwright-proof-reporter": "src/core/standard-playwright/reporter.ts",
+      "standard-playwright-collection-reporter": "src/core/standard-playwright/collection-reporter.ts",
       "project-search-worker": "src/impact-analysis/project-search-worker.ts",
       "framework-map-worker": "src/framework-map/worker.ts",
     },

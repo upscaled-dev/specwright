@@ -398,6 +398,10 @@ describe("command contributions ↔ handler registrations parity", () => {
     ],
     hidden: [
       "playwrightBddRunner.openTesting",
+      "playwrightBddRunner.loadStandardPlaywrightTests",
+      "playwrightBddRunner.openStandardPlaywrightTest",
+      "playwrightBddRunner.runStandardPlaywrightTest",
+      "playwrightBddRunner.debugStandardPlaywrightTest",
       "playwrightBddRunner.openSteps",
       "playwrightBddRunner.configureStepPaths",
       "playwrightBddRunner.refreshTests",
@@ -554,8 +558,11 @@ describe("command contributions ↔ handler registrations parity", () => {
   });
 
   it("keeps Defects entry points in Testing and forwards the selected test item", async () => {
-    expect(pkg.contributes.menus["testing/item/context"]?.find(({ command }) => command === "playwrightBddRunner.showDefects"))
-      .toMatchObject({ when: "controllerId == playwrightBddRunner" });
+    expect(pkg.contributes.menus["testing/item/context"]?.filter(({ command }) => command === "playwrightBddRunner.showDefects"))
+      .toMatchObject([
+        { when: "controllerId == playwrightBddRunner" },
+        { when: "isWorkspaceTrusted && controllerId == playwrightBddRunner.standardPlaywright && testId =~ /^playwright-run:/" },
+      ]);
     const testingToolbarDefects = pkg.contributes.menus["view/title"]?.find((entry) =>
       entry.command === "playwrightBddRunner.showDefects" &&
       entry.when === "view == workbench.view.testing"

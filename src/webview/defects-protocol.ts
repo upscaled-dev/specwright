@@ -100,6 +100,7 @@ export interface DefectDetail {
   readonly attempt: number;
   readonly error: string;
   readonly failedStep?: string | undefined;
+  readonly playwright?: true;
   readonly source: string;
   readonly evidence: readonly DefectEvidenceRow[];
   readonly report?: {

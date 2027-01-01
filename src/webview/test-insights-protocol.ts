@@ -55,6 +55,7 @@ export interface InsightRun {
   readonly count: number;
   /** Missing on older persisted runs, which are Specwright captures. */
   readonly origin?: InsightOrigin;
+  readonly runner?: "playwright";
   /** Content identity of a manually imported report. Never sent to external services. */
   readonly importFingerprint?: string;
   readonly importIdentityVersion?: 2;
@@ -63,6 +64,10 @@ export interface InsightRun {
 
 export interface InsightReportRun extends InsightRun {
   readonly results: readonly InsightResult[];
+}
+
+export interface InsightCatalogRun extends InsightRun {
+  readonly playwrightSource?: string;
 }
 
 export interface InsightPeriod {
@@ -88,7 +93,7 @@ export type InsightsRequest =
   | { readonly type: "cleanup"; readonly id?: string };
 
 export type InsightsUpdate =
-  | { readonly type: "catalog"; readonly runs: readonly InsightRun[]; readonly notice: string; readonly selected?: string; readonly passive?: true }
+  | { readonly type: "catalog"; readonly runs: readonly InsightCatalogRun[]; readonly notice: string; readonly selected?: string; readonly passive?: true }
   | { readonly type: "report"; readonly period: InsightPeriod; readonly runs: readonly InsightReportRun[]; readonly notice: string }
   | { readonly type: "blockExports" }
   | { readonly type: "copyImportCommand"; readonly copied: boolean }

@@ -197,7 +197,7 @@ The script refuses an unknown argument, dirty tree, missing commit, existing tag
 
 Protected references, GitHub alert routing, workflow-artifact access, real promotion, publication, rollback, native signing, and the Core/runtime matrix remain external release gates. Record evidence for each in the release change before publishing.
 
-The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 42 files, including the launcher, bridge and reporter for the [internal Playwright execution proof](playwright-execution-safety.md). Update the inventory when shipping a new file. [The release script](../scripts/release.mjs) uses [the artifact checks](../scripts/release-artifact.mjs) to compare the package with that list.
+The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 43 files, including the Playwright collection reporter and the launcher, bridge and reporter for the [internal Playwright execution proof](playwright-execution-safety.md). Update the inventory when shipping a new file. [The release script](../scripts/release.mjs) uses [the artifact checks](../scripts/release-artifact.mjs) to compare the package with that list.
 
 ## Marketplace media acceptance
 

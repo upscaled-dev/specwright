@@ -12,6 +12,7 @@ import {
   type RunIntent,
 } from "./run-contracts";
 import { ExecutionAlreadyRunningError } from "./execution-gateway";
+import { CoreClientUnavailableError } from "./core-client";
 
 type EventListener = NonNullable<NonNullable<ExecutionOptions>["onEvent"]>;
 
@@ -93,15 +94,17 @@ export class ExecutionSelectionOwner {
 export class SelectedExecutionGateway implements ExecutionServiceGateway {
   private readonly prepared = new Map<string, ExecutionBinding>();
   private readonly active = new Map<string, ActiveExecution>();
+  private playwright: { readonly abort: AbortController; readonly settled: Promise<void> } | undefined;
   private disposed = false;
 
   constructor(
     private readonly selection: ExecutionSelectionOwner,
-    private readonly engines: Readonly<Record<ExecutionEngine, ExecutionServiceGateway>>
+    private readonly engines: Readonly<Record<ExecutionEngine, ExecutionServiceGateway>>,
+    private readonly standardPlaywrightOwnsWorkspace: () => boolean = () => false,
   ) {}
 
   public get running(): boolean {
-    return this.active.size > 0;
+    return this.active.size > 0 || this.playwright !== undefined;
   }
 
   public onEvent(listener: EventListener): { dispose(): void } {
@@ -123,7 +126,8 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
   }
 
   public async prepare(intent: RunIntent): Promise<PreparedExecution> {
-    if (this.active.size > 0) {throw new ExecutionAlreadyRunningError();}
+    if (this.running) {throw new ExecutionAlreadyRunningError();}
+    this.requireBddScope(intent);
     const gateway = this.selected();
     const prepared = await gateway.prepare(intent);
     if (this.prepared.has(prepared.operationId)) {
@@ -146,6 +150,29 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
     return this.invoke(prepared, options, "debug");
   }
 
+  public async withStandardPlaywright<T>(
+    operation: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+  ): Promise<T> {
+    if (this.disposed) {throw new Error("The execution gateway has been disposed.");}
+    if (this.running) {throw new ExecutionAlreadyRunningError();}
+    if (this.selection.begin().engine !== "legacy-direct") {throw new CoreClientUnavailableError();}
+    signal.throwIfAborted();
+    const abort = new AbortController();
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => {settle = resolve;});
+    this.playwright = { abort, settled };
+    try {
+      const operationSignal = AbortSignal.any([abort.signal, signal]);
+      const result = await operation(operationSignal);
+      operationSignal.throwIfAborted();
+      return result;
+    } finally {
+      this.playwright = undefined;
+      settle();
+    }
+  }
+
   public async cancel(prepared?: PreparedExecution): Promise<void> {
     if (prepared !== undefined) {
       const queued = this.prepared.get(prepared.operationId);
@@ -160,10 +187,12 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
       }
       return;
     }
-    await Promise.all([...this.active.values()].map(async ({ binding, settled }) => {
+    const playwright = this.playwright;
+    playwright?.abort.abort();
+    await Promise.all([playwright?.settled, ...[...this.active.values()].map(async ({ binding, settled }) => {
       try {await binding.gateway.cancel(binding.prepared);}
       finally {await settled;}
-    }));
+    })]);
   }
 
   public async dispose(): Promise<void> {
@@ -191,10 +220,11 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
     const owned = binding?.exposed === prepared;
     // An invocation consumes its handle even when it loses the start race: nothing retries one.
     if (owned) {this.prepared.delete(prepared.operationId);}
-    if (this.active.size > 0) {throw new ExecutionAlreadyRunningError();}
+    if (this.running) {throw new ExecutionAlreadyRunningError();}
     if (!owned) {
       throw new Error("The prepared execution does not belong to this gateway or was already consumed.");
     }
+    this.requireBddScope(binding.exposed.intent);
     let settle!: () => void;
     const settled = new Promise<void>((resolve) => {settle = resolve;});
     const active = { binding, settled, settle };
@@ -206,6 +236,13 @@ export class SelectedExecutionGateway implements ExecutionServiceGateway {
         this.active.delete(prepared.operationId);
       }
       active.settle();
+    }
+  }
+
+  private requireBddScope(intent: RunIntent): void {
+    if (this.standardPlaywrightOwnsWorkspace() &&
+        intent.targets.some(({ kind }) => kind === "suite" || kind === "tag-expression")) {
+      throw new Error("This workspace has a standard Playwright inventory. Select a BDD feature or scenario for a BDD run.");
     }
   }
 }
