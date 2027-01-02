@@ -43,6 +43,12 @@ export function run(name, args) {
   execFileSync(plan.file, plan.args, { cwd: REPO_ROOT, shell: plan.shell, stdio: "inherit" });
 }
 
+export async function packageVsix(outPath) {
+  run("vsce", ["package", "--no-dependencies", "--out", outPath]);
+  const { checkVsixSize } = await import("./vsix-size.mjs");
+  await checkVsixSize(outPath);
+}
+
 export function listedPackageFiles(output) {
   return output.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean).sort();
 }
@@ -194,7 +200,7 @@ export function verifyReleaseArtifact(vsixPath, expected = {}) {
   return actual;
 }
 
-export function createReleaseArtifact(requestedPath) {
+export async function createReleaseArtifact(requestedPath) {
   const packageJson = JSON.parse(readFileSync(PACKAGE_PATH, "utf8"));
   const paths = pathsFor(packageJson.version, requestedPath);
   const commit = releaseCommit();
@@ -208,7 +214,7 @@ export function createReleaseArtifact(requestedPath) {
   // VSIX without its checksum and manifest, or --verify and the smoke test
   // start from a half-built dist.
   try {
-    run("vsce", ["package", "--no-dependencies", "--out", paths.vsixPath]);
+    await packageVsix(paths.vsixPath);
     const digest = sha256(paths.vsixPath);
     const sbom = productionSbom();
     writeFileSync(paths.sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
@@ -331,7 +337,7 @@ async function main() {
     console.log(`verified sha256: ${digest} (commit ${commit ?? "not checked"}, version ${version ?? "not checked"})`);
     return;
   }
-  createReleaseArtifact(requestedPath);
+  await createReleaseArtifact(requestedPath);
 }
 
 if (isEntryPoint(import.meta.url)) {

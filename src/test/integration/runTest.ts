@@ -1,27 +1,11 @@
 import * as path from "node:path";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { downloadAndUnzipVSCode, runTests } from "@vscode/test-electron";
 import { runImpactCheckout } from "./impact-checkout";
 import { resolveVSCodeExecutablePath, resolveVSCodeVersion } from "./vscode-executable-path";
-
-async function availablePort(): Promise<number> {
-  const server = createServer();
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        server.close();
-        reject(new Error("Could not allocate the workbench inspection port"));
-        return;
-      }
-      server.close((error) => error ? reject(error) : resolve(address.port));
-    });
-  });
-}
+import { availablePort } from "./workbench";
 
 function createFeaturePathWorkspace(temp: string): string {
   const root = path.join(temp, "workspace");

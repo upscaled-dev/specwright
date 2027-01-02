@@ -11,15 +11,14 @@
 //
 // Output goes to packages/ (git-ignored), NOT dist/ — `npm run clean` wipes dist/
 // at the start of every package run, which is exactly why version history was
-// untrackable before. Releases are unaffected: scripts/release.mjs invokes vsce
-// itself with the canonical dist/specwright-<version>.vsix name.
+// untrackable before. Release candidates use dist/specwright-<version>.vsix.
 //
 // Usage: node scripts/package-vsix.mjs   (invoked by `npm run package:vsix`)
 
-import { mkdirSync, readFileSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { capture, isEntryPoint, run } from "./release-artifact.mjs";
+import { capture, isEntryPoint, packageVsix, run } from "./release-artifact.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
@@ -49,14 +48,21 @@ export function bumpAndName(commands = { capture, run }) {
   return resolve(OUT_DIR, `specwright-${version}${suffix}.vsix`);
 }
 
-function main() {
+async function main() {
   const outPath = bumpAndName();
   mkdirSync(OUT_DIR, { recursive: true });
   log(`packaging ${outPath}`);
-  run("vsce", ["package", "--no-dependencies", "--out", outPath]);
+  const staging = mkdtempSync(resolve(OUT_DIR, ".package-"));
+  try {
+    const candidate = resolve(staging, basename(outPath));
+    await packageVsix(candidate);
+    renameSync(candidate, outPath);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
   log(`done: ${outPath}`);
 }
 
 if (isEntryPoint(import.meta.url)) {
-  main();
+  main().catch((error) => die(error instanceof Error ? error.message : String(error)));
 }

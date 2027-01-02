@@ -4,6 +4,7 @@
   "README.md",
   "THIRD_PARTY_LICENSES.md",
   "dist/extension.js",
+  "dist/babel-parser.js",
   "dist/codicon.css",
   "dist/codicon.ttf",
   "dist/coverage-board.js",

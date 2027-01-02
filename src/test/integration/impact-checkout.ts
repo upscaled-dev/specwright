@@ -1,6 +1,5 @@
-import { execFile } from "node:child_process";
+import { runWorkbench } from "./workbench";
 import { tmpdir } from "node:os";
-import { promisify } from "node:util";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { exchangeFiles } from "./impact-observations";
@@ -191,8 +190,6 @@ function peerCheckout(temp: string, original: { root: string; profile: string },
   return { root, profile, workspace };
 }
 
-// VS Code refuses modal prompts in Extension Test mode. A development host with a separate
-// profile lets the acceptance test choose Run through the same confirmation as a tester.
 export async function runImpactCheckout(executable: string, extension: string, port: number): Promise<void> {
   const temp = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), "impact-payments-"));
   try {
@@ -209,17 +206,10 @@ export async function runImpactCheckout(executable: string, extension: string, p
       const { root, profile, workspace } = mode === "peer" ? peerCheckout(temp, checkout, extension) : checkout;
       const result = path.join(temp, mode + ".txt");
       fs.writeFileSync(path.join(harness, "main.cjs"), `exports.activate = () => { void require(${JSON.stringify(entry)}).activate(${JSON.stringify(root)}, ${JSON.stringify(result)}, "${mode}"); };`);
-      await promisify(execFile)(executable, [
-        `--user-data-dir=${profile}`, `--extensions-dir=${path.join(temp, "extensions")}`, "--skip-welcome", "--skip-release-notes",
-        "--disable-workspace-trust", ...(process.platform === "linux" ? ["--no-sandbox", "--disable-gpu-sandbox"] : []),
-        "--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${port}`,
-        `--extensionDevelopmentPath=${extension}`, `--extensionDevelopmentPath=${harness}`, workspace,
-      ], {
-        timeout: 180_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true,
-        env: { ...process.env, SPECWRIGHT_WORKBENCH_PORT: String(port), npm_config_offline: "true" },
+      await runWorkbench({
+        executable, port, profile, workspace, result,
+        extensionsDir: path.join(temp, "extensions"), development: [extension, harness],
       });
-      const outcome = fs.readFileSync(result, "utf8");
-      if (outcome !== "passed") {throw new Error(outcome);}
     }
     console.log("Impact Analysis verified navigation, exact selection, moved-ref rejection, restored traces, suite misses, team rollback, import order, capability paths, offline exports and exact runs across pages.");
   } finally {

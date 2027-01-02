@@ -9,7 +9,7 @@ const url = "ws://127.0.0.1:12345/fd786582-270c-4d05-88c2-94257830503e";
 describe("Standard Playwright debug session", () => {
   afterEach(() => {vi.restoreAllMocks();});
 
-  it.each(["stop", "completed"] as const)("handles an owned worker %s and stops only its root session", async (scenario) => {
+  it.each(["stop", "completed", "lost", "early exit", "unreadable result"] as const)("handles an owned worker %s and stops only its root session", async (scenario) => {
     let factory: vscode.DebugAdapterTrackerFactory | undefined;
     const disposeTracker = vi.fn();
     vi.spyOn(vscode.debug, "registerDebugAdapterTrackerFactory").mockImplementation((_type, tracker) => {
@@ -41,7 +41,10 @@ describe("Standard Playwright debug session", () => {
     const fail = vi.fn();
     const attach = attachStandardPlaywrightDebugger(undefined, run, cancel);
     let finished = false;
-    const attached = attach({ url, startupMs: 1_000, finished: () => finished, fail }, abort.signal);
+    const attached = attach({ url, startupMs: 1_000, finished: () => {
+      if (scenario === "unreadable result") {throw new Error("Missing receipt");}
+      return finished;
+    }, fail }, abort.signal);
     await vi.waitFor(() => expect(workerTracker).toBeDefined());
     if (!thread) {throw new Error("The debugger did not start its fixture thread.");}
     const threadTracker = await factory?.createDebugAdapterTracker(thread);
@@ -50,21 +53,33 @@ describe("Standard Playwright debug session", () => {
     mockDebug.__fireTerminate(thread);
     expect(threadTracker).toBeUndefined();
     expect(cancel).not.toHaveBeenCalled();
+    workerTracker?.onWillReceiveMessage?.({ type: "response", command: "terminate" });
+    workerTracker?.onWillReceiveMessage?.({ type: "request", command: "continue" });
+    expect(cancel).not.toHaveBeenCalled();
     if (scenario === "stop") {
       workerTracker?.onWillReceiveMessage?.({ type: "request", command: "disconnect" });
+    } else if (scenario === "early exit") {
+      mockDebug.__fireTerminate(root);
     } else {
       workerTracker?.onError?.(new Error("connection closed"));
-      finished = true;
+      finished = scenario === "completed";
     }
-    await attached;
+    if (scenario === "early exit" || scenario === "lost" || scenario === "unreadable result") {
+      await expect(attached).rejects.toThrow(scenario === "early exit" ? "disconnected" :
+        scenario === "lost" ? "connection closed" : "Missing receipt");
+      expect(fail).toHaveBeenCalledOnce();
+    } else {
+      await attached;
+      expect(fail).not.toHaveBeenCalled();
+    }
 
     expect(cancel).toHaveBeenCalledTimes(scenario === "stop" ? 1 : 0);
-    expect(fail).not.toHaveBeenCalled();
     expect(start).toHaveBeenCalledWith(undefined, expect.objectContaining({
       request: "attach", websocketAddress: url, restart: false,
       autoAttachChildProcesses: false, attachExistingChildren: false, sourceMaps: true,
     }), { testRun: run, suppressSaveBeforeStart: true });
-    expect(stop).toHaveBeenCalledExactlyOnceWith(root);
+    if (scenario === "early exit") {expect(stop).not.toHaveBeenCalled();}
+    else {expect(stop).toHaveBeenCalledExactlyOnceWith(root);}
     expect(disposeTracker).toHaveBeenCalledOnce();
   });
 

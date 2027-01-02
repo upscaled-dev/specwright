@@ -120,6 +120,8 @@ Fixtures that exercise inherited output pipes must prove readiness through obser
 
 The release script bumps `package.json` and `package-lock.json` together, updates `CHANGELOG.md`, and runs the source gates. It then creates the release commit before building so the artifact manifest can name the exact commit. After that it builds production once, validates the package inventory, packages one VSIX, runs integration tests against that bundle, installs the VSIX into a clean extension profile, discovers a fixture scenario, and verifies that the VSIX SHA-256 did not change. The tag is created only after every gate passes.
 
+The installed VSIX smoke test opens **Specwright > Test Explorer > Load Playwright tests** and follows a read-only catalog case to its TypeScript source. It runs a selected case on supported hosts and checks that the case appears as read-only elsewhere.
+
 The release artifact set contains the VSIX, its checksum, a CycloneDX SBOM, and a manifest with a `components` array. The manifest binds the source commit, component version, VSIX digest, and SBOM digest. The current component is the VS Code extension; future Core Service and execution-provider packages can add components without changing the manifest shape. Candidate and promoted artifact sets are retained for 90 days. Production source maps are excluded from the VSIX and retained as a separate CI artifact for 30 days. Restrict workflow-artifact access as part of the repository's release permissions.
 
 Packaging uses VSCE 4 on the pinned Node runtime. When updating VSCE, run the release contracts, then the existing release-artifact producer and verifier from a clean source commit. Confirm the exact package inventory, SBOM and manifest bindings, and installed behavior on both pinned VS Code hosts. VSCE 4 can prompt to migrate legacy PAT credentials during authentication; check that separately before authorized Marketplace publication.
@@ -197,7 +199,11 @@ The script refuses an unknown argument, dirty tree, missing commit, existing tag
 
 Protected references, GitHub alert routing, workflow-artifact access, real promotion, publication, rollback, native signing, and the Core/runtime matrix remain external release gates. Record evidence for each in the release change before publishing.
 
-The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 43 files, including the Playwright collection reporter and the launcher, bridge and reporter for the [internal Playwright execution proof](playwright-execution-safety.md). Update the inventory when shipping a new file. [The release script](../scripts/release.mjs) uses [the artifact checks](../scripts/release-artifact.mjs) to compare the package with that list.
+The package inventory lives in [scripts/package-contents.json](../scripts/package-contents.json). It currently lists 44 files, including the Playwright collection reporter and the launcher, bridge and reporter for the [internal Playwright execution proof](playwright-execution-safety.md). Update the inventory when shipping a new file. [The release script](../scripts/release.mjs) uses [the artifact checks](../scripts/release-artifact.mjs) to compare the package with that list.
+
+Production builds require a single copy of `@babel/parser` in `dist/babel-parser.js`. `npm run package:vsix` and `npm run package:release` report the VSIX file size, the total expanded payload and each JavaScript bundle's compressed and expanded sizes. Packaging fails above 1,100,000 compressed bytes or 3,300,000 expanded bytes. Review the bundle sizes and package inventory before raising either budget.
+
+The Windows integration job builds its own disposable VSIX. The Linux package job tests the release candidate. Both run the installed extension against the standard Playwright preview. The smoke test opens source from Testing, follows a test and fixture from Framework Map, then uses **Used by** to open a second test. The map must keep focus and reuse one side editor throughout.
 
 ## Marketplace media acceptance
 

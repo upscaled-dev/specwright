@@ -7,11 +7,12 @@ import type { ProofCase } from "../../core/standard-playwright/evidence";
 import type { ProofResult } from "../../core/standard-playwright/result";
 import { DefectHistory, type DefectRun } from "../../defects/defect-history";
 import { FeatureParser } from "../../parsers/feature-parser";
+import { attachKnownBugs } from "../../test-insights/capture";
 import { TestInsightsHistory } from "../../test-insights/history";
 import { StandardPlaywrightResults } from "../../test-providers/standard-playwright-results";
 import { sourceTextFingerprint } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
-import type { InsightReportRun } from "../../webview/test-insights-protocol";
+import { utcDay, type InsightReportRun } from "../../webview/test-insights-protocol";
 
 describe("Playwright failure selection after history changes", () => {
   let directory: string;
@@ -68,6 +69,25 @@ describe("Playwright failure selection after history changes", () => {
     const result: ProofResult = status === "passed" ? { ...proof, status } : { ...proof, status: "failed", error: "Bank transfer failed." };
     await results.record(run, result, sourceTextFingerprint("example"), { startedAt: startedAt++, elapsedMs: 10 });
   }
+
+  it.each(["failed", "timedOut"] as const)("attaches a linked issue only to the sole matching %s case", async status => {
+    const day = utcDay(startedAt);
+    await record(selectedRun("Bank"), status);
+    const [run] = await insights.report({ from: day, through: day });
+    const [defect] = history.list();
+    if (!run || !defect) {throw new Error("Expected a saved Playwright run and its failure.");}
+    const linked = { ...defect.failures[0]!, report: { kind: "linked" as const, site: "checkout.atlassian.net", key: "SHOP-42" } };
+    const saved = { ...defect, failures: [linked] };
+    const bug = (report: InsightReportRun, savedRun: DefectRun) =>
+      attachKnownBugs([report], [savedRun])[0]?.results[0]?.bug;
+    expect(bug(run, saved)).toBe("SHOP-42");
+    expect(bug(run, { ...saved, playwrightCaseId: "another case" })).toBeUndefined();
+    expect(bug(run, { ...saved, failures: [linked, linked] })).toBeUndefined();
+    expect(bug({ ...run, results: [...run.results, ...run.results] }, saved)).toBeUndefined();
+    expect(bug({ ...run, results: [{ ...run.results[0]!, status: "P" }] }, saved)).toBeUndefined();
+    const { runner: _runner, ...legacy } = run;
+    expect(bug(legacy, saved)).toBeUndefined();
+  });
 
   async function saveUnrelatedRuns(protect: boolean): Promise<void> {
     for (let index = 0; index < 29; index++) {

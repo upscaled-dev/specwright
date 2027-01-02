@@ -93,13 +93,24 @@ jobs:
           sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2 || true
 
       - name: Bundle extension after quality checks
+        if: runner.os != 'Windows'
         run: node scripts/build/esbuild.cjs
+
+      - name: Build a local VSIX for Windows integration
+        if: runner.os == 'Windows'
+        run: npm run build:release && npm run package:release
 
       - name: Integration tests
         if: runner.os != 'Linux'
         env:
           SPECWRIGHT_VSCODE_VERSION: ${{ matrix.vscode }}
         run: npm run test:integration:built
+
+      - name: Smoke-test installed VSIX on Windows
+        if: runner.os == 'Windows'
+        env:
+          SPECWRIGHT_VSCODE_VERSION: ${{ matrix.vscode }}
+        run: npm run test:vsix:built
 
       - name: Integration tests (headless)
         if: runner.os == 'Linux'

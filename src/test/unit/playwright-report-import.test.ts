@@ -577,3 +577,47 @@ it("warns once per session when full history rejects new runs and keeps every sa
     await fs.rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("matches legacy summaries across CI roots while distinguishing nested suites and repeated attempts", () => {
+  const nested = (root: string, title = "Payments") => {
+    const input = report(root);
+    return { ...input, suites: [{ title, suites: input.suites }] };
+  };
+  const legacy = (input: unknown) => legacyReportFingerprint(input, parseImportedPlaywrightReport(input));
+  const first = legacy(nested("/ci/one"));
+  expect(first).toMatch(/^[a-f\d]{64}$/u);
+  expect(legacy(nested("/ci/two"))).toBe(first);
+  expect(legacy(nested("/ci/one", "Refunds"))).not.toBe(first);
+
+  const input = nested("/ci/one");
+  const spec = input.suites[0]!.suites[0]!.specs[3]!;
+  spec.tests.push(structuredClone(spec.tests[0]!));
+  input.stats.expected++;
+  expect(legacy(input)).not.toBe(first);
+  const parsed = parseImportedPlaywrightReport(input);
+  expect(legacyReportFingerprint(input, { ...parsed, results: parsed.results.slice(1) })).toBeUndefined();
+});
+
+it("handles incomplete legacy provenance without attributing results to the wrong source", () => {
+  const input = report();
+  const test = { results: [{ status: "passed", duration: 4 }] };
+  const partial = { ...input, config: {}, stats: { ...input.stats, flaky: 0, unexpected: 0, skipped: 0 },
+    suites: [{ specs: [{ title: "Approve", file: "checkout.spec.ts", tests: [test] }] }] };
+  const run = parseImportedPlaywrightReport(partial);
+  expect(run.results[0]).toMatchObject({ historyLimit: "config", source: "checkout.spec.ts" });
+  expect(legacyReportFingerprint(partial, run)).toMatch(/^[a-f\d]{64}$/u);
+  const noFile = { ...partial, suites: [{ specs: [{ title: "Approve", tests: [test] }] }] };
+  expect(legacyReportFingerprint(noFile, parseImportedPlaywrightReport(noFile))).toBeUndefined();
+  expect(legacyReportFingerprint({ ...partial, suites: [null] }, run)).toBeUndefined();
+  expect(legacyReportFingerprint({}, run)).toBeUndefined();
+});
+
+it("rejects invalid report structure and retry durations that overflow only in aggregate", () => {
+  expect(() => parseImportedPlaywrightReport([])).toThrow("not a JSON object");
+  const input = report();
+  const test = input.suites[0]!.specs[0]!.tests[0]!;
+  test.results[0]!.duration = Number.MAX_SAFE_INTEGER;
+  expect(() => parseImportedPlaywrightReport(input)).toThrow("unsafe test duration");
+  Object.assign(test, { results: {} });
+  expect(() => parseImportedPlaywrightReport(input)).toThrow("invalid test results");
+});

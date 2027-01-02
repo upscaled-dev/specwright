@@ -9,7 +9,7 @@ import { verifyCapability, verifyLargeCapability } from "./impact-explorer";
 import { exportObservations, verifyObservationImport } from "./impact-observations";
 import { checkPeerKnowledge, checkTeamKnowledge } from "./impact-team";
 import { activateExtension } from "./suite/fixture-host";
-import { connectProgressUi } from "./suite/progress-ui";
+import { connectProgressUi, webview } from "./suite/progress-ui";
 
 type Reopen = "reopen" | "peer" | "explore" | "scale";
 
@@ -26,18 +26,6 @@ export async function activate(root: string, outcome: string, mode: "run" | Reop
   } finally {
     await vscode.commands.executeCommand("workbench.action.quit");
   }
-}
-
-async function webview(page: Page, selector: string): Promise<Frame> {
-  let panel: Frame | undefined;
-  await expect.poll(async () => {
-    for (const frame of page.frames()) {
-      if (await frame.locator(selector).count().catch(() => 0)) {panel = frame; return true;}
-    }
-    return false;
-  }, { timeout: 10_000 }).toBe(true);
-  assert.ok(panel);
-  return panel;
 }
 
 async function verifyImpact(root: string): Promise<void> {

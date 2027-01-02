@@ -23,6 +23,8 @@ CLAUDE.md
 
 # Build/test artifacts
 .local/**
+dist/local-*
+dist/local-*/**
 dist/*.vsix
 dist/*.vsix.sha256
 dist/*.artifact-set.json

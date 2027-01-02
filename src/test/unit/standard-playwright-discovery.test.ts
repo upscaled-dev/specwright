@@ -5,7 +5,11 @@ import * as vscode from "vscode";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { ExecutionAdmission } from "../../core/execution-admission";
+import * as collection from "../../core/standard-playwright/collection";
+import * as playwrightProof from "../../core/standard-playwright/proof";
+import { sourceTextFingerprint } from "../../traceability/file-version";
+import { copyPlaywrightPackages, operationFixture } from "./helpers/standard-playwright-operation";
+import { ExecutionAdmission, ExecutionAdmissionBlockedError } from "../../core/execution-admission";
 import { UnavailableCoreExecutionGateway } from "../../core/core-client";
 import { CORE_SCHEMA_PROFILE, ExecutionSelectionOwner, SelectedExecutionGateway } from "../../core/execution-engine";
 import { ExtensionConfig } from "../../core/extension-config";
@@ -29,7 +33,7 @@ import { WorkspaceOverview } from "../../workspace-overview/workspace-overview";
 import { XrayCredentialStore } from "../../xray/xray-credential-store";
 import { FakeTestController, type FakeTestItem } from "./helpers/fake-test-controller";
 import { browserClientCode } from "./helpers/browser-client-bundle.mjs";
-import { makeCommandManager, makeContext } from "./helpers/command-manager-harness";
+import { fakeDoc, makeCommandManager, makeContext } from "./helpers/command-manager-harness";
 import { __fireFileWatcher, window as mockWindow } from "../__mocks__/vscode";
 
 const repo = path.resolve(__dirname, "../../..");
@@ -55,11 +59,7 @@ describe("Testing Playwright collection with the installed CLI", () => {
       },
       outdir: reporterDir, bundle: true, platform: "node", format: "cjs",
     });
-    const dependencies = path.join(workspace, "node_modules");
-    fs.mkdirSync(dependencies, { recursive: true });
-    for (const name of ["@playwright/test", "playwright", "playwright-core"]) {
-      fs.cpSync(path.join(repo, "node_modules", name), path.join(dependencies, name), { recursive: true });
-    }
+    copyPlaywrightPackages(workspace);
   }, 20_000);
 
   beforeEach(() => {
@@ -71,9 +71,9 @@ describe("Testing Playwright collection with the installed CLI", () => {
   afterEach(() => {vi.restoreAllMocks();});
   afterAll(() => {if (scratch) {fs.rmSync(scratch, { recursive: true, force: true });}});
 
-  function setup() {
+  function setup(root = workspace) {
     const originalFolders = vscode.workspace.workspaceFolders;
-    const cwd = vscode.Uri.file(workspace);
+    const cwd = vscode.Uri.file(root);
     Object.assign(vscode.workspace, { workspaceFolders: [{ uri: cwd, name: "checkout", index: 0 }] });
     const controller = new FakeTestController();
     const createController = vi.spyOn(vscode.tests, "createTestController").mockReturnValue(controller as never);
@@ -135,7 +135,7 @@ describe("Testing Playwright collection with the installed CLI", () => {
       if (!found) {throw new Error(`Missing Testing leaf ${project} · ${label}.`);}
       return found;
     };
-    return { overview, gateway, controller, createController, visible, load, source, registered, view, leaf, info, error, confirm, progress,
+    return { discovery, overview, gateway, controller, createController, visible, load, source, registered, view, leaf, info, error, confirm, progress,
       history, insights, storage, update,
       async dispose() {
         overview.dispose();
@@ -170,6 +170,242 @@ describe("Testing Playwright collection with the installed CLI", () => {
     dom.window.eval(await browserClientCode(bundle));
     return dom;
   }
+
+  it("rechecks the local config and unsaved files across the consent dialog", async () => {
+    const config = path.join(workspace, "playwright.config.ts");
+    fs.writeFileSync(config, "export default {};");
+    const collect = vi.spyOn(collection, "collectPlaywright").mockResolvedValue({ cases: [], supportedRuntime: true });
+    const folders = new vscode.EventEmitter<vscode.WorkspaceFoldersChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeWorkspaceFolders").mockImplementation(folders.event);
+    const ui = setup();
+    const original = vscode.workspace.textDocuments;
+    const dirty = (uri: vscode.Uri) => Object.assign(vscode.workspace, { textDocuments: [{ uri, isDirty: true }] });
+    try {
+      const local = vscode.workspace.workspaceFolders!;
+      Object.assign(vscode.workspace, { workspaceFolders: [] });
+      folders.fire({ removed: local, added: [] });
+      await ui.load();
+      expect(ui.confirm).toHaveBeenCalledWith(expect.stringContaining("one local workspace"));
+      Object.assign(vscode.workspace, { workspaceFolders: local });
+      folders.fire({ removed: [], added: local });
+      const other = path.join(workspace, "playwright.config.mts");
+      fs.writeFileSync(other, "export default {};");
+      try {
+        await __fireFileWatcher("create", vscode.Uri.file(other));
+        await ui.load();
+        expect(ui.confirm).toHaveBeenCalledWith(expect.stringContaining("single playwright.config"));
+      } finally {fs.unlinkSync(other);}
+      await __fireFileWatcher("delete", vscode.Uri.file(other));
+      dirty(vscode.Uri.file(config));
+      await ui.load();
+      expect(ui.confirm).toHaveBeenCalledWith("Save workspace changes before loading Playwright tests.");
+      dirty(vscode.Uri.file(path.join(workspace, "node_modules", "index.js")));
+      const consent = ui.load();
+      const concurrent = ui.load();
+      dirty(vscode.Uri.file(config));
+      await Promise.all([consent, concurrent]);
+      expect(collect).not.toHaveBeenCalled();
+      expect(ui.confirm).toHaveBeenCalledWith(expect.stringContaining("already in progress"));
+      dirty(vscode.Uri.file(path.join(scratch, "outside.ts")));
+      await ui.load();
+      expect(collect).toHaveBeenCalledOnce();
+      expect(ui.info).toHaveBeenCalledWith("No Playwright tests matched this configuration.");
+      const blocked = new ExecutionAdmissionBlockedError("worker still exiting");
+      collect.mockRejectedValueOnce(blocked);
+      await ui.load();
+      expect(ui.error).toHaveBeenCalledWith(`${blocked.message} ${blocked.recovery}`);
+    } finally {
+      Object.assign(vscode.workspace, { textDocuments: original });
+      folders.dispose();
+      await ui.dispose();
+    }
+  });
+
+  it("invalidates the Testing inventory only for workspace edits and refuses stale selections", async () => {
+    const config = path.join(workspace, "playwright.config.ts");
+    fs.writeFileSync(config, "export default {};");
+    const changes = new vscode.EventEmitter<vscode.TextDocumentChangeEvent>();
+    vi.spyOn(vscode.workspace, "onDidChangeTextDocument").mockImplementation(changes.event);
+    const trust = new vscode.EventEmitter<void>();
+    vi.spyOn(vscode.workspace, "onDidGrantWorkspaceTrust").mockImplementation(trust.event);
+    const item = { id: "card", file: path.join(workspace, "specs", "card.spec.ts"), line: 2, column: 1,
+      project: "", repeat: 0, titlePath: ["Card"], sourceFingerprint: "original" };
+    vi.spyOn(collection, "collectPlaywright").mockResolvedValue({ cases: [item], supportedRuntime: false });
+    const ui = setup();
+    const edit = (uri: vscode.Uri, contentChanges: unknown[]) =>
+      changes.fire({ document: { uri }, contentChanges } as unknown as vscode.TextDocumentChangeEvent);
+    try {
+      await ui.load();
+      const card = ui.leaf("", "Card");
+      expect(ui.info).toHaveBeenCalledWith(expect.stringContaining("standalone Node.js"));
+      await ui.source(card, card);
+      await ui.discovery.run(card, card);
+      expect(ui.controller.runs).toHaveLength(0);
+      expect(await ui.discovery.defectTarget(card)).toBeNull();
+      edit(vscode.Uri.file(config), []);
+      edit(vscode.Uri.parse("untitled:untitled.ts"), [{}]);
+      await __fireFileWatcher("create", vscode.Uri.file(path.join(workspace, ".git", "HEAD")));
+      expect(ui.leaf("", "Card")).toBe(card);
+      edit(vscode.Uri.file(config), [{}]);
+      expect(ui.controller.items.size).toBe(0);
+      await ui.load();
+      expect(ui.leaf("", "Card")).not.toBe(card);
+      trust.fire();
+      expect(ui.controller.items.size).toBe(0);
+    } finally {
+      changes.dispose();
+      trust.dispose();
+      await ui.dispose();
+    }
+  });
+
+  function selectedCases() {
+    const fixture = operationFixture(fs.mkdtempSync(path.join(scratch, "selected-")), { typescript: true });
+    const { root, inventory } = fixture;
+    const text = fs.readFileSync(inventory.specFile, "utf8");
+    const document = Object.assign(fakeDoc(text, inventory.specFile), { lineCount: text.split("\n").length });
+    const sourceFingerprint = sourceTextFingerprint(text);
+    const cases = inventory.cases.map(selected => ({ ...selected, sourceFingerprint, run: { workspace: root, inventory, selected } }));
+    vi.spyOn(collection, "collectPlaywright").mockResolvedValue({ cases, supportedRuntime: true });
+    return { ...fixture, document, ui: setup(root), proof: vi.spyOn(playwrightProof, "runStandardPlaywrightProof") };
+  }
+
+  it("keeps a verified failure available after refusal, then retires it on a verified retry", async () => {
+    const { selected, sibling, document, ui, proof } = selectedCases();
+    const failed = { retry: 0, worker: 0, parallel: 0, status: "failed" as const };
+    proof.mockResolvedValueOnce({ selected, status: "failed", error: "Payment refused", attempts: [failed] })
+      .mockRejectedValueOnce(new Error("Standard Playwright proof refused: missing receipt."))
+      .mockResolvedValueOnce({ selected, status: "passed", attempts: [failed, { ...failed, retry: 1, worker: 1, status: "passed" }] });
+    try {
+      ui.overview.open();
+      await ui.load();
+      const leaf = ui.leaf("", selected.titlePath.join(" › "));
+      const other = ui.leaf("", sibling.titlePath.join(" › "));
+      await ui.discovery.run(leaf, other);
+      expect(proof).not.toHaveBeenCalled();
+      await ui.discovery.run(leaf);
+      const saved = ui.history.list()[0]!;
+      expect(saved.failures[0]).toMatchObject({ sourceLine: selected.line, sourceColumn: selected.column, error: "Payment refused" });
+      expect(await ui.discovery.defectTarget(other)).toBeNull();
+      const target = { runId: saved.id, failureId: saved.failures[0]!.id };
+      expect(await ui.discovery.defectTarget(leaf)).toEqual(target);
+      await vi.waitFor(async () => expect((await ui.visible()).textContent).toContain("Latest recorded Playwright failure"));
+      await ui.discovery.run(leaf);
+      expect(ui.controller.runs[1]?.errors).toEqual([{ id: leaf.id, message: "No verified result. Missing receipt." }]);
+      expect(await ui.discovery.defectTarget(leaf)).toEqual(target);
+      expect(ui.history.list()).toHaveLength(1);
+      await ui.registered.get("playwrightBddRunner.showDefects")?.(leaf);
+      const defects = await mount(panel("playwrightBddRunner.defects")!, "defects");
+      try {
+        const button = defects.window.document.querySelector<HTMLButtonElement>("#source")!;
+        await vi.waitFor(() => expect(button.textContent).toContain(path.basename(selected.file)));
+        vi.spyOn(vscode.workspace, "openTextDocument").mockResolvedValue(document);
+        const show = vi.spyOn(vscode.window, "showTextDocument");
+        button.click();
+        const point = new vscode.Position(selected.line - 1, selected.column - 1);
+        await vi.waitFor(() => expect(show).toHaveBeenCalledWith(document, { selection: new vscode.Range(point, point), preview: true }));
+        Object.assign(document, { isDirty: true });
+        button.click();
+        await vi.waitFor(() => expect(ui.confirm).toHaveBeenCalledWith("The Playwright source changed or is unavailable."));
+        expect(show).toHaveBeenCalledOnce();
+      } finally {defects.window.close();}
+      await ui.discovery.run(leaf);
+      expect(ui.controller.runs[2]?.outcome.passed).toEqual([leaf.id]);
+      expect(ui.history.list()[0]).toMatchObject({ status: "passed", playwrightCaseId: saved.playwrightCaseId });
+      expect(await ui.discovery.defectTarget(leaf)).toBeNull();
+    } finally {await ui.dispose();}
+  });
+
+  it.each(["stop", "dispose"] as const)("discards a late verified result after %s and releases admission", async action => {
+    const { selected, ui, proof } = selectedCases();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => {finish = resolve;});
+    proof.mockImplementation(async () => {
+      await pending;
+      return { selected, status: "passed", attempts: [{ status: "passed", retry: 0, worker: 0, parallel: 0 }] };
+    });
+    const dispose = vi.spyOn(ui.controller, "dispose");
+    try {
+      await ui.load();
+      const leaf = ui.leaf("", selected.titlePath.join(" › "));
+      const running = ui.discovery.run(leaf);
+      await vi.waitFor(() => expect(proof).toHaveBeenCalledOnce());
+      await ui.discovery.debug(leaf);
+      expect(proof).toHaveBeenCalledOnce();
+      const native = ui.controller.runs[0]!;
+      if (action === "stop") {native.cancel();}
+      else {
+        ui.discovery.dispose();
+        expect(dispose).not.toHaveBeenCalled();
+        await ui.discovery.load();
+      }
+      finish();
+      await running;
+      expect(native.outcome.skipped).toEqual([leaf.id]);
+      expect(native.endCount).toBe(1);
+      expect(dispose).toHaveBeenCalledTimes(action === "stop" ? 0 : 1);
+      expect(ui.history.list()).toHaveLength(0);
+      expect(ui.gateway.running).toBe(false);
+    } finally {finish(); await ui.dispose();}
+  });
+
+  it("drops a pending source link and new collections when the selected file changes", async () => {
+    const { ui, document, selected } = selectedCases();
+    const { uri } = document;
+    const show = vi.spyOn(vscode.window, "showTextDocument");
+    vi.spyOn(vscode.workspace, "openTextDocument").mockImplementation(async () => {
+      await __fireFileWatcher("change", uri);
+      return document;
+    });
+    try {
+      await ui.load();
+      await ui.source(ui.leaf("", selected.titlePath.join(" › ")));
+      expect(show).not.toHaveBeenCalled();
+      expect(ui.controller.items.size).toBe(0);
+      vi.mocked(collection.collectPlaywright).mockImplementationOnce(async () => {
+        await __fireFileWatcher("change", uri);
+        throw new Error("Stale collection error");
+      });
+      await ui.load();
+      expect(ui.info).toHaveBeenCalledWith("Workspace files changed. Use Load Playwright tests in Testing.");
+      expect(ui.error).not.toHaveBeenCalled();
+      expect(ui.controller.items.size).toBe(0);
+      await ui.load();
+      expect(ui.controller.items.size).toBe(1);
+    } finally {await ui.dispose();}
+  });
+
+  it("routes Debug to the selected proof and keeps a blocked or dirty run out of history", async () => {
+    const { root, selected, inventory, ui, proof } = selectedCases();
+    proof.mockResolvedValue({
+      selected, status: "failed", error: "Timeout", attempts: [{ status: "timedOut", retry: 0, worker: 0, parallel: 0 }],
+    });
+    const record = vi.spyOn(StandardPlaywrightResults.prototype, "record").mockRejectedValue(new Error("Storage unavailable"));
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => {});
+    const original = vscode.workspace.textDocuments;
+    try {
+      await ui.load();
+      const leaf = ui.leaf("", selected.titlePath.join(" › "));
+      await ui.registered.get(DEBUG_STANDARD_PLAYWRIGHT_TEST)?.(leaf);
+      expect(proof).toHaveBeenCalledWith(expect.objectContaining({
+        extension: expect.objectContaining({ debug: expect.any(Function) }),
+      }), inventory, selected);
+      expect(ui.controller.runs[0]?.outcome.failed).toEqual([{ id: leaf.id, message: "Failed · 1 attempt (timed out)" }]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Storage unavailable"));
+      const blocked = new ExecutionAdmissionBlockedError("previous worker");
+      proof.mockRejectedValueOnce(blocked);
+      await ui.discovery.run(leaf);
+      expect(ui.controller.runs[1]?.errors).toEqual([{ id: leaf.id, message: `${blocked.message} ${blocked.recovery}` }]);
+      Object.assign(vscode.workspace, { textDocuments: [{ uri: vscode.Uri.file(path.join(root, "settings.ts")), isDirty: true }] });
+      await ui.discovery.debug(leaf);
+      expect(ui.controller.items.size).toBe(0);
+      expect(proof).toHaveBeenCalledTimes(2);
+      expect(record).toHaveBeenCalledOnce();
+    } finally {
+      Object.assign(vscode.workspace, { textDocuments: original });
+      await ui.dispose();
+    }
+  });
 
   it("collects by consent in Testing, opens exact sources, and keeps standard cases out of populated Overview", async () => {
     const configMarker = path.join(scratch, "config-loaded");

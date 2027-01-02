@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -495,25 +496,37 @@ function withArtifactCli(runTest) {
   const directory = mkdtempSync(resolve(tmpdir(), "specwright-artifact-test-"));
   try {
     mkdirSync(resolve(directory, "scripts"));
-    copyFileSync(resolve(REPO_ROOT, "scripts/release-artifact.mjs"), resolve(directory, "scripts/release-artifact.mjs"));
+    for (const script of ["release-artifact.mjs", "vsix-size.mjs"]) {
+      copyFileSync(resolve(REPO_ROOT, "scripts", script), resolve(directory, "scripts", script));
+    }
+    const dependencies = resolve(directory, "node_modules");
+    symlinkSync(resolve(REPO_ROOT, "node_modules"), dependencies, "junction");
     const packagePath = resolve(directory, "package.json");
     writeFileSync(packagePath, JSON.stringify({ name: "fixture", publisher: "test", version: "1.2.3" }));
-    writeFileSync(resolve(directory, "scripts/package-contents.json"), '["extension.js"]');
+    writeFileSync(resolve(directory, "scripts/package-contents.json"), '["dist/extension.js", "package.json"]');
     writeReleaseSbom(resolve(directory, "fixture.sbom.json"));
-    // Double the external commands and keep the artifact writer and reader real.
+    const extension = resolve(directory, "fixture");
+    const entryPoint = "dist/extension.js";
+    mkdirSync(resolve(extension, "dist/local-previous/deeper"), { recursive: true });
+    writeFileSync(resolve(extension, "dist/local-previous/deeper/artifact.txt"), "excluded nested artifact\n");
+    writeFileSync(resolve(extension, "dist/local-check.json"), "{}\n");
+    copyFileSync(resolve(REPO_ROOT, ".vscodeignore"), resolve(extension, ".vscodeignore"));
+    writeFileSync(resolve(extension, "package.json"), JSON.stringify({
+      name: "fixture", publisher: "test", version: "1.2.3", engines: { vscode: "^1.99.0" }, main: entryPoint,
+      activationEvents: ["onStartupFinished"],
+    }));
+    // Use the real VSCE against the fixture and double only source and SBOM discovery.
     writeFileSync(resolve(directory, "build-fixture.mjs"), `
       import childProcess from "node:child_process";
-      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      import { readFileSync } from "node:fs";
       import { syncBuiltinESMExports } from "node:module";
-      childProcess.execFileSync = (file, args) => {
+      const execFileSync = childProcess.execFileSync;
+      childProcess.execFileSync = (file, args, options) => {
         if (file === "git" && args[0] === "rev-parse") return "abc123";
         if (file === "git" && args[0] === "status") return "";
         if (file === "npm" && args[0] === "sbom") return readFileSync("fixture.sbom.json", "utf8");
-        if (file === process.execPath && args[1] === "ls") return "extension.js";
-        if (file === process.execPath && args[1] === "package") {
-          const output = args.at(-1);
-          writeFileSync(output, existsSync(output) ? "rebuilt candidate" : "tested candidate");
-          return;
+        if (file === process.execPath && ["ls", "package"].includes(args[1])) {
+          return execFileSync(file, args, { ...options, cwd: "fixture" });
         }
         throw new Error("Unexpected command: " + file + " " + args.join(" "));
       };
@@ -525,14 +538,38 @@ function withArtifactCli(runTest) {
       { cwd: directory, encoding: "utf8" }
     );
     const paths = pathsFor("1.2.3", resolve(directory, "RC 1.vsix"));
-    const built = invoke("--out", paths.vsixPath);
+    const build = (source) => {
+      writeFileSync(resolve(extension, entryPoint), source);
+      return invoke("--out", paths.vsixPath);
+    };
+    const source = "exports.activate = () => {};\n";
+    const built = build(source);
     assert.equal(built.status, 0, built.stderr);
     assert.ok(built.stdout.includes(`release artifact: ${paths.vsixPath}`), built.stdout);
-    runTest({ invoke, packagePath, paths });
+    runTest({ invoke, packagePath, paths, dependencies, built, build, source });
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("the release package reports archive and bundle sizes and removes oversized outputs", () => {
+  withArtifactCli(({ paths, built, build, source }) => {
+    assert.match(built.stdout, new RegExp(`VSIX size \\(bytes\\): ${statSync(paths.vsixPath).size} compressed \\(limit 1100000\\), \\d+ expanded \\(limit 3300000\\)`, "u"));
+    assert.match(built.stdout, new RegExp(`\\d+ compressed, ${Buffer.byteLength(source)} expanded  extension/dist/extension\\.js`, "u"));
+    assert.doesNotMatch(built.stdout, /local-(?:previous|check)/u);
+
+    for (const [oversizedSource, expected] of [
+      [Buffer.alloc(3_300_000), "expanded payload"],
+      [randomBytes(1_100_000), "compressed archive"],
+    ]) {
+      const rejected = build(oversizedSource);
+      assert.equal(rejected.status, 1, rejected.stdout);
+      assert.equal(rejected.stderr.trim().split(/\r?\n/u).at(-1), `VSIX size budget exceeded for ${expected}`);
+      assert.doesNotMatch(rejected.stdout, /release artifact:/u);
+      assert.equal(Object.values(paths).some(existsSync), false);
+    }
+  });
+});
 
 test("artifact creation rejects verification bindings without --verify before reads and writes", () => {
   withArtifactCli(({ invoke, packagePath, paths }) => {
@@ -557,7 +594,8 @@ test("artifact creation rejects verification bindings without --verify before re
 });
 
 test("the verify command binds commit and version in both flag forms and rejects misspelt flags", () => {
-  withArtifactCli(({ invoke, paths: { vsixPath: artifact, checksumPath } }) => {
+  withArtifactCli(({ invoke, dependencies, paths: { vsixPath: artifact, checksumPath } }) => {
+    rmSync(dependencies);
     const verify = (...args) => invoke("--verify", ...args);
     const digest = sha256(artifact);
     for (const args of [

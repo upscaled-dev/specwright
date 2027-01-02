@@ -3,13 +3,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { serialize } from "node:v8";
 import { build } from "esbuild";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LegacyExecutionDiscovery } from "../../core/legacy-discovery";
 import type { TestDiscoveryManager } from "../../core/test-discovery-manager";
 import { frameworkSourceInspector } from "../../framework-map/calls";
 import { sourceSnippet } from "../../framework-map/scan";
 import { maxGraphBytes, prepareSnapshot } from "../../framework-map/storage";
-import { graphInWorker, matchingDefinitionSize, matchingInput } from "../../framework-map/worker-client";
+import { type GraphJob, type GraphResult, graphInWorker, matchingDefinitionSize, matchingInput } from "../../framework-map/worker-client";
 import { FeatureParser, scenarioDisplayName } from "../../parsers/feature-parser";
 import { extractStepDefsFromSource } from "../../providers/step-definition-provider";
 import { PLAYWRIGHT_CONFIG_NAMES } from "../../utils/working-dir";
@@ -388,3 +388,48 @@ it("keeps the strict worker budget and prepares compact storage from its live gr
   expect(prepareSnapshot(larger).snapshotBytes).toBeGreaterThan(32 * 1024 * 1024);
   expect(larger.edges.at(-1)?.to).toBe(larger.nodes.at(-1)?.id);
 }, 15_000);
+
+describe("matching worker replies before the client rebuilds graph edges", () => {
+  async function reply(workerData: GraphJob) {
+    const postMessage = vi.fn<(value: GraphResult) => void>();
+    vi.resetModules();
+    vi.doMock("node:worker_threads", () => ({ workerData, parentPort: { postMessage } }));
+    try {
+      await import("../../framework-map/worker");
+      expect(postMessage).toHaveBeenCalledOnce();
+      return postMessage.mock.calls[0]![0];
+    } finally {
+      vi.doUnmock("node:worker_threads");
+      vi.resetModules();
+    }
+  }
+
+  function job(step: string, captureStepLocations = true): GraphJob {
+    const feature = FeatureParser.create().parseFeatureContent(
+      "Feature: Checkout\nScenario: Pay\n  Given " + step, captureStepLocations ? { captureStepLocations: true } : {},
+    )!;
+    const scenarios = feature.scenarios.map(scenario => ({ ...scenario, filePath: path.join(temporary, "pay.feature") }));
+    return { root: temporary, scenarios, definitions: [] };
+  }
+
+  it("shares endpoints with the node table and sends only source matches for setup", async () => {
+    const input = job("I check out");
+    const result = await reply(input);
+    if (!("links" in result)) {throw new Error("Expected a matched graph");}
+    expect(result.links).toHaveLength(1);
+    expect(result.links[0]!.from).toBe(result.graph.nodes[0]);
+    expect(result.links[0]!.to).toBe(result.graph.nodes[1]);
+    expect(result.links[0]!.to.title).toBe("Given I check out");
+    const hook = { node: { id: "hook:support.ts:1:0", type: "Hook" as const, title: "Before", file: "support.ts", line: 1 } };
+    const live = await reply({ ...input, live: true, hooks: [hook] });
+    expect(live).toMatchObject({ graph: { nodes: expect.arrayContaining([hook.node]) } });
+    expect(await reply({ ...input, setupOnly: true, hooks: [hook] })).toEqual({
+      setupSources: { ids: [hook.node.id], incomplete: true },
+    });
+  });
+
+  it("preserves actionable limit errors and hides internal graph failures", async () => {
+    expect(await reply(job("a".repeat(4097)))).toEqual({ error: "Framework Map exceeds the step text limit." });
+    expect(await reply(job("private checkout", false))).toEqual({ error: "Could not build the framework map." });
+  });
+});

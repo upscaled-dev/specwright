@@ -27,6 +27,16 @@ const esbuildProblemMatcherPlugin = {
   },
 };
 
+function assertSingleBabelParser(results) {
+  const parserBundles = results.flatMap(({ metafile }) => Object.entries(metafile.outputs)
+    .filter(([, { inputs }]) => Object.keys(inputs).some((input) =>
+      /(?:^|\/)node_modules\/@babel\/parser\//u.test(input)))
+    .map(([output]) => output));
+  if (parserBundles.length !== 1 || parserBundles[0] !== "dist/babel-parser.js") {
+    throw new Error(`Expected only dist/babel-parser.js to bundle @babel/parser. Found ${parserBundles.join(", ") || "none"}.`);
+  }
+}
+
 async function main() {
   await mkdir("dist", { recursive: true });
   await Promise.all(["codicon.css", "codicon.ttf"].map((asset) =>
@@ -35,6 +45,7 @@ async function main() {
   const nodeContext = await esbuild.context({
     entryPoints: {
       extension: "src/extension.ts",
+      "babel-parser": require.resolve("@babel/parser"),
       "specwright-live-reporter": "src/test-providers/specwright-live-reporter.ts",
       "playwright-cli-bootstrap": "src/core/playwright-cli-bootstrap.ts",
       "standard-playwright-proof": "src/core/standard-playwright/proof.ts",
@@ -53,7 +64,9 @@ async function main() {
     sourcesContent: false,
     platform: "node",
     outdir: "dist",
-    external: ["vscode"],
+    alias: { "@babel/parser": "./babel-parser.js" },
+    external: ["vscode", "./babel-parser.js"],
+    metafile: production,
     logLevel: "silent",
     plugins: [
       /* add to the end of plugins array */
@@ -79,14 +92,21 @@ async function main() {
     sourcesContent: false,
     platform: "browser",
     outdir: "dist",
+    metafile: production,
     logLevel: "silent",
     plugins: [esbuildProblemMatcherPlugin],
   });
   if (watch) {
     await Promise.all([nodeContext.watch(), webviewContext.watch()]);
   } else {
-    await Promise.all([nodeContext.rebuild(), webviewContext.rebuild()]);
-    await Promise.all([nodeContext.dispose(), webviewContext.dispose()]);
+    try {
+      const results = await Promise.all([nodeContext.rebuild(), webviewContext.rebuild()]);
+      if (production) {
+        assertSingleBabelParser(results);
+      }
+    } finally {
+      await Promise.all([nodeContext.dispose(), webviewContext.dispose()]);
+    }
   }
 }
 

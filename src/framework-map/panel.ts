@@ -501,7 +501,7 @@ export class FrameworkMapPanel implements vscode.Disposable {
         if (this.stale || document.isDirty) {return;}
         const selection = node.span ? new vscode.Range(document.positionAt(node.span.start), document.positionAt(node.span.end))
           : document.lineAt(node.line - 1).range;
-        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, selection });
+        await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection });
         break;
       }
       case "export": {

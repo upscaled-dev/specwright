@@ -1014,7 +1014,7 @@ function mapSourceExpectation(ui: Awaited<ReturnType<typeof mount>>) {
     const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
     expect(openSource).toHaveBeenLastCalledWith(expectedUri);
     expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
-      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(...start, ...end) });
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: new vscode.Range(...start, ...end) });
   };
 }
 
@@ -1714,7 +1714,7 @@ it("follows a Playwright hook's class construction from the bundled map to its d
   const expectedUri = expect.objectContaining({ fsPath: uri("pages/cart.ts").fsPath });
   expect(openSource).toHaveBeenLastCalledWith(expectedUri);
   expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
-    { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(1, 13, 1, 21) });
+    { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: new vscode.Range(1, 13, 1, 21) });
   await ui.click("#usage");
   expect(ui.find("#heading").textContent).toBe("Used by · Checkout");
   expect(ui.find("#canvas g[data-node^='class:']").textContent).toContain("Class");
@@ -1741,7 +1741,7 @@ it("follows a Playwright hook's class construction from the bundled map to its d
   await ui.click("#related button");
   await ui.click("#source");
   expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
-    { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(2, 13, 2, 21) });
+    { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: new vscode.Range(2, 13, 2, 21) });
 });
 
 it("shows distinct Playwright class declarations and exact callers from test and fixture construction", async () => {
@@ -2319,7 +2319,7 @@ it("follows aliased and plain Playwright tests from the bundled picker to precis
     const expectedUri = expect.objectContaining({ fsPath: uri(file).fsPath });
     expect(openSource).toHaveBeenLastCalledWith(expectedUri);
     expect(opened).toHaveBeenLastCalledWith(expect.objectContaining({ uri: expectedUri }),
-      { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(line - 1, start, line - 1, end) });
+      { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: new vscode.Range(line - 1, start, line - 1, end) });
   };
   await ui.click("#paths-open");
   expect(ui.find("#paths-error").textContent).toContain("Check the feature and step definition paths");
@@ -3125,7 +3125,7 @@ it("keeps a sibling test instance's automatic fixture in the focused map", async
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("refund.steps.ts").fsPath }));
   expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(4);
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 
   await ui.click("#scan");
   assertComboSetup();
@@ -3445,7 +3445,7 @@ it("opens a discovered case on demand and carries the selection into the full fo
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
   expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(1);
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 
   expect(ui.find("#usage").hidden).toBe(true);
   expect(ui.find("#export").disabled).toBe(true);
@@ -3549,7 +3549,7 @@ it("omits sensitive feature and code previews from the focused and full maps", a
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: feature }));
   expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(5);
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 
   await ui.click("#gherkin");
   expect(ui.find("#title").textContent).toBe("When step definition");
@@ -3611,7 +3611,7 @@ it("hides copied protected values in code previews for focused siblings and shar
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
   expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(0);
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 });
 
 it("keeps a focused map stale while Testing rechecks membership after the feature pattern changes", async () => {
@@ -4083,7 +4083,7 @@ it("traces one repeated step through hidden nodes while preserving source, setup
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: uri("checkout.steps.ts").fsPath }));
   expect(document.lineAt).toHaveBeenCalledExactlyOnceWith(5);
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 
   const exportPath = path.join(directory, "trace-view.json");
   vi.spyOn(vscode.window, "showSaveDialog").mockResolvedValue(vscode.Uri.file(exportPath));
@@ -4159,7 +4159,7 @@ it("lists mapped setup separately, pages it, and opens a hook at its source line
   const showText = vi.spyOn(vscode.window, "showTextDocument");
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: path.join(project, "support/hooks.ts") }));
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
   await ui.click("#usage");
   await ui.click("#all-usage");
   expect(ui.find("#results").textContent).toBe("Card auditScenario · pay.feature:3");
@@ -4213,7 +4213,7 @@ it("opens mapped source at the exact line, saves the live graph, and browses the
   const showText = vi.spyOn(vscode.window, "showTextDocument");
   await ui.click("#source");
   expect(openText).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fsPath: path.join(project, "checkout.page.ts") }));
-  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, selection: range });
+  expect(showText).toHaveBeenCalledExactlyOnceWith(document, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true, selection: range });
 
   await ui.click("#usage");
   expect(ui.find("#summary").textContent).toContain("2 of 2");

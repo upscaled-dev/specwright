@@ -581,3 +581,45 @@ it("locates named and inline source regions for independently reviewed registrat
   ]));
   expect(regions.methods.map(({ site }) => site.title)).toEqual(["History.print"]);
 });
+
+describe("BDD setup source selection", () => {
+  const config = "playwright.config.ts";
+  const header = 'import { defineBddConfig } from "playwright-bdd";';
+  const globs = Array.from({ length: 65 }, (_, i) => `support/${i}.ts`);
+
+  it.each(["options", '{ paths: ["legacy"], steps: "support" }', `{ steps: ${JSON.stringify(globs)} }`])(
+    "leaves unsupported step options unresolved (case %$)", async options => {
+      const inspector = frameworkSourceInspector(async () => `${header}\ndefineBddConfig(${options});`);
+      const find = vi.fn(async () => []);
+      const result = await inspector.setupSources([config], find);
+      expect(find).not.toHaveBeenCalled();
+      expect(result.hooks).toEqual([expect.objectContaining({ gap: true, node: expect.objectContaining({ file: config, line: 2 }) })]);
+    },
+  );
+
+  it("bounds the combined search across configs and flags the first unscanned path", async () => {
+    const source = [header, ...globs.map(file => `defineBddConfig({ steps: "${file}" });`)].join("\n");
+    const inspector = frameworkSourceInspector(async () => source);
+    const seen: string[] = [];
+    const result = await inspector.setupSources([config], async path => {seen.push(path); return [];});
+    expect(new Set(seen).size).toBe(64);
+    const skipped = globs.findIndex(file => !seen.includes(file));
+    expect(result.hooks).toMatchObject([{ gap: true, node: { file: config, line: skipped + 2 } }]);
+  });
+
+  it("follows multiple side-effect imports and a renamed CommonJS hook without invoking dynamic keywords", async () => {
+    const files: Record<string, string> = {
+      [config]: `${header}\ndefineBddConfig({ steps: "support.ts", features: "*.feature", matchKeywords: flag() });`,
+      "support.ts": 'import "./before"; require("./after");',
+      "before.ts": 'const { "Before": prepare, ...rest } = require("./hooks");\nprepare(() => {});',
+      "after.ts": 'import { After } from "./hooks";\nAfter(() => {});',
+      "hooks.ts": 'import { createBdd } from "playwright-bdd";\nexport const { Before, After } = createBdd();',
+    };
+    const inspector = frameworkSourceInspector(async file => files[file]);
+    const result = await inspector.setupSources([config], async file => [file]);
+    expect(result.matchKeywords).toBe(false);
+    expect(result.hooks.map(({ node }) => [node.file, node.line, node.title])).toEqual([
+      ["before.ts", 2, "Before"], ["after.ts", 2, "After"],
+    ]);
+  });
+});

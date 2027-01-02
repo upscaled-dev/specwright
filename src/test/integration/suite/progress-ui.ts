@@ -1,4 +1,5 @@
-import { chromium, expect, type Locator, type Page } from "@playwright/test";
+import * as assert from "node:assert/strict";
+import { chromium, expect, type Frame, type Locator, type Page } from "@playwright/test";
 
 interface ProgressUi {
   readonly page: Page;
@@ -40,4 +41,16 @@ export async function connectProgressUi(): Promise<ProgressUi | undefined> {
     },
     dispose: () => browser.close(),
   };
+}
+
+export async function webview(page: Page, selector: string): Promise<Frame> {
+  let panel: Frame | undefined;
+  await expect.poll(async () => {
+    for (const frame of page.frames()) {
+      if (await frame.locator(selector).count().catch(() => 0)) {panel = frame; return true;}
+    }
+    return false;
+  }, { timeout: 10_000 }).toBe(true);
+  assert.ok(panel);
+  return panel;
 }
