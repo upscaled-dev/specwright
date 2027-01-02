@@ -10,6 +10,7 @@ import { playwrightCliInvocation, stopPlaywrightCli, PLAYWRIGHT_STOP_ACCEPTED, P
 import { runBoundedCommand } from "../../core/bounded-command-runner";
 import { Logger } from "../../utils/logger";
 import { provePlaywrightCancellation } from "../helpers/playwright-cancellation";
+import { scopeDarwinProcessInventory } from "./helpers/darwin-fixture-inventory";
 
 vi.mock("node:fs", async (importOriginal) => ({ ...await importOriginal<typeof import("node:fs")>() }));
 
@@ -40,29 +41,33 @@ describe("Playwright cooperative CLI cancellation", () => {
       "leftover.unref();",
       "const alive = setInterval(() => {}, 1000);",
       'process.on("SIGINT", () => { clearInterval(alive); process.exitCode = 130; });',
-      'console.log("leftover:" + leftover.pid);',
+      'console.log("leftover:" + process.pid + ":" + leftover.pid);',
     ]);
     const controller = new AbortController();
     let leftover = 0;
+    let restoreInventory: (() => void) | undefined;
+    const timeout = setTimeout(() => controller.abort(), 10_000);
     try {
       let output = "";
-      const timeout = setTimeout(() => controller.abort(), 10_000);
       const result = await runBoundedCommand({
         command: "npx playwright test", workingDir: directory, logger: Logger.create(), signal: controller.signal,
         onOutput: (_stream, text) => {
           output += text;
-          const pid = /leftover:(\d+)\n/.exec(output)?.[1];
-          if (pid === undefined || leftover > 0) {return;}
-          leftover = Number(pid);
+          const ready = /leftover:(\d+):(\d+)\n/u.exec(output);
+          if (!ready || leftover > 0 || controller.signal.aborted) {return;}
+          leftover = Number(ready[2]);
+          restoreInventory = scopeDarwinProcessInventory(Number(ready[1]));
           controller.abort();
         },
       });
-      clearTimeout(timeout);
 
       expect(leftover, output + result.error).toBeGreaterThan(0);
       expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
+      expect(result.terminationLease).toBeUndefined();
       expect(() => process.kill(leftover, 0)).toThrow("ESRCH");
     } finally {
+      clearTimeout(timeout);
+      restoreInventory?.();
       if (leftover > 0) {try {process.kill(leftover, "SIGKILL");} catch { /* already reaped */ }}
       fs.rmSync(directory, { recursive: true, force: true });
     }

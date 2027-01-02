@@ -13,6 +13,7 @@ import {
 import { EXECUTION_LIMITS } from "../../core/execution-limits";
 import { Logger } from "../../utils/logger";
 import { shellQuote } from "../../utils/shell";
+import { scopeDarwinProcessInventory } from "./helpers/darwin-fixture-inventory";
 
 const logger = Logger.create();
 
@@ -390,6 +391,9 @@ describe("runBoundedCommand", () => {
 
   it.skipIf(process.platform === "win32")("releases a Stop whose child exits while the event loop is stalled past the grace", async () => {
     const controller = new AbortController();
+    let childPid = 0;
+    let output = "";
+    let restoreInventory: (() => void) | undefined;
     const nativeKill = process.kill;
     const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
       const sent = nativeKill(pid, signal);
@@ -401,20 +405,28 @@ describe("runBoundedCommand", () => {
     });
     try {
       const result = await runBoundedCommand({
-        command: nodeCommand(`setTimeout(()=>{},${FLOOD_LIFETIME_MS});process.stdout.write('ready');`),
+        command: nodeCommand(`setTimeout(()=>{},${FLOOD_LIFETIME_MS});console.log('ready:' + process.pid);`),
         workingDir: process.cwd(),
         logger,
         signal: controller.signal,
-        onOutput: () => {
-          if (controller.signal.aborted) {return;}
+        onOutput: (stream, text) => {
+          if (stream !== "stdout" || controller.signal.aborted) {return;}
+          output += text;
+          const ready = /ready:(\d+)\n/u.exec(output);
+          if (!ready) {return;}
+          childPid = Number(ready[1]);
+          restoreInventory = scopeDarwinProcessInventory(childPid);
           controller.abort();
         },
       });
 
+      expect(childPid).toBeGreaterThan(0);
       expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
       expect(result.terminationLease).toBeUndefined();
-      expect(kill.mock.calls.map(([, signal]) => signal).filter((signal) => signal !== 0)).toEqual(["SIGTERM"]);
+      expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([[-childPid, "SIGTERM"]]);
+      expect(stillRunning(childPid)).toBe(false);
     } finally {
+      restoreInventory?.();
       kill.mockRestore();
     }
   }, 20_000);

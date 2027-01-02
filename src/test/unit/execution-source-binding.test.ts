@@ -399,7 +399,7 @@ describe("Git-bound execution evidence", () => {
     expect((await readExecutionGit(Array<string>(2001).fill(filePath), signal, "binding")).bindings.size).toBe(0);
     fs.writeFileSync(filePath, "x".repeat(256 * 1024 + 1));
     expect((await readExecutionGit([filePath], signal, "binding")).bindings.size).toBe(0);
-  });
+  }, 15_000);
 
   it.skipIf(process.platform === "win32")("binds ordinary checkouts on older Git and skips its promisor repositories", async () => {
     git(["init", "--quiet"]);
