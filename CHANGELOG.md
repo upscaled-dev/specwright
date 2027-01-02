@@ -6,6 +6,8 @@ We follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and use [Sema
 
 ## [Unreleased]
 
+## [0.17.1] - 2027-01-02
+
 ### Changed
 
 - Clarified Playwright BDD setup, standard Playwright setup and the repository preview. [Getting started](docs/getting-started.md) · [Standard Playwright preview](docs/runs.md#preview-standard-playwright-from-this-repository)
