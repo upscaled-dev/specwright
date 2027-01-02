@@ -6,6 +6,8 @@ const nativeProcessTests = [
   "src/test/unit/bounded-command-runner.test.ts",
   "src/test/unit/execution-gateway.test.ts",
   "src/test/unit/playwright-cli-cancellation.test.ts",
+  "src/test/unit/standard-playwright-discovery.test.ts",
+  "src/test/unit/standard-playwright-proof.test.ts",
   "src/test/unit/test-executor-debug.test.ts",
 ];
 
