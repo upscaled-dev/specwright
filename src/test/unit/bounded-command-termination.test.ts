@@ -78,7 +78,8 @@ class FakeChild extends EventEmitter {
 }
 
 // The POSIX grace, then the one poll that lets an exited child be reaped before the final look.
-const POSIX_ESCALATION_MS = TERMINATION_GRACE_MS + 25;
+const POSIX_POLL_MS = 25;
+const POSIX_ESCALATION_MS = TERMINATION_GRACE_MS + POSIX_POLL_MS;
 
 describe("runBoundedCommand cancellation", () => {
   const logger = Logger.create();
@@ -273,6 +274,45 @@ describe("runBoundedCommand cancellation", () => {
       return alive;
     });
   }
+
+  const ancestorPid = 1_000_000_001;
+  it.each([
+    ["darwin", ancestorPid, 130],
+    ["darwin", 1, 1],
+    ["linux", ancestorPid, 1],
+  ] as const)("classifies a delayed %s Stop with a new group under parent %i", async (platform, parentPid, returnCode) => {
+    let probes = 0;
+    onEachProbe(stall => {
+      probes += 1;
+      if (probes === 2) {
+        // The first grace poll ran before Node could reap the exited child.
+        stall(TERMINATION_GRACE_MS);
+      }
+    });
+    vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+    const root = { ...ROOT, parentPid: process.pid, groupId: ROOT.pid, running: true, ownerUid: 501 };
+    const host = { ...root, pid: process.pid, parentPid: ancestorPid, groupId: ancestorPid };
+    const ancestor = { ...root, pid: ancestorPid, parentPid: 1, groupId: ancestorPid };
+    const newGroup = { ...root, pid: 4343, parentPid, groupId: 4343, creationDate: ROOT.creationDate + 1000 };
+    vi.mocked(readPosixProcesses).mockResolvedValueOnce([root, host, ancestor]).mockResolvedValue([host, ancestor, newGroup]);
+
+    const run = cancelledRun();
+    await vi.advanceTimersByTimeAsync(POSIX_POLL_MS);
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+    expect(run.settled()).toBe(false);
+    groupAlive = false;
+    run.child.emit("exit", null);
+    await vi.advanceTimersByTimeAsync(POSIX_POLL_MS);
+
+    if (returnCode === 130) {
+      const result = await run.result;
+      expect(result).toMatchObject({ error: "Cancelled", returnCode: 130 });
+      expect(result.terminationLease).toBeUndefined();
+    } else {
+      await expectBlocked(run.result, "a process detached during Stop", "unconfirmed-stop");
+    }
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+  });
 
   it("holds the POSIX grace to elapsed time when the event loop runs late", async () => {
     // Every 25ms poll costs 125ms, so a grace counted in polls would run for ten seconds.

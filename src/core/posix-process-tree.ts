@@ -80,14 +80,19 @@ export async function possibleLateOrphan(
 ): Promise<boolean> {
   if (root.ownerUid === undefined) {return false;}
   const earlier = new Map(before.map((row) => [row.pid, row]));
-  const adoptedBy = new Map<number, number>();
-  let ancestor = earlier.get(root.parentPid);
-  while (ancestor && !adoptedBy.has(ancestor.pid)) {
-    adoptedBy.set(ancestor.pid, ancestor.creationDate);
-    ancestor = earlier.get(ancestor.parentPid);
+  const adopters = new Set([1]);
+  // macOS reparents orphans to PID 1. Linux may reparent them to an ancestor subreaper.
+  if (process.platform !== "darwin") {
+    const adoptedBy = new Map<number, number>();
+    let ancestor = earlier.get(root.parentPid);
+    while (ancestor && !adoptedBy.has(ancestor.pid)) {
+      adoptedBy.set(ancestor.pid, ancestor.creationDate);
+      ancestor = earlier.get(ancestor.parentPid);
+    }
+    for (const { pid, creationDate } of after) {
+      if (adoptedBy.get(pid) === creationDate) {adopters.add(pid);}
+    }
   }
-  const adopters = new Set(after.filter(({ pid, creationDate }) => adoptedBy.get(pid) === creationDate).map(({ pid }) => pid));
-  adopters.add(1);
   const ownedPids = new Set(owned.map(({ pid }) => pid));
   const earlierGroups = new Set(before.map(({ groupId }) => groupId));
   const trackedGroups = new Set(trackedBefore.flatMap(({ pid, creationDate }) => {

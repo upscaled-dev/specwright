@@ -83,6 +83,7 @@ describe("POSIX process inventory", () => {
   });
 
   it("limits late-orphan ambiguity to new same-user leaders adopted during the stop window", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
     const root: PosixProcess = { pid: 14, parentPid: 12, groupId: 14, ownerUid: 501, creationDate: 3, running: true };
     const ancestor = { ...root, pid: 12, parentPid: 1, groupId: 10, creationDate: 2 };
     const orphan = { ...root, pid: 21, parentPid: 12, groupId: 21, creationDate: 4 };
