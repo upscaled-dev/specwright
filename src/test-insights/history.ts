@@ -223,10 +223,12 @@ export class TestInsightsHistory {
       if (!this.directory || unavailable.some(({ name }) => fileId(name))) {return undefined;}
       const latest = entries.reduce<StoredRun | undefined>((match, entry) =>
         (entry.playwrightCase?.id === caseId ? entry : match), undefined);
-      if (latest?.summary.state !== "complete") {return undefined;}
-      const { F, T } = latest.totals.total;
-      if (F === 1 || T === 1) {return { id: latest.summary.id, status: F === 1 ? "F" : "T" };}
-      return undefined;
+      if (!latest) {return undefined;}
+      const run = await this.read(this.directory, latest.summary.id);
+      if (run.startedAt !== latest.summary.startedAt || run.state !== "complete") {return undefined;}
+      const test = playwrightRunCase(run);
+      return test?.id === caseId && (test.status === "F" || test.status === "T")
+        ? { id: run.id, status: test.status } : undefined;
     });
   }
 

@@ -14,6 +14,8 @@ import { sourceTextFingerprint } from "../../traceability/file-version";
 import { Logger } from "../../utils/logger";
 import { utcDay, type InsightReportRun } from "../../webview/test-insights-protocol";
 
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...await importOriginal<typeof import("node:fs/promises")>() }));
+
 describe("Playwright failure selection after history changes", () => {
   let directory: string;
   let history: DefectHistory;
@@ -175,6 +177,32 @@ describe("Playwright failure selection after history changes", () => {
     expect((await insights.catalog()).at(-1)).toMatchObject({ id: latest.runId, state });
     expect(history.list().map(({ id }) => id)).toEqual([latest.runId, earlier?.runId]);
     expect(await results.failure(bank)).toBeUndefined();
+  });
+
+  it.each(["status", "startedAt"] as const)("withholds a failure when the latest report changes %s without changing its fingerprint", async (field) => {
+    const bank = selectedRun("Bank");
+    startedAt = Date.UTC(2026, 0, 2);
+    await record(bank, "failed");
+    const earlier = await results.failure(bank);
+    await record(bank, "timedOut");
+    const latest = (await results.failure(bank))!;
+    expect(latest).toBeDefined();
+    expect(latest).not.toEqual(earlier);
+
+    const file = path.join(directory, `${latest.runId}.json`);
+    const run = JSON.parse(await fs.readFile(file, "utf8")) as InsightReportRun;
+    const changed = JSON.stringify(field === "startedAt" ? { ...run, startedAt: run.startedAt - 2 }
+      : { ...run, results: [{ ...run.results[0], status: "F" }] });
+    const lstat = fs.lstat;
+    const metadata = await lstat(file);
+    expect(Buffer.byteLength(changed)).toBe(metadata.size);
+    const frozen = vi.spyOn(fs, "lstat").mockImplementation(async (...args) => args[0] === file ? metadata : lstat(...args));
+    try {
+      await fs.writeFile(file, changed);
+      expect(await results.failure(bank)).toBeUndefined();
+    } finally {
+      frozen.mockRestore();
+    }
   });
 
   it("withholds a failure when Defects no longer marks its run failed", async () => {
