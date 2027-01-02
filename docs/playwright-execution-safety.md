@@ -1,12 +1,31 @@
 # Standard Playwright execution proof
 
-Specwright uses this guarded launcher to run one supported TypeScript declaration from **Run Playwright Test** in VS Code **Testing**. The packaged standalone launcher also supports an isolated CommonJS spec. [Run and stop a standard Playwright case](runs.md#run-and-stop-a-standard-playwright-case)
+In **Testing**, choose **Run Playwright Test** to run one eligible TypeScript case. If you can open the source but can’t run it, check the runtime, config, and test declaration below. For instructions, see [Run and stop a standard Playwright case](runs.md#run-and-stop-a-standard-playwright-case).
 
-The launcher uses locally installed Playwright Test 1.64.0. It admits arm64 macOS with Node 22.14.0 or 26.15.1, and arm64 Linux with Node 22.17.1. The Testing action starts standalone Node.js on PATH. The packaged standalone launcher uses the current Node executable and takes absolute paths for a trusted workspace and a matching config and spec pair. Use `*.config.cjs` and `*.spec.cjs` for CommonJS, or `*.config.ts` and `*.spec.ts` for TypeScript in a CommonJS package scope. Both files must resolve the installation through the workspace's `node_modules`.
+Use a trusted local workspace with Playwright Test 1.64.0 installed. The config and spec must both resolve Playwright from the workspace’s `node_modules`. The test runs with your permissions, including access to files, subprocesses, and the network.
+
+| Platform | Supported Node.js versions |
+| --- | --- |
+| macOS arm64 | 22.14.0 or 26.15.1 |
+| Linux arm64 | 22.17.1 |
+
+**Testing** starts Node.js from your PATH. Use a `*.config.ts` and `*.spec.ts` pair in a CommonJS package.
+
+The packaged standalone launcher uses the current Node executable. Give it absolute paths to the trusted workspace, config, and spec. It also accepts an isolated CommonJS pair (`*.config.cjs` and `*.spec.cjs`).
 
 ## Supported inputs
 
-The config supplies a literal object. It accepts `testDir`, `workers: 1`, `projects` containing unique literal names, `repeatEach` from 1 to 3, and `retries` from 0 to 2. The spec must lie inside `testDir`, which may be the config directory or a directory inside it. Every option is optional. Dependencies, setup and teardown, sharding and custom reporters are outside the grammar.
+Use a literal object for the config. You can omit any of these options.
+
+| Option | What you can use |
+| --- | --- |
+| `testDir` | The config directory or a folder inside it. The spec must be inside `testDir`. |
+| `workers` | `1` |
+| `projects` | A unique, literal name for each project |
+| `repeatEach` | 1 to 3 |
+| `retries` | 0 to 2 |
+
+The launcher can’t run configs with dependencies, setup or teardown, sharding, or custom reporters.
 
 ```js
 module.exports = {
@@ -17,7 +36,9 @@ module.exports = {
 };
 ```
 
-The CommonJS spec starts with `const { test } = require('@playwright/test')`. Both source formats admit direct calls to `test` and synchronous `test.describe` blocks with zero parameters. Names are literal strings. Tests use inline functions and may receive a TestInfo parameter. CommonJS tests use an empty fixture pattern when they declare the first parameter. Loops, helpers, hooks, computed registrations, fixture extensions and runtime-dependent titles cause refusal before launch.
+In either format, call `test` directly and use literal titles. A `test.describe` callback must be synchronous and take no parameters. Use inline test functions. The second parameter can receive TestInfo. The launcher stops before running tests if it finds loops, helpers, hooks, computed registrations, fixture extensions, or titles that depend on runtime values.
+
+For CommonJS, start with `const { test } = require('@playwright/test')`. If you declare the first test parameter, use an empty fixture pattern (`{}`).
 
 ```js
 const { test } = require('@playwright/test');
@@ -36,9 +57,11 @@ test.describe('Checkout', () => {
 });
 ```
 
-For TypeScript, import `defineConfig` from `@playwright/test` and default-export `defineConfig` called with the literal options. The spec imports `test` and may also import `expect` or the type `TestInfo` from `@playwright/test`. Use the original names in these imports. Module-mode TypeScript, mixed source extensions and additional module imports in the config or spec registrations are outside the proof. Remove source URL and source-map directives from both TypeScript files before collecting.
+For TypeScript, import `defineConfig` from `@playwright/test` and use `export default defineConfig(...)` with literal options. In the spec, import `test` and optionally `expect` or the type `TestInfo` from the same package. Keep their original names.
 
-TypeScript test callbacks can destructure `page`, `context`, `browser`, `browserName` and `request` by name. Use shorthand such as `({ page, browserName }, info: TestInfo) => { … }`. Aliases, computed keys, default values, rest parameters and custom fixtures are outside the proof.
+Use matching file extensions. The launcher doesn’t support module-mode TypeScript or additional module imports in the config or test registrations. Remove source URL and source-map directives from both files before loading tests.
+
+In a TypeScript callback, you can ask for `page`, `context`, `browser`, `browserName`, or `request` by name. Use shorthand such as `({ page, browserName }, info: TestInfo) => { … }`. Aliases, computed keys, default values, rest parameters, and custom fixtures aren’t supported.
 
 ```ts
 // playwright.config.ts
@@ -61,16 +84,37 @@ test.describe('Checkout', () => {
 
 ## Selection and acceptance evidence
 
-The proof launcher prepares a private mirror containing the admitted config and spec bridges. Playwright starts from a separate empty working directory. Source-level `__filename`, `__dirname` and relative CommonJS imports resolve from the original files. `process.cwd()` stays private throughout the launch, including during the selected body.
+Specwright prepares a private copy of the config and spec bridges. Playwright starts in a separate, empty working directory. Inside the test, `process.cwd()` points to that private directory. The original files still determine `__filename`, `__dirname`, and how relative CommonJS imports resolve.
 
-For TypeScript, the installed Playwright 1.64.0 transform compiles the verified source snapshots afresh in the controller and every worker. Each process uses the source maps from its own transform to preserve the original paths and declaration positions. The generated bridges use a private TypeScript config. Project compiler settings and cached Playwright transforms are outside the proof.
+For TypeScript, Playwright 1.64.0 compiles the verified source snapshots separately in the controller and each worker. Each process uses its own source maps to preserve the original paths and declaration positions. The bridges use a private TypeScript config. They don’t rely on the project’s compiler settings or cached Playwright transforms.
 
-Collection checks the installed CLI's complete case inventory against the parsed declarations. Execution checks the same config and spec bytes, recollects the inventory and requires an exact match for the selected project, ordered titles, file, line, column, runner ID and repeat. The generated bridges carry a digest of the complete operation manifest, including the inventory, requested selection and Playwright package path. The mandatory reporter checks that digest before excluding other cases and issuing a permit. Every controller and worker checks the manifest and source before evaluating it. Each worker, including a replacement worker for a retry, needs the matching permit before entering the body.
+### How Specwright checks the selection
 
-Collection uses the mandatory reporter and the CLI exit. Execution also requires a receipt from every worker attempt and agreement with the Playwright run JSON, including the reported outcome and errors. The launcher checks the operation and original source again after reading the evidence. A missing, corrupt or inconsistent record refuses the result. The proof accepts ordinary passes, failures, timeouts with a worker receipt, and reconciled retries. Interrupted attempts, skips and expected failures receive no supported result.
+1. Before enabling Run or Debug for a spec, Specwright compares the full list of cases Playwright reports for that file with the declarations in its source. You can still open the source for cases marked **Read-only**.
+2. When you run a case, Specwright checks that the config and spec bytes haven’t changed, then collects the cases again. The project, ordered titles, file, line, column, runner ID, and repeat must all match your selection.
+3. The generated bridges carry a digest of the full operation manifest, including the case list, selection, and Playwright package path. The required reporter checks the digest before it excludes other cases and issues a permit.
+4. The controller and each worker check the manifest and source before evaluating the code. A worker must have the matching permit to enter the test body. This applies to replacement workers on retries too.
 
-In **Debug Playwright Test**, the selected worker opens a loopback inspector after it verifies the permit. The worker has 20 seconds to resume from debugger startup, recheck the permit and sources, and record that it is ready to enter the body. Debug uses one attempt and the same outcome checks as Run. The run has a five-minute limit including breakpoint pauses.
+### How Specwright checks the result
 
-Per file, the proof admits up to 64 KiB of source, 256 cases across projects and repeats, eight projects and eight nested suites. It limits each name to 512 bytes, the child output and inline attachments to a shared 4 MiB reporter budget, and reporter step events to 2,048. It uses a 30-second child deadline and the existing 16 MiB JSON report read limit. Cancellation revokes the operation and teardown must settle before another proof launches. The launcher cleans up the private files after the child finishes.
+Collection requires the reporter and the CLI exit status. For a run, Specwright also checks each worker attempt’s receipt against the Playwright JSON report, including the outcome and errors. It then checks the operation and original source again. Missing, corrupt, or conflicting records prevent verification.
 
-The selected test body runs with the user's permissions. Its filesystem, subprocess and network effects follow the code in that body. Use a trusted local installation and isolated specs. Standard Playwright cases appear in VS Code Testing, and Test Results displays outcomes for supported cases. Stop uses the cancellation token for that individual Testing run.
+**Test Results** can show verified passes, failures, timeouts with a worker receipt, and retries whose records agree. Specwright can’t verify interrupted attempts, skips, or expected failures.
+
+### Debugging and limits
+
+With **Debug Playwright Test**, the selected worker checks its permit before opening a loopback inspector. It has 20 seconds to resume after debugger startup, recheck the permit and source, and record that it’s ready to enter the test. Debug allows one attempt and checks outcomes the same way as Run. Time at breakpoints counts toward the five-minute limit.
+
+| Resource | Limit |
+| --- | --- |
+| Source per file | 64 KiB |
+| Cases per file, including projects and repeats | 256 |
+| Projects per file | 8 |
+| Nested suites per file | 8 |
+| Each name | 512 bytes |
+| Child output and inline attachments combined | 4 MiB |
+| Reporter step events | 2,048 |
+| Child deadline for a normal run | 30 seconds |
+| JSON report read | 16 MiB |
+
+Use **Cancel Test Run** in Testing to stop that run. Cancellation revokes the operation through its individual cancellation token. Specwright removes the private files after the child process finishes and waits for cleanup before launching another test.

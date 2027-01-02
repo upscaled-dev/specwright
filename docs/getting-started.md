@@ -1,55 +1,37 @@
 # Get started
 
-Specwright adds VS Code authoring, test-running, and debugging workflows to an
-**existing** `playwright-bdd` project. It uses the Playwright and `bddgen`
-commands already installed for that project; it does not replace your
-`playwright.config.*` file or create a separate test project.
+Open your existing `playwright-bdd` project in VS Code. Specwright uses the Playwright and `bddgen` commands installed in that project and keeps your `playwright.config.*` file in place.
+
+If you write TypeScript tests without Gherkin, start with [Load standard Playwright tests](runs.md#load-standard-playwright-tests).
 
 ## Before your first run
 
-Open the folder that contains your project in VS Code. You need:
+Check that your project meets these requirements.
 
 - A VS Code host listed in the [exact compatibility record](compatibility.md). The declared minimum is 1.99.0.
 - A Node project with `@playwright/test` and `playwright-bdd` installed.
 - At least one `.feature` file covered by your `playwright-bdd` configuration.
 - Playwright browsers installed when your project requires them.
 
-Before involving the extension, run the same test command your team uses from
-the package directory that owns the feature and its `playwright.config.*` file.
-If your setup invokes code generation separately, run that command too. This
-establishes that the project itself can run before VS Code adds its integration.
+In a terminal, go to the package that contains the feature and its `playwright.config.*` file. Run your team’s usual test command, including a separate code generation step if you use one. If the command fails here, fix that first.
 
-Keep `playwrightBddRunner.bddgenCommand` configured for targeted runs. If
-another command produces current generated specs before each targeted run, set
-it as `playwrightBddRunner.preRunCommand` and leave `bddgenCommand` empty.
+For targeted runs, keep `playwrightBddRunner.bddgenCommand` set. If another command generates fresh specs before each run, put that command in `playwrightBddRunner.preRunCommand` and leave `bddgenCommand` empty.
 
 ## Run one scenario
 
-1. Open the **Testing** view in the Activity Bar (the beaker icon).
-2. Wait for your features and scenarios to appear. If they do not, open a
-   `.feature` file and run **Specwright: Discover Tests** from the Command
-   Palette.
-3. Select one scenario and choose **Run**. You can also use the Run CodeLens
-   above a scenario in a `.feature` editor.
-4. Inspect the result in the Testing view and its **Test Results** output.
+1. Select **Testing** in the Activity Bar. Look for the beaker icon.
+2. Expand a feature. If the list is empty, choose **Discover scenarios**. You can also open a `.feature` file and run **Specwright: Discover Tests** from the Command Palette.
+3. Choose **Run** beside a scenario or above it in the feature editor.
+4. Check the result beside the scenario in **Testing**. Open **Test Results** for the output.
 
-Specwright discovers `.feature` files using
-`playwrightBddRunner.testFilePattern`, which defaults to `**/*.feature`.
-Discovery only finds and parses the files; the first run also verifies that the
-feature is inside the `features` scope configured for `playwright-bdd`.
+A feature can appear in Testing even if Playwright can’t run it. Specwright looks for files that match `playwrightBddRunner.testFilePattern` (default `**/*.feature`). On the first run, it also checks that the feature falls within the `features` scope in your `playwright-bdd` config.
 
-Use **Debug** on the same scenario when you need to stop at a breakpoint.
-Feature-file breakpoints are mirrored onto the generated Playwright spec, while
-breakpoints in step-definition files work through VS Code's JavaScript debugger.
-See [running and debugging](runs.md#debug-with-breakpoints) for the full
-flow and its limitations.
+To pause at a breakpoint, choose **Debug** beside the same scenario. Specwright maps feature-file breakpoints to the generated Playwright spec. VS Code’s JavaScript debugger handles breakpoints in step definitions. See [Debug with breakpoints](runs.md#debug-with-breakpoints) for details and limitations.
 
 ## Confirm that the workspace is healthy
 
-After a successful first run, you should be able to:
-
-- See the feature, scenario, and any Scenario Outline example rows in Testing.
-- Run a scenario and see its result attached to the matching item.
+- In **Testing**, expand the feature and look for its scenarios and any Scenario Outline example rows.
+- Check that the result appears beside the scenario you ran.
 - Open **Specwright: Show Test Output** to see the command and runner output.
 - Cmd/Ctrl-click a Gherkin step to open its matching definition when the step
   file is in the configured discovery paths.
@@ -58,13 +40,12 @@ If one of these checks fails, start with [Troubleshooting](troubleshooting.md).
 
 ## Change only the settings your project needs
 
-Open Settings with Cmd/Ctrl+, search for **Specwright**, or store workspace
-settings in `.vscode/settings.json`.
+Open Settings with `Cmd+,` on macOS or `Ctrl+,` on Windows and Linux. Search for **Specwright**. You can also save workspace settings in `.vscode/settings.json`.
 
-| Your project differs because… | Start with |
+| Project setup | Start with |
 | --- | --- |
 | It uses pnpm, Yarn, or custom package scripts | `playwrightBddRunner.playwrightCommand` and `playwrightBddRunner.bddgenCommand` |
-| Another command produces current generated specs before each targeted run | Set `playwrightBddRunner.bddgenCommand` to `""` and configure it as `playwrightBddRunner.preRunCommand` |
+| Another command produces current generated specs before each targeted run | Put the generation command in `playwrightBddRunner.preRunCommand` and set `playwrightBddRunner.bddgenCommand` to `""` |
 | Generated specs use a custom `outputDir` | `playwrightBddRunner.featuresGenDir` |
 | Features are outside the default `**/*.feature` pattern | `playwrightBddRunner.testFilePattern` |
 | Step definitions live outside the default step folders | `playwrightBddRunner.stepDefinitionPaths` |
@@ -75,9 +56,7 @@ The [settings reference](settings.md) describes every setting and its default.
 
 ## Package managers and monorepos
 
-The default commands are `npx bddgen` and `npx playwright test`. Change both
-commands if your repository uses another package manager. For example, a pnpm
-workspace can use:
+Specwright runs `npx bddgen` and `npx playwright test` by default. If you use another package manager, change both commands. For example, a pnpm workspace can use these settings.
 
 ```json
 {
@@ -86,21 +65,11 @@ workspace can use:
 }
 ```
 
-For a run that targets a feature, scenario, or example row, Specwright walks up
-from that feature to the nearest `playwright.config.*` file and runs commands
-from that directory. This normally lets package-local binaries resolve without
-extra monorepo configuration.
+When you run a feature, scenario, or example row, Specwright starts at the feature file and looks up the directory tree for the nearest `playwright.config.*`. It runs your commands there so they can find the package’s own binaries.
 
-**Run All Tests** has no feature to locate, so it runs from the configured
-working directory or, by default, the first workspace folder. If your root
-script cannot run every package, run a targeted feature from the appropriate
-package or set `playwrightBddRunner.workingDirectory` to the package or root
-script location that should own all-suite runs. A relative working directory is
-resolved from the first workspace folder.
+**Run All Tests** starts in the first workspace folder unless you set `playwrightBddRunner.workingDirectory`. Relative paths start from that first folder. If your root script can’t run every package, set the working directory to the package or script location you need, or run a specific feature instead.
 
-`stepDefinitionPaths` and `stepDefinitionExcludePaths` are resource-scoped.
-In a multi-root workspace, configure those paths for each folder that has its
-own step directory. See the [monorepo settings example](settings.md#use-pnpm-in-a-monorepo).
+If each workspace folder has its own steps, set `stepDefinitionPaths` and `stepDefinitionExcludePaths` separately for each folder. See the [monorepo settings example](settings.md#use-pnpm-in-a-monorepo).
 
 ## Where to go next
 

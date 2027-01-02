@@ -1,12 +1,12 @@
 # Settings reference
 
-All settings use the `playwrightBddRunner.*` prefix. Open VS Code Settings with `Cmd+,` on macOS or `Ctrl+,` on Windows and Linux, then search for **Specwright**. You can also add settings to `.vscode/settings.json`.
+Open VS Code Settings with `Cmd+,` on macOS or `Ctrl+,` on Windows and Linux. Search for **Specwright**. If you edit `.vscode/settings.json` directly, prefix each setting below with `playwrightBddRunner.`. For example, use `playwrightBddRunner.testFilePattern`.
 
-The current namespace remains the compatibility surface while a portable settings schema is still pending. VS Code groups these settings under Execution, Authoring, Compatibility, Defects, Test Insights, Story Explorer and Xray.
+VS Code groups the settings under Execution, Authoring, Compatibility, Defects, Test Insights, Story Explorer, and Xray. Keep the `playwrightBddRunner.*` names in shared settings. A portable settings schema is still pending.
 
-Use the defaults first. Most projects only need a change when they use a different package manager, a monorepo, non-standard step directories, or a custom `playwright-bdd` output directory.
+Try the defaults first. Check the [examples](#examples) if you use a different package manager, work in a monorepo, or keep steps or generated specs in custom folders.
 
-Run, debug, generation, credential access, sync, publishing, attachments, and remote authoring require a [trusted workspace](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust). Gherkin editing and navigation remain available without trust. Workspace values for privileged command and integration settings are ignored while the workspace is untrusted.
+You can edit and navigate Gherkin in Restricted Mode. To run, debug, generate code, access credentials, sync, publish, upload attachments, or change remote data, use a [trusted workspace](https://code.visualstudio.com/docs/editing/workspaces/workspace-trust). Until you trust the workspace, Specwright ignores workspace overrides for privileged commands and integrations.
 
 ## Execution
 
@@ -31,17 +31,17 @@ Run, debug, generation, credential access, sync, publishing, attachments, and re
 
 | Setting | Default | Use it when… |
 | --- | --- | --- |
-| `enableCodeLens` | `true` | You need to hide Run and Debug links in feature files, for example because another extension supplies conflicting CodeLens items. |
+| `enableCodeLens` | `true` | Set this to `false` if another extension already shows Run and Debug links in feature files. |
 | `stepDefinitionPaths` | `features/steps/**/*.{ts,mts,cts,js,mjs,cjs}`, `tests/steps/**/*.{ts,mts,cts,js,mjs,cjs}`, `steps/**/*.{ts,mts,cts,js,mjs,cjs}` | Your step definitions use another directory or file type. The defaults cover `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, and `.cjs` equally in all three roots. This setting is resource-scoped, so each monorepo package can use its own paths. Framework Map also reads hooks and fixtures from the root Playwright BDD config’s literal `steps` globs. |
 | `stepDefinitionExcludePaths` | empty | Generated or report files look like step definitions. Built-in exclusions cover `node_modules`, the generated features directory, `playwright-report`, `test-results`, `.vscode-test`, and `.claude/worktrees` subtrees. |
-| `enableStepDefinitionNavigation` | `true` | You need to turn off Go to Definition from a feature step to its matching step definition. |
-| `enableStepDiagnostics` | `true` | You need to turn off missing-step, ambiguous-step, and Scenario Outline diagnostics. |
-| `enableStepsPanel` | `true` | You need to hide the Steps panel and release its index and file watchers. |
+| `enableStepDefinitionNavigation` | `true` | Set this to `false` to disable Go to Definition on feature steps. |
+| `enableStepDiagnostics` | `true` | Set this to `false` to turn off warnings about missing steps, ambiguous steps, and Scenario Outlines. |
+| `enableStepsPanel` | `true` | Set this to `false` to hide the Steps panel, clear its index, and stop its file watchers. |
 | `collapseMarkdownExportSections` | `false` | You export large step or scenario catalogs and want their collapsible sections closed initially. |
 
 ## Compatibility
 
-The following settings accept `auto`, `on`, or `off` and default to `auto`:
+Each setting below accepts `auto`, `on`, or `off`. The default is `auto`.
 
 | Setting | Feature |
 | --- | --- |
@@ -54,7 +54,7 @@ The following settings accept `auto`, `on`, or `off` and default to `auto`:
 | `enableStepLiteralPromotion` | Refactor a literal into a `{string}`, `{int}`, or `{float}` parameter. |
 | `enableTableFormatting` | Align Gherkin data tables with Format Document. |
 
-`auto` enables the feature unless [Cucumber (Gherkin) Full Support](https://marketplace.visualstudio.com/items?itemName=alexkrechik.cucumberautocomplete) is installed. That avoids duplicate completions, hover cards, references, diagnostics, and formatting. Choose `on` to keep both extensions active, or `off` to disable the Specwright feature.
+If you have [Cucumber (Gherkin) Full Support](https://marketplace.visualstudio.com/items?itemName=alexkrechik.cucumberautocomplete) installed, `auto` turns off the corresponding Specwright feature to avoid duplicates. Otherwise, `auto` turns it on. Use `on` to keep both extensions active or `off` to disable the feature in Specwright.
 
 ## Defects
 
@@ -66,14 +66,14 @@ You can prepare reports, create Jira bugs and link existing issues without confi
 | `defects.suiteId` | empty | Stable ID shared across checkouts. Use 1 to 32 lowercase ASCII letters, digits or internal hyphens. |
 | `defects.projects` | `[]` | Up to 12 Jira project keys to search for this suite. The first key fills **Project** unless `xray.defaultProjectKey` is in the list. |
 
-The Defects project list is independent of `xray.syncProjectKeys`. Use **Connect Jira Cloud** in Defects to enter credentials.
+To enter credentials, open **Defects** and choose **Connect Jira Cloud**. You can search different projects in Defects and Xray. Changing the Defects list leaves `xray.syncProjectKeys` alone.
 
 ## Test Insights
 
 | Setting | Default | Use it when… |
 | --- | --- | --- |
 | `testInsights.reportPaths` | `[]` | Use **Report locations** in Test Insights to add workspace-relative Playwright JSON paths or globs. Specwright watches the configured paths in trusted local folders. See [Scan report locations](test-insights.md#scan-report-locations). |
-| `testInsights.retentionDays` | `30` | Change how many days of history Specwright keeps in User Settings. Set it to `0` to keep history until you delete it. |
+| `testInsights.retentionDays` | `30` | In User Settings, choose how many days of history to keep. Set it to `0` to keep history until you delete it. |
 
 ## Story Explorer
 
@@ -86,7 +86,7 @@ Use the [linking form](features.md#link-from-the-form) with or without Xray. The
 
 ## Xray
 
-Xray support is experimental and available only for Xray Cloud. See [Xray traceability](traceability.md) before enabling remote workflows.
+The experimental integration supports Xray Cloud only. Read [Xray traceability](traceability.md) before enabling remote actions.
 
 | Setting | Default | Use it when… |
 | --- | --- | --- |

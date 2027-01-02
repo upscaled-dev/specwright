@@ -1,6 +1,6 @@
 # Run and debug tests
 
-Specwright discovers `.feature` files and presents their scenarios in VS Code's **Testing** view. Discovery starts when the Testing view resolves, when you refresh, or when a run needs tests. It does not perform a full workspace discovery during ordinary startup. You can run or debug the whole workspace, one feature, one scenario, a Scenario Outline, or one Examples row.
+Open VS Code's **Testing** view to see the scenarios in your `.feature` files. You can run or debug the workspace, a feature, scenario, Scenario Outline or individual Examples row. Specwright discovers tests when the view first loads, when you refresh, or when a run needs them. Ordinary startup skips full workspace discovery.
 
 ## Load standard Playwright tests
 
@@ -8,11 +8,11 @@ Specwright discovers `.feature` files and presents their scenarios in VS Code's 
 2. Click **Load Playwright tests** in the Testing toolbar. Confirm the folder and config in the dialog to start collection. The config, specs and their imports run with your editor's permissions. Use **Cancel** in the progress notification to stop collection.
 3. Expand a project under **Playwright Tests**. Use **Open Playwright Source** beside a case to go to its exact line and column. VS Code may show the projects directly when **Playwright Tests** is the only provider with tests.
 
-Use one trusted local folder with one root Playwright config (`playwright.config.ts`, `playwright.config.mts` or `playwright.config.cts`), local `@playwright/test` version 1.64.0 and Node.js on PATH. The config must select TypeScript tests inside that folder. Playwright applies the config's project, match, ignore and repeat settings.
+Use a trusted local folder with Node.js on PATH, local `@playwright/test` version 1.64.0 and one root config named `playwright.config.ts`, `playwright.config.mts` or `playwright.config.cts`. The config must select TypeScript tests within that folder. Playwright applies its project, match, ignore and repeat settings.
 
 Declare tests in their spec files. Specs can import fixtures and helpers. For a config that includes generated Playwright BDD tests, use a standalone config in its own folder.
 
-Give projects distinct visible names and cases distinct visible titles within each spec and project, including the labels shown for repeats. Collection stops on control characters, blank titles or ambiguous labels. The comparison treats Braille blanks as spaces and recognises canonically equivalent Unicode titles. Joined emoji remain visible in titles. Rename the affected project or test, save the file and load the inventory again.
+Give each project a distinct visible name and give cases in each spec and project distinct visible titles, including the labels shown for repeats. Collection stops on a blank title, a control character or an ambiguous label. In that check, Braille blanks count as spaces and canonically equivalent Unicode titles count as the same title. Joined emoji remain visible. Rename the affected project or test, save, and load the tests again.
 
 After a successful collection, including when no tests match, Specwright blocks whole-suite and tag-expression BDD runs while that folder stays open in the current session.
 
@@ -25,7 +25,9 @@ After editing a spec, fixture or config, save the changes and click **Load Playw
 3. Open **Test Results** to see the selected project, repeat, source position, and attempts. If Specwright cannot confirm the outcome, it reports **No verified result** and gives the reason.
 4. Click **Cancel Test Run** in the **Testing** toolbar to stop the active run. The case is marked **Skipped** after cancellation settles. Choose a case from the same inventory to run again. If you edit the workspace, use **Load Playwright tests** again.
 
-Run requires the isolated CommonJS-mode TypeScript config and `.spec.ts` format, with direct literal test declarations. Tests can destructure the built-in `page`, `context`, `browser`, `browserName` and `request` fixtures using shorthand. Use standalone Node.js 22.14.0 or 26.15.1 on PATH on arm64 macOS, or 22.17.1 on arm64 Linux. Cases marked **Read-only** remain available for navigation. **Run Playwright Test** runs one case at a time. [Supported config and spec examples](playwright-execution-safety.md#supported-inputs)
+To run a case, use the isolated CommonJS-mode TypeScript config and declare the test directly with a literal title in a `.spec.ts` file. Tests can destructure the built-in `page`, `context`, `browser`, `browserName` and `request` fixtures using shorthand.
+
+Put standalone Node.js on PATH. Use 22.14.0 or 26.15.1 on arm64 macOS, or 22.17.1 on arm64 Linux. **Run Playwright Test** runs one case at a time. Cases marked **Read-only** are available for source navigation. [Supported config and spec examples](playwright-execution-safety.md#supported-inputs)
 
 ### Debug a standard Playwright case
 
@@ -93,7 +95,9 @@ If the Testing view is empty, start with [Troubleshooting: features do not appea
 2. Expand a feature until you reach the scope you want to run.
 3. Select the **Run** icon, or use the action in the feature editor.
 
-Specwright prepares the specs, starts Playwright and streams each attempt to Test Results. For a selection tied to a source version, Specwright checks the source again before confirming the verdict. An unchanged exact scenario or Examples-row run may reuse verified default `npx bddgen` output, while still running Playwright and checking the exact generated target. Hooks, tags, debug, broad scopes, custom generation, uncertainty, and changed inputs regenerate. The status bar and Test Results output show the observed stage: **Preparing run**, **Generating tests**, **Running**, or **Finishing run**. Editor-triggered feature and scenario runs show the same progress in a notification. During execution, the running label includes the logical scenario count when available and says **retrying tests** while a retry is active. Test Results output identifies the scenario and attempt. When detailed progress is unavailable, Specwright keeps a generic running label.
+Specwright prepares the specs, starts Playwright and streams each attempt to **Test Results**. The status bar and Test Results show **Preparing run**, **Generating tests**, **Running**, or **Finishing run** as each stage begins. Runs started from the feature editor show the same progress in a notification. During execution, the running label includes a count of logical scenarios when available and shows **retrying tests** while a retry is active. Test Results names the scenario and attempt. If detailed progress is unavailable, the running label stays generic.
+
+An unchanged exact scenario or Examples-row run can reuse verified default `npx bddgen` output. Specwright still runs Playwright and checks the exact generated target. It regenerates when hooks, tags, debug, a broad selection, custom generation, uncertainty or changed inputs require it. For a selection tied to a source version, Specwright checks the source again before confirming the verdict.
 
 Save the feature before running or debugging a scenario from CodeLens or the editor context menu. After changing the feature, use the current CodeLens over the scenario or Examples row you want to run.
 
@@ -105,7 +109,7 @@ When Specwright can read the local Git checkout, it records the checkout ID and 
 
 To identify a test across edits, give the scenario or outline a unique tag such as `@SW_CASE_checkout`. For an outline, give each row a distinct `sw_example_id` value, such as `visa` or `amex`. Use lowercase letters, digits and internal hyphens, up to 32 characters. Specwright leaves out ambiguous IDs. Run targets still use the feature path and source line.
 
-Finishing the steps does not finish the run: After hooks, browser context and video cleanup, and worker shutdown may remain. The live count can also reach its total before configured retries finish. **Finishing run** follows an observed runner completion boundary; reaching the total does not trigger it. The Testing run closes only after Playwright exits and the final JSON report is reconciled. Select the status bar item to open the Specwright output channel.
+After the last step or the last count shown, Playwright may still be running retries, After hooks, browser context and video cleanup, or worker shutdown. Specwright shows **Finishing run** when it observes the runner completing. Testing closes the run after Playwright exits and Specwright reconciles the final JSON report. Select the status bar item to open the Specwright output channel.
 
 Use **Stop** in Testing to cancel a run. Testing keeps completed verdicts and marks interrupted or unstarted tests as skipped. Test Results output identifies interrupted tests, and the saved run records the interruption. A test that already failed or reached its configured timeout keeps its failure result.
 
@@ -113,7 +117,7 @@ Use **Stop** in Testing to cancel a run. Testing keeps completed verdicts and ma
 
 ### Run one Scenario Outline row
 
-Each Examples row is a first-class item in the Testing view and receives its own CodeLens actions.
+Open the outline in **Testing** to run or debug one Examples row. Each row also has its own CodeLens actions in the feature editor.
 
 When an outline title contains Examples placeholders, its row and the Run or Debug scenario picker show the resolved title. For example, `Scenario Outline: Add (<left>/<right>) widgets` gives `Add (2/2) widgets`. The outline group keeps the template title.
 
@@ -133,9 +137,11 @@ Use **Run by tag…** above a tagged feature and enter an expression, or configu
 
 Choose **Run All Tests in Parallel** from the Testing view or the Command Palette. The first run asks for a worker count and remembers it. You can also enable workers through `playwrightBddRunner.parallelExecution` and set `playwrightBddRunner.maxParallelProcesses`.
 
-The worker count controls concurrency that Playwright permits across files and projects. A feature normally generates one spec file, so hundreds of scenarios in that one feature do not become parallel solely because Specwright passes `--workers`. Use Playwright's `fullyParallel` configuration when you deliberately want tests within one generated file to run in parallel.
+The worker count controls how many tests Playwright can run in parallel across files and projects. A feature usually generates one spec file. Set Playwright's `fullyParallel` to allow tests within that file to run in parallel. The `--workers` flag sets the concurrency limit.
 
-When you select individual scenarios or Examples rows in the Testing view, **Run** and **Run in Parallel** combine adjacent compatible selections into one `bddgen` pass when generation is needed, then one Playwright invocation. The exact generated spec lines still constrain that invocation, so similarly named scenarios and unselected siblings do not run. The default `npx playwright test` command also supports batching with one literal project selector such as `--project=shop` or `--project shop`. Debug, broad selections, tags, Specwright's `preRunCommand`, and other custom or delegated commands continue to run separately. Playwright hooks and fixtures keep their usual per-process lifetime. Set `playwrightBddRunner.batchSelectedTests` to `false` when your suite relies on one process lifecycle per selected test.
+After you select individual scenarios or Examples rows in **Testing**, **Run** and **Run in Parallel** can group adjacent compatible selections in one `bddgen` pass, if needed, and one Playwright invocation. The exact generated lines keep similarly named scenarios and unselected siblings out of the run. The default `npx playwright test` command supports batching with one literal project selector such as `--project=shop` or `--project shop`.
+
+Debug, broad selections, tags, Specwright's `preRunCommand`, and other custom or delegated commands run separately. Hooks and fixtures keep their usual per-process lifetime. If your suite needs one process per selected test, set `playwrightBddRunner.batchSelectedTests` to `false`.
 
 ### Run a pre-flight command
 
@@ -166,7 +172,7 @@ When you debug a feature-file breakpoint, Specwright:
 3. Mirrors the breakpoint to that generated spec and starts VS Code's JavaScript debugger.
 4. Removes the mirrored breakpoint when the debug session ends.
 
-The debugger pauses in the generated specification, or in your step definition after you step in, rather than in the `.feature` file. This is expected: the JavaScript debugger can bind only to executable JavaScript.
+The JavaScript debugger can bind only to executable JavaScript. It pauses in the generated spec, or in the step definition after you step in.
 
 Debug requests one attempt with Playwright's `--retries=0` flag, even when `playwrightCommand` includes a retry count. Ordinary Run keeps the project's retry policy. A retry count set inside a test suite with `test.describe.configure()` can still override Playwright's project and CLI setting.
 
@@ -176,9 +182,13 @@ If your project writes generated specs outside `.features-gen`, set `playwrightB
 
 While a run is active, the **Test Results** panel streams Playwright and `bddgen` output, marks each completed scenario, and writes lines such as `[127 / 500]`. After the run, it shows the final scenario summary with Gherkin steps, durations, failures, and clickable stack traces.
 
-When `bddgen` fails, Specwright reports its exit code and records the generation failure in run history. Specwright adds JSON to its Playwright reporter list for result mapping. To use the reporters declared in your Playwright configuration, turn on `playwrightBddRunner.useConfigReporters` and include a `['json']` reporter without an `outputFile` setting. Saved run commands show your configured reporter flags and use relative paths within the workspace. Absolute paths that Specwright cannot verify as belonging to a workspace folder appear as `[Path unavailable]`, including when no folder is open. When saving a run with a generated file filter, Specwright shows `[Command unavailable]` if the workspace link no longer resolves.
+If `bddgen` fails, check its exit code in **Test Results** and the generation failure in run history. Specwright adds a JSON reporter to map Playwright results. To keep the reporters declared in your Playwright config, enable `playwrightBddRunner.useConfigReporters` and include a `['json']` reporter with no `outputFile`.
 
-Specwright keeps only the newest 256 KiB from stdout and stderr as diagnostic tails. The full process output still streams to Test Results. If a tail is truncated, a notice reports its retained and discarded byte counts. A Playwright JSON report larger than 16 MiB stops result ingestion for that run with a specific size-limit message; a workspace report over the limit is skipped for board badges instead of blocking them. File-based reports are checked against this limit before they are read, then parsed in the extension host. Inline attachment bodies are ignored, but their encoded bytes still count toward the whole-report limit; file-based evidence paths are unaffected.
+Saved commands show your configured reporter flags and use workspace-relative paths. An absolute path that Specwright cannot verify against an open workspace folder appears as `[Path unavailable]`. A saved command with a generated file filter appears as `[Command unavailable]` if the workspace link no longer resolves.
+
+**Test Results** streams the full process output. For diagnostics, Specwright saves the newest 256 KiB from stdout and stderr. If it truncates a tail, the notice gives the retained and discarded byte counts.
+
+A Playwright JSON report over 16 MiB triggers a size-limit message and stops Specwright from reading results for the run. For board badges, Specwright skips an oversized workspace report and continues. The extension host checks file-based reports before reading and parsing them. Inline attachment bodies are ignored, but their encoded bytes count toward the limit. File-based evidence paths are unaffected.
 
 - A retry that eventually passes stays green. Its final scenario summary says **Passed on attempt 2**, or the corresponding attempt number. A first-attempt pass has no retry annotation.
 - A passing result combined from multiple Playwright projects says **Passed after retries** when any project required a retry. Attempt counts are not added across projects.
@@ -188,7 +198,7 @@ Specwright keeps only the newest 256 KiB from stdout and stderr as diagnostic ta
 
 ## Review a failure
 
-Right-click a failed test in **Testing** and choose **Open Defects**. To compare runs, open **Specwright: Open Defects** from the Command Palette. A test that passed on retry has no failure draft. For a final failure, check the steps, error and available evidence before [exporting a report or linking a Jira bug](defects.md).
+Right-click a failed test in **Testing** and choose **Open Defects**. To compare runs, use the bug icon in the Testing toolbar or choose **Specwright: Open Defects** from the Command Palette. Only a final failure gets a draft. Check its steps, error and evidence before [exporting a report or linking a Jira bug](defects.md).
 
 ## Stop a run
 
@@ -196,7 +206,7 @@ Use VS Code's **Stop** action in the Testing view. For a feature or scenario run
 
 ## Commands
 
-Palette run and debug commands use the active `.feature` file. If none is open, select a feature file; scenario commands then use the scenario at the cursor or ask you to choose one. Commands that run with tags also ask for a tag expression.
+Run and debug commands in the Command Palette use the active `.feature` file. If none is open, choose one. Scenario commands use the scenario at the cursor or ask you to choose one. Commands that run with tags also ask for an expression.
 
 **Generate Missing Step Definitions** and **Go to Step Definition** act on the file in the editor, so the palette lists them only while a `.feature` file is open. The commands in the table below are always listed.
 
@@ -214,7 +224,7 @@ CodeLens and menu actions continue to pass their exact target. The Testing view 
 ## Limits to be aware of
 
 - Feature and folder runs use the source path recorded in each generated spec. Symbolic links inside the `playwrightBddRunner.featuresGenDir` directory are skipped without a message, so specs reached only through a link do not run. Selecting `features/login` leaves out both `features/login.feature` and `archive/features/login`. If you manage generation yourself, run `bddgen` before selecting a file or folder.
-- Feature and folder runs also include projects whose `outputDir` differs from `playwrightBddRunner.featuresGenDir`, but there Playwright matches generated specs by path instead of by recorded source. In those directories, a run can also pick up a stale spec, or another feature whose path ends the same way: selecting `spec` also runs `features/spec`. A directory above the project counts too: if the project is in `pay/app`, selecting the folder `pay` runs every feature generated in those directories. A feature generated only by a project with another output directory is selected by path in the same way. A project whose `featuresRoot` shortens the generated path can be missed.
+- For a project whose `outputDir` differs from `playwrightBddRunner.featuresGenDir`, Playwright matches generated specs by path. That can include a stale spec or a feature whose path ends the same way. For example, selecting `spec` also runs `features/spec`. Selecting `pay` includes every feature generated under its project at `pay/app`. A feature generated only in another output directory follows the same path matching. A project whose `featuresRoot` shortens the generated path can be missed.
 - If the directory set in `playwrightBddRunner.featuresGenDir` does not exist, Specwright matches feature and folder runs by path alone. If you manage generation yourself, the run covers only the projects you have already generated and does not tell you about the others. If no project has generated the selected file or folder, the run ends with Playwright's "No tests found" error.
 - Run and Debug check the `Generated from` source path and the generated test lines for the selected scenario or Examples row. If a line points to a suite instead of a test, Specwright stops before launching Playwright. Run `bddgen`, then check `playwrightBddRunner.featuresGenDir` and your bddgen features configuration.
 - A breakpoint on a shared Background step pauses once for every scenario that executes that step.

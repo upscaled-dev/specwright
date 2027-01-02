@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest. This project is a VS Code extension that drives [playwright-bdd](https://vitalets.github.io/playwright-bdd/): the runtime it shells out to is `npx bddgen && npx playwright test`.
+To try a change in VS Code, run Specwright from this checkout. The sample project uses [playwright-bdd](https://vitalets.github.io/playwright-bdd/) and runs `npx bddgen && npx playwright test`.
 
 ## Setup
 
@@ -9,11 +9,13 @@ npm install
 npm run watch    # esbuild bundle + tsc in parallel
 ```
 
-Open the repo in VS Code and press **F5** to launch a new Extension Development Host window with the extension loaded. The included [features/](features/) directory and [playwright.config.ts](playwright.config.ts) serve as a working sample to exercise the Test Explorer integration end-to-end.
+Open the repository in VS Code, select **Run Extension**, and press **F5**. In the new Extension Development Host, open this repository and select **Testing**. Use the sample [features](features/) and [Playwright config](playwright.config.ts) to try a scenario.
+
+The standard Playwright preview has its own dependencies. [Set up the sample project](docs/runs.md#preview-standard-playwright-from-this-repository), then choose **Preview Standard Playwright** in [Run and Debug](.vscode/launch.json).
 
 ## Project layout
 
-See the project layout section in [docs/development.md](docs/development.md#project-layout).
+[Project layout](docs/development.md#project-layout) shows where to find each part of the extension.
 
 ## Testing
 
@@ -23,9 +25,9 @@ npm run test:watch # vitest in watch mode
 npm run test:coverage
 ```
 
-Unit tests live under [src/test/unit/](src/test/unit/). They use Vitest and the stub `vscode` module at [src/test/__mocks__/vscode.ts](src/test/__mocks__/vscode.ts), aliased via [vitest.config.mts](vitest.config.mts).
+Put unit tests in [src/test/unit/](src/test/unit/). [Vitest](vitest.config.mts) loads a [stub](src/test/__mocks__/vscode.ts) when a test imports `vscode`.
 
-When adding a new module, prefer extracting pure-function logic into something a Vitest test can call directly without touching VS Code APIs. Examples in this repo:
+When you can, keep the logic in a function you can test without starting VS Code. These tests show how to do that.
 
 - [shell.ts](src/utils/shell.ts) → [shell.test.ts](src/test/unit/shell.test.ts)
 - [command-builder.ts](src/core/command-builder.ts) → [command-builder.test.ts](src/test/unit/command-builder.test.ts) (uses a typed config stub instead of importing `ExtensionConfig`)
@@ -37,19 +39,19 @@ When adding a new module, prefer extracting pure-function logic into something a
 npm run test:integration
 ```
 
-Integration tests live under [src/test/integration/](src/test/integration/) and cover what the Vitest `vscode` stub can't reach: real `TestController` behavior, `TestItem` tree population, run-profile registration, and other extension-host APIs. The script compiles the integration suite with a separate [tsconfig.integration.json](tsconfig.integration.json), then launches a real VS Code instance against the fixture workspace at [src/test/integration/fixtures/workspace/](src/test/integration/fixtures/workspace/).
+Use [integration tests](src/test/integration/) for behavior that depends on VS Code itself, such as registering run profiles or populating a `TestController` with `TestItem` entries. The script compiles the suite with [tsconfig.integration.json](tsconfig.integration.json) and opens the [fixture workspace](src/test/integration/fixtures/workspace/) in VS Code.
 
-Current suites cover `scenarioByTestId` map population across all 5 organization strategies, provider lifecycle and lazy discovery boundaries, Test Explorer run-profile registration, traceability evidence lifecycle, and webview lifecycle behavior.
+The suites check `scenarioByTestId` across all five ways of grouping tests. They also cover when providers start and stop, when discovery runs, how Test Explorer registers run profiles, and how Specwright manages traceability evidence and webviews.
 
-**First-run cost.** The first invocation downloads a ~210 MB VS Code binary into `.vscode-test/` (gitignored), so expect about a minute of extra wall time on first run. Subsequent runs reuse the cached binary.
+The first run downloads about 210 MB into `.vscode-test/`, which Git ignores. Allow roughly an extra minute. Later runs use the cached copy.
 
-**Visible window on macOS / Windows.** The harness briefly pops a VS Code window while the tests run. That's normal.
+On macOS and Windows, a VS Code window opens briefly while the tests run.
 
-**Linux headless runs.** Use `xvfb-run npm run test:integration`. Local Linux runs without a display need this. CI does the same: [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `check-types`, `lint`, the vitest suite, and the integration suite (under `xvfb` on Linux) on Ubuntu, Windows, and macOS for every push to `main` and every pull request.
+On Linux without a display, run `xvfb-run npm run test:integration`. [CI](.github/workflows/ci.yml) also uses `xvfb` on Linux. For each pull request and push to `main`, CI checks types, runs lint and Vitest, and runs integration tests on Ubuntu, Windows, and macOS.
 
-**`ELECTRON_RUN_AS_NODE` gotcha.** [src/test/integration/runTest.ts](src/test/integration/runTest.ts) explicitly unsets `ELECTRON_RUN_AS_NODE` before launching, because some shells export it globally and it breaks Electron startup. Don't re-introduce it.
+Some shells export `ELECTRON_RUN_AS_NODE` globally. That prevents Electron from starting normally, so [runTest.ts](src/test/integration/runTest.ts) unsets it before launch. Keep that step in place.
 
-**Debugging with F5.** The "Extension Tests" configuration in [.vscode/launch.json](.vscode/launch.json) launches the integration suite under the VS Code debugger so you can set breakpoints in the test files and the extension code.
+To debug a test, set a breakpoint in the test or extension code, select [Extension Tests](.vscode/launch.json), and press **F5**.
 
 ## Type-checking and lint
 
@@ -59,7 +61,7 @@ npm run lint
 npm run lint:fix
 ```
 
-`tsconfig.json` is strict (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noPropertyAccessFromIndexSignature`). When adding optional fields to an interface, declare them as `field?: T | undefined` so callers can pass `undefined` explicitly.
+The strict checks in `tsconfig.json` include `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, and `noPropertyAccessFromIndexSignature`. Use `field?: T | undefined` when callers need to pass `undefined` explicitly.
 
 ## Build and package
 
@@ -70,9 +72,9 @@ npm run package:vsix   # clean + build:prod + patch-bump version + vsce package 
 npm run release        # bump version (package.json + package-lock.json), update CHANGELOG, package, commit, tag (scripts/release.mjs)
 ```
 
-`release:patch` / `release:minor` / `release:major` choose the bump type; `release:dry-run` previews without writing.
+To preview a release without changing files, run `npm run release:dry-run`. Choose `release:patch`, `release:minor`, or `release:major` to set the version bump.
 
-The bundle entry points are [src/extension.ts](src/extension.ts) and the live Playwright reporter. Esbuild emits `dist/extension.js` and `dist/specwright-live-reporter.js`, with `vscode` marked external.
+Esbuild bundles [src/extension.ts](src/extension.ts) as `dist/extension.js` and the live Playwright reporter as `dist/specwright-live-reporter.js`. VS Code supplies the external `vscode` module at runtime.
 
 ## Adding a setting
 
@@ -86,18 +88,18 @@ The bundle entry points are [src/extension.ts](src/extension.ts) and the live Pl
 2. Register the handler in [CommandManager.registerCommands()](src/commands/command-manager.ts).
 3. If the command should appear in a menu, add it under the matching `contributes.menus.*` entry.
 
-`CommandManager.registerCommands()` is the single source of truth for what's wired up. If you add a command in package.json but not here, it won't do anything. If you add a handler here without a matching package.json entry, it's unreachable (this is what was wrong with `debugFeature` before: drop the handler or add the package.json entry).
+Check that the command ID in `package.json` matches the one in `CommandManager.registerCommands()`. A menu item needs a registered handler, and users need a way to reach that handler.
 
 ## Style
 
 - No emojis in code, comments, or commit messages unless specifically requested.
-- Comments are for the WHY, not the WHAT. If a comment is restating the code, delete it.
+- Use comments to explain decisions a reader can’t infer from the code.
 - Prefer narrow, focused tests over broad scenarios. Unit tests should not require launching VS Code.
 - When fixing a bug, write a test that fails without the fix.
 
 ## Commit messages
 
-The repo uses [Conventional Commits](https://www.conventionalcommits.org/) via commitlint. Common prefixes:
+Commitlint checks [Conventional Commits](https://www.conventionalcommits.org/). Write the subject in lowercase and choose the prefix that fits your change.
 
 - `feat:` new functionality
 - `fix:` bug fixes

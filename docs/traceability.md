@@ -1,8 +1,8 @@
 # Xray Cloud traceability
 
-> **Experimental: Xray Cloud only.** Specwright can connect an existing `playwright-bdd` workspace to Xray Cloud from inside VS Code. It is suitable for trying the workflow with a Jira/Xray trial tenant, provided your account can access the project you use. Because some actions create or update remote records, use a disposable project for your first evaluation and review each confirmation carefully.
+> **Experimental: Xray Cloud only.** To try Traceability, connect an existing `playwright-bdd` workspace to a Jira/Xray trial tenant from VS Code. Use a disposable project your account can access. Actions that change Jira or Xray ask you to confirm before writing.
 
-Traceability starts with tags in your `.feature` files. Specwright uses them to show mapped and untraced scenarios, sync Xray metadata, run your tests locally, and optionally publish their results. It does not run tests in Jira or Xray; tests always run through your local Playwright setup.
+Open **Traceability** to see which scenarios in your `.feature` files map to Xray tests, sync Xray metadata, and run the scenarios. Tests run through your local Playwright setup. You can publish the completed results to Xray afterward.
 
 To compare acceptance criteria with individual examples, open [Story Explorer and Coverage](features.md#story-explorer-and-coverage). These views also work with Jira alone and with local tags.
 
@@ -12,7 +12,7 @@ Use the bug icon in the Traceability toolbar to open Defects. It remains availab
 
 ## Choose the right action
 
-The guide labels actions by where their effects go.
+Check where an action makes changes before you use it.
 
 | Action | Data boundary | What it does |
 | --- | --- | --- |
@@ -23,21 +23,21 @@ The guide labels actions by where their effects go.
 
 ## Before you begin
 
-You need:
+Before connecting, have the following ready.
 
 - An existing workspace with Specwright and `playwright-bdd` already configured. See [running tests](runs.md) if the project itself is not running yet.
 - An Xray Cloud API client ID and client secret.
 - Your Atlassian site host, such as `example.atlassian.net`, and the Xray API region for that site: `global`, `us`, `eu`, or `au`.
 - Access to the Jira project you intend to read or change. The precise permissions depend on your Jira/Xray configuration.
 
-Jira access is optional but recommended. Add a Jira email and API token when you want Specwright to list accessible projects, search existing executions or plans, or upload attachments to a Jira issue. Xray authentication still uses the Xray client ID and client secret; it does not use your Jira password.
+Add a Jira email and API token if you want to list accessible projects, search existing executions or plans, or attach files to a Jira issue. Xray still authenticates with its own client ID and secret.
 
-Do not put either secret in `settings.json`, `.feature` files, screenshots, or source control. Specwright stores the Xray and optional Jira credential pairs in VS Code Secret Storage. **Disconnect from Xray** removes the stored pairs for the current site; it does not delete any remote tests, executions, or attachments.
+Enter credentials in the connection form. Specwright stores the Xray and optional Jira credential pairs in VS Code Secret Storage. Keep them out of `settings.json`, `.feature` files, screenshots and source control. **Disconnect from Xray** removes both pairs for the current site. Tests, executions and attachments stay in Jira and Xray.
 
 ## Connect to Xray
 
-1. In the Command Palette, run **Specwright: Connect to Xray**. You can also select **Set up Xray** in the disconnected Traceability panel.
-2. Enter the site host, Xray client ID, and client secret. Use a host such as `example.atlassian.net`; a scheme or trailing slash is normalized, but paths and ports are not valid.
+1. Open **Traceability** and choose **Set up Xray**. You can also run **Specwright: Connect to Xray** from the Command Palette.
+2. Enter the site host, Xray client ID and client secret. Use a host such as `example.atlassian.net`. The form accepts a scheme or a trailing slash and normalizes the host. Leave out paths and ports.
 3. Set `playwrightBddRunner.xray.apiRegion` to the region that matches your Xray Cloud tenant. The default is `global`.
 4. Optionally enter both a Jira email and Jira API token. Leave both fields blank if you do not need Jira project discovery, target search, or issue attachments.
 5. Choose **Save & Test Connection**.
@@ -46,21 +46,21 @@ The connection test authenticates with Xray and, when the workspace already cont
 
 Later, use **Specwright: Manage Xray Connection** to update credentials, test the connection, disconnect, or open the relevant settings.
 
-Changing the site setting switches to the credentials saved for that site and uses its own test and Test Set caches. A pending Xray action may close or show a connection error during the switch. Reopen it after the new site appears. If an in-flight write reports an unknown outcome, check the previous site before retrying. Changing only the spelling of the same host, such as adding a trailing slash, keeps the current connection.
+When you change the site, Specwright uses that site's saved credentials, test cache and Test Set cache. If an open action closes or shows a connection error, reopen it after the new site appears. If a write reports an unknown outcome, check the previous site before retrying. Changing the spelling of the same host, such as adding a trailing slash, keeps the current connection.
 
 ![Xray connection setup](../images/setup-xray.png)
 
 ## A safe first pass for a trial
 
-You can evaluate the integration without creating any remote data:
+Try the connection, mapping and local run in a disposable project before creating records in Xray.
 
 1. Connect and test the connection.
 2. Set a disposable project as the default project, or add it to `xray.syncProjectKeys`.
 3. Add a tag for a known existing test, or open the Coverage Board and sync that project.
 4. Link a scenario to an existing test. This writes only the local tag.
-5. Run **Run Locally and Publish…**, inspect the local result summary, then cancel the Publish tab instead of choosing **Publish**.
+5. Choose **Run Locally and Publish…** and inspect the local result summary. Cancel from the Publish tab to leave the results local.
 
-At that point you have tested connection, mapping, local execution, and result capture. Move on to creating remote tests, executions, or attachments only when you are ready for those remote changes.
+After these steps, you can try creating remote tests, executions or attachments in the trial project.
 
 ## Tag scenarios in your feature files
 
@@ -79,13 +79,13 @@ By default:
 - `@TEST_DEMO-123` maps the scenario to the Xray test with key `DEMO-123`.
 - `@REQ_DEMO-9` marks the scenario as covering the requirement key `DEMO-9`.
 
-The prefixes are case-insensitive and keys are normalized to uppercase. A valid key has the usual Jira form, such as `DEMO-123`; project parts may contain letters, digits, underscores, or hyphens. The settings hold the prefix without `@`: use `TEST_`, not `@TEST_`.
+Prefixes are case-insensitive and keys are normalized to uppercase. Use a Jira key such as `DEMO-123`. Project parts can contain letters, digits, underscores or hyphens. Enter `TEST_` for the prefix in settings. Use `@TEST_` when tagging a feature file.
 
 ### Keep mappings one-to-one
 
 Put one test tag directly on the `Scenario`, `Scenario Outline`, or `Examples` block it represents. Specwright warns when one unit has multiple test tags, or when the same test tag is applied to more than one unit. Those mappings are ambiguous for publishing.
 
-A scenario carries one test tag. To use its test in several plans or sets, add the test to a Test Plan or Test Set in Xray instead of adding a second tag. The [Test Set and Test Plan actions](#create-tests-and-containers) on the board can do this too.
+To use a scenario's test in several plans or sets, add that test to each container in Xray or use the board's [Test Set and Test Plan actions](#create-tests-and-containers). Keep one test tag on the scenario.
 
 Scenarios inherit tags from their Feature and Rule. Use a test tag at either scope only when it maps to one executable unit. Place test tags directly on the scenarios or Examples blocks they represent when a Feature or Rule contains several units. Background blocks have no tag scope. To change or remove an inherited mapping, edit the tag on its Feature or Rule.
 
@@ -95,7 +95,7 @@ Changing a local tag updates the local mapping automatically. It does not requir
 
 ## Review mapping and sync remote data
 
-Open the **Specwright** view in the Activity Bar, then open **Traceability**. Its three tabs separate local mapping from remote organization:
+Open **Traceability** from the **Specwright** Activity Bar view. Choose a tab to see local mappings, repository folders or Test Sets.
 
 - **Workspace** shows local mappings, untraced scenarios, available remote tests and run badges. Use **Specwright: Toggle Grouping** to switch between Xray tests and feature files.
 - **Repository** mirrors each synced project's read-only Xray Test Repository folders. A folder preview includes mapped scenarios from that folder and every descendant folder, with duplicates removed. A partial or empty catalogue has no run action.
@@ -110,9 +110,11 @@ Workspace shows:
 
 ![Workspace grouped by feature file with three untraced scenarios, four passes and a failed payment outline](../images/traceability.png)
 
-The panel keeps the last synced snapshot locally. It does not continually poll Xray. When the cache reaches `playwrightBddRunner.xray.cacheTtlMinutes`, it is marked stale; it remains display-only until you run **Specwright: Sync Traceability** again.
+Traceability displays the last synced snapshot. Once it reaches the age set by `playwrightBddRunner.xray.cacheTtlMinutes`, that snapshot is marked stale and stays display-only. Run **Specwright: Sync Traceability** to refresh it.
 
-Repository and Test Set reads use the same project sync scope and offline cache identity as metadata: Xray endpoint, account, and workspace. An ordinary sync intentionally bounds projects and Test Set hydration, and reports omitted projects instead of implying complete coverage. Large membership lists are marked incomplete instead of being presented as exact. Previously cached member details can remain visible after a partial sync, but are marked last-known and incomplete. Choosing **Run Set and publish** refreshes that one Test Set to exact membership before showing confirmation. If refresh fails, is cancelled, remains incomplete, exceeds the supported limit, or resolves to no local scenarios, nothing runs.
+Repository and Test Sets use the same project scope and offline cache as test metadata. The cache is specific to the Xray endpoint, account and workspace. An ordinary sync limits the number of projects and the Test Set details it fetches. It reports omitted projects and marks large membership lists incomplete. Cached member details can stay visible after a partial sync, marked as last known and incomplete.
+
+Choose **Run Set and publish** to check the full membership of one Test Set before confirming the run. The run stops before execution if the refresh fails, is cancelled, remains incomplete, exceeds the supported limit or finds no local scenarios.
 
 Use **Select Projects to Sync** to choose which projects Sync refreshes:
 
@@ -122,13 +124,15 @@ Use **Select Projects to Sync** to choose which projects Sync refreshes:
 
 Run **Specwright: Select Projects to Sync** from the Command Palette, the connection row of the Traceability panel, or **Select projects...** next to **Sync** on the Coverage Board. The picker lists projects your connection can reach, plus those named by your tags, default project, and earlier syncs. The saved selection applies to Sync from the board, panel title, and command palette.
 
-The Coverage Board loads a newly selected project automatically when connected and schedules one quiet, forced project sync after a remote create is confirmed. Both still work under a pinned list: a sync asked for one project by name fetches that project for that run only, and the pinned list stays as written. That post-create sync keeps a newly tagged scenario from remaining **not found on remote** until a manual refresh. **Sync Traceability** remains the on-demand refresh. A remote test is shown as available only after Specwright has completed that project's catalogue sync; an incomplete project catalogue never drives a claim that a test is unlinked. A successful direct lookup can still identify a tagged key that is missing remotely.
+The Coverage Board loads the project you select while connected. After Xray confirms a create, the board also schedules one forced sync of that project in the background. That refresh can resolve a new test tag that would otherwise show **not found on remote** until you sync it. Both actions fetch the named project for that run and keep your saved project list. Use **Sync Traceability** any time you need to refresh manually.
 
-The Mapping toolbar keeps **Sync** available whenever no board mutation or sync is active. Its two columns scroll independently: Untraced is on the left, while Available and Mapped share the right column. Their action rows remain pinned. Available and Mapped can be collapsed, and the board restores those choices after reload.
+The board lists a remote test as available only after the project's catalogue sync finishes. A direct lookup can still confirm that a tagged key is missing from Xray.
+
+In **Mapping**, choose **Sync** when the board is idle. Scroll **Untraced** on the left independently of **Available** and **Mapped** on the right. The action rows stay visible as you scroll. You can collapse **Available** or **Mapped**, and the board remembers those choices across reloads.
 
 ## Use the Coverage Board
 
-Run **Specwright: Open Coverage Board** from the Command Palette or the Traceability panel toolbar. The board remains entirely inside VS Code.
+Select **Open Coverage Board** in the Traceability toolbar. You can also run **Specwright: Open Coverage Board** from the Command Palette.
 
 | Tab | Purpose |
 | --- | --- |
@@ -141,7 +145,7 @@ Use the **View project** selector at the top of the board to choose the project 
 
 If **View project** reports more projects than it can list, choose **All projects** and filter synced coverage by project or issue key. In **Publish**, you can enter a project key directly when it is missing from the suggestions. If the board says its coverage lists are out of date, the latest data could not be shown and row actions stay off until it can. Select **Sync** or change the filter to try again.
 
-The Matrix shows one page of rows at a time. Use its **Prev** and **Next** controls to reach later rows, or use the board search to filter all synced results before paging. A feature file can appear on more than one page; its Matrix group count shows all of the file's matching rows, not only those on the current page.
+In **Matrix**, use **Prev** and **Next** to page through results. Board search filters all synced rows before paging. If a feature spans several pages, its group count still shows all matching rows for that feature.
 
 In Mapping, select **Open story** on a scenario or test card to open that story in the tracker. Scenario tags and synced test coverage provide the keys.
 
@@ -159,20 +163,24 @@ Specwright reuses current Xray coverage for a uniquely mapped test. If a link is
 
 ### Link an existing test
 
-There are two local-linking workflows:
+Use either of these controls to link a local scenario to an existing test.
 
 1. In **Mapping**, drag an untraced scenario onto an available or mapped test. You can also drag an available test onto an untraced scenario.
 2. In the Traceability panel, select **Link Scenario to Test** on the scenario row. The picker can use synced tests and, when available, search Xray for a test.
 
 The picker shows a limited set of suggestions when many tests match. Search by test key or summary to find a specific test, including synced tests outside the initial list. Entering the full issue key puts that match first among the tests, whether it comes from the last sync or a live search.
 
-Confirming an existing test inserts its `@TEST_…` tag into the local feature file. Linking a scenario that already has a test replaces that link. When the scenario carries more than one test tag, Specwright names them and asks before it removes the others; cancelling leaves the file unchanged. A tag above `Feature:` stays. **Unlink** removes only that local test tag, including one separated from the scenario by blank or comment lines. It never removes a tag above `Feature:`, because every scenario in the file inherits it; Specwright reports that and you remove the tag by hand. If saving the file adds a test tag that also applies to the scenario or Examples block, Specwright does not report the change as done; it names the test tags so you can keep one. Neither action edits the remote Xray test.
+Confirm the test to add its `@TEST_…` tag to the feature file. If the scenario already has a test link, the new link replaces it. When the scenario has several test tags, review the tags Specwright lists before confirming removal. Cancel to keep the file as it is.
+
+Use **Unlink** to remove the local test tag, even if blank or comment lines separate it from the scenario. Both actions leave tags above `Feature:` in place because every scenario in the file inherits them. If an inherited tag blocks an unlink, Specwright reports it. Edit the tag by hand. If saving adds a second tag that applies to the same scenario or Examples block, Specwright reports the conflicting tags so you can keep one. It leaves the link unconfirmed. These actions only edit the local file.
 
 Replacing duplicate tags or unlinking also works on comma-joined tags. Specwright removes the separators that go with the removed tags and keeps other tags and comments. If punctuation makes a tag unsafe to replace or remove, Specwright points to the line and leaves the file unchanged. Separate the tags with spaces and move any stray punctuation into a `#` comment before retrying.
 
-Save pending feature edits before linking, unlinking, creating tests or pushing text; Specwright refuses each of these while the file has unsaved changes. If the declaration moved, reopen the picker or repeat the drag from the current scenario row. Creating a test needs a scenario title, because the title names the test. To create a test for a scenario with Examples, start from the outline. The Examples row supports links to existing tests. If Xray created a test and the local link failed, use the reported key to link that test.
+Save pending feature edits before you link, unlink, create tests or push text. If the declaration moved, reopen the picker or drag the current scenario row. Give the scenario a title so Specwright can name the Xray test. For a scenario with Examples, start the create from the outline. An Examples row can link to an existing test. If Xray created a test and the local link failed, use the key Specwright reports to link it.
 
-For an unlinked scenario, the same picker can offer **Create new Xray test from this scenario**. Choose **Create only**, or optionally add the new test to an existing Test Set, Test Plan, or both. Enter exact keys in the same project; Specwright resolves every chosen target before the final confirmation names the project, site, scenario, and targets. Confirmation creates one Cucumber test with the scenario name and current Gherkin, then Specwright inserts the returned `@TEST_…` tag and refreshes its metadata. Cancelling setup or confirmation creates nothing. If Xray creates the test but does not return a key, or the local tag cannot be written, Specwright reports the remote test without claiming it linked the scenario.
+For an unlinked scenario, choose **Create new Xray test from this scenario** when the picker offers it. Choose **Create only** or enter the exact keys for an existing Test Set, Test Plan or both in the same project. Specwright resolves those targets. Check the project, site, scenario and targets in the final confirmation.
+
+Confirm to create one Cucumber test with the scenario's name and current Gherkin. Specwright inserts the returned `@TEST_…` tag and refreshes metadata. Cancel setup or confirmation to stop before creation. If the test is created but Xray returns no usable key, or the tag cannot be saved, Specwright reports the remote test and leaves the scenario unlinked.
 
 ### Create tests and containers
 
@@ -182,11 +190,19 @@ These actions make remote changes and always ask for confirmation:
 - The Test Set and Test Plan icon pairs create a new container or add the selected tests to an existing one. Hover an icon to see its current action and state. A new Test Set defaults to the project and `Test Set` without a member count. Its confirmation still names the selected count, while its success message reports only the created key. Adding to an existing container asks for its exact key, verifies that it is the expected container type in the selected project, and names the key, project, site, and selected count before writing.
 - **Create Execution** creates an empty remote Test Execution in the selected project. It has no results until you publish a run to it later.
 
-Specwright warns that the outcome is unknown when a create response reports both a result and errors, or when a successful HTTP response contains no usable receipt, a key from a different project, or malformed errors. Check the original site before trying again. Look for the issue ID in the warning, or search the project for the name you entered. Keep the operation ID for troubleshooting. A bulk create stops at the uncertain test and keeps the tests it already confirmed. If the connection changes before a confirmed test can be linked, use the reported key and site to recover it after reconnecting.
+If a create reports an unknown outcome, check the original site before trying again. Look for the issue ID in the warning, or search the project for the name you entered. Keep the operation ID for troubleshooting. This warning can follow a response that contains both a result and errors or a successful HTTP response with an unusable receipt, a key from the wrong project or malformed errors.
 
-**Create tests** offers the same optional existing Test Set and Test Plan choices as single-scenario creation. When creation finishes with confirmed outcomes, each chosen target receives one membership request containing the returned issue IDs. An uncertain create stops all membership requests and names the skipped targets, including when earlier tests were confirmed. If Xray refuses a create because of rate limiting, the batch stops, the summary gives the wait when Xray provides one, and the remaining scenarios and membership requests are not attempted. Membership does not wait for sync. An association failure keeps the created tests and local tags and reports the failed target separately. Missing returned IDs are named. Inspect the target before retrying after an unreadable added count or cancellation following dispatch. Cancellation, an unknown membership outcome or a rate-limit refusal stops further association requests and names targets that were not attempted. Specwright never retries creation or membership automatically. Adapters without existing-container support keep the create-only flow.
+A bulk create stops at the first uncertain test and keeps the ones it already confirmed. If the connection changes before Specwright can link a confirmed test, use the reported key and site to recover it after reconnecting.
 
-The separate board actions that create a container or add selected existing tests require every selected test to have a synced remote issue ID. If any selected test cannot be resolved, nothing is written and the message names the tests to sync. After an existing-container update, Specwright reports how many tests Xray says it added. A lower count can mean tests were already members or were not accepted; if Xray does not return a readable count, inspect the target rather than assuming zero. A cancelled or interrupted update may still have reached Xray once it was sent, so inspect the exact target before retrying.
+With **Create tests**, you can also add the new tests to an existing Test Set, Test Plan or both. After confirmed creation, Specwright sends one membership request per target using the returned issue IDs. It tells you if any IDs are missing. Membership requests can start before Sync finishes. Adapters without existing-container support offer create only.
+
+If Xray rate-limits a create or the outcome is uncertain, Specwright stops the batch. It skips the remaining scenarios and all Test Set and Test Plan requests, even for tests already created. The summary names the skipped targets and shows how long to wait if Xray provides a retry time.
+
+If a membership request fails, Specwright keeps the tests and local tags and reports the affected target. Check the target before retrying if the added count was unreadable or you cancelled after dispatch. Cancellation, an unknown outcome or rate limiting stops further memberships, and the summary names the targets that were skipped. Specwright leaves retries to you.
+
+When you create a container from existing tests or add them to one, each selected test needs a synced remote issue ID. If a test cannot be resolved, Specwright names the tests to sync and stops before writing.
+
+After an update, check how many tests Xray says it added. A lower count can mean some tests were already members or were refused. If the count is unreadable, or if the request was sent before a cancellation or interruption, inspect that exact target before trying again.
 
 A cancelled or partially completed bulk create can leave tests that were already created in Xray. If Specwright cannot apply the matching local tag, or saving the file changes the scenario's test tags, the remote test still exists; choose **Show Output** in the summary for the test key and the reason, then link it manually from the feature file or the Coverage Board.
 
@@ -194,19 +210,21 @@ A cancelled or partially completed bulk create can leave tests that were already
 
 On a mapped scenario row in **Mapping**, choose **Push** to replace the remote test's Gherkin with the local scenario text.
 
-This is a remote update. Before writing, Specwright reads the remote test again and compares it with the last synced or refreshed version it has recorded. It refuses to overwrite a remote change it has not seen. If it reports drift, run Sync, review the difference, and decide whether to push again. While a push to a test is running, Specwright refuses a push to the same test from another scenario. Push again when the first one finishes.
+Before writing, Specwright compares the current remote test with the last version it synced or refreshed. If Xray changed in the meantime, Sync and review the difference before deciding whether to push again. If a push is already active for that test, wait for it to finish before trying again from another scenario.
 
 Push is available only for a synced Gherkin-compatible Xray test with a remote issue ID. It is not available for an Examples-block-only mapping, because that mapping does not own a complete scenario body. Sync reads remote text into Specwright's cache; it never overwrites your local `.feature` file.
 
 ## Run locally and publish results
 
-The Traceability view has inline row actions, plus the filter and multi-selection described in [Navigate the panel with the keyboard](#navigate-the-panel-with-the-keyboard). Select a batch of mapped scenario rows, then use **Run and publish** on one selected row. A single row runs one scenario; the Traceability toolbar's **Run All Mapped Scenarios and Publish** runs all mapped scenarios. The Command Palette offers **Run and Publish by Tag Expression**. Specwright runs the batch through your local Playwright configuration, then opens the Publish workflow.
+In **Traceability**, select the mapped scenario rows you want to run, then choose **Run and publish** on one of those rows. For a single scenario, choose the action on its row. To run all mapped scenarios, choose **Run All Mapped Scenarios and Publish** in the Traceability toolbar. For tags, run **Run and Publish by Tag Expression** from the Command Palette. See [Navigate the panel with the keyboard](#navigate-the-panel-with-the-keyboard) for filtering and multi-selection. Specwright runs the selected scenarios locally and opens Publish afterward.
 
-Repository folder and Test Set runs show a confirmation with remote, runnable-local, and remote-only counts. Confirmation seals only the named folder or Test Set identity and the exact mapped local scenarios shown. Remote-only tests never execute locally, and an empty selection is never widened to another scope. After confirmation, these runs use the same preflight, local execution, immutable run artifact, and publish workflow as Workspace runs. Specwright never starts a server-side Xray run.
+For a Repository folder or Test Set, check the counts for remote tests, runnable local scenarios and remote-only tests before confirming. The run is limited to the named folder or set and exactly the mapped local scenarios shown. Remote-only tests stay out of the run. An empty selection runs nothing. After confirmation, you use the same preflight, local run, saved immutable run artifact and Publish workflow as in **Workspace**.
 
-Before running, Specwright checks for unmapped scenarios, invalid or duplicate mappings, and known incompatible Xray test types. You can repair a mapping, run all flagged scenarios locally, or exclude flagged scenarios from the batch. If mappings change during preflight, review the selection and run again. An explicitly excluded or unmapped result is not sent to Xray. If you choose **Run all locally** and later choose Publish, review the publishable-result summary carefully: a result that still has a usable test mapping can remain eligible for publishing. To guarantee a flagged result stays local, exclude it or cancel the batch.
+Review the preflight list for unmapped scenarios, invalid or duplicate mappings, and known incompatible Xray test types. You can fix a mapping, run the flagged scenarios locally or exclude them from the batch. If a mapping changes during preflight, review the selection and run again.
 
-Runs started from the Testing view are recorded too, not only the ones started from **Run Locally and Publish…**. Running at any level there records one run alongside the Traceability badges it updates: a single Examples row, a scenario, a feature node, a tag group, a multi-selection, or the whole view. Debug runs started from the Testing view are recorded on the same path. Specwright keeps the last 10 runs in the workspace and drops older ones.
+Unmapped and explicitly excluded results stay out of Xray. If you chose **Run all locally**, check the Publish summary before confirming. A result can still be eligible if it has a usable mapping. To keep a flagged result out of Xray, exclude it or cancel the batch.
+
+Runs and debug sessions from **Testing** also update the Traceability badges and save one run, whether you select an Examples row, scenario, feature, tag group, several items or the whole view. Specwright keeps the 10 most recent runs in the workspace.
 
 **Specwright: Run All Tests** also records a run. Wait until **Workspace** shows the mapped scenarios before starting the run so Specwright can resolve their test keys.
 
@@ -218,13 +236,13 @@ Use **Specwright: Publish Last Run…** to return to a recorded run. Its dropdow
 
 The Coverage Board's Publish form stays visible even when there are no runs. Publish becomes available when a completed mapped run is ready, and new runs appear without refreshing the board. If you finish a run in another editor, the board updates when you return without taking focus. After publishing or cancelling, choose a run to prepare it again.
 
-What **Run Locally and Publish…** adds is the preflight above. It checks mappings before running and records your exclusions on the run, so its results reach the Publish tab already reconciled. A Testing view run carries no preflight decisions, so read its result summary in the Publish tab before you publish it.
+**Run Locally and Publish…** checks mappings before the run and records your exclusions. Its results arrive in Publish with those decisions applied. For a run from **Testing**, check the Publish summary carefully because the run has no preflight decisions.
 
 In the **Publish** tab:
 
 1. Select the run to publish in the **Run** dropdown.
 2. Choose **Create new execution** or **Add to existing execution**.
-3. For a new execution, provide a project key and summary; you can optionally add a Test Plan key and environments. For an existing execution, enter or search for its key.
+3. For a new execution, enter a project key and summary. You can also add a Test Plan key and environments. For an existing execution, enter or search for its key.
 4. Review the result summary and attachments, then choose **Publish**.
 
 ![The Publish tab shows five mapped scenarios ready for a new execution and excludes the three untraced scenarios in Workspace](../images/publish-xray.png)
@@ -259,7 +277,7 @@ Inside the tree:
 | Ctrl or Cmd with a movement key | Move focus and leave the selection as it is. |
 | Ctrl or Cmd with Space | Add the focused row to the selection, or take it out. |
 
-Those modifiers work with the mouse too: Shift-click selects a range, and Cmd/Ctrl-click toggles one row. A selection holds at most 128 rows, the same number a run confirmation lists, however you build it: extending with Shift stops at the cap, and a Cmd/Ctrl toggle that would pass it is ignored, with the refusal announced to screen readers only. Escape cancels the run confirmation dialog.
+Shift-click selects a range and Cmd/Ctrl-click toggles one row. You can select up to 128 rows with the mouse or keyboard, and the run confirmation lists up to 128. Shift stops extending at the limit. If a Cmd/Ctrl toggle would exceed it, the selection stays as it is and the screen reader announces the refusal. Press Escape to cancel the run confirmation.
 
 ### Evidence and report attachments
 
@@ -273,13 +291,17 @@ Jira credentials are required for issue uploads. If `issue` or `both` is selecte
 
 `playwrightBddRunner.xray.reportGlob` suggests run-level report bundles, such as Playwright HTML reports and trace archives. Chosen run-level files upload to the Jira execution issue after a successful result import. The Publish dialog displays the Jira site's per-file limit, up to 2 GiB. If Jira does not report a usable limit, Specwright uses 5 MiB per file. Both run-level files and evidence routed to the issue follow that limit. Evidence embedded in Xray still has a 5 MiB per-file limit and a 25 MiB total limit.
 
-Rename files that contain Jira's unsupported characters (`\`, `/`, `"`, `%`, `:`, `$`, `?`, and `*`) before attaching them. The dialog marks files it cannot attach. If an optional issue evidence file cannot be prepared for upload, publishing continues and reports the skipped evidence. Use the retry action for refused uploads. It checks the current Jira limit and uploads pending files without repeating the result import. If an upload outcome is unknown, check the Jira issue for the named file. The other pending files remain available to retry. If Jira refuses an upload because of rate limiting, the batch stops and the refused and unsent files stay pending. The message gives the wait when Jira provides one, even if you cancel after Jira refuses the upload.
+Before attaching a file, rename it if its name contains a character Jira does not support (`\`, `/`, `"`, `%`, `:`, `$`, `?`, or `*`). The dialog marks files it cannot attach. If an optional file cannot be prepared for Jira, publishing continues and the summary lists the skipped evidence.
 
-Specwright keeps sealed attachment copies in each workspace's extension storage and prunes copies older than seven days during attachment operations in that workspace. Each workspace can store up to 4 GiB across 100 files, including pending files. Each publish dialog accepts up to 64 choices. If workspace storage is unavailable, you can still publish results and attach the originals directly in Jira. Pending copies saved in global extension storage by an older version may need to be reattached from the originals.
+Use the retry action for refused uploads. It checks the current Jira limit and sends the pending files. If the outcome of one upload is unknown, check the Jira issue for the named file. You can still retry the other pending files. If Jira rate-limits an upload, the batch stops and keeps the refused and unsent files pending. The notice gives the wait if Jira provides it, even if you cancel after the refusal.
 
-When Jira attachments upload, VS Code shows one cancellable notification for the batch. It names the active file, file number, transferred bytes, and overall progress. Specwright verifies each sealed copy before uploading it, then waits for Jira's response before marking the batch complete. The Publish tab mirrors preparation, import, and upload status while its form is busy. Retrying pending files shows the native notification only and never imports the results again.
+Specwright keeps sealed attachment copies in the workspace's extension storage. Attachment operations remove copies older than seven days from that workspace. Storage holds up to 100 files and 4 GiB, including pending files. You can choose up to 64 attachments in one publish dialog.
 
-Attachment sealing currently requires an operating-system no-follow file-open primitive. Windows does not expose the required primitive to this extension, so attachment sealing and upload are unavailable there. Specwright refuses the operation instead of following a link whose target could change during confirmation. Result publishing without attachments remains available.
+If workspace storage is unavailable, publish the results and attach the originals in Jira. Pending copies saved in global extension storage by an older version may need to be attached again from the originals.
+
+During a Jira upload, one cancellable VS Code notification shows the current filename, file number, bytes transferred and overall progress. Specwright verifies the sealed copy before sending each file and waits for Jira's response before marking the batch complete. The Publish tab also shows preparation, import and upload status while the form is busy. A retry shows progress in the notification only and sends pending files without importing the results again.
+
+On Windows, you can publish results without attachments. Attachment sealing and uploads are unavailable there because the extension needs an operating-system file-open primitive that refuses symbolic links. That check prevents an attachment from following a link whose target changes during confirmation.
 
 Only attach material you are permitted to send to Xray or Jira. Test artifacts can contain screenshots, URLs, user data, or other sensitive information.
 
@@ -291,15 +313,15 @@ A Scenario Outline stays Gherkin text when Specwright creates or pushes its Xray
 
 Creating a test from an outline, one at a time or in bulk, creates a single Cucumber-type Xray test. Its Gherkin definition holds the outline as written, including every Examples table and any tagged Examples block.
 
-The text sent is the outline body: its keyword line through its last Examples row. Everything around that body stays behind, including the `Feature:` line, any `Rule:` header, Background steps, and the tag lines above the outline, so the `@TEST_…` tag is not part of the definition either. Trailing blank and comment-only lines are trimmed off the end.
+Specwright sends the outline from its keyword line through its last Examples row. Surrounding `Feature:` and `Rule:` headers, Background steps and tag lines above the outline stay in the feature file, including the `@TEST_…` tag. Specwright trims trailing blank and comment-only lines.
 
-The test as read in Jira is therefore the outline on its own. Keep context that a Jira reader needs inside the outline rather than in a Background.
+Jira readers see the outline on its own. Put any context they need inside the outline.
 
 ### Push an outline
 
-**Push** replaces the whole Gherkin definition of the mapped test with the current outline text, Examples tables included. It is a replacement, not a merge, so a row you deleted locally disappears from the remote test.
+**Push** replaces the mapped test's entire Gherkin definition with the current outline, including its Examples tables. Rows you delete locally disappear from the remote test after a push.
 
-Push refuses to write when the remote test is not one it can safely rewrite. It refuses a test whose type Xray reports as Manual or Generic, so an existing Manual test's dataset is left alone. It refuses a link that points at an individual `Examples:` block instead of a whole outline, and a test with no synced baseline or no remote issue ID. It also refuses when the remote definition changed since the last sync; sync, review the difference, then decide whether to push.
+To push an outline, link it to the whole Xray test and sync a baseline and remote issue ID first. **Push** is unavailable for an individual `Examples:` mapping and for tests Xray reports as Manual or Generic. This protects Manual test datasets. If the remote definition changed since Sync, sync again and review the difference before deciding whether to push.
 
 ### Publish example rows
 
@@ -308,7 +330,9 @@ Each mapped outline or Examples block publishes to its own test key in the execu
 - **Add to existing execution** sends the status for each test key and includes the reported rows' titles, statuses, and durations in the import request. Check the Test Run status for each key in Xray. Xray can accept the append for Cucumber tests and omit individual rows and timings from the Test Run.
 - **Create new execution** sends each row as its own scenario entry in a Cucumber report, named `Outline name (row title)`, and Xray folds those entries into the same test run.
 
-One failing row fails its Xray test run. Specwright uses the source file and row line from the report to find the mapping captured at run start. Rows stay local when their source location cannot be resolved, their scenario unit has several test keys, or their test key belongs to several scenario units. Rows carry the title Playwright reports, normally `Example #1`, `Example #2`, and so on. When adding to an existing execution, each row also carries a synthetic `example` parameter with that title.
+One failing row fails its Xray Test Run. Specwright uses the source file and row line from the report to find the mapping it saved at run start. Results stay local when it cannot resolve the row's location, when a scenario unit has several test keys, or when several units share one test key.
+
+Each row uses the title Playwright reports, usually `Example #1`, `Example #2`, and so on. When you add results to an existing execution, the row also gets a synthetic `example` parameter with that title.
 
 Rerun a batch recorded by an earlier version to capture separate results for its tagged Examples blocks.
 

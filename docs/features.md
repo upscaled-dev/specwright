@@ -1,8 +1,8 @@
 # Author feature files and manage steps
 
-Specwright adds Gherkin authoring tools to `.feature` files and connects them to the `playwright-bdd` step definitions in your workspace. Most features work as you type and update when feature or step files change.
+Open a `.feature` file to write Gherkin and find the matching `playwright-bdd` step definitions in your workspace. Most authoring tools update as you type and when your feature or step files change.
 
-Default step discovery covers `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, and `.cjs` files equally under `features/steps`, `tests/steps`, and `steps`.
+By default, Specwright looks in `features/steps`, `tests/steps`, and `steps` for `.ts`, `.mts`, `.cts`, `.js`, `.mjs`, and `.cjs` files.
 
 ## Write feature files
 
@@ -35,7 +35,7 @@ Run **Format Document** on a `.feature` file to align pipes in step data tables 
 
 ### Missing steps
 
-An unmatched Gherkin step receives a red diagnostic. Choose the lightbulb and select **Create Step Definition** to generate a typed stub for that step. You can also generate definitions for every missing step in the active feature file. The generated stub belongs in a configured step-definition path, so review its location before saving.
+If a step has a red diagnostic, select its lightbulb and choose **Create Step Definition** to generate a typed stub. You can also generate stubs for every missing step in the active feature file. Check that the stub is in a configured step definition path before saving.
 
 ### Ambiguous steps
 
@@ -55,11 +55,13 @@ Use `Cmd+Click` on macOS or `Ctrl+Click` on Windows and Linux to open the matchi
 
 ### Find references and usage counts
 
-From a step definition, use VS Code's **Find All References** to list matching Gherkin steps in the workspace. A `Used N times` CodeLens above a definition opens the same result. Both use `playwrightBddRunner.stepDefinitionPaths` for the workspace folder containing the definition. A file excluded by `playwrightBddRunner.stepDefinitionExcludePaths` has no usage count. `Unused` means Specwright indexed the definition and found no matching steps. Definitions with no matching feature steps receive an information diagnostic when unused-step diagnostics are enabled.
+From a step definition, choose **Find All References** or select the `Used N times` CodeLens to see where that step is used in Gherkin. Both use `playwrightBddRunner.stepDefinitionPaths` for the workspace folder containing the definition.
+
+If the CodeLens says `Unused`, Specwright indexed the definition and found no matching steps. Those definitions also show an information diagnostic if unused-step diagnostics are enabled. Files excluded by `playwrightBddRunner.stepDefinitionExcludePaths` have no usage count.
 
 ### Promote a literal to a parameter
 
-Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step and use the Code Action lightbulb. **Convert … to … parameter** edits the matching definition: the literal in its pattern becomes a Cucumber-expression parameter, and the handler gains an argument for the value:
+Place the cursor on a hard-coded string, integer, or decimal in a Gherkin step and open the Code Action lightbulb. Choose **Convert … to … parameter** to replace the literal in the definition with a Cucumber-expression parameter and give the handler an argument for the value.
 
 | Literal | Parameter |
 | --- | --- |
@@ -73,7 +75,9 @@ The new argument follows the fixtures argument, as in the step definitions Specw
 
 In TypeScript, Specwright skips a conversion that would place the new required argument after an optional argument marked with `?`. A default value still allows a required argument to follow.
 
-The action is not offered for a literal that is already a parameter, optional text or an alternative in the pattern, when the change would alter another captured value, directly after `$` in a template literal, or in a file that does not parse. It also needs an inline handler with a parenthesized parameter list and an argument for each earlier parameter in the pattern. A `function` with no parameters is left alone because Specwright cannot tell whether it receives fixtures. If the pattern uses a custom parameter type, check the edited definition: the type's own expression can capture different text at run time than Specwright expects.
+The action needs a definition file that parses and an inline handler with a parenthesized parameter list. The handler must already take an argument for each earlier parameter in the pattern. A `function` with no parameters is left alone because Specwright cannot tell whether it receives fixtures.
+
+The action is unavailable for existing parameters, optional text, alternatives, literals directly after `$` in a template literal, and changes that would affect another captured value. If the pattern uses a custom parameter type, check the edited definition. Its expression can capture different text at runtime than Specwright expects.
 
 ## Generate step definitions
 
@@ -93,7 +97,9 @@ Choose **Workspace > Overview** in the Specwright sidebar or run **Specwright: O
 
 **Framework health** updates as Step Definitions indexes files. If the index is unavailable, run **Specwright: Refresh Steps Panel**. This also works with the sidebar closed. **Browse Steps** is available when the Step Definitions panel is enabled.
 
-**Latest Test Insights** lists up to three saved runs, including labelled Playwright imports. The pass rate identifies the source and time of the latest saved run and divides passes, including passes on retry, by passed and failed results. Skipped tests do not affect the rate. A fresh checkout, a cancelled or partial run, missing results and an all-skipped run have no pass rate. If a local capture fails, Overview labels previously saved results and hides the rate until the next successful local capture in this session.
+**Latest Test Insights** lists up to three saved runs, including labelled Playwright imports. The pass rate shows the source and time of the latest saved run. It divides passes, including passes on retry, by passed and failed results.
+
+Overview leaves the rate blank on a fresh checkout or for a cancelled, partial or all-skipped run, or when results are missing. If local capture fails, Overview labels the previously saved results and hides the rate until the next successful local capture in the session.
 
 Select the named failure to open its saved evidence in **Defects**. The most recent local failure can come from an earlier run. Opening Overview does not run tests or contact Jira or Xray.
 
@@ -107,7 +113,9 @@ Run **Specwright: Search Jira Project** in a trusted workspace. The panel uses t
 
 If a download fails, the notice names the cause and, for a problem with one record, the issue key. The Specwright log records the same failure kind and key. A scope that passes the [search index limits](../src/impact-analysis/README.md#search-an-offline-jira-project) stops early. Choose a shorter date range.
 
-**Refresh downloaded scope** checks the same project and dates again. If the refresh fails or you cancel it, the last complete snapshot stays searchable and shows **Stale**. If you download a different scope with the same account, the previous snapshot keeps its original project and date range until the replacement succeeds. If the search worker stops, the panel clears the results. Choose **Refresh downloaded scope** to rebuild the index. Closing the panel, changing the saved connection or losing access clears the in-memory index. No project file is saved. To search a file you already have, use the [offline search command](../src/impact-analysis/README.md#search-an-offline-jira-project).
+Choose **Refresh downloaded scope** to check the same project and dates again. If the refresh fails or you cancel it, you can still search the last complete download, marked **Stale**. When you download a different scope with the same account, the earlier project and dates stay visible until the replacement succeeds.
+
+If the search worker stops, results clear. Choose **Refresh downloaded scope** to rebuild them. Closing the panel, changing the saved connection or losing access clears the in-memory index. Specwright saves no project file. To search a file you already have, use the [offline search command](../src/impact-analysis/README.md#search-an-offline-jira-project).
 
 ## Story Explorer and Coverage
 
@@ -159,7 +167,9 @@ And the order is confirmed
 ```
 ````
 
-For story `SHOP-142`, `AC1-`, `AC1 -`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. If the intended tag suffix is the named code `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`. The form and Coverage display the Jira spelling, and existing tags such as `@AC_SHOP-142_01` still map to the same criterion. Keep IDs stable when you reorder or reword the criteria. Duplicate IDs, including different spellings of the same number, are ignored. Built-in parsing skips criteria without an explicit ID. An ID with no text on its line is also skipped unless a Given, When or Then step follows `AC1:` or `AC1-`. The Jira notice lists the skipped IDs. Criteria in Jira task and decision lists can be linked, but their review status stays **Baseline unknown**.
+Keep criterion IDs stable when you reorder or reword the criteria. For story `SHOP-142`, `AC1-`, `AC1 -`, `AC1:`, `AC 1:`, `AC01:`, `AC-1:` and `AC-01:` all use `@AC_SHOP-142_1`. The form and Coverage show the Jira spelling. Existing tags such as `@AC_SHOP-142_01` still map to the same criterion. If you want the named suffix `AC1`, enter `AC-AC1` in the local ID field to add `@AC_SHOP-142_AC1`.
+
+The built-in parser skips missing or duplicate IDs, including different spellings of the same number. It also skips an ID with no text on the same line, unless a Given, When or Then step follows `AC1:` or `AC1-`. Look in the Jira notice for skipped IDs. You can link criteria in Jira task and decision lists. Their review status stays **Baseline unknown**.
 
 If the loaded Jira text has no unique match for a criterion you already tagged, Specwright keeps listing its tests under **Local mapping, no unique match found in Jira** and counts these mappings in the Jira notice. They do not count as Jira criteria and cannot be chosen for new links.
 
@@ -173,15 +183,23 @@ If **Load Jira details** reports missing credentials or HTTP 401, open the Jira 
 
 **Jira story loaded. No explicit criteria matched.** means the story read succeeded. Check the field selected by `playwrightBddRunner.stories.criteriaField` for stable IDs such as `AC1: Title` or `AC-CARD: Title`. If you use subtasks, check the exact issue type name against `playwrightBddRunner.stories.criterionType`.
 
-**Coverage** distinguishes a mapping gap from a mapped test with incomplete evidence. Open a criterion to see its tests. Choose individual examples and select **Run selected**. Selections persist across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
+In **Coverage**, open a criterion to see whether it needs a mapping or has a mapped test with incomplete evidence. Choose individual examples and select **Run selected**. Your selections carry across pages of 50 rows. Changing the search, criterion or story clears them. Select a source to open the exact feature line. A matching failure opens its saved evidence in [Defects](defects.md).
 
 To return from Defects, reopen the view you came from using **Workspace > Story Explorer** or **Workspace > Coverage**. While the panel stays open, you return to the same story, criterion, search and page. Your selection stays in place while discovery, mappings and the Jira connection remain current. **Back** returns to the list. Opening the other view switches to its list.
 
-After you load Jira details, Coverage reports current evidence for each criterion separately from the latest test result. Open the criterion and choose **Review link** beside the scenario or example you checked. The preview shows the Jira criterion, its parent story context and the saved scenario. Choose **Confirm review**, then select the same test and choose **Run selected**. Coverage counts a result after a complete matching run starts later than the review.
+After you load Jira details, Coverage shows current evidence for each criterion alongside the latest test result.
 
-Reload Jira details to check for requirement changes. If the reload fails, previously loaded details and evidence are marked **Stale Jira details**. Reload successfully before confirming a review or saving a criterion link. If Jira denies access, Story Explorer clears the affected details and reviews and shows the local mappings. Review the criterion again when access returns. A changed criterion, its parent context and section headings, or a saved feature change can require a new review. A previous result can still appear for a named scenario at the same source line. An outline example's history applies only to the saved feature version that ran. Criteria without loaded Jira details show local test results.
+1. Open the criterion and choose **Review link** beside the scenario or example you checked.
+2. Read the Jira criterion, its parent story context and the saved scenario in the preview. Choose **Confirm review**.
+3. Select that same test and choose **Run selected**. Coverage counts a result once a matching run has completed and its start time is later than the review.
 
-Coverage requires a complete review preview. When the parent uses both headings and text criteria, Coverage keeps the subtask mappings and shows **Baseline unknown** for them. The story context, criterion and saved scenario each have an 8,000-character limit. The feature file has a 512 KiB and 8,000-line limit. If Coverage cannot show the complete preview, select the scenario source path to inspect the saved feature. Story Explorer remembers up to 500 reviews in the open panel. Closing the panel or changing the Jira connection or story settings clears them.
+Reload Jira details to check for changes. If the reload fails, look for **Stale Jira details** on the loaded details and evidence. Reload successfully before confirming a review or saving a criterion link. If Jira denies access, Story Explorer clears the affected details and reviews and shows the local mappings. Review the criterion again when access returns.
+
+Changes to the criterion, its parent context or section headings, or the saved feature can require a new review. A previous result can still appear for a named scenario at the same source line. An outline example's history applies only to the saved feature version that ran. Criteria without loaded Jira details show local test results.
+
+Coverage needs a complete preview before you can review a link. The story context, criterion and saved scenario each have an 8,000-character limit. Feature files are limited to 512 KiB and 8,000 lines. If the preview is incomplete, select the scenario source path to inspect the saved feature.
+
+For a parent using both headings and text criteria, Coverage keeps the subtask mappings and shows **Baseline unknown** for them. Story Explorer remembers up to 500 reviews while the panel is open. Closing it or changing the Jira connection or story settings clears the reviews.
 
 Results come from retained local runs and must match the saved feature version, scenario and example line. **No result** includes missing, skipped, cancelled, partial and outdated evidence. A cancelled or partial run with a known scope leaves results outside that scope available. After editing a feature, save and rerun the relevant examples. A local run does not publish results to Xray.
 
@@ -191,15 +209,13 @@ If a run is too large to retain or the installed version of Specwright cannot re
 
 ## Steps panel
 
-Open **Step Definitions** in the **Specwright** container in the Activity Bar. The panel is useful when a project has more step definitions than are practical to manage file by file. Right-click a panel header to hide or show panels, or drag a header to reorder or move it with VS Code's other native views.
+Open **Step Definitions** in the **Specwright** Activity Bar to browse step definitions across files. Right-click a panel header to hide or show panels. Drag a header to reorder or move it alongside other VS Code views.
 
-It provides:
-
-- The **By keyword** group, with definitions grouped by `Given`, `When`, and `Then`, including usage counts and unused markers.
-- Unmatched steps grouped by feature file.
-- One-click generation for a single unmatched step or every missing step in a file.
-- **Insert Step…**, which inserts a known step pattern into the active feature file as a snippet.
-- **Export Steps** and **Export All Scenarios**, which write Markdown catalogs for sharing or review.
+- Open **By keyword** to find definitions grouped by `Given`, `When`, and `Then`, with usage counts and unused markers.
+- Browse unmatched steps by feature file.
+- Generate a definition for one unmatched step or every missing step in a file.
+- Choose **Insert Step…** to insert a known pattern as a snippet in the active feature file.
+- Choose **Export Steps** or **Export All Scenarios** to save a Markdown catalog for sharing or review.
 
 Set `playwrightBddRunner.enableStepsPanel` to `false` to hide the panel.
 
@@ -223,7 +239,7 @@ See [Settings](settings.md#compatibility) for the complete list.
 
 ## Xray traceability
 
-The separate **Traceability** panel is for experimental Xray Cloud workflows, including tagged-scenario coverage, sync, the Coverage Board, and local-run publishing. See [Xray traceability](traceability.md) for setup and for a clear explanation of local, read-only, and remote-write actions.
+Open **Traceability** to try the experimental Xray Cloud integration. You can sync test metadata, review coverage for tagged scenarios on the Coverage Board, and publish local run results. See [Xray traceability](traceability.md) for setup and to check which actions change remote records.
 
 ## Next steps
 

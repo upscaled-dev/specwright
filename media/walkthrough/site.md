@@ -1,8 +1,8 @@
 # Site URL and region
 
-Specwright talks to **Jira Xray Cloud**. Point it at your Atlassian site and pick the API region that matches your account.
+Choose **Open Xray Setup** to connect to Jira Xray Cloud.
 
-- **Site host**: your Atlassian host, for example `acme.atlassian.net`. A full URL or trailing slash is fine; Specwright normalizes it.
-- **API region**: **Global**, **US**, **EU**, or **AU**. The same region host is used for authentication, reads, and publishing.
+1. In **Site host**, enter your Atlassian host, such as `acme.atlassian.net`. You can also paste the full URL, with or without a trailing slash.
+2. In **API region**, choose the region for your account. The options are **Global**, **US**, **EU**, and **AU**.
 
-Use **Open Xray Setup** to enter these in the setup panel.
+Specwright uses that region to sign in, read Xray data, and publish results.

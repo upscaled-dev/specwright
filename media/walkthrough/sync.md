@@ -1,11 +1,7 @@
 # Run your first sync
 
-**Sync Traceability** pulls remote metadata, status, and requirement coverage for the tests your scenarios reference, plus the catalog needed to flag orphan tests.
+Choose **Sync Traceability** to load test details, status, and requirement coverage from Xray. Specwright also fetches the test catalog so it can spot tests with no local scenario.
 
-After a sync the **Traceability** tree shows:
+In **Traceability**, look for summaries and status badges beside your mapped tests. Tests without a matching scenario appear as **orphan** tests.
 
-- remote **summaries** on mapped-test rows,
-- normalized **status badges**,
-- **orphan** Xray tests with no local scenario.
-
-Saving an ordinary feature file re-derives the local mapping offline, with no network call. Specwright also schedules one quiet project sync after a confirmed remote create, or when an operation reports that Xray may need reindexing. Run **Sync Traceability** whenever you want an immediate refresh.
+Saving a feature file updates the local mapping offline. Specwright schedules one background sync after Xray confirms a new item or reports that it may need to reindex. Choose **Sync Traceability** whenever you want to refresh immediately.

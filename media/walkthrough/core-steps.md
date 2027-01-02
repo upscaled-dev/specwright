@@ -1,5 +1,5 @@
 # Open Step Definitions
 
-The Step Definitions panel groups definitions by keyword, shows usage counts, and lists unmatched Gherkin steps.
+Open **Step Definitions** to see how often each definition is used. Browse by keyword or look for Gherkin steps that have no match.
 
-An empty panel links directly to **Diagnose workspace** and **Configure step paths**, so the next action stays visible.
+If the panel is empty, choose **Diagnose workspace**. If your steps live in a different folder, choose **Configure step paths**.

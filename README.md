@@ -1,6 +1,6 @@
 <h1 align="center">Specwright</h1>
 
-<p align="center"><strong>Write, run, and investigate Playwright BDD tests in VS Code.</strong></p>
+<p align="center"><strong>Write, run, and debug Playwright tests in VS Code.</strong></p>
 
 <p align="center">
   <a href="https://marketplace.visualstudio.com/items?itemName=upscaled-dev.specwright"><img src="https://img.shields.io/badge/Install-VS%20Code%20Marketplace-blue?logo=visualstudiocode" alt="Install from the VS Code Marketplace"></a>
@@ -14,7 +14,7 @@
   <a href="#support">Support</a>
 </p>
 
-Run one row of a Scenario Outline, follow a Gherkin step to the request it sends, and turn a failed run into a defect report. Specwright uses your existing `playwright-bdd` project.
+Run a single example from a Gherkin table, trace a step to the API request it sends, or turn a failed test into a Jira issue. Specwright works with your existing `playwright-bdd` project. If you write [Playwright tests in TypeScript](#standard-playwright-tests), you can also explore them without Gherkin.
 
 ![Framework Map traces When I submit a payment through its step definition and the pay handler to POST /payments](images/framework-map-payment.gif)
 
@@ -22,19 +22,29 @@ Run one row of a Scenario Outline, follow a Gherkin step to the request it sends
 
 ## Quick start
 
-1. [Install Specwright](https://marketplace.visualstudio.com/items?itemName=upscaled-dev.specwright) or run `code --install-extension upscaled-dev.specwright`.
-2. Open a trusted Node.js project configured for `@playwright/test` and `playwright-bdd`. Check that your usual test command runs a `.feature` file.
-3. Select **Testing** in the Activity Bar. Expand a feature and choose **Run** or **Debug** beside a scenario or an Examples row.
+[Install Specwright](https://marketplace.visualstudio.com/items?itemName=upscaled-dev.specwright) from the Marketplace or run `code --install-extension upscaled-dev.specwright`. VS Code declares `1.99.0` as the minimum version for this extension. See the [compatibility record](docs/compatibility.md) for the versions we test.
 
-To trace a step, open **Specwright BDD → Automation → Framework Map**. Choose **Focus scenario or example** and select **Load tests** if the list is empty. Select **Gherkin → Code**, then a step. Follow the file and line number in the inspector to open its source.
+### Playwright BDD
 
-For standard Playwright, choose **Scan paths → Playwright Test**. Enter a test folder or glob to map direct test declarations, page methods and API requests in a live view. [Follow a Playwright test](docs/framework-map.md#follow-a-playwright-test)
+1. Open a trusted Node.js project with `@playwright/test` and `playwright-bdd` installed. Check that your usual test command runs a `.feature` file.
+2. In the Activity Bar, select **Testing** and expand a feature.
+3. Choose **Run** or **Debug** beside a scenario or a row in an Examples table.
 
-To load standard Playwright TypeScript cases, open **Specwright BDD → Automation → Test Explorer** and click **Load Playwright tests** in the Testing toolbar. Confirm the folder and config in the dialog. [Load standard Playwright tests](docs/runs.md#load-standard-playwright-tests)
+To see what a step does, open **Specwright BDD → Automation → Framework Map** and choose **Focus scenario or example**. If the list is empty, select **Load tests**. Pick a scenario, switch to **Gherkin → Code**, and select a step. Click the file and line number in the inspector to open its definition.
 
-**Monorepos** · Open [Scan paths](docs/framework-map.md#scan-part-of-a-monorepo) to inspect one app with its shared step definitions. Configure several feature globs in [settings](docs/settings.md#execution) to keep Testing and the map in sync across workspace folders.
+### Standard Playwright tests
 
-[Getting started](docs/getting-started.md) covers prerequisites, package managers, and monorepos. VS Code declares `1.99.0` as its minimum host. See the [compatibility record](docs/compatibility.md) for tested versions.
+**Explore the code offline.** In **Framework Map**, choose **Scan paths → Playwright Test** and enter a test folder or glob. [Follow a Playwright test](docs/framework-map.md#follow-a-playwright-test) to see where it uses a fixture, calls a page method, or sends an API request.
+
+**Load tests in VS Code.** Open **Specwright BDD → Automation → Test Explorer** and click **Load Playwright tests** in the Testing toolbar. Review the folder and config before you confirm. Playwright runs your project code during collection. [Check the requirements for loading, running, and debugging TypeScript tests](docs/runs.md#load-standard-playwright-tests).
+
+To try this with a sample project, [open the standard Playwright preview](docs/runs.md#preview-standard-playwright-from-this-repository).
+
+### Monorepos
+
+Use [Scan paths](docs/framework-map.md#scan-part-of-a-monorepo) to explore one app and its shared steps. To include features from several folders in both Testing and Framework Map, add their globs in [Settings](docs/settings.md#execution).
+
+The [getting started guide](docs/getting-started.md) covers project setup, package managers, and monorepos.
 
 ## Guides and demos
 
@@ -48,7 +58,7 @@ To load standard Playwright TypeScript cases, open **Specwright BDD → Automati
 
 ![Run Example above line 17 runs only the Visa row](images/running_example.gif)
 
-Choose **Run Example** above the Visa row on line 17. [Run a whole feature](images/running_feature_code_lens.gif) · [Running and debugging guide](docs/runs.md)
+Choose **Run Example** above the Visa row on line 17 to run just that row. You can also [run a whole feature](images/running_feature_code_lens.gif). See [Run and debug tests](docs/runs.md) for more options.
 
 ### Group tests by tag or file
 
@@ -60,7 +70,7 @@ Right-click a Specwright test in **Testing** and choose **Group tests by** to ch
 
 ![Story Explorer links Review a card payment to SHOP-142 after previewing the tags, then shows the linked scenario](images/story-link.gif)
 
-In **Workspace → Story Explorer**, open a story, using search if needed. Choose **Link to story**, select a scenario, and review the proposed tags. **Save link** updates the local feature file. Connect Jira Cloud to load acceptance criteria. [Stories and coverage guide](docs/features.md#story-explorer-and-coverage)
+In **Workspace → Story Explorer**, find and open a story. Choose **Link to story**, select a scenario, and review the proposed tags. Click **Save link** to update your local feature file. To load acceptance criteria, connect Jira Cloud. [Learn how story coverage works](docs/features.md#story-explorer-and-coverage).
 
 ### Experimental features
 
@@ -76,17 +86,17 @@ Open **Traceability** with Xray enabled to check coverage and publish selected r
 
 ## Roadmap
 
-These are proposed directions. The [release notes](CHANGELOG.md) describe what has shipped.
+Here’s what we’re considering next. See the [release notes](CHANGELOG.md) for what’s available today.
 
 - **Test execution** · Group tests for a run, preview tag edits before changing feature files, and optionally create or update Xray Test Sets and Test Plans.
 - **AI integration** · Let approved agents explain coverage, run selected examples, and draft defects from the evidence you review. Require confirmation before writing to Jira.
-- **Standard Playwright** · Extend live mapping for Playwright Test to cover custom fixtures and hooks. [Current Playwright Test workflow](docs/framework-map.md#follow-a-playwright-test)
+- **Standard Playwright** · Map more kinds of custom fixtures and hooks. [Current Playwright Test workflow](docs/framework-map.md#follow-a-playwright-test)
 
 ## Support
 
-For setup or discovery issues, start with [Settings](docs/settings.md) or [Troubleshooting](docs/troubleshooting.md). If you report an issue, use **Specwright: Open Support Snapshot** to preview redacted diagnostics before you choose **Copy Snapshot**. [Report an issue](https://github.com/upscaled-dev/specwright/issues)
+If tests are missing, check [Settings](docs/settings.md) and [Troubleshooting](docs/troubleshooting.md). Before you [report an issue](https://github.com/upscaled-dev/specwright/issues), run **Specwright: Open Support Snapshot**. Review the redacted diagnostics, then choose **Copy Snapshot** if you want to share them.
 
-With Cucumber (Gherkin) Full Support installed, automatic compatibility mode turns off Specwright's overlapping step completions and unused-step diagnostics. [Compatibility settings](docs/settings.md#compatibility)
+If you also use Cucumber (Gherkin) Full Support, automatic compatibility mode turns off overlapping step completions and unused-step diagnostics in Specwright. [Adjust compatibility settings](docs/settings.md#compatibility).
 
 [Contributing](CONTRIBUTING.md) · [Development guide](docs/development.md) · [Buy me a coffee](https://buymeacoffee.com/upscaled.dev)
 

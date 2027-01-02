@@ -1,8 +1,5 @@
 # Diagnose workspace readiness
 
-Specwright checks two independent capability groups:
+Choose **Diagnose workspace** before your first run. Specwright checks your feature files, step definitions, and step paths. It also checks the active test runner and shows any problems the runner reports.
 
-- the project, including feature files, step definitions, and configured step paths;
-- the active execution provider and any diagnostics it reports.
-
-Run **Diagnose workspace** first. A compatible project can continue directly to Testing without opening Settings.
+If both checks pass, open **Testing**. You can leave Settings as they are.

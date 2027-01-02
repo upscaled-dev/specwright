@@ -13,37 +13,78 @@ npm run lint
 npm run build              # clean + compile + bundle
 ```
 
-The `tsc` commands use the native TypeScript 7 compiler through the `@typescript/native` npm alias. ESLint still imports the TypeScript 6 compiler API through the `typescript` alias for `@typescript/typescript6`; its separate CLI is `tsc6`. Keep both aliases until API-dependent tools support the native compiler. This follows [Microsoft's side-by-side migration guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-60).
+This repository uses two TypeScript versions. `tsc` runs the native TypeScript 7 compiler through the `@typescript/native` npm alias. ESLint needs the TypeScript 6 compiler API, so `typescript` points to `@typescript/typescript6`. Its CLI is `tsc6`. Keep both aliases until the tools that use the API support the native compiler. See [Microsoft’s side-by-side migration guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-60).
 
-When changing the compiler, check all four TypeScript projects and compile the integration runner before native tests. Exercise both `watch:tsc` and `watch:webview`: observe a clean compilation, introduce a deliberate type error, and observe recovery after correcting it. Use compiler output to detect completion. Verify the emitted integration tests on both pinned VS Code hosts, along with lint, coverage, production bundling, and installed VSIX behavior.
+### Check a compiler upgrade
 
-Unit tests use [Vitest](https://vitest.dev/) 5 with the matching V8 coverage provider and the ESM configuration [vitest.config.mts](../vitest.config.mts). A minimal stub of the `vscode` module lives under [src/test/__mocks__/vscode.ts](../src/test/__mocks__/vscode.ts). Tests that need real VS Code APIs (`TestController`, `TestItem` trees, run-profile registration) run via `npm run test:integration`, which launches a real VS Code instance against a fixture workspace under [src/test/integration/fixtures/workspace/](../src/test/integration/fixtures/workspace/). See [CONTRIBUTING.md](../CONTRIBUTING.md#integration-tests) for details.
+1. Type-check all four TypeScript projects and compile the integration runner.
+2. Run `watch:tsc` and `watch:webview`. In each, start with a clean build, introduce a type error, then fix it. Wait for the compiler to report each result.
+3. Run the compiled integration tests on both pinned VS Code versions. Check lint, coverage, the production bundle, and the installed VSIX.
 
-When changing the unit-test runner, first run the installed BDD outline targeting and retry/Debug cases in `test-provider-outline-targeting.test.ts`. In watch mode, observe a passing test, a deliberate failure, and recovery after correcting it. Compare the reported coverage file inventory, including unexecuted runtime files, and prove that a run below the configured floors exits with failure. Coverage policy changes require an explicit compatibility decision.
+### Choose the right test
 
-Coverage enforces 95% floors for statements, branches, functions, and lines across the existing source scope, including unexecuted files. Browser client tests use source maps from the same Vite-transformed modules as the coverage provider so bundled execution counts against the original TypeScript. Keep source-level coverage tests distinct from production-bundle producer-to-consumer acceptance tests.
+[Vitest](https://vitest.dev/) 5 and its matching V8 coverage provider use [vitest.config.mts](../vitest.config.mts). Unit tests import a [stub of the VS Code API](../src/test/__mocks__/vscode.ts). For real `TestController` behavior, `TestItem` trees, or run profiles, use `npm run test:integration`. It launches VS Code with a [fixture workspace](../src/test/integration/fixtures/workspace/). See [Integration tests](../CONTRIBUTING.md#integration-tests).
 
-Browser-client tests use jsdom 30 on the pinned development Node runtime. When updating it, first run `webview-client.test.ts`, `traceability-view-client.test.ts`, `defects-client.test.ts` and `xray-setup-client.test.ts` with their populated bundled rendering and keyboard/focus checks. Then run the consumers of `helpers/board-panel-driver.ts` to cover real host-to-client actions. Keep the existing assertions and accessibility checks intact. Follow with the complete gate and production bundle comparison.
+When upgrading the test runner, start with the installed BDD outline, retry, and Debug cases in `test-provider-outline-targeting.test.ts`. Check that watch mode reports a pass, detects a deliberate failure, and recovers when you fix it. Compare the files in the coverage report, including runtime files that no test executed. Confirm that a run below the thresholds fails. Any change to coverage policy needs an explicit compatibility decision.
 
-Before implementing story navigation, establish whether the destination is a local feature scenario or a tracker requirement. Verify a named destination through actual source data, bundled rendering, and the host action. For a remote story, begin with the remote response and sync it through the real source client and adapter. An installed package or version alone does not prove behavior in the user's active window; keep the reported case open until that behavior is observed.
+Coverage must reach 95% for each of statements, branches, functions, and lines. Files in scope count even when no test runs them. Browser tests use source maps from the same Vite transforms as the coverage provider, so the report credits the original TypeScript. Test the production bundle separately, from the action that produces the data through to what users see.
 
-For Publish visibility changes, select the Coverage Board's Publish tab with no publishable runs and assert that the complete form is visible with an empty run list and disabled Publish action. Seal a real mapped run and assert its dated run label and enabled Publish action in the bundled client without refresh or navigation. Hold attachment preparation at a controlled promise, seal another run, then release preparation and assert that the first rendered dropdown includes and selects the new run. Keep the form visible during preparation, publishing, cancellation, and settlement; disable Publish until the host acknowledges a live run selection. Hold the board rebuild after settlement and exercise each new-form trigger: completing another run, choosing an offered run, and reactivating Publish. Each must prepare the form after the previous command retires, provided Publish is still active and idle. Completing a run with another board tab or editor active must preserve that focus; returning to a retained Publish tab must show the run without another tab click. Confirm no import occurs before the user confirms, and preserve an active import's busy state and retry selection. Captured host messages alone do not prove these outcomes. The board toolbar presents Select projects before Sync so project selection precedes fetching results.
+Browser tests use jsdom 30 with the pinned Node version. After a jsdom update, check the bundled views with populated data, including keyboard navigation and focus. Start with `webview-client.test.ts`, `traceability-view-client.test.ts`, `defects-client.test.ts`, and `xray-setup-client.test.ts`. Then run the tests that use `helpers/board-panel-driver.ts` to exercise host actions. Keep the accessibility checks and other assertions intact. Finish with the full suite and a production bundle comparison.
 
-For sync-selection changes, accept project checkboxes through the picker, persist and reload the setting, and run ordinary Sync through the real adapter and bundled board client. Assert the checked project's named result and outgoing requests. Include unchecked projects in the board view, local tags, prior catalogue, and directory; none may be fetched by ordinary Sync. Also prove that accepting unchanged checkmarks saves the selection, and clearing all boxes makes no remote reads or misleading success report based on cached tests. A resolver-only assertion or captured settings write is supporting evidence, not acceptance.
+### Check navigation and publishing
 
-The native test harness uses test-electron 3 on the pinned development Node runtime. For runner upgrades, exercise a fresh download through `downloadAndUnzipVSCode` with an empty external `cachePath`, then reuse that cache. Run both pinned VS Code hosts with `SPECWRIGHT_PROGRESS_UI=1` and install the produced VSIX into clean profiles on both hosts. Keep the named result, rendered progress, actual Debug, and fixture-discovery assertions intact.
+When a story link changes, first identify its destination. Is it a scenario in a local feature file or a requirement in the tracker? Follow a named example from its source through the bundled view and the action that opens it. For a remote story, start with the remote response and sync it through the real client and adapter. Check the result in the user’s active window before closing the issue. An installed version alone can’t tell you which code that window is running.
 
-VS Code declarations may resolve above the declared `^1.99.0` floor. VSCE validates the declared range against `engines.vscode`; it does not limit the APIs exposed by installed typings. When refreshing those declarations, type-check all four projects and exercise actual API behavior on both pinned hosts. New API calls must remain compatible with the minimum host.
+For changes to **Publish**, open the Coverage Board and check these cases in the bundled view. The toolbar should show **Select projects** before **Sync**.
+
+- **No runs.** The full form stays visible, the run list is empty, and Publish is disabled.
+- **First run.** Complete a real mapped run. Its dated label appears and Publish becomes available without refreshing or navigating away.
+- **Run finishes during attachment preparation.** Pause preparation with a controlled promise, complete another run, then release the promise. The first dropdown you see should include and select the new run.
+- **Busy form.** Keep the form visible during preparation, publishing, cancellation, and cleanup. Publish stays disabled until the host acknowledges a live run selection. Nothing imports before confirmation. An active import keeps its busy state and retry selection.
+- **Board rebuild.** Hold the rebuild after publishing finishes. Try completing another run, choosing an offered run, and reopening Publish separately. Each action should prepare the form once the previous command ends, provided Publish is still active and idle.
+- **Focus.** Finish a run while another tab or editor is active. Focus should stay there. When you return to the retained Publish tab, the new run should already be visible.
+
+Check the controls and results themselves. A log of host messages can’t show whether the form worked.
+
+For project selection, check a project in the picker, save, reload the setting, and run **Sync** with the real adapter and bundled board. Check the outgoing requests and a named result for the selected project. Include unchecked projects in the board, local tags, previous catalog, and directory. Ordinary Sync must skip all of them.
+
+Accept the same checkmarks again and verify that they’re saved. Clear all boxes and confirm that Sync makes no remote requests and reports no success based on cached tests. Check the result on the board as well as the saved setting.
+
+### Check the extension host
+
+The native harness uses test-electron 3 on the pinned development version of Node. When upgrading, call `downloadAndUnzipVSCode` with an empty external `cachePath` and then repeat with the populated cache. Run both pinned VS Code versions with `SPECWRIGHT_PROGRESS_UI=1`. Install the VSIX in a clean profile on each. Verify the named result, visible progress, Debug session, and fixture discovery.
+
+The installed VS Code typings can expose APIs newer than `^1.99.0`. VSCE checks the declared range against `engines.vscode`. When updating declarations, type-check all four projects and exercise the APIs on both pinned versions, including the minimum supported host.
 
 Changes to executable resolution need a real Extension Host test on Windows, macOS, and Linux. Put a temporary fixture beneath the checkout when it needs the checkout's installed dependency, so normal package resolution can find the parent `node_modules` without a temp-to-checkout junction. Run the configured command through the production command runner and assert its generated output.
 
-For Xray snapshot boundary changes, run the populated catalogue case in `traceability-view-client.test.ts`. Its GraphQL pages contain 3,000 rich tests, cross the validated adapter and cached organization, and must render the empty `SHOP-300` beside the populated `SHOP-301` set and `Smoke` repository folder in the bundled client. The empty set must say `No tests`, expose open and copy but no expand button or run control, and retain its stale generated count only in the hover text. Expanding `SHOP-301` must show a real member. The same case then syncs two retained Test Sets with 9,998 cached members each and a new set, validates that live and persisted organization snapshots share the 20,000-item bound, and shows `SHOP-302` with incomplete cached membership and a truncated project in the bundled tree. Cover complete empty, complete populated, and incomplete Test Sets. Membership facts or incomplete status must precede any inline summary. An exact legacy generated summary such as `APEX Test Set (2 tests)` stays searchable in the tooltip. Arbitrary custom summaries stay inline. Run the `webview-client.test.ts` All Projects case too: it syncs 30,000 rich tests and more than 20,000 explicit keys across three projects, crosses the validated boundary, and must render the named `SHOP-10000` test when the board filters the full catalogue. Its Matrix page controls must reach later rows. The Xray adapter contract test checks explicit key scopes and verified absences beyond 20,000, including an empty test map. A count of passing contract tests alone does not prove the rendered path.
+### Check large Xray catalogs
+
+Run the populated catalog case in `traceability-view-client.test.ts`. The test sends 3,000 detailed tests through GraphQL, the adapter, and the cached project structure. In the bundled view, look for the `Smoke` repository folder and check all three Test Set states.
+
+| Test Set | What to check |
+| --- | --- |
+| `SHOP-300` (empty) | The row says `No tests`. You can open it and copy the key. There’s no expand button or run control. The old generated count appears only on hover. |
+| `SHOP-301` (populated) | Expand the set and check that a real member appears. |
+| `SHOP-302` (incomplete) | After syncing two retained sets with 9,998 cached members each and a new set, the tree shows incomplete membership and a truncated project. Both the live and saved snapshots must respect the 20,000-item limit. |
+
+Show the membership count or incomplete status before any inline summary. Keep custom summaries inline. An exact legacy summary such as `APEX Test Set (2 tests)` stays searchable in the tooltip.
+
+Run the All Projects case in `webview-client.test.ts` too. It syncs 30,000 detailed tests and over 20,000 explicit keys across three projects. Filter the full catalog on the board, find `SHOP-10000`, and use the Matrix page controls to reach later rows. The Xray adapter contract also checks explicit key scopes and verified absences beyond 20,000, including an empty test map. Verify the rendered results separately.
 
 ### Editor layout acceptance
 
-From Specwright's visible views and controls, open Workspace Overview, Story Explorer, Impact Analysis, Framework Map, Defects, Test Insights, Connections, Coverage Board, and Xray setup. Open Jira Project Search with **Specwright: Search Jira Project**. Use a workspace with saved runs, mapped scenarios, and named local failures. Resize the editor from a wide group into a narrow split. The headers and main content should align to the same 16px gutters, reducing to 12px at 600px and below. At wide sizes, inspect both edges of the content to catch a leftover maximum page width. At narrow sizes, check that the page does not scroll sideways and that tables and diagrams can be scrolled in their own regions. Check that setup fields and dialogs remain readable, including the Framework Map picker and Coverage Board tabs.
+Use a workspace with saved runs, mapped scenarios, and named local failures. From Specwright’s views, open Workspace Overview, Story Explorer, Impact Analysis, Framework Map, Defects, Test Insights, Connections, Coverage Board, and Xray setup. Open Jira Project Search with **Specwright: Search Jira Project**.
 
-In populated Test Insights, filter to one case with a long unbroken name and check that its details wrap. Check that a long selected run title stays inside its summary card. With the period above the report result limit, choose one run and check that the picker fits the narrow editor. Choose **Save HTML** and open the saved report. Repeat the width checks, then choose **Print / PDF** in the report and confirm the named case and charts appear within the print page. The chart axis labels should stay on one line on screen and in print. Record any installed editor layout or export path that the browser checks do not exercise.
+Resize each editor from a wide group to a narrow split.
+
+- Check both edges of the wide view for a leftover maximum width. Headers and content should share 16px gutters.
+- At 600px and below, the gutters shrink to 12px. Tables and diagrams can scroll inside their own regions. The page itself shouldn’t scroll sideways.
+- Check that you can read setup fields and dialogs, including the Framework Map picker and Coverage Board tabs.
+
+In Test Insights, filter to a case with a long, unbroken name. Check that the details wrap and a long run title fits inside its summary card. Choose a period that exceeds the report result limit, then select one run. Check that the picker fits the narrow editor.
+
+Choose **Save HTML**, open the saved report, and repeat the width checks. Choose **Print / PDF** and verify that the named case and charts fit the printed page. Axis labels should stay on one line both on screen and in print. Record any layout or export path you couldn’t check in the installed editor through the browser tests.
 
 With Chromium installed, run `SPECWRIGHT_BROWSER_LAYOUT_ACCEPTANCE=1 npm test -- src/test/unit/webview-client.test.ts src/test/unit/test-insights-client.test.ts --testTimeout 20000` to check a populated Coverage Board and the HTML and print exports. Run `SPECWRIGHT_BROWSER_DEFECTS_ACCEPTANCE=1 npm test -- src/test/unit/defects-client.test.ts --testTimeout 20000` for Defects. Set `SPECWRIGHT_CHANNEL=chrome` to use Google Chrome.
 
@@ -51,7 +92,15 @@ For Test Insights charts, import reports with consecutive identical values and a
 
 ### Defects acceptance
 
-For **Verify fix**, start with a Jira issue linked to a recorded failed example. Click the actual control, observe that only the saved example executes, and assert the completed comparison in the webview. Change the Playwright project and environment and check their visible change labels. Replace an original evidence file and check that it is marked unavailable. Repeat with no local failure history and check the explicit unavailable-baseline message. Cancel after the test has started, then verify that a subsequent run is admitted and completes. Jira status must remain unchanged. A simulated gateway or an injected verification message cannot establish these outcomes.
+Start with a Jira issue linked to a recorded failed example. Leave the Jira status unchanged throughout these checks.
+
+1. Click **Verify fix**. Confirm that only the saved example runs and that the webview shows the completed comparison.
+2. Change the Playwright project and environment. Check the labels that describe both changes.
+3. Replace an original evidence file. The view should mark it unavailable.
+4. Repeat with no local failure history. Look for the message that says the baseline is unavailable.
+5. Cancel after the test starts. Confirm that you can start and finish another run.
+
+Use the real gateway and the comparison it produces. Simulating the gateway or injecting a verification message skips part of this workflow.
 
 Run the focused tests with `npm test -- src/test/unit/defect`. The [bundled editor tests](../src/test/unit/defects-client.test.ts) exercise the path from Playwright results through local history and the webview protocol. The [tracking tests](../src/test/unit/defect-tracking.test.ts) cover Jira responses, case matching, cache isolation and interrupted requests.
 
@@ -92,7 +141,12 @@ For upload progress, run `attachment-progress.test.ts` with `SPECWRIGHT_PROGRESS
 
 ### Windows cancellation acceptance
 
-A change to Windows cancellation is accepted only after the native integration tests `cooperatively cancels the populated Playwright fixture and admits the next named run` and `cancels an owned tree through the gateway and admits the next named command` pass on Windows with the built-in Windows PowerShell 5.1. The Playwright test starts the installed CLI with a populated resource fixture, cancels through the execution gateway, observes fixture teardown and worker exit, then passes a second named test through the same gateway and admission owner. The generic command test confirms parent and child identities are gone before the next command prints `fresh execution completed`. A process-table probe or a separate manual `taskkill` does not count. If these tests cannot run on your host, Windows acceptance stays open. Also repeat Stop followed by Run in an affected workspace and confirm the selected test runs without an admission-blocked message.
+On Windows with built-in Windows PowerShell 5.1, run both native integration tests below. A process-table query or a manual `taskkill` can help with diagnosis, but you need both tests to pass before accepting a cancellation change.
+
+- `cooperatively cancels the populated Playwright fixture and admits the next named run` starts the installed CLI with a populated resource fixture. It cancels through the execution gateway, observes fixture teardown and worker exit, then runs a second named test through the same gateway and admission owner.
+- `cancels an owned tree through the gateway and admits the next named command` checks that both parent and child have exited before the next command prints `fresh execution completed`.
+
+In the affected workspace, choose **Stop**, then **Run**. Confirm that the selected test runs without a message saying execution is blocked. If you can’t run the native tests on Windows, leave this check open.
 
 The required Playwright fixture test needs no downloaded browser. To also prove browser cleanup, install the project's Playwright Chromium browser, set `SPECWRIGHT_BROWSER_CANCELLATION_ACCEPTANCE=1`, and run `npx vitest run src/test/unit/playwright-cli-cancellation.test.ts`. This opt-in test populates a real page, observes fixture teardown and worker exit after Stop, then passes a second named browser test through the same gateway. Browser acceptance requires this test to run on the affected platform; a skipped opt-in test is not evidence of browser cleanup.
 
@@ -102,9 +156,28 @@ For an outline completion report, run a populated outline through installed bddg
 
 For retry status projection, run `retry-outline-state.test.ts` in the native Extension Host with installed bddgen and Playwright. Its three populated rows include two timed-out first attempts that pass on retry. Read VS Code's completed, current-run Test Results record and assert that all three row states and the outline state are passed. A provider status cache or a mock `TestRun.passed` call does not prove the visible icons changed; VS Code rejects a failed-to-passed terminal update within one run. Keep true final failures and cancellation visible as failures.
 
-For run progress and retry presentation, also run `progress-stages.test.ts` with `SPECWRIGHT_PROGRESS_UI=1`. The integration runner opens a loopback workbench inspection port, and the test reads the rendered status bar and notification through Playwright. Hold preparation, generation, retry execution, teardown, and process completion after the final reporter end at controlled fixture gates; assert the observed stage before releasing each gate. The final gate must render `Finishing run` in both the status bar and editor notification while the run remains active. A finishing line in saved output alone does not prove that the stage was visible. Reaching the logical total during a held retry or teardown must leave the run active. Exercise Testing and editor entry points, read the built-in Test Results output document for the named stage and retry messages, and verify a subsequent run. Include two outlines without placeholders in their titles so both produce `Example #1`; assert that each retry message names its enclosing outline. Distinct substituted row titles alone do not prove outline identity. Extend `retry-outline-state.test.ts` to assert the actual named result summaries: only rows that needed a retry say `Passed on attempt 2`. Without the UI inspection flag, native output/state assertions are supporting evidence only for the rendered progress surfaces. An unobserved surface remains an open acceptance check.
+### Check progress and retries
 
-For a natural-completion timeout with a whole outline, set `SPECWRIGHT_BROWSER_OUTLINE_ACCEPTANCE=1` and run the named browser-video test in `test-provider-outline-targeting.test.ts` (set `SPECWRIGHT_CHANNEL=chrome` for Chrome). That supporting fixture runs two populated rows through the provider, gateway, executor, live reporter, and final JSON report, then starts a second full Run immediately, before its direct CLI comparison. The reported Windows discrepancy is that Specwright's text output appears to show passing rows while the Test Run icons show timeouts and the run stays active. Confirm that the text belongs to the current Run, then distinguish live row output from the final Playwright summary, current-run JSON statuses, CLI exit, `TestRun.end()`, and gateway release. Compare one worker with the same multiple-worker count and video setting used in the affected Run, and compare the exact selected tests and command in a terminal. On the same current build, compare the package-runner command with an explicit `node` command for the same installed Playwright CLI, keeping the selected generated lines, reporter configuration, AbortSignal, and Windows process-identity probe unchanged. Historical runner comparisons and macOS passes support diagnosis but do not close the affected-Windows path.
+Run `progress-stages.test.ts` with `SPECWRIGHT_PROGRESS_UI=1`. The integration runner opens a loopback inspection port so Playwright can read the workbench status bar and notification.
+
+1. Pause the fixture at preparation, generation, retry execution, teardown, and process completion after the final reporter event. Read each stage before letting the fixture continue.
+2. At the last pause, check that both the status bar and the editor notification show `Finishing run`. The run must stay active even if a retry or teardown has reached the logical total.
+3. Start runs from both Testing and the editor. Open the built-in Test Results output document, check the named stages and retry messages, then start another run.
+4. Give two outlines titles without placeholders so each has an `Example #1`. Verify that the retry messages name the right outline. Distinct row titles won’t catch this mix-up.
+5. In `retry-outline-state.test.ts`, check the actual summaries. Only rows that needed a retry should say `Passed on attempt 2`.
+
+Saved output and state assertions can’t tell you whether a progress message appeared on screen. Leave any view you didn’t observe open for verification.
+
+### Investigate an outline that stays active
+
+On Windows, a whole outline can appear to pass in text output while Test Run icons show timeouts and the run stays active. First confirm the text belongs to this run. Compare the live row output with the final Playwright summary, JSON statuses for this run, CLI exit, `TestRun.end()`, and release of the execution gateway.
+
+Set `SPECWRIGHT_BROWSER_OUTLINE_ACCEPTANCE=1` and run the named browser-video test in `test-provider-outline-targeting.test.ts`. For Chrome, also set `SPECWRIGHT_CHANNEL=chrome`. The fixture runs two populated rows through the provider, gateway, executor, live reporter, and final JSON report. It immediately starts a second full Run before comparing with the CLI.
+
+- Compare one worker with the worker count used in the affected run. Keep the original video setting and try the exact selection and command in a terminal.
+- On the same build, compare the package runner with an explicit `node` command for the same installed Playwright CLI. Keep the generated lines, reporter configuration, AbortSignal, and Windows process identity check unchanged.
+
+Older comparisons and macOS results can help narrow down the cause. Verify the fix on the affected Windows setup.
 
 For Debug retry policy, pass the executor's structured `startDebugging` arguments to installed Playwright against a named failing-then-passing outline with project retries enabled. Debug must execute one failed attempt; ordinary Run must retry and pass. Confirm breakpoint behavior in a native Extension Host separately, since a captured launch does not exercise VS Code's JavaScript debugger.
 
@@ -122,7 +195,9 @@ The release script bumps `package.json` and `package-lock.json` together, update
 
 The installed VSIX smoke test opens **Specwright > Test Explorer > Load Playwright tests** and follows a read-only catalog case to its TypeScript source. It runs a selected case on supported hosts and checks that the case appears as read-only elsewhere.
 
-The release artifact set contains the VSIX, its checksum, a CycloneDX SBOM, and a manifest with a `components` array. The manifest binds the source commit, component version, VSIX digest, and SBOM digest. The current component is the VS Code extension; future Core Service and execution-provider packages can add components without changing the manifest shape. Candidate and promoted artifact sets are retained for 90 days. Production source maps are excluded from the VSIX and retained as a separate CI artifact for 30 days. Restrict workflow-artifact access as part of the repository's release permissions.
+A release includes the VSIX, its checksum, a CycloneDX SBOM, and a manifest. The manifest’s `components` array ties each version to the source commit and the VSIX and SBOM digests. Today the extension is the only component. The same format can accommodate a Core Service or execution provider later.
+
+CI keeps candidate and promoted files for 90 days. It stores production source maps separately for 30 days and excludes them from the VSIX. Restrict access to workflow artifacts through the repository’s release permissions.
 
 Packaging uses VSCE 4 on the pinned Node runtime. When updating VSCE, run the release contracts, then the existing release-artifact producer and verifier from a clean source commit. Confirm the exact package inventory, SBOM and manifest bindings, and installed behavior on both pinned VS Code hosts. VSCE 4 can prompt to migrate legacy PAT credentials during authentication; check that separately before authorized Marketplace publication.
 
@@ -220,16 +295,13 @@ Use a disposable workspace. Captures must contain no personal paths, accounts, c
 
 ## DevContainer
 
-The DevContainer gives you a consistent Node 26.15.1 environment. To use it: install VS Code's "Dev Containers" extension, then run **Dev Containers: Reopen in Container** from the command palette. The container runs `npm ci` automatically on first start.
+Install **Dev Containers** in VS Code and run **Dev Containers: Reopen in Container** from the Command Palette. On first start, the container runs `npm ci` with Node 26.15.1.
 
 The base image is pinned as `node:26.15.1-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214`, the verified multi-architecture OCI index for that tag. Re-verify the tag and index digest with the official Node image registry before updating either value, then update the Dockerfile and release contract test together.
 
-Useful when:
-- Your host node version diverges from the project's target.
-- You want CI-like isolation while iterating.
-- You're triaging a "works on my machine" report.
+Use the container when your local Node version differs from CI, when you need an isolated environment, or when a problem only occurs on one machine.
 
-The DevContainer is intentionally tool-agnostic: it ships only what the project needs (Node + git + ESLint extension). Bring your own AI assistant, debugger, or other tooling.
+The container includes Node, Git, and the ESLint extension. Add your preferred debugger, assistant, or other tools as needed.
 
 ## Project layout
 
@@ -338,24 +410,24 @@ scripts/
 
 ## Architectural notes
 
-- **Providers register through `ProviderRegistry`** ([src/core/provider-registry.ts](../src/core/provider-registry.ts)), which is the single owner of provider lifecycle. It reconciles "current state → desired state" on config change and on extension change, so toggling any setting attaches/detaches the right providers without a window reload.
-- **Shared `StepResolver` and `StepUsageIndex`** are reference-counted across consumers (Find References + Usage CodeLens + Unused diagnostic share one index). Indexes dispose only when the last consumer's setting flips off, preventing watcher leaks.
-- **Pure helpers live in their own modules** (`pattern-humanizer.ts`, `tag-line-detector.ts`, `feature-table-formatter-helpers.ts`, `bddgen-error-parser.ts`, `step-literal-promotion-helpers.ts`) so vitest can exercise the logic without the `vscode` stub.
-- **`parseFeatureSteps`** in [step-resolver.ts](../src/providers/step-resolver.ts) is the canonical Gherkin step walker, boundary-aware (`Scenario:` / `Background:` / `Rule:` / `Feature:` / `Example:` / `Scenario Template:`), used by every provider that needs effective-keyword resolution.
-- **`shouldRegisterCompletion(mode, isCucumberAutocompletePresent())`** is the single pure helper that gates every `auto`/`on`/`off` provider. New providers with the same coexistence pattern should reuse it.
+- [ProviderRegistry](../src/core/provider-registry.ts) starts and stops providers when settings or installed extensions change. It compares the active providers with the ones the workspace needs, so you can change settings without reloading the window.
+- Consumers share `StepResolver` and `StepUsageIndex` by reference count. Find References, Usage CodeLens, and unused-step diagnostics use one index. The last consumer to switch off releases the index and its file watchers.
+- Keep pure helpers in separate modules so Vitest can exercise them without a `vscode` stub. Examples include `pattern-humanizer.ts`, `tag-line-detector.ts`, `feature-table-formatter-helpers.ts`, `bddgen-error-parser.ts`, and `step-literal-promotion-helpers.ts`.
+- Use `parseFeatureSteps` in [step-resolver.ts](../src/providers/step-resolver.ts) to resolve each step’s effective keyword. It respects `Scenario:`, `Background:`, `Rule:`, `Feature:`, `Example:`, and `Scenario Template:` boundaries.
+- For providers that coexist with Cucumber, reuse `shouldRegisterCompletion(mode, isCucumberAutocompletePresent())` to handle `auto`, `on`, and `off`.
 
 ## Adding a setting or command
 
-The repo has a convention for both (see the relevant `.claude/skills/*` markdown files locally if you use Claude Code; the procedure works without any tooling):
+### Add a setting
 
-**Adding a setting**:
 1. Declare it under `contributes.configuration.properties` in [package.json](../package.json).
-2. Add a typed getter on [ExtensionConfig](../src/core/extension-config.ts).
-3. Thread it to the consumer ([CommandBuilder](../src/core/command-builder.ts), a provider's `reconcile*` method, etc.).
-4. Update [docs/settings.md](settings.md).
+2. Add a typed getter to [ExtensionConfig](../src/core/extension-config.ts).
+3. Pass the value to the code that uses it, such as [CommandBuilder](../src/core/command-builder.ts) or a provider’s `reconcile*` method.
+4. Update the [settings reference](settings.md).
 
-**Adding a command**:
-1. Declare it under `contributes.commands` in [package.json](../package.json) (with `category: "Specwright"` so it groups properly in the command palette).
-2. Register it in [CommandManager](../src/commands/command-manager.ts): every command id stays in its registration table. Run/debug handler bodies live there too; traceability handler bodies belong in the module that owns the flow ([traceability-commands.ts](../src/commands/traceability-commands.ts) for board/sync, its link module for tag and link flows, its publish module for run+publish), with CommandManager delegating.
-3. If it's discoverable from a context menu, add it to the relevant `contributes.menus` block.
-4. Update [docs/runs.md](runs.md#commands).
+### Add a command
+
+1. Declare the command under `contributes.commands` in [package.json](../package.json). Use `category: "Specwright"` so it appears with the other Specwright commands in the Command Palette.
+2. Register the ID in [CommandManager](../src/commands/command-manager.ts). Delegate to the module that handles the action. For example, [RunCommands](../src/commands/run-commands.ts) handles Run and Debug. Traceability has separate modules for [the board and sync](../src/commands/traceability-commands.ts), [tags and links](../src/commands/traceability-link-commands.ts), and [running and publishing](../src/commands/traceability-publish-commands.ts).
+3. If the command belongs in a context menu, add it to the matching `contributes.menus` section.
+4. Update the [command list](runs.md#commands).

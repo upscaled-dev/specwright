@@ -1,27 +1,65 @@
 # Source changes
 
-Supply before and after text for each changed JS, TS or `.feature` file. Use a relative path that matches the Framework Map and use `null` for the missing version of an added or removed file. Build the map from the same files as the after version. The request accepts up to 50 files, 512 KiB per source version and 2 MiB of source text in total.
+Start with a fresh **Framework Map** of the revision after your changes. For each JavaScript, TypeScript, or `.feature` file, supply the text before and after the edit. Use `null` for the missing version of a new or deleted file. The comparison uses only the supplied text and graph. It never reads the workspace or runs your code.
 
-Map paths are relative to the workspace folder and Git paths are relative to the repository root. When no changed path matches the map and a changed file matches the code of a mapped file under a different root folder, a single warning names the first such file. Export the map from the repository root or supply changes relative to the exported folder.
+- Use paths relative to the folder you mapped. Git reports paths relative to the repository root.
+- Include up to 50 files. Each version of a file can contain up to 512 KiB of source text. The whole request can contain up to 2 MiB of source text.
 
-An edit to a mapped `.feature` file selects every scenario and example the map has for that file. The comparison does not narrow the edit to individual scenarios.
+If none of the paths match, the comparison looks for a changed file whose code matches a mapped file under a different root. A single warning names the first match. Export the map from the repository root or adjust the paths to start at the folder you exported.
 
-Impact analysis compares methods by class and member name, and step registrations by keyword and pattern. It compares their syntax, including handler bodies, and uses the current source line and method column to select nodes in the after map. A registration nested inside a method or handler counts as part of that enclosing code. Whitespace, comments and optional semicolons are ignored when the syntax stays the same. The order of methods in a class, of registrations in a module, and of imports that name a binding is also ignored, as are type-only imports. Adding, removing or redirecting any other import still produces a warning, and so does moving a side-effect import past another import. Separate methods on one line can resolve independently.
+## What counts as a change
 
-An edit to a named handler can select callers through each mapped registration that passes it directly. Use a top-level `function` declaration or a `const` initialized with an arrow or function expression as the callback to a standalone top-level `Given`, `When`, `Then` or `Step` call. For a file-local callback, `handlers` lists its display name, file and current declaration line along with each affected registration ID. The path uses the registration's location.
+Editing a mapped `.feature` file selects **every mapped scenario and example in that file**, even if you edited only one scenario.
 
-For an imported callback, run a fresh Framework Map scan and export the full graph. The scanner follows static relative named imports and named re-exports, including aliases. Imported classes and a `createBdd` import from a local module are followed the same way. It follows up to 32 modules in each chain. The **Handler** node identifies the original declaration. A handler edit ends `changePath` at that declaration. For an edit to a mapped class method called by the handler, supply the source versions for the class file. The path passes through the declaration and ends at the changed method. This also works for a mapped method on a class declared in the handler's body. To start from a known API request, supply its node ID in `changedNodeIds`. The request can sit directly under the handler or under the method that makes it. Older full maps with **Method**-typed handlers can still locate edits to those declarations.
+For code, Impact Analysis compares the syntax of methods and step registrations, including their handler bodies. It matches methods by class and member name, and registrations by keyword and pattern. A registration inside a method or handler counts as part of that code.
 
-Type-only, default, namespace and dynamic imports, wildcard re-exports and registrations from separately imported step factories may leave the handler unmapped. Ambiguous paths, unavailable import candidates, cycles, reassignment and other unverified uses also prevent a link. Edits to other code in a handler's module can still produce a warning when the handler edit maps to callers. The graph must come from the after revision. Matching a node's ID, title and location cannot detect an outdated graph when those fields are identical.
+The comparison uses the current source line and method column to find nodes in the new map. That lets it distinguish methods on the same line. It ignores the following differences.
 
-Warnings identify files with removals, registration tag changes, parsing failures, unsupported file types, ambiguous changes or changes without a graph match. Removing a method or registration, changing a step pattern, or changing registration tags can leave former callers missing from the after map. Definitions that share a line or have a repeated keyword and pattern can be ambiguous. A changed method that its class also uses as `this.<name>` keeps its mapped callers and adds a warning, because the map does not follow calls between methods. Indirect calls, class fields and module setup may affect behavior outside the mapped regions. Those edits produce a warning when the engine cannot locate a graph node for them. An edit in a hook’s imported callback can produce an unmapped-source warning when no mapped node identifies that body. Adding a registration as an array element can both select its callers and warn about the enclosing expression.
+- Whitespace, comments, and optional semicolons that leave the syntax unchanged
+- The order of methods in a class or registrations in a module
+- Type-only imports and the order of imports that name a binding
 
-Inspect `unresolved.missing` even when there are mapped results. A source form such as `Given(('I pay'), handler)` can leave a definition absent from the map while its parsed syntax compares equal to `Given('I pay', handler)`. The missing step count and warning describe incomplete paths in the after map. Review those steps before using the shortlist to select tests. The source comparison reads the supplied text and graph, with no workspace reads or code execution.
+Adding, removing, or redirecting any other import produces a warning. So does moving a side-effect import past another import.
+
+## Follow a handler to its callers
+
+If several registrations pass the same named handler directly, an edit to that handler can select callers of each mapped registration. Declare the callback at the top level, either as a `function` or as a `const` assigned an arrow or function expression. Pass it to a standalone, top-level `Given`, `When`, `Then`, or `Step` call.
+
+For a callback in the same file, `handlers` lists its display name, file, current declaration line, and affected registration IDs. The path points to the registration.
+
+For an imported callback, scan again in **Framework Map** and export the full graph. The scanner follows static relative named imports and named re-exports, including aliases, for up to 32 modules per chain. It follows imported classes and a local `createBdd` import the same way.
+
+| What changed | How to read the path |
+| --- | --- |
+| The handler | `changePath` ends at the original declaration, shown as a **Handler** node. Older full maps that label handlers as **Method** can still locate the edit. |
+| A mapped class method the handler calls | Supply both versions of the class file. The path passes through the handler declaration and ends at the method, even for a class declared inside the handler. |
+| A known API request | Put the request’s node ID in `changedNodeIds`. Look for it directly under the handler or under the method that sends it. |
+
+A handler can be missing if it uses type-only, default, namespace, or dynamic imports, wildcard re-exports, or a registration from a separately imported step factory. Ambiguous paths, missing import candidates, cycles, reassignment, and other unverified uses can also prevent a link.
+
+## Read warnings alongside the results
+
+Always build the graph from the revision after the edit. An old graph can have the same node IDs, titles, and locations as the new one. Matching those fields won’t reveal that the graph is out of date.
+
+Check the files named in warnings, even when you see mapped callers.
+
+- **Missing callers.** Removing a method or registration, changing a step pattern, or editing registration tags can leave former callers out of the new map. Definitions on the same line or with the same keyword and pattern can be ambiguous.
+- **Calls within a class.** If the class also calls a changed method through `this.<name>`, the report keeps the mapped callers and adds a warning. The map doesn’t follow calls between methods.
+- **Code outside mapped regions.** Indirect calls, class fields, module setup, and imported hook callbacks may have no matching node. You can see a warning for one edit in a module even if the map found callers for another. A registration in an array can select callers and still trigger a warning about the enclosing expression.
+- **Unreadable changes.** Check for file removals, unsupported file types, and parse failures.
+
+Check `unresolved.missing` before you choose tests. For example, `Given(('I pay'), handler)` and `Given('I pay', handler)` can compare equal after parsing even if the first form leaves the definition out of the map. The missing step count and warning point to incomplete paths in the new map.
 
 ## Static import review
 
-The [optional import review](README.md#review-static-import-cycles) inspects top-level value imports, side-effect imports, and named and star re-exports in supplied `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, and `.cts` files. It ignores type-only imports and re-exports. TypeScript declaration files are skipped. `import()` expressions are unresolved, even with a literal path. CommonJS `require()` and TypeScript import assignments are outside this review.
+The [optional import review](README.md#review-static-import-cycles) examines the supplied `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, and `.cts` files. It follows top-level value imports, side-effect imports, and named and star re-exports.
 
-Only relative module paths are eligible. The review counts value imports or re-exports with nonempty import attributes or a `%` in the path as unsupported. It uses Framework Map's extension and directory index candidates and JavaScript-to-TypeScript suffix substitutions. An explicit directory path uses index candidates only. An edge requires one candidate in the same supplied version and successful parsing at both ends. Each component lists the files and their internal edges with source lines. Repeated imports between the same files share the earliest line. Reports omit source text and import specifiers.
+- It skips TypeScript declaration files, type-only imports and re-exports, CommonJS `require()` calls, and TypeScript import assignments.
+- It reports `import()` expressions as unresolved, even with a literal path.
+- Only relative paths qualify. Value imports and re-exports with nonempty import attributes or a `%` in the path count as unsupported.
 
-This file graph describes static relationships visible in those inputs. It gives no evidence about runtime initialization, symbol callers or files outside the supplied source pairs. Impact analysis uses the original Framework Map and retains its existing caller paths and ranking.
+The review tries the same extensions, directory indexes, and JavaScript-to-TypeScript suffix substitutions as Framework Map. An explicit directory path uses only index candidates. To draw an edge, the review must find exactly one candidate in the same supplied version and parse both files successfully.
+
+Each component lists its files and internal edges with source lines. Repeated imports between the same files share the earliest line. Reports omit source text and import specifiers.
+
+The graph shows static relationships in the supplied files. It can’t tell you how modules initialize at runtime, which code calls a symbol, or what happens outside those files. Impact Analysis still uses the original Framework Map for caller paths and ranking.

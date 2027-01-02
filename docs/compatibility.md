@@ -1,6 +1,6 @@
 # Compatibility
 
-This record names exact tested versions. It does not turn a declared package range or a moving tool alias into a broader compatibility claim.
+Use this table to see which versions we tested together. A package range or a moving alias can also select versions we haven’t tested.
 
 | Component | Exact version | Evidence |
 | --- | --- | --- |
@@ -19,15 +19,15 @@ This record names exact tested versions. It does not turn a declared package ran
 | `js-yaml` | `5.4.3` | Exactly pinned; all 18 release contracts pass, including actual workflow parsing and merged-value and duplicate-key rejection checks. |
 | `@types/vscode` | `1.140.0` | Locked declarations pass all four TypeScript projects without source changes; declared range and VS Code minimum remain `^1.99.0`. |
 
-The supported VS Code range is `^1.99.0`, matching the `engines.vscode` declaration. The table records the minimum lane and the pinned current lane; it does not extend support to an untested host merely because that host satisfies the range.
+The extension declares `^1.99.0` in `engines.vscode`. The table shows the evidence for the minimum version and the newer version pinned in CI. Other releases in that range may be untested.
 
 ## Dependency updates
 
-Keep Playwright and playwright-bdd as a tested pair. During the 2026-10-12 compatible dependency update, Playwright `1.64.0` with playwright-bdd `8.5.1` failed in the installed bddgen command while loading `registerESMLoader`, before tests could be generated. The paired migration replaces that combination with Playwright `1.64.0` and playwright-bdd `9.2.1`. Playwright is bounded to `~1.64.0` so a dependency update cannot silently select an untested minor.
+Update Playwright and playwright-bdd together. On 2026-10-12, Playwright `1.64.0` with playwright-bdd `8.5.1` failed while `bddgen` loaded `registerESMLoader`, before it generated any tests. We paired Playwright `1.64.0` with playwright-bdd `9.2.1` and limited Playwright to `~1.64.0` to avoid picking up an untested minor version.
 
-These are the repository's development dependencies. Commands in user workspaces continue to resolve their workspace's installed packages. The declared VS Code minimum is unchanged. `.node-version` remains the canonical Node 26.15.1 development toolchain. CI reads the separate Node 24.21.0 compatibility pin only for quality checks. The prior Node 24 validation remains historical evidence.
+These versions apply to development in this repository. Specwright runs the packages installed in your workspace. The VS Code minimum hasn’t changed. For development, use Node 26.15.1 from `.node-version`. CI also uses Node 24.21.0 for quality checks only. Earlier Node 24 results below describe the setup at the time of testing.
 
-The 2026-10-12 `npm outdated` check reported only the two direct dependencies below. Each installed version matched its latest version within the declared range. The dependency update pass was complete under the compatibility policy at that time. These newer major versions remained deferred.
+On 2026-10-12, `npm outdated` listed only the two direct dependencies below. Both were up to date within their declared ranges. Under the compatibility policy at the time, we deferred the new major versions.
 
 | Dependency | Retained | Registry latest | Reason |
 | --- | --- | --- | --- |
@@ -92,7 +92,7 @@ The 2026-10-12 migration passed clean installation, all four type-check projects
 
 ## Ownership and review
 
-Repository maintainers own this record. Review it when changing `engines.vscode`, integration targets, the lockfile versions listed above, or release evidence. Review it at least once per release cycle and record only evidence available in this repository or its CI history.
+Maintainers review this record at least once per release cycle and whenever the VS Code minimum, integration targets, listed lockfile versions, or release evidence changes. Use only results you can verify in the repository or its CI history.
 
 ## Deprecation policy
 
@@ -102,4 +102,4 @@ Repository maintainers own this record. Review it when changing `engines.vscode`
 | Replace the pinned current host lane | Replace it after the newer exact lane passes. Keep the minimum lane until `engines.vscode` moves. | State the replacement version and passing evidence. |
 | Replace a dependency compatibility boundary | Preserve the previous evidence until the replacement has passing evidence. | Add the replacement version and evidence before removing the prior row. |
 
-The release contract test rejects drift between this record, the lockfile, and CI targets where those checks apply.
+The release contract test checks the recorded versions against the lockfile, extension manifest, and CI targets.

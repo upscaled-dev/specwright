@@ -1,11 +1,15 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+See what changed in each Specwright release.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+We follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Changed
+
+- Clarified Playwright BDD setup, standard Playwright setup and the repository preview. [Getting started](docs/getting-started.md) · [Standard Playwright preview](docs/runs.md#preview-standard-playwright-from-this-repository)
+- Updated the in-editor walkthroughs and troubleshooting guides. Documented where to check run requirements, supported inputs and limits. [Troubleshooting](docs/troubleshooting.md) · [Playwright execution requirements](docs/playwright-execution-safety.md#supported-inputs)
 
 ## [0.17.0] - 2027-01-02
 

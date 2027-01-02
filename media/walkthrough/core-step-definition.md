@@ -1,5 +1,5 @@
 # Navigate or create a step definition
 
-Place the cursor on a `Given`, `When`, or `Then` line in a feature file and choose **Go to Step Definition**.
+In a feature file, place the cursor on a `Given`, `When`, or `Then` line and choose **Go to Step Definition**.
 
-If the step has no match, choose **Generate Missing Step Definitions** or use the editor quick fix. Specwright writes the definition under the configured step paths.
+If there’s no match, use the editor quick fix or choose **Generate Missing Step Definitions**. Look for the new definition in one of your configured step folders.

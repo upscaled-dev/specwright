@@ -1,14 +1,14 @@
 # Defects and Jira Cloud
 
-After a test fails, open **Defects** to review a prepared bug report. You can keep it local, send it to Jira Cloud, or use an existing Jira issue to collect evidence from several testers. Xray is optional.
+After a test fails, open **Defects** under **Quality** to review its prepared bug report and evidence. You can keep the report local, send it to Jira Cloud, or attach evidence from several testers to the same Jira issue. Xray is optional.
 
-Under **Quality**, open **Defects** to review a failed case, its saved draft and evidence, or a tracked defect. On a narrow editor, filters and panels wrap without hiding those controls.
+Use the same view to reopen saved drafts and follow tracked defects. On a narrow editor, filters and panels wrap so the controls stay visible.
 
 ## Review a failed run
 
 1. Right-click a failed scenario, Examples row or Playwright case in **Testing** and choose **Open Defects**. To browse runs, use the bug icon in the Testing or Traceability toolbar or **Specwright: Open Defects** in the Command Palette.
-2. Select a run and a failure from **Run history**. Standard Playwright runs show the spec path relative to the workspace, with its line and column. Choose **All runs** to include passes and passes on retry. Older passes saved without a source show a short run ID. Search by run, scenario, Playwright project, environment, standard Playwright source or issue key, or narrow the date range. The failure list can also filter by local reporting status, such as **Draft** or **Linked**.
-3. Check the failed step, error, summary and description. Each failed example and Playwright project has its own draft. New bug descriptions include an editable **Impact** example alongside the details from the failure. Replace it with your own details, or leave it unchanged to omit it from **Preview**, **Copy**, **Export**, and Jira.
+2. In **Run history**, select a run and a failure. Choose **All runs** to include passes and passes on retry. For standard Playwright runs, look for the workspace-relative spec path, line and column. Older passes saved without a source show a short run ID. Search by run, scenario, Playwright project, environment, source or issue key, or narrow the date range. The failure list can also filter by reporting status, such as **Draft** or **Linked**.
+3. Check the failed step, error, summary and description. Each failed example and Playwright project gets its own draft. Replace the **Impact** example in a new description with details about your failure. Leaving the example unchanged omits it from **Preview**, **Copy**, **Export**, and Jira.
 4. Review **Evidence**. Select a filename to preview it where supported. Uncheck anything you want to leave out, or use **Add files**. Check screenshots, logs and error text for sensitive data.
 5. Choose **Copy** for Markdown on the clipboard or **Export** to save `defect.md` and the checked files in a new folder. Both work offline. You can also [send the report to Jira](#send-a-report-to-jira).
 
@@ -16,13 +16,15 @@ Under **Quality**, open **Defects** to review a failed case, its saved draft and
 
 Defects uses the final attempt. In this run, Visa and Amex failed twice. Debit passed on retry, so it stays out of the failure list. Cancelled runs do not generate failure drafts. Specwright saves edits automatically in this workspace. If saving fails, keep the editor open and retry the action.
 
-For a [standard Playwright case](runs.md#review-a-standard-playwright-result), **Open Defects** selects a failure when Defects and Test Insights agree on the case's latest saved run and its final failed or timed-out outcome, and Test Insights marks the run complete. The draft shows the project, repeat, final attempt and error. Click the source to open the declaration at its recorded line and column. Use the Defects toolbar button to browse saved runs and older drafts.
+For a [standard Playwright case](runs.md#review-a-standard-playwright-result), **Open Defects** selects the failure if Defects and Test Insights agree on the latest saved run for that case and its final failed or timed-out outcome. Test Insights must also mark the run complete. The draft shows the project, repeat, final attempt and error. Click the source to open the declaration at its recorded line and column. Use the Defects toolbar button to browse older runs and drafts.
 
 You can add attachments by hand. With team tracking enabled, **Create bug** shares the issue with the suite when you create it in a configured Jira project. After using **Link existing**, choose **Share with team** to add suite tracking. Team case matching and **Verify fix** use Gherkin scenarios.
 
 ### Customize the template
 
-Choose **Edit template** to customize the Markdown description for this workspace. The Description and template editors have a compact formatting toolbar for headings, bold, italic, lists and code, so you can format selected text without typing Markdown. With no selection, a control inserts a selected placeholder to replace. Open **Preview template** to check its formatting before saving. Saving a blank template restores the default. A description you edited directly keeps your changes.
+Choose **Edit template** to change the workspace's default Markdown description. In either the description or template, select text and use the toolbar to format headings, bold, italic, lists or code. With no text selected, the toolbar inserts a placeholder and selects it for you to replace.
+
+Choose **Preview template** to check the formatting before saving. Save a blank template to restore the default. Descriptions you edited directly keep your changes.
 
 The description and template support headings, ordered and unordered lists, bold, italics, inline code, and fenced code blocks. Preview and Jira show the formatting. Raw HTML, links and images appear as text. **Copy** and **Export** retain the Markdown source.
 
@@ -48,7 +50,9 @@ The description and template support headings, ordered and unordered lists, bold
 
 ## Send a report to Jira
 
-In a trusted workspace, choose **Connect Jira Cloud**. Enter the site host, such as `acme.atlassian.net`, and use saved Jira credentials or enter your Atlassian email and API token. Specwright stores credentials in VS Code Secret Storage. Jira requests use HTTPS and the account email and API token for Basic authentication. When loading more projects, Specwright keeps the configured Jira site and project search path. Keep tokens out of workspace settings.
+In a trusted workspace, choose **Connect Jira Cloud**. Enter your site host, such as `acme.atlassian.net`, then use saved credentials or enter your Atlassian email and API token. Specwright saves the credentials in VS Code Secret Storage. Keep tokens out of workspace settings.
+
+Jira requests use HTTPS with Basic authentication. Loading more projects uses the configured Jira site and project search path.
 
 Review the checked files **before** choosing a submit action. Creating or linking a bug can upload those files immediately. Clear every checkbox to send no evidence.
 
@@ -102,7 +106,9 @@ Use 1 to 32 lowercase ASCII letters, digits or internal hyphens for each suite, 
 
 For the Visa row, Specwright adds `sw-checkout`, `sw1.checkout.pay-card` and `sw1.checkout.pay-card.visa` while preserving unrelated labels. A later failure of the Amex row will not match the Visa issue. Each tester needs access to the relevant issues. Registering associations requires permission to edit **Labels**.
 
-Specwright captures IDs during the run. If the ID was missing or ambiguous, use **Link existing**. IDs are captured only when every feature file in the workspace can be checked: up to 2,000 files, 256 KiB each and 24 MiB in total, with no symbolic links. When the current checkout does not meet this and Jira is connected, the notice under **Associated defects** names the file or limit. **Share with team** can register an older linked issue in the suite without an exact case match. Run the test again after adding IDs to capture them.
+Specwright captures IDs during the run, so rerun the test after adding or fixing an ID. If a run has a missing or ambiguous ID, choose **Link existing**. You can then choose **Share with team** to register an older linked issue with the suite even if it has no exact case match.
+
+Specwright must be able to check every feature file before capturing IDs. The check allows up to 2,000 files, 256 KiB per file and 24 MiB total, with no symbolic links. When Jira is connected, look under **Associated defects** for a notice naming the file or limit that prevented capture.
 
 ### When someone has already reported the bug
 
@@ -123,9 +129,11 @@ A passing rerun leaves the Jira status alone. Resolving a ticket leaves the reco
 
 ### Verify a fix
 
-Open the Jira issue in **Tracked defects** and choose **Verify fix**. Specwright resolves the saved case tag and, for a scenario outline, the saved `sw_example_id` against the current checkout. If the issue has several saved cases, choose the one to run. Save your feature changes before starting and configure `playwrightBddRunner.bddgenCommand` so Specwright can generate the exact test for this run. If a saved ID is missing or duplicated, restore a unique mapping or report a failure from the intended case before trying again.
+In **Tracked defects**, open the Jira issue and choose **Verify fix**. If the issue has several saved cases, choose the one to run. Specwright uses the saved case tag and, for an outline, the saved `sw_example_id` to find it in the current checkout.
 
-The issue detail compares the completed result with the local failure linked to this issue. It shows the original error, failed step and captured evidence files, and flags changes in the recorded Playwright project or environment. A teammate without the linked run can still verify the case and will see that the original local failure and evidence are unavailable. Files removed or replaced since capture are marked unavailable.
+Before you run, save your feature changes and configure `playwrightBddRunner.bddgenCommand` so Specwright can generate that exact test. If a saved ID is missing or duplicated, restore a unique mapping or report a failure from the intended case before trying again.
+
+The issue shows the completed result beside the local failure linked to it, including the original error, failed step and captured evidence. It flags changes in the Playwright project or environment. Teammates can verify the case without a copy of that run. For them, the issue marks the original failure and evidence as unavailable. Files removed or replaced since capture are also unavailable.
 
 Use **Cancel verification** to stop the run. A cancelled, partial or unmatched run cannot establish a pass. If you decide to update Jira after reviewing the result, use **Update status** and confirm the transition.
 
@@ -156,4 +164,8 @@ Cleanup removes local drafts and review records. Test output files, published re
 
 ## Connections
 
-Open **Specwright: Open Connections** from the Command Palette, or expand **Connections** in the Settings panel. It reports whether Jira Cloud for Defects and Xray are unavailable, unconfigured, have credentials saved, failed a local test, or verified. Opening it only reads local state. Connecting and testing are explicit actions. Jira has no metadata sync. The editor shows the default Xray project and whether Sync uses an explicit project list or the automatic workspace scope. The last metadata sync is the last sync that produced data. It can include partial results. Disconnecting Jira Cloud clears only its Jira credentials. Disconnecting Xray clears both Xray and Jira credentials saved for that host.
+Expand **Connections** in the Settings panel, or choose **Specwright: Open Connections** from the Command Palette. The panel shows whether Jira Cloud for Defects and Xray are unavailable, unconfigured, have saved credentials, failed a local test, or are verified. Opening the panel reads local state. Connect or test the connection when you want to make a request.
+
+For Xray, check the default project, whether Sync uses a project list or the automatic workspace scope, and when Sync last returned metadata. That last sync can include partial results. Jira has no metadata sync.
+
+Disconnecting Jira Cloud clears its Jira credentials. Disconnecting Xray clears both credential pairs saved for that host.

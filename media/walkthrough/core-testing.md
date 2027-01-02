@@ -1,5 +1,5 @@
 # Open Testing
 
-The Testing view is the main place to discover and run BDD scenarios. Feature files appear as tests after workspace discovery completes.
+Select **Testing** in the Activity Bar. Once Specwright finds your feature files, expand a feature to see its scenarios.
 
-If the view is empty, use its **Diagnose workspace** action for the next concrete fix.
+If nothing appears, choose **Diagnose workspace** to find out what to check next.
