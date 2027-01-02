@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2027-01-02
+
 ### Added
 
 - Open **Specwright BDD > Automation > Test Explorer**, then choose **Load Playwright tests** in the Testing toolbar. Collection requires Node.js on PATH and one trusted local folder with TypeScript tests, a root TypeScript Playwright config and local Playwright Test 1.64.0. It is limited to 30 seconds and 1,024 cases across projects and repeats. Use **Open Playwright Source** to open a case declaration.
