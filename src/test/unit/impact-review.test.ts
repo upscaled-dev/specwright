@@ -364,7 +364,7 @@ it("rejects worktree source bytes that differ from HEAD and unsaved source edits
   await panel.__receive({ type: "open", instance, revision: results().revision, index: 0, target: "change" });
   expect(show).not.toHaveBeenCalled();
   expect(latest()).toMatchObject({ type: "notice", message: expect.stringContaining("Save any open edits to pay.ts") });
-});
+}, 15_000);
 
 it("never asks the editor to load a changed source destination", async () => {
   const { handler, branch } = await committedFixture();

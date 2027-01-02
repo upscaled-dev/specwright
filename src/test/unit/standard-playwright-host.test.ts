@@ -33,7 +33,7 @@ describe("loading Playwright tests at the process boundary", () => {
   let installed: string;
 
   beforeAll(() => {
-    installed = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sw-pw-local-")));
+    installed = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "sw-pw-local-")));
     copyPlaywrightPackages(installed);
   });
 

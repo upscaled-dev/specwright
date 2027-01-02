@@ -309,11 +309,14 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       let frozen = false;
       let exitCode: number | null = null;
       let termination: Promise<void> | undefined;
+      let outputDrain: Promise<void> | undefined;
+      let endOutputDrain: (() => void) | undefined;
 
       const emit = (stream: "stdout" | "stderr", text: string): void => {
         outputDelivered = publish(onOutput, stream, text) || outputDelivered;
       };
       const finishOutput = (): void => {
+        endOutputDrain?.();
         child.stdout?.removeListener("data", onStdout);
         child.stderr?.removeListener("data", onStderr);
         emit("stdout", stdoutDecoder.end());
@@ -387,18 +390,20 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
           // Bookkeeping that throws proves nothing about the tree, and a run left unsettled would
           // hold the execution slot for the rest of the session.
           .catch((error: unknown) => unconfirmedStop(`Process termination could not be confirmed: ${errMsg(error)}.`))
-          .then((outcome) => {
+          .then(async (outcome) => {
             if (outcome !== undefined) {
               logger.error(outcome.failure, { command, workingDir });
             } else if (hookLeftovers) {
               logger.warn("Stopped a background process that playwrightBddRunner.preRunCommand left running when " +
                 "it exited. If the tests need it, start it outside the hook, for example with webServer in your Playwright config.");
             }
+            if (outputDrain !== undefined) {await outputDrain;}
             settle(exitCode, outcome);
           });
       };
       const onAbort = (): void => {
         cancelled = true;
+        endOutputDrain?.();
         // Debugger detach can resume a paused worker. Freeze this still-live owned group
         // before yielding to process inventory and the normal verified termination path.
         if (options.freezeOnCancel && process.platform !== "win32" && child.pid !== undefined &&
@@ -413,6 +418,7 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       child.stderr?.on("data", onStderr);
       child.on("close", (code: number | null) => {
         exitCode = code;
+        endOutputDrain?.();
         if (cancelled || process.platform !== "win32") {
           finishAfterTermination();
         } else {
@@ -421,15 +427,25 @@ export function runBoundedCommand(options: BoundedCommandOptions): Promise<Bound
       });
       child.on("exit", (code: number | null) => {
         exitCode = code;
+        // Node can report exit before delivering the last pipe reads. Bound the wait for close
+        // in case a descendant inherited the pipes, while starting POSIX group cleanup at exit.
+        if (!cancelled && !settled) {
+          outputDrain = new Promise<void>((drained) => {
+            const timer = setTimeout(() => {
+              endOutputDrain?.();
+              if (process.platform === "win32") {settle(code);}
+            }, TERMINATION_GRACE_MS);
+            timer.unref?.();
+            endOutputDrain = () => {
+              clearTimeout(timer);
+              endOutputDrain = undefined;
+              drained();
+            };
+          });
+        }
         if (cancelled || process.platform !== "win32") {
           finishAfterTermination();
-          return;
         }
-        // On Windows `close` normally follows once inherited output handles drain. Keep the
-        // existing flush bound for a non-cancelled command; cancellation takes the awaited
-        // taskkill path above and cannot settle here.
-        const timer = setTimeout(() => {settle(code);}, TERMINATION_GRACE_MS);
-        timer.unref?.();
       });
       child.on("error", (error: Error) => {
         logger.error(`Command execution error: ${error.message}`, { command, workingDir });

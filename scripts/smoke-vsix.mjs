@@ -61,7 +61,7 @@ async function main() {
     packageJson.engines.vscode
   );
   const { availablePort, runWorkbench } = await import(pathToFileURL(resolve(compiled, "workbench.js")).href);
-  const profileRoot = mkdtempSync(resolve(realpathSync(tmpdir()), "sw-vsix-"));
+  const profileRoot = mkdtempSync(resolve(realpathSync.native(tmpdir()), "sw-vsix-"));
   const extensionsDir = resolve(profileRoot, "extensions");
   const userDataDir = resolve(profileRoot, "user-data");
   const profileArgs = [`--extensions-dir=${extensionsDir}`, `--user-data-dir=${userDataDir}`];

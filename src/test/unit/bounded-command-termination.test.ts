@@ -969,6 +969,42 @@ describe("runBoundedCommand cancellation", () => {
     expect(readProcessIdentity).not.toHaveBeenCalled();
   });
 
+  it("retains POSIX diagnostics delivered between exit and close", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    groupAlive = false;
+    const child = new FakeChild();
+    const onOutput = vi.fn();
+    vi.mocked(spawn).mockReturnValue(child as never);
+    const pending = runBoundedCommand({ command: "missing-command", workingDir: "/ws", logger, shell: true, onOutput });
+
+    child.emit("exit", 127);
+    await vi.advanceTimersByTimeAsync(0);
+    child.stderr.write("missing-command: not found\n");
+    child.emit("close", 127);
+
+    await expect(pending).resolves.toMatchObject({ returnCode: 127, error: "missing-command: not found\n" });
+    expect(onOutput).toHaveBeenCalledExactlyOnceWith("stderr", "missing-command: not found\n");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("begins POSIX group cleanup at exit and releases the pipe wait on Stop", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+    const child = new FakeChild();
+    const controller = new AbortController();
+    vi.mocked(spawn).mockReturnValue(child as never);
+    const pending = runBoundedCommand({ command: shellQuote(process.execPath), workingDir: "/ws", logger, signal: controller.signal });
+
+    child.emit("exit", 0);
+    expect(signals()).toEqual([[-4242, "SIGTERM"]]);
+    controller.abort();
+    groupAlive = false;
+    await vi.advanceTimersByTimeAsync(POSIX_POLL_MS);
+
+    await expect(pending).resolves.toMatchObject({ returnCode: 130, error: "Cancelled" });
+    expect(child.stdout.destroyed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps a spawn error outside cancellation on its own failure result", async () => {
     const child = new FakeChild();
     vi.mocked(spawn).mockReturnValue(child as never);

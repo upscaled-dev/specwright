@@ -47,7 +47,7 @@ describe("Testing Playwright collection with the installed CLI", () => {
   let reporterDir: string;
 
   beforeAll(async () => {
-    scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "specwright-collection-")));
+    scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "specwright-collection-")));
     workspace = path.join(scratch, "checkout");
     reporterDir = path.join(scratch, "dist");
     await build({
